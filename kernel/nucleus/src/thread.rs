@@ -1,0 +1,458 @@
+//! Потоки (раздел 8.1, веха M2.3): TCB и таблица потоков.
+//!
+//! Ядро событийное (6.1): у потока нет своего стека ядра. Его регистры EL0 лежат в TCB,
+//! и vectors.S сохраняет их туда напрямую — пока поток в EL0, SP_ELx указывает на конец
+//! его кадра. Сразу за кадром лежит вершина стека ядра того ЦП-ядра, где поток
+//! исполняется: по ней вход переключается на стек ЦП-ядра. Потоки не мигрируют, поэтому
+//! её записывают один раз — при запуске (`mark_started`).
+//!
+//! Владение полями. Кадр, FP-состояние и сущность планирования трогает только домашнее
+//! ЦП-ядро потока (в обработчике исключения или под `CoreLocal` планировщика); у нового,
+//! ещё не запущенного потока — создатель; у ждущего — тот, кто забрал его из ожидания
+//! (`wait::claim`), пока не вернёт домашнему ЦП-ядру. Остальные поля — атомики.
+//!
+//! Ссылки: каждая capability на поток и сам запущенный поток держат по ссылке; слот
+//! освобождается с последней (поток к этому времени завершён или так и не запущен). Поток
+//! держит ссылку на свой процесс, пока жив его слот: слот процесса не уйдёт новому
+//! процессу, пока на старый процесс указывает хоть один поток.
+
+use core::cell::UnsafeCell;
+use core::mem::{MaybeUninit, offset_of, size_of};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use aid_sched::{Entity, SLICE_DEFAULT_NS, WEIGHT_DEFAULT};
+
+use crate::arch::TrapFrame;
+
+pub const MAX_THREADS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum State {
+    /// Слот свободен.
+    Free = 0,
+    /// Создан, ещё не запущен.
+    New = 1,
+    /// Готов или исполняется: стоит в очереди домашнего ЦП-ядра.
+    Runnable = 2,
+    /// Завершён; слот освободится с последней ссылкой.
+    Dead = 3,
+    /// Ждёт (вид ожидания — `Tcb::block`); снят с очереди планировщика.
+    Blocked = 4,
+}
+
+impl State {
+    const fn from_u32(v: u32) -> State {
+        match v {
+            1 => State::New,
+            2 => State::Runnable,
+            3 => State::Dead,
+            4 => State::Blocked,
+            _ => State::Free,
+        }
+    }
+}
+
+/// Состояние FP/SIMD потока: V0–V31, FPCR, FPSR (раздел 6.5).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct FpState {
+    pub v: [u128; 32],
+    pub fpcr: u64,
+    pub fpsr: u64,
+}
+
+impl FpState {
+    pub const ZERO: FpState = FpState {
+        v: [0; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+}
+
+#[repr(C)]
+pub struct Tcb {
+    /// Регистры EL0; первым полем — vectors.S адресует кадр началом TCB.
+    frame: UnsafeCell<TrapFrame>,
+    /// Вершина стека ядра домашнего ЦП-ядра (её читает vectors.S); задаётся при запуске.
+    kstack: UnsafeCell<u64>,
+    fp: UnsafeCell<FpState>,
+    ent: UnsafeCell<Entity>,
+    state: AtomicU32,
+    /// Домашнее ЦП-ядро (`u32::MAX` — ещё не назначено).
+    pub home: AtomicU32,
+    pub process: AtomicU32,
+    /// TTBR0 процесса (корень таблиц и ASID) — копия на время жизни слота: процесс у
+    /// потока один, корень и ASID процесса не меняются. Её сверяет вход в поток.
+    pub ttbr0: AtomicU64,
+    refs: AtomicU32,
+    pub exit_code: AtomicI64,
+    /// Процессорное время, нс.
+    pub cpu_ns: AtomicU64,
+    /// Привязанный контекст планирования (`schedctx::NONE` — параметры по умолчанию).
+    pub sc: AtomicU32,
+    /// Какие параметры применены к сущности: `(контекст << 32) | версия`;
+    /// `APPLIED_DEFAULT` — по умолчанию. Пишет домашнее ЦП-ядро.
+    pub applied: AtomicU64,
+    /// Бюджет контекста исчерпан: поток снят с очереди до пополнения.
+    pub throttled: AtomicBool,
+    /// Поколение слота: растёт при каждом занятии — отличает поток от прежнего
+    /// владельца слота (например, в отложенном таймере).
+    pub incarnation: AtomicU32,
+    /// Ожидание: `номер << 32 | вид` (`wait::*`); разбудить вправе тот, кто сменит вид
+    /// на `CLAIMED`. Номер переживает повторное занятие слота.
+    pub block: AtomicU64,
+    /// Объект ожидания: точка входа, уведомление или корзина адресов.
+    pub blocked_on: AtomicU32,
+    /// Связь в очереди ждущих объекта (номер + 1); защищена блокировкой объекта.
+    pub wait_next: AtomicU32,
+    /// Ключ ожидания: бэдж отправителя в очереди точки входа, адрес у `WAIT_ADDR`, номер
+    /// в очереди уведомления, число ожидаемых завершений кольца.
+    pub wait_key: AtomicU64,
+    /// Таймаут ожидания: номер таймера в очереди домашнего ЦП-ядра (0 — нет).
+    pub wait_timer: AtomicU32,
+    /// Ожидание клиента, ждущего ответа этого потока (одноразовое право ответа), —
+    /// `wait::Link`; `Link::NONE` — нет.
+    pub reply_to: AtomicU64,
+    /// Ожидание клиента, на чьей сущности планирования исполняется этот поток.
+    pub donor: AtomicU64,
+    /// Обработчик исключений потока: точка входа (`NONE` — нет) и бэдж её capability.
+    pub exc_ep: AtomicU32,
+    pub exc_badge: AtomicU64,
+    /// Поток приостановлен исключением и ждёт решения обработчика; сообщение об
+    /// исключении — в `exc_msg` (регистры потока не трогаются: они нужны для продолжения).
+    pub in_exception: AtomicBool,
+    exc_msg: UnsafeCell<[u64; 8]>,
+}
+
+/// «Нет потока» в полях с номером потока (`exc_ep` и других).
+pub const NONE: u32 = u32::MAX;
+
+/// `Tcb::applied` для параметров по умолчанию.
+pub const APPLIED_DEFAULT: u64 = u64::MAX;
+
+/// Смещение поля «стек ядра» от начала кадра — для vectors.S.
+pub const KSTACK_OFFSET: usize = offset_of!(Tcb, kstack);
+const _: () = assert!(offset_of!(Tcb, frame) == 0);
+const _: () = assert!(KSTACK_OFFSET == size_of::<TrapFrame>());
+
+// SAFETY: поля в UnsafeCell трогает только их владелец (см. описание модуля), прочие —
+// атомики.
+unsafe impl Sync for Tcb {}
+
+impl Tcb {
+    fn empty() -> Tcb {
+        Tcb {
+            frame: UnsafeCell::new(TrapFrame::ZERO),
+            kstack: UnsafeCell::new(0),
+            fp: UnsafeCell::new(FpState::ZERO),
+            ent: UnsafeCell::new(Entity::EMPTY),
+            state: AtomicU32::new(State::Free as u32),
+            home: AtomicU32::new(u32::MAX),
+            process: AtomicU32::new(0),
+            ttbr0: AtomicU64::new(0),
+            refs: AtomicU32::new(0),
+            exit_code: AtomicI64::new(0),
+            cpu_ns: AtomicU64::new(0),
+            sc: AtomicU32::new(u32::MAX),
+            applied: AtomicU64::new(APPLIED_DEFAULT),
+            throttled: AtomicBool::new(false),
+            incarnation: AtomicU32::new(0),
+            block: AtomicU64::new(0),
+            blocked_on: AtomicU32::new(0),
+            wait_next: AtomicU32::new(0),
+            wait_key: AtomicU64::new(0),
+            wait_timer: AtomicU32::new(0),
+            reply_to: AtomicU64::new(u64::MAX),
+            donor: AtomicU64::new(u64::MAX),
+            exc_ep: AtomicU32::new(NONE),
+            exc_badge: AtomicU64::new(0),
+            in_exception: AtomicBool::new(false),
+            exc_msg: UnsafeCell::new([0; 8]),
+        }
+    }
+
+    pub fn state(&self) -> State {
+        State::from_u32(self.state.load(Ordering::Acquire))
+    }
+
+    pub fn home(&self) -> Option<usize> {
+        match self.home.load(Ordering::Acquire) {
+            u32::MAX => None,
+            h => Some(h as usize),
+        }
+    }
+}
+
+/// Таблица TCB — в .bss, нулями: нулевой TCB — допустимое значение (все поля — числа,
+/// флаги и атомики), а пустыми слоты делает `init`. Адрес таблицы известен при
+/// связывании, так что обращение к потоку — без загрузки указателя (быстрый путь IPC).
+struct Table(UnsafeCell<MaybeUninit<[Tcb; MAX_THREADS]>>);
+
+// SAFETY: слоты — `Tcb` (Sync); целиком таблицу пишет только `init`, до первого потока.
+unsafe impl Sync for Table {}
+
+static TABLE: Table = Table(UnsafeCell::new(MaybeUninit::zeroed()));
+/// С какого слота искать свободный: слоты занимаются по кругу.
+static CURSOR: AtomicUsize = AtomicUsize::new(0);
+/// Живых (не свободных) слотов — для отчёта об утечках.
+static LIVE: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn base() -> *mut Tcb {
+    TABLE.0.get().cast()
+}
+
+/// Сделать слоты пустыми (до запуска init).
+pub fn init() {
+    for i in 0..MAX_THREADS {
+        // SAFETY: зовётся один раз, до первого потока: других ссылок на слоты нет;
+        // номер в пределах таблицы.
+        unsafe { base().add(i).write(Tcb::empty()) };
+    }
+}
+
+#[inline]
+pub fn get(id: u32) -> Option<&'static Tcb> {
+    // SAFETY: таблица статическая, номер в её пределах; слот — допустимый `Tcb` и до
+    // `init` (нули).
+    ((id as usize) < MAX_THREADS).then(|| unsafe { &*base().add(id as usize) })
+}
+
+#[inline(always)]
+fn tcb(id: u32) -> &'static Tcb {
+    match get(id) {
+        Some(t) => t,
+        None => no_thread(id),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn no_thread(id: u32) -> ! {
+    panic!("нет потока {id}")
+}
+
+pub fn live() -> u32 {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Занять свободный слот: поток `New` в процессе `process` с `refs` ссылками. Кадр
+/// нулевой, сущность планирования — с весом и срезом по умолчанию.
+pub fn alloc(process: u32, refs: u32) -> Option<u32> {
+    let start = CURSOR.fetch_add(1, Ordering::Relaxed);
+    for k in 0..MAX_THREADS {
+        let id = ((start + k) % MAX_THREADS) as u32;
+        let t = get(id)?;
+        if t.state
+            .compare_exchange(
+                State::Free as u32,
+                State::New as u32,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            // SAFETY: слот только что из свободного стал нашим — других ссылок на поля нет.
+            unsafe {
+                *t.frame.get() = TrapFrame::ZERO;
+                *t.kstack.get() = 0;
+                *t.fp.get() = FpState::ZERO;
+                *t.ent.get() = Entity::new(WEIGHT_DEFAULT, SLICE_DEFAULT_NS);
+            }
+            t.home.store(u32::MAX, Ordering::Relaxed);
+            t.process.store(process, Ordering::Relaxed);
+            t.ttbr0
+                .store(crate::process::ttbr0(process), Ordering::Relaxed);
+            t.exit_code.store(0, Ordering::Relaxed);
+            t.cpu_ns.store(0, Ordering::Relaxed);
+            t.sc.store(u32::MAX, Ordering::Relaxed);
+            t.applied.store(APPLIED_DEFAULT, Ordering::Relaxed);
+            t.throttled.store(false, Ordering::Relaxed);
+            t.incarnation.fetch_add(1, Ordering::Relaxed);
+            // Вид ожидания — «нет», номер ожидания продолжается: старые ссылки на
+            // ожидания прежнего владельца слота к новому не подходят.
+            let seq = t.block.load(Ordering::Relaxed) & !0xffff_ffff;
+            t.block.store(seq, Ordering::Relaxed);
+            t.wait_next.store(0, Ordering::Relaxed);
+            t.wait_timer.store(0, Ordering::Relaxed);
+            t.reply_to.store(u64::MAX, Ordering::Relaxed);
+            t.donor.store(u64::MAX, Ordering::Relaxed);
+            t.exc_ep.store(NONE, Ordering::Relaxed);
+            t.exc_badge.store(0, Ordering::Relaxed);
+            t.in_exception.store(false, Ordering::Relaxed);
+            t.refs.store(refs, Ordering::Release);
+            crate::process::retain(process);
+            LIVE.fetch_add(1, Ordering::Relaxed);
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub fn retain(id: u32) {
+    tcb(id).refs.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Отпустить ссылку; с последней слот освобождается.
+pub fn release(id: u32) {
+    let t = tcb(id);
+    if t.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if matches!(t.state(), State::Runnable | State::Blocked) {
+            panic!("последняя ссылка на живой поток {id}");
+        }
+        let pid = t.process.load(Ordering::Relaxed);
+        t.state.store(State::Free as u32, Ordering::Release);
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        crate::process::release(pid);
+    }
+}
+
+/// `New → Runnable` с домашним ЦП-ядром `home` и вершиной его стека ядра `kstack`
+/// (потоки не мигрируют — стек ядра у потока один); запущенный поток держит ссылку на
+/// себя. Домашнее ЦП-ядро занимает первый из одновременных запусков, остальным — `false`.
+pub fn mark_started(id: u32, home: usize, kstack: u64) -> bool {
+    let t = tcb(id);
+    if t.home
+        .compare_exchange(u32::MAX, home as u32, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    // SAFETY: поток ещё не запущен, и запускает его только занявший `home`: других
+    // писателей нет, а читать поле (vectors.S) начнут после постановки в очередь.
+    unsafe { *t.kstack.get() = kstack };
+    let ok = t
+        .state
+        .compare_exchange(
+            State::New as u32,
+            State::Runnable as u32,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .is_ok();
+    if ok {
+        t.refs.fetch_add(1, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// `Runnable/Blocked → Dead` с кодом завершения. Ссылку потока на себя отпускает
+/// вызывающий (`release`) — после того как перестал трогать поток.
+pub fn mark_dead(id: u32, code: i64) -> bool {
+    let t = tcb(id);
+    for from in [State::Runnable, State::Blocked] {
+        if t.state
+            .compare_exchange(
+                from as u32,
+                State::Dead as u32,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            t.exit_code.store(code, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+fn transition(id: u32, from: State, to: State) -> bool {
+    tcb(id)
+        .state
+        .compare_exchange(from as u32, to as u32, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// `Runnable → Blocked`: текущий поток уходит в ожидание. Состояние исполняемого потока
+/// меняет только его домашнее ЦП-ядро (чужие трогают лишь ждущий поток, забрав его), так
+/// что без CAS.
+#[inline(always)]
+pub fn set_blocked(id: u32) {
+    let t = tcb(id);
+    debug_assert_eq!(t.state(), State::Runnable);
+    t.state.store(State::Blocked as u32, Ordering::Release);
+}
+
+/// `Blocked → Runnable`; `false` — поток тем временем снят (`Dead`).
+#[inline(always)]
+pub fn set_runnable(id: u32) -> bool {
+    transition(id, State::Blocked, State::Runnable)
+}
+
+/// `Blocked → Runnable` на домашнем ЦП-ядре потока, забравшем его: снять поток (`Dead`)
+/// может только оно же, так что без CAS.
+#[inline(always)]
+pub fn set_runnable_local(id: u32) {
+    let t = tcb(id);
+    debug_assert_eq!(t.state(), State::Blocked);
+    t.state.store(State::Runnable as u32, Ordering::Release);
+}
+
+/// Кадр потока (для vectors.S и `arch::resume`).
+#[inline]
+pub fn frame_ptr(id: u32) -> *mut TrapFrame {
+    tcb(id).frame.get()
+}
+
+/// Кадр потока для записи.
+///
+/// # Safety
+/// Вызывающий владеет кадром: поток `New`, и вызывающий — его создатель; или поток
+/// забран из ожидания вызывающим (`wait::claim`); или это текущий поток этого ЦП-ядра,
+/// и он в ядре. Других ссылок на кадр нет.
+#[inline(always)]
+pub unsafe fn frame_mut(id: u32) -> &'static mut TrapFrame {
+    // SAFETY: условия — в контракте.
+    unsafe { &mut *tcb(id).frame.get() }
+}
+
+/// Сущность планирования потока.
+///
+/// # Safety
+/// Вызывающий — домашнее ЦП-ядро потока, внутри `CoreLocal` планировщика; изменяемой
+/// ссылки на ту же сущность в это время нет.
+pub unsafe fn entity(id: u32) -> &'static Entity {
+    // SAFETY: условия — в контракте.
+    unsafe { &*tcb(id).ent.get() }
+}
+
+/// Изменяемая сущность планирования потока.
+///
+/// # Safety
+/// Как у `entity`, и других ссылок на ту же сущность нет.
+pub unsafe fn entity_mut(id: u32) -> &'static mut Entity {
+    // SAFETY: условия — в контракте.
+    unsafe { &mut *tcb(id).ent.get() }
+}
+
+/// FP-состояние потока.
+///
+/// # Safety
+/// Вызывающий — домашнее ЦП-ядро потока, внутри `CoreLocal` планировщика.
+pub unsafe fn fp_mut(id: u32) -> &'static mut FpState {
+    // SAFETY: условия — в контракте.
+    unsafe { &mut *tcb(id).fp.get() }
+}
+
+/// Запущенные и ещё не завершённые потоки процесса (готовые и ждущие).
+pub fn live_of(process: u32) -> impl Iterator<Item = u32> {
+    (0..MAX_THREADS as u32).filter(move |&id| {
+        get(id).is_some_and(|t| {
+            matches!(t.state(), State::Runnable | State::Blocked)
+                && t.process.load(Ordering::Relaxed) == process
+        })
+    })
+}
+
+/// Сообщение об исключении потока: метка (x8) и слова x1–x7.
+///
+/// # Safety
+/// Вызывающий владеет потоком: это текущий поток в ядре (запись) или поток, забранный
+/// из ожидания (`wait::claim`, чтение).
+pub unsafe fn exc_msg(id: u32) -> &'static mut [u64; 8] {
+    // SAFETY: условия — в контракте.
+    unsafe { &mut *tcb(id).exc_msg.get() }
+}

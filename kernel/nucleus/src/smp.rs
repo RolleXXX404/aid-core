@@ -1,0 +1,477 @@
+//! ЦП-ядра: список из DT, топология из `cpu-map`, зондирование (этап S1).
+
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::Ordering;
+
+use aid_fdt::{Fdt, Node};
+use aid_hwgraph::{IdRegs, Mpidr};
+
+use aid_hwgraph::BootMode;
+
+use crate::arch::psci::{self, Conduit};
+use crate::arch::{self, aid_probe_entry, aid_secondary_entry};
+use crate::racy::RacyCell;
+use crate::{frames, mm, percore};
+
+/// Предел ЦП-ядер в M0 (статические таблицы; динамические появятся в M1).
+pub const MAX_CORES: usize = 128;
+/// Признак «слот заполнен», который пишет aid_probe_entry.
+pub const PROBE_DONE: u32 = 0xa1d0_0001;
+
+/// Слот зондирования. Раскладка — контракт с boot.S (смещения через offset_of!).
+#[repr(C)]
+pub struct ProbeSlot {
+    pub regs: IdRegs,
+    /// 1 — PSCI через SMC, 0 — через HVC.
+    pub conduit: u64,
+    pub status: u64,
+}
+
+impl ProbeSlot {
+    const EMPTY: ProbeSlot = ProbeSlot {
+        regs: IdRegs::ZERO,
+        conduit: 0,
+        status: 0,
+    };
+}
+
+/// Итог зондирования ЦП-ядра.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeState {
+    Pending,
+    /// Загрузочное ЦП-ядро: регистры сняты на месте.
+    Boot,
+    Probed,
+    /// `enable-method` не PSCI.
+    NoMethod,
+    /// В DT нет узла `/psci`.
+    NoPsci,
+    /// Вход в EL2, а PSCI через HVC — вызов попал бы в наш же EL2.
+    ConduitConflict,
+    OnFailed(i64),
+    Timeout,
+}
+
+impl ProbeState {
+    pub const fn ok(self) -> bool {
+        matches!(self, ProbeState::Boot | ProbeState::Probed)
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            ProbeState::Pending => "pending",
+            ProbeState::Boot => "boot",
+            ProbeState::Probed => "probed",
+            ProbeState::NoMethod => "no-method",
+            ProbeState::NoPsci => "no-psci",
+            ProbeState::ConduitConflict => "conduit-conflict",
+            ProbeState::OnFailed(_) => "cpu-on-failed",
+            ProbeState::Timeout => "timeout",
+        }
+    }
+}
+
+/// ЦП-ядро в таблице.
+#[derive(Clone, Copy)]
+pub struct Cpu {
+    pub mpidr: Mpidr,
+    pub psci: bool,
+    pub socket: u16,
+    pub cluster: u16,
+    pub class: u8,
+    pub state: ProbeState,
+    pub regs: IdRegs,
+}
+
+impl Cpu {
+    const EMPTY: Cpu = Cpu {
+        mpidr: Mpidr(0),
+        psci: false,
+        socket: 0,
+        cluster: 0,
+        class: 0,
+        state: ProbeState::Pending,
+        regs: IdRegs::ZERO,
+    };
+}
+
+/// Таблица ЦП-ядер.
+pub struct CpuTable {
+    pub count: usize,
+    /// В DT больше ЦП-ядер, чем MAX_CORES.
+    pub truncated: bool,
+    /// Топология взята из `cpu-map` (иначе — из полей MPIDR).
+    pub from_cpu_map: bool,
+    pub clusters: usize,
+    pub cpus: [Cpu; MAX_CORES],
+}
+
+impl CpuTable {
+    pub fn cpus(&self) -> &[Cpu] {
+        &self.cpus[..self.count]
+    }
+}
+
+static SLOTS: RacyCell<[ProbeSlot; MAX_CORES]> = RacyCell::new([ProbeSlot::EMPTY; MAX_CORES]);
+static TABLE: RacyCell<CpuTable> = RacyCell::new(CpuTable {
+    count: 0,
+    truncated: false,
+    from_cpu_map: false,
+    clusters: 0,
+    cpus: [Cpu::EMPTY; MAX_CORES],
+});
+
+pub fn table() -> &'static CpuTable {
+    // SAFETY: таблицу меняют только discover/probe/set_classes на загрузочном
+    // ЦП-ядре, до того как кто-либо её читает.
+    unsafe { &*TABLE.get() }
+}
+
+fn table_mut() -> &'static mut CpuTable {
+    // SAFETY: см. table(); вызывается только на загрузочном ЦП-ядре.
+    unsafe { &mut *TABLE.get() }
+}
+
+/// Список ЦП-ядер из `/cpus` и их топология.
+pub fn discover(fdt: &Fdt<'static>) {
+    let t = table_mut();
+    let Some(cpus) = fdt.find_node("/cpus") else {
+        return;
+    };
+    for node in cpus.children() {
+        if node.device_type() != Some("cpu") || !node.is_enabled() {
+            continue;
+        }
+        let Some((mpidr, _)) = node.reg().next() else {
+            continue;
+        };
+        if t.count == MAX_CORES {
+            t.truncated = true;
+            break;
+        }
+        let psci = node.property("enable-method").and_then(|p| p.as_str()) == Some("psci");
+        t.cpus[t.count] = Cpu {
+            mpidr: Mpidr(mpidr),
+            psci,
+            ..Cpu::EMPTY
+        };
+        t.count += 1;
+    }
+    t.from_cpu_map = cpus
+        .child("cpu-map")
+        .is_some_and(|map| apply_cpu_map(fdt, map, t));
+    if !t.from_cpu_map {
+        cluster_by_mpidr(t);
+    }
+    let mut seen = [false; MAX_CORES];
+    for c in t.cpus() {
+        if let Some(s) = seen.get_mut(c.cluster as usize) {
+            *s = true;
+        }
+    }
+    t.clusters = seen.iter().filter(|s| **s).count();
+}
+
+/// Без `cpu-map`: кластер — общие Aff3:Aff2:Aff1 (при SMT — Aff3:Aff2).
+fn cluster_by_mpidr(t: &mut CpuTable) {
+    let mut keys = [0u64; MAX_CORES];
+    let mut n = 0usize;
+    for i in 0..t.count {
+        let m = t.cpus[i].mpidr;
+        let key = if m.mt() {
+            m.affinity() >> 16
+        } else {
+            m.affinity() >> 8
+        };
+        let id = match keys[..n].iter().position(|k| *k == key) {
+            Some(id) => id,
+            None => {
+                keys[n] = key;
+                n += 1;
+                n - 1
+            }
+        };
+        t.cpus[i].cluster = id as u16;
+    }
+}
+
+/// `cpu-map`: [socketN/] clusterN [/clusterM] / coreN [/threadN] → `cpu = <phandle>`.
+/// Обход вложенными циклами — правило ядра: без рекурсии (раздел 15.4).
+fn apply_cpu_map(fdt: &Fdt<'static>, map: Node<'static>, t: &mut CpuTable) -> bool {
+    let mut next_cluster = 0u16;
+    let mut any = false;
+    let named = |prefix: &'static str| move |n: &Node<'static>| n.name().starts_with(prefix);
+    if map.children().any(|n| named("socket")(&n)) {
+        for (socket, node) in map.children().filter(named("socket")).enumerate() {
+            any |= walk_clusters(fdt, node, socket as u16, &mut next_cluster, t);
+        }
+    } else {
+        any = walk_clusters(fdt, map, 0, &mut next_cluster, t);
+    }
+    any
+}
+
+fn walk_clusters(
+    fdt: &Fdt<'static>,
+    parent: Node<'static>,
+    socket: u16,
+    next: &mut u16,
+    t: &mut CpuTable,
+) -> bool {
+    let mut any = false;
+    for cluster in parent
+        .children()
+        .filter(|n| n.name().starts_with("cluster"))
+    {
+        if cluster.children().any(|n| n.name().starts_with("cluster")) {
+            for inner in cluster
+                .children()
+                .filter(|n| n.name().starts_with("cluster"))
+            {
+                any |= walk_cores(fdt, inner, socket, *next, t);
+                *next += 1;
+            }
+        } else {
+            any |= walk_cores(fdt, cluster, socket, *next, t);
+            *next += 1;
+        }
+    }
+    any
+}
+
+fn walk_cores(
+    fdt: &Fdt<'static>,
+    cluster: Node<'static>,
+    socket: u16,
+    id: u16,
+    t: &mut CpuTable,
+) -> bool {
+    let mut any = false;
+    for core in cluster.children().filter(|n| n.name().starts_with("core")) {
+        if core.property("cpu").is_some() {
+            any |= assign(fdt, core, socket, id, t);
+        } else {
+            for thread in core.children().filter(|n| n.name().starts_with("thread")) {
+                any |= assign(fdt, thread, socket, id, t);
+            }
+        }
+    }
+    any
+}
+
+fn assign(
+    fdt: &Fdt<'static>,
+    leaf: Node<'static>,
+    socket: u16,
+    cluster: u16,
+    t: &mut CpuTable,
+) -> bool {
+    let Some(phandle) = leaf.property("cpu").and_then(|p| p.as_u32()) else {
+        return false;
+    };
+    let Some((mpidr, _)) = fdt.node_by_phandle(phandle).and_then(|n| n.reg().next()) else {
+        return false;
+    };
+    let count = t.count;
+    match t.cpus[..count].iter_mut().find(|c| c.mpidr.0 == mpidr) {
+        Some(cpu) => {
+            cpu.socket = socket;
+            cpu.cluster = cluster;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Снять ID-регистры всех ЦП-ядер: своё — на месте, остальные — через
+/// PSCI CPU_ON → aid_probe_entry → CPU_OFF, по одному.
+pub fn probe(entry_el: u8) {
+    let t = table_mut();
+    let slots = SLOTS.get().cast::<ProbeSlot>();
+    let me = Mpidr(arch::mpidr());
+    let conduit = psci::conduit();
+    let second = arch::counter_freq().max(1);
+    for i in 0..t.count {
+        let cpu = &mut t.cpus[i];
+        if cpu.mpidr.affinity() == me.affinity() {
+            cpu.regs = arch::read_id_regs();
+            cpu.state = ProbeState::Boot;
+            continue;
+        }
+        if !cpu.psci {
+            cpu.state = ProbeState::NoMethod;
+            continue;
+        }
+        let Some(conduit) = conduit else {
+            cpu.state = ProbeState::NoPsci;
+            continue;
+        };
+        if entry_el == 2 && conduit == Conduit::Hvc {
+            cpu.state = ProbeState::ConduitConflict;
+            continue;
+        }
+        // SAFETY: i < MAX_CORES; вторичное ЦП-ядро ещё не запущено, слот наш.
+        let slot = unsafe { slots.add(i) };
+        // SAFETY: slot указывает внутрь SLOTS; пишем volatile, пока ЦП-ядро выключено.
+        unsafe {
+            write_volatile(&raw mut (*slot).conduit, u64::from(conduit == Conduit::Smc));
+            write_volatile(&raw mut (*slot).status, 0);
+        }
+        let ret = psci::cpu_on(
+            cpu.mpidr,
+            aid_probe_entry as *const () as usize,
+            slot as usize,
+        );
+        if ret != psci::SUCCESS {
+            cpu.state = ProbeState::OnFailed(ret);
+            continue;
+        }
+        cpu.state = ProbeState::Timeout;
+        let deadline = arch::counter() + second;
+        while arch::counter() < deadline {
+            // SAFETY: слот пишет только вторичное ЦП-ядро; читаем volatile.
+            if unsafe { read_volatile(&raw const (*slot).status) } == u64::from(PROBE_DONE) {
+                cpu.regs = unsafe { read_volatile(&raw const (*slot).regs) };
+                cpu.state = ProbeState::Probed;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if cpu.state == ProbeState::Probed {
+            // Дождаться фактического выключения (AFFINITY_INFO = OFF), не дольше 100 мс.
+            let deadline = arch::counter() + second / 10;
+            while psci::affinity_info(cpu.mpidr) != 1 && arch::counter() < deadline {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Записать предварительные классы ЦП-ядер (по индексам успешно опрошенных).
+pub fn set_classes(class_of_probed: &[u8]) {
+    let t = table_mut();
+    let count = t.count;
+    for (cpu, class) in t.cpus[..count]
+        .iter_mut()
+        .filter(|c| c.state.ok())
+        .zip(class_of_probed)
+    {
+        cpu.class = *class;
+    }
+}
+
+/// Параметры входа вторичного ЦП-ядра (boot.S, `aid_secondary_entry`).
+/// Раскладка — контракт с asm через `offset_of!`.
+#[repr(C)]
+pub struct SecondaryBoot {
+    /// 0 — режим H, 1 — K, 2 — E.
+    pub mode: u64,
+    pub mair: u64,
+    pub tcr: u64,
+    pub ttbr0: u64,
+    pub ttbr1: u64,
+    pub sctlr: u64,
+    /// Продолжение по VA: `extern "C" fn(index) -> !`.
+    pub entry: u64,
+    /// Вершина стека (VA).
+    pub stack: u64,
+    pub index: u64,
+}
+
+static SECONDARY: RacyCell<SecondaryBoot> = RacyCell::new(SecondaryBoot {
+    mode: 0,
+    mair: 0,
+    tcr: 0,
+    ttbr0: 0,
+    ttbr1: 0,
+    sctlr: 0,
+    entry: 0,
+    stack: 0,
+    index: 0,
+});
+
+/// Стек вторичного ЦП-ядра.
+const STACK_BYTES: u64 = 64 << 10;
+
+/// Номер загрузочного ЦП-ядра в таблице.
+pub fn boot_index() -> usize {
+    table()
+        .cpus()
+        .iter()
+        .position(|c| c.state == ProbeState::Boot)
+        .unwrap_or(0)
+}
+
+/// Итог запуска вторичных ЦП-ядер.
+pub struct SmpResult {
+    pub online: usize,
+    pub failed: usize,
+}
+
+/// Запустить опрошенные вторичные ЦП-ядра в ядро — по одному, ожидая каждое.
+pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> SmpResult {
+    let mm = mm::state();
+    let pool = frames::get().kernel_pool;
+    let order = ((STACK_BYTES >> frames::get().shift) as usize).trailing_zeros() as usize;
+    let second = arch::counter_freq().max(1);
+    let ctx = SECONDARY.get();
+    let mut result = SmpResult {
+        online: 1,
+        failed: 0,
+    };
+    for (i, cpu) in table().cpus().iter().enumerate() {
+        if cpu.state != ProbeState::Probed {
+            continue;
+        }
+        let (Some(core), Ok(pa)) = (percore::get(i), frames::alloc(order, pool)) else {
+            result.failed += 1;
+            continue;
+        };
+        if percore::attach_data(i).is_err() {
+            result.failed += 1;
+            continue;
+        }
+        let lo = mm::phys_to_virt(pa as usize);
+        core.stack_lo.store(lo, Ordering::Relaxed);
+        core.stack_hi
+            .store(lo + STACK_BYTES as usize, Ordering::Relaxed);
+        core.online.store(0, Ordering::Release);
+        let boot = SecondaryBoot {
+            mode: match mode {
+                BootMode::Vhe => 0,
+                BootMode::Classic => 1,
+                BootMode::El1Only => 2,
+            },
+            mair: mm.mair,
+            tcr: mm.tcr,
+            ttbr0: mm.idmap.root,
+            ttbr1: mm.kernel.root,
+            sctlr: arch::SCTLR_MMU_ON,
+            entry: entry as usize as u64,
+            stack: (lo + STACK_BYTES as usize) as u64,
+            index: i as u64,
+        };
+        // SAFETY: предыдущее ЦП-ядро уже в сети и SECONDARY больше не читает.
+        unsafe { ctx.write(boot) };
+        // Вторичное ЦП-ядро прочитает это с выключенным MMU — мимо кэша.
+        arch::dcache_clean(
+            ctx as usize,
+            ctx as usize + core::mem::size_of::<SecondaryBoot>(),
+        );
+        let entry_pa = mm::image_phys(aid_secondary_entry as *const () as usize);
+        if psci::cpu_on(cpu.mpidr, entry_pa, mm::image_phys(ctx as usize)) != psci::SUCCESS {
+            result.failed += 1;
+            continue;
+        }
+        let deadline = arch::counter() + second;
+        while core.online.load(Ordering::Acquire) == 0 && arch::counter() < deadline {
+            core::hint::spin_loop();
+        }
+        if core.online.load(Ordering::Acquire) != 0 {
+            result.online += 1;
+        } else {
+            result.failed += 1;
+        }
+    }
+    result
+}

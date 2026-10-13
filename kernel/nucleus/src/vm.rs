@@ -1,0 +1,482 @@
+//! Объекты памяти и регионы адресных пространств (разделы 7.3, 7.4, веха M2.6).
+//!
+//! MemObj (анонимный) — нулевая память: кадр страницы появляется при первом обращении
+//! (отказ страницы) или сразу (`POPULATE`). Адреса кадров объекта лежат в одном
+//! кадре-таблице. Объект можно отобразить в несколько процессов — общая память.
+//!
+//! Регион процесса — `[start, len) → (MemObj, offset)` с правами; W и X вместе запрещены,
+//! права не шире данных capability объекта. Кадры принадлежат объекту, а не процессу:
+//! снятие региона стирает записи таблиц, кадры живут, пока жив объект.
+//!
+//! Порядок блокировок: регионы процесса → объект памяти.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use aid_abi::{Error, vm as abi};
+use aid_mm::physmap::align_down;
+use aid_mm::{Attrs, MapError, Mapper};
+
+use crate::lock::SpinLock;
+use crate::mm::{self, FrameStore};
+use crate::process::{self, MAX_PROCESSES};
+use crate::{arch, frames};
+
+pub const MAX_MEMOBJS: usize = 64;
+/// Регионов на процесс.
+pub const MAX_REGIONS: usize = 32;
+
+const FREE: u32 = 0;
+const LIVE: u32 = 1;
+
+pub struct MemObj {
+    state: AtomicU32,
+    refs: AtomicU32,
+    /// Страниц (гранул) в объекте.
+    pages: AtomicU32,
+    /// Кадр-таблица с физическими адресами страниц (0 — страницы ещё нет).
+    table: AtomicU64,
+    committed: AtomicU32,
+    /// Выделение страниц: две нити не выделят одну страницу дважды.
+    lock: SpinLock<()>,
+}
+
+impl MemObj {
+    const fn new() -> MemObj {
+        MemObj {
+            state: AtomicU32::new(FREE),
+            refs: AtomicU32::new(0),
+            pages: AtomicU32::new(0),
+            table: AtomicU64::new(0),
+            committed: AtomicU32::new(0),
+            lock: SpinLock::new(()),
+        }
+    }
+}
+
+static OBJS: [MemObj; MAX_MEMOBJS] = [const { MemObj::new() }; MAX_MEMOBJS];
+
+fn granule() -> u64 {
+    mm::state().granule.size()
+}
+
+fn obj(id: u32) -> Result<&'static MemObj, Error> {
+    OBJS.get(id as usize)
+        .filter(|o| o.state.load(Ordering::Acquire) == LIVE)
+        .ok_or(Error::BadState)
+}
+
+/// Ячейка кадра-таблицы.
+fn slot(table: u64, index: usize) -> *mut u64 {
+    (mm::phys_to_virt(table as usize) + index * 8) as *mut u64
+}
+
+/// Наибольший объект: столько страниц, сколько адресов влезает в кадр-таблицу.
+pub fn max_bytes() -> u64 {
+    (granule() / 8) * granule()
+}
+
+/// Новый анонимный объект размером `size` (до `vm::ALIGN`) с одной ссылкой.
+pub fn create(size: u64) -> Result<u32, Error> {
+    if size == 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let size = size
+        .checked_next_multiple_of(abi::ALIGN)
+        .ok_or(Error::OutOfRange)?;
+    if size > max_bytes() {
+        return Err(Error::OutOfRange);
+    }
+    let (id, o) = OBJS
+        .iter()
+        .enumerate()
+        .find(|(_, o)| {
+            o.state
+                .compare_exchange(FREE, LIVE, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        })
+        .ok_or(Error::NoResources)?;
+    let Ok(table) = frames::alloc(0, frames::get().kernel_pool) else {
+        o.state.store(FREE, Ordering::Release);
+        return Err(Error::NoMemory);
+    };
+    // SAFETY: кадр только что выдан и отображён линейно (RW).
+    unsafe {
+        core::ptr::write_bytes(
+            mm::phys_to_virt(table as usize) as *mut u8,
+            0,
+            granule() as usize,
+        )
+    };
+    o.table.store(table, Ordering::Relaxed);
+    o.pages.store((size / granule()) as u32, Ordering::Relaxed);
+    o.committed.store(0, Ordering::Relaxed);
+    o.refs.store(1, Ordering::Release);
+    Ok(id as u32)
+}
+
+pub fn retain(id: u32) {
+    if let Ok(o) = obj(id) {
+        o.refs.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Последняя ссылка: все кадры объекта — обратно в пул.
+pub fn release(id: u32) {
+    let Ok(o) = obj(id) else {
+        return;
+    };
+    if o.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
+        return;
+    }
+    let pool = frames::get().kernel_pool;
+    let table = o.table.swap(0, Ordering::AcqRel);
+    for i in 0..o.pages.load(Ordering::Relaxed) as usize {
+        // SAFETY: ссылок на объект больше нет — его кадр-таблицу трогаем только мы.
+        let pa = unsafe { slot(table, i).read_volatile() };
+        if pa != 0 {
+            let _ = frames::free(pa, 0, pool);
+        }
+    }
+    let _ = frames::free(table, 0, pool);
+    o.state.store(FREE, Ordering::Release);
+}
+
+/// Кадр страницы `index`; страницы ещё нет — выделить нулевую.
+fn page(id: u32, index: usize) -> Result<u64, Error> {
+    let o = obj(id)?;
+    if index >= o.pages.load(Ordering::Relaxed) as usize {
+        return Err(Error::OutOfRange);
+    }
+    let _g = o.lock.lock();
+    let cell = slot(o.table.load(Ordering::Relaxed), index);
+    // SAFETY: ячейка кадра-таблицы живого объекта; выделение — под его блокировкой.
+    let pa = unsafe { cell.read_volatile() };
+    if pa != 0 {
+        return Ok(pa);
+    }
+    let pa = frames::alloc(0, frames::get().kernel_pool).map_err(|_| Error::NoMemory)?;
+    // SAFETY: кадр только что выдан и отображён линейно; ячейка — как выше.
+    unsafe {
+        core::ptr::write_bytes(
+            mm::phys_to_virt(pa as usize) as *mut u8,
+            0,
+            granule() as usize,
+        );
+        cell.write_volatile(pa);
+    }
+    o.committed.fetch_add(1, Ordering::Relaxed);
+    Ok(pa)
+}
+
+/// Размер и занятая память объекта, байт.
+pub fn info(id: u32) -> Result<(u64, u64), Error> {
+    let o = obj(id)?;
+    let g = granule();
+    Ok((
+        u64::from(o.pages.load(Ordering::Relaxed)) * g,
+        u64::from(o.committed.load(Ordering::Relaxed)) * g,
+    ))
+}
+
+/// Адрес для устройства (DMA) байта `offset` объекта: страница выделяется, если её ещё
+/// нет, и живёт, пока жив объект. Пока без SMMU — физический адрес.
+pub fn dma_addr(id: u32, offset: u64) -> Result<u64, Error> {
+    let g = granule();
+    let pa = page(id, (offset / g) as usize)?;
+    Ok(pa + offset % g)
+}
+
+/// Выделить страницы объекта на первые `bytes` байт и вернуть адреса страниц в
+/// линейном отображении ядра (не больше `out.len()` страниц). Страницы живут, пока жив
+/// объект: так кольцо закрепляет свою память.
+pub fn commit(id: u32, bytes: u64, out: &mut [usize]) -> Result<usize, Error> {
+    let (size, _) = info(id)?;
+    if bytes > size {
+        return Err(Error::OutOfRange);
+    }
+    let g = granule();
+    let n = bytes.div_ceil(g) as usize;
+    if n > out.len() {
+        return Err(Error::OutOfRange);
+    }
+    for (i, slot) in out.iter_mut().enumerate().take(n) {
+        *slot = mm::phys_to_virt(page(id, i)? as usize);
+    }
+    Ok(n)
+}
+
+/// Живых объектов памяти.
+pub fn live() -> usize {
+    OBJS.iter()
+        .filter(|o| o.state.load(Ordering::Acquire) == LIVE)
+        .count()
+}
+
+#[derive(Clone, Copy)]
+struct Region {
+    used: bool,
+    start: u64,
+    len: u64,
+    obj: u32,
+    offset: u64,
+    prot: u64,
+    /// Права, которые позволяет capability объекта.
+    max_prot: u64,
+}
+
+impl Region {
+    const EMPTY: Region = Region {
+        used: false,
+        start: 0,
+        len: 0,
+        obj: 0,
+        offset: 0,
+        prot: 0,
+        max_prot: 0,
+    };
+
+    fn contains(&self, va: u64) -> bool {
+        self.used && va >= self.start && va - self.start < self.len
+    }
+}
+
+static REGIONS: [SpinLock<[Region; MAX_REGIONS]>; MAX_PROCESSES] =
+    [const { SpinLock::new([Region::EMPTY; MAX_REGIONS]) }; MAX_PROCESSES];
+
+fn regions(pid: u32) -> Result<&'static SpinLock<[Region; MAX_REGIONS]>, Error> {
+    REGIONS.get(pid as usize).ok_or(Error::BadState)
+}
+
+fn attrs(prot: u64) -> Attrs {
+    if prot & abi::PROT_WRITE != 0 {
+        Attrs::USER_DATA
+    } else if prot & abi::PROT_EXEC != 0 {
+        Attrs::USER_TEXT
+    } else {
+        Attrs::USER_RODATA
+    }
+}
+
+/// Права отображения: чтение обязательно, W и X вместе — нет, не шире `max`.
+fn check_prot(prot: u64, max: u64) -> Result<(), Error> {
+    let rwx = abi::PROT_READ | abi::PROT_WRITE | abi::PROT_EXEC;
+    if prot & !rwx != 0
+        || prot & abi::PROT_READ == 0
+        || prot & (abi::PROT_WRITE | abi::PROT_EXEC) == (abi::PROT_WRITE | abi::PROT_EXEC)
+    {
+        return Err(Error::InvalidArgs);
+    }
+    if prot & !max != 0 {
+        return Err(Error::AccessDenied);
+    }
+    Ok(())
+}
+
+fn store() -> FrameStore {
+    let mm = mm::state();
+    FrameStore::new(mm.granule, mm.linear_offset)
+}
+
+/// Поставить страницу региона в таблицы процесса `pid` (под блокировкой его регионов).
+/// Новые таблицы страниц принадлежат процессу и учитываются в его кадрах.
+fn install(pid: u32, mapper: &Mapper, r: &Region, va: u64) -> Result<(), Error> {
+    let g = granule();
+    let index = ((r.offset + (va - r.start)) / g) as usize;
+    let pa = page(r.obj, index)?;
+    let mut s = store();
+    let mapped = mapper.map(&mut s, va, pa, g, attrs(r.prot));
+    process::add_pages(pid, s.count as u64);
+    match mapped {
+        Ok(()) | Err(MapError::Overlap) => {}
+        Err(_) => return Err(Error::NoMemory),
+    }
+    if r.prot & abi::PROT_EXEC != 0 {
+        let p = mm::phys_to_virt(pa as usize);
+        arch::sync_icache(p, p + g as usize);
+    }
+    arch::mapping_barrier();
+    Ok(())
+}
+
+/// Отобразить объект в процесс `pid`.
+#[allow(clippy::too_many_arguments)]
+pub fn map(
+    pid: u32,
+    obj_id: u32,
+    va: u64,
+    offset: u64,
+    len: u64,
+    flags: u64,
+    max_prot: u64,
+) -> Result<(), Error> {
+    let prot = flags & !abi::POPULATE;
+    check_prot(prot, max_prot)?;
+    let aligned = |v: u64| v.is_multiple_of(abi::ALIGN);
+    if len == 0 || !aligned(va) || !aligned(offset) || !aligned(len) {
+        return Err(Error::InvalidArgs);
+    }
+    let end = va.checked_add(len).ok_or(Error::OutOfRange)?;
+    if va < abi::MAP_BASE || end > abi::MAP_END {
+        return Err(Error::OutOfRange);
+    }
+    let (size, _) = info(obj_id)?;
+    if offset.checked_add(len).is_none_or(|e| e > size) {
+        return Err(Error::OutOfRange);
+    }
+    let mut rs = regions(pid)?.lock();
+    if rs
+        .iter()
+        .any(|r| r.used && va < r.start + r.len && r.start < end)
+    {
+        return Err(Error::AlreadyExists);
+    }
+    let i = rs.iter().position(|r| !r.used).ok_or(Error::NoResources)?;
+    retain(obj_id);
+    rs[i] = Region {
+        used: true,
+        start: va,
+        len,
+        obj: obj_id,
+        offset,
+        prot,
+        max_prot,
+    };
+    if flags & abi::POPULATE != 0 {
+        let (r, mapper, g) = (rs[i], process::mapper(pid), granule());
+        let mut page_va = va;
+        while page_va < end {
+            if let Err(e) = install(pid, &mapper, &r, page_va) {
+                // Не вышло целиком — региона нет вовсе.
+                let _ = mapper.unmap(&mut store(), va, len);
+                rs[i].used = false;
+                drop(rs);
+                arch::tlb_flush_asid(process::asid(pid));
+                release(obj_id);
+                return Err(e);
+            }
+            page_va += g;
+        }
+    }
+    Ok(())
+}
+
+/// Снять регион `[va, va + len)` целиком.
+pub fn unmap(pid: u32, va: u64, len: u64) -> Result<(), Error> {
+    let obj_id = {
+        let mut rs = regions(pid)?.lock();
+        let r = rs
+            .iter_mut()
+            .find(|r| r.used && r.start == va && r.len == len)
+            .ok_or(Error::NotFound)?;
+        process::mapper(pid)
+            .unmap(&mut store(), va, len)
+            .map_err(|_| Error::Internal)?;
+        r.used = false;
+        r.obj
+    };
+    arch::tlb_flush_asid(process::asid(pid));
+    release(obj_id);
+    Ok(())
+}
+
+/// Сменить права региона целиком (не шире данных при отображении).
+pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
+    let mut rs = regions(pid)?.lock();
+    let r = rs
+        .iter_mut()
+        .find(|r| r.used && r.start == va && r.len == len)
+        .ok_or(Error::NotFound)?;
+    check_prot(prot, r.max_prot)?;
+    r.prot = prot;
+    let (mapper, mut s, g) = (process::mapper(pid), store(), granule());
+    let mut page_va = va;
+    while page_va < va + len {
+        if let Some((pa, _)) = mapper.translate(&s, page_va) {
+            mapper
+                .protect(&mut s, page_va, g, attrs(prot))
+                .map_err(|_| Error::Internal)?;
+            if prot & abi::PROT_EXEC != 0 {
+                let p = mm::phys_to_virt(pa as usize);
+                arch::sync_icache(p, p + g as usize);
+            }
+        }
+        page_va += g;
+    }
+    drop(rs);
+    arch::tlb_flush_asid(process::asid(pid));
+    Ok(())
+}
+
+/// Обратиться к байту программы `pid` по `va` (страница EL0, для записи — ещё и
+/// записываемая) под блокировкой её регионов: снятие региона ждёт эту блокировку, так что
+/// страница не уйдёт, пока `f` с ней работает. Страницу региона, которой ещё нет,
+/// подставляет как отказ — под той же блокировкой.
+pub fn with_user_page<R>(
+    pid: u32,
+    va: u64,
+    write: bool,
+    f: impl FnOnce(*mut u8) -> R,
+) -> Result<R, Error> {
+    let lock = regions(pid)?;
+    let rs = lock.lock();
+    let mapper = process::mapper(pid);
+    for attempt in 0..2 {
+        if let Some((pa, attrs)) = mapper.translate(&store(), va)
+            && attrs.user
+        {
+            if write && !attrs.write {
+                return Err(Error::AccessDenied);
+            }
+            return Ok(f(mm::phys_to_virt(pa as usize) as *mut u8));
+        }
+        let page_va = align_down(va, granule());
+        let region = rs.iter().find(|r| r.contains(page_va)).copied();
+        let Some(r) = region.filter(|r| !write || r.prot & abi::PROT_WRITE != 0) else {
+            break;
+        };
+        if attempt == 1 || install(pid, &mapper, &r, page_va).is_err() {
+            break;
+        }
+    }
+    Err(Error::WouldFault)
+}
+
+/// Отказ трансляции в EL0: подставить страницу региона. `false` — адрес не в регионе
+/// или права не те (решает обработчик исключений).
+pub fn fault(pid: u32, far: u64, write: bool, exec: bool) -> bool {
+    let va = align_down(far, granule());
+    let Ok(lock) = regions(pid) else {
+        return false;
+    };
+    let rs = lock.lock();
+    let Some(r) = rs.iter().find(|r| r.contains(va)).copied() else {
+        return false;
+    };
+    if (write && r.prot & abi::PROT_WRITE == 0) || (exec && r.prot & abi::PROT_EXEC == 0) {
+        return false;
+    }
+    install(pid, &process::mapper(pid), &r, va).is_ok()
+}
+
+/// Процесс разбирается: снять все регионы (кадры остаются у объектов). Звать до
+/// разбора дерева таблиц — иначе оно освободило бы кадры объектов как свои.
+pub fn release_process(pid: u32) {
+    let Ok(lock) = regions(pid) else {
+        return;
+    };
+    let mut objs = [0u32; MAX_REGIONS];
+    let mut n = 0;
+    {
+        let mut rs = lock.lock();
+        let mapper = process::mapper(pid);
+        for r in rs.iter_mut().filter(|r| r.used) {
+            let _ = mapper.unmap(&mut store(), r.start, r.len);
+            r.used = false;
+            objs[n] = r.obj;
+            n += 1;
+        }
+    }
+    for &o in &objs[..n] {
+        release(o);
+    }
+}

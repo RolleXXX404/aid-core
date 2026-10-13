@@ -1,0 +1,17 @@
+[package]
+name = "aid-chan"
+description = "AID: проверка каналов — сообщение с capability между процессами (веха M3.1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-chan"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }

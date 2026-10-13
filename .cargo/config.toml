@@ -1,0 +1,15 @@
+# Ядро — static-PIE, связанное с базой 0: boot.S применяет R_AARCH64_RELATIVE
+# до входа в Rust, поэтому образ работает по любому адресу загрузки.
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+    "-C", "relocation-model=pie",
+    "-C", "force-frame-pointers=yes",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    "-C", "link-arg=-znotext",
+    "-C", "link-arg=-znorelro",
+    "-C", "link-arg=-zmax-page-size=65536",
+]
+
+[alias]
+aidctl = "run -q -p aidctl --"

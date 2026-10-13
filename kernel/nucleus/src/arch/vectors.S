@@ -1,0 +1,144 @@
+// AID Nucleus — таблицы векторов исключений (вехи M0, M2.3).
+//
+// Две таблицы с общим телом: aid_vectors_el1 (режимы K и E) и aid_vectors_el2
+// (ранняя загрузка в EL2, режим H и заглушка EL2 режима K). Отличаются только
+// имена системных регистров: ELR/SPSR/ESR/FAR текущего EL.
+//
+// Исключение в ядре (текущий EL) сохраняет TrapFrame на стеке ядра и зовёт
+// aid_exception(frame, kind). Исключение из EL0 (нижний EL) сохраняет регистры прямо
+// в TCB потока: пока поток в EL0, SP_ELx указывает на конец его кадра (раздел 6.1).
+// Затем вход переходит на стек ЦП-ядра (его вершина лежит в TCB сразу за кадром) и
+// зовёт aid_user_exception(frame, kind) — она возвращает кадр потока, в который
+// вернуться. kind = номер вектора (0..15) | (EL таблицы << 8).
+
+.macro aid_ventry idx, tag, common
+    .balign 0x80
+    sub     sp, sp, #{TF_SIZE}
+    stp     x0, x1, [sp]
+    mov     x0, #((\tag << 8) | \idx)
+    b       \common
+.endm
+
+.macro aid_vtable name, el, tag
+    .balign 0x800
+    .global \name
+\name:
+    aid_ventry 0, \tag, aid_exc_common_\el      // текущий EL, SP_EL0
+    aid_ventry 1, \tag, aid_exc_common_\el
+    aid_ventry 2, \tag, aid_exc_common_\el
+    aid_ventry 3, \tag, aid_exc_common_\el
+    aid_ventry 4, \tag, aid_exc_common_\el      // текущий EL, SP_ELx
+    aid_ventry 5, \tag, aid_exc_common_\el
+    aid_ventry 6, \tag, aid_exc_common_\el
+    aid_ventry 7, \tag, aid_exc_common_\el
+    aid_ventry 8, \tag, aid_user_common_\el     // нижний EL, AArch64: регистры — в TCB
+    aid_ventry 9, \tag, aid_user_common_\el
+    aid_ventry 10, \tag, aid_user_common_\el
+    aid_ventry 11, \tag, aid_user_common_\el
+    aid_ventry 12, \tag, aid_user_common_\el    // нижний EL, AArch32 (недостижимо)
+    aid_ventry 13, \tag, aid_user_common_\el
+    aid_ventry 14, \tag, aid_user_common_\el
+    aid_ventry 15, \tag, aid_user_common_\el
+.endm
+
+// x0, x1 уже сохранены входом вектора; sp — начало кадра.
+.macro aid_save_regs el
+    stp     x2, x3, [sp, #16]
+    stp     x4, x5, [sp, #32]
+    stp     x6, x7, [sp, #48]
+    stp     x8, x9, [sp, #64]
+    stp     x10, x11, [sp, #80]
+    stp     x12, x13, [sp, #96]
+    stp     x14, x15, [sp, #112]
+    stp     x16, x17, [sp, #128]
+    stp     x18, x19, [sp, #144]
+    stp     x20, x21, [sp, #160]
+    stp     x22, x23, [sp, #176]
+    stp     x24, x25, [sp, #192]
+    stp     x26, x27, [sp, #208]
+    stp     x28, x29, [sp, #224]
+    str     x30, [sp, #240]
+    mrs     x1, sp_el0
+    str     x1, [sp, #{TF_SP_EL0}]
+    mrs     x1, elr_\el
+    str     x1, [sp, #{TF_ELR}]
+    mrs     x1, spsr_\el
+    str     x1, [sp, #{TF_SPSR}]
+    mrs     x1, esr_\el
+    str     x1, [sp, #{TF_ESR}]
+    mrs     x1, far_\el
+    str     x1, [sp, #{TF_FAR}]
+.endm
+
+// sp — начало кадра; после ERET sp указывает на его конец.
+.macro aid_restore_eret el
+    ldr     x1, [sp, #{TF_ELR}]
+    msr     elr_\el, x1
+    ldr     x1, [sp, #{TF_SPSR}]
+    msr     spsr_\el, x1
+    ldr     x1, [sp, #{TF_SP_EL0}]
+    msr     sp_el0, x1
+    ldp     x0, x1, [sp]
+    ldp     x2, x3, [sp, #16]
+    ldp     x4, x5, [sp, #32]
+    ldp     x6, x7, [sp, #48]
+    ldp     x8, x9, [sp, #64]
+    ldp     x10, x11, [sp, #80]
+    ldp     x12, x13, [sp, #96]
+    ldp     x14, x15, [sp, #112]
+    ldp     x16, x17, [sp, #128]
+    ldp     x18, x19, [sp, #144]
+    ldp     x20, x21, [sp, #160]
+    ldp     x22, x23, [sp, #176]
+    ldp     x24, x25, [sp, #192]
+    ldp     x26, x27, [sp, #208]
+    ldp     x28, x29, [sp, #224]
+    ldr     x30, [sp, #240]
+    add     sp, sp, #{TF_SIZE}
+    eret
+    // Против спекуляции за ERET (раздел 6.3): сюда исполнение не доходит.
+    dsb     nsh
+    isb
+.endm
+
+.macro aid_exc_common el
+aid_exc_common_\el:
+    aid_save_regs \el
+    // Запись кадра (x29, ELR + 4): бэктрейс проходит сквозь исключение, а
+    // символизация «адрес − 4» указывает ровно на сбойную инструкцию.
+    ldr     x1, [sp, #{TF_ELR}]
+    add     x1, x1, #4
+    stp     x29, x1, [sp, #{TF_FPREC}]
+    add     x29, sp, #{TF_FPREC}
+    mov     x1, x0
+    mov     x0, sp
+    bl      aid_exception
+    aid_restore_eret \el
+.endm
+
+.macro aid_user_common el
+aid_user_common_\el:
+    aid_save_regs \el
+    // Цепочка кадров ядра начинается здесь: в стек пользователя бэктрейс не идёт.
+    stp     xzr, xzr, [sp, #{TF_FPREC}]
+    mov     x29, xzr
+    mov     x1, x0
+    mov     x0, sp
+    ldr     x2, [sp, #{TF_KSTACK}]
+    mov     sp, x2
+    bl      aid_user_exception
+// extern "C" fn aid_resume_<el>(frame: *mut TrapFrame) -> !
+// Вернуться в EL0 в поток с кадром frame (кадр лежит в его TCB).
+.global aid_resume_\el
+aid_resume_\el:
+    mov     sp, x0
+    aid_restore_eret \el
+.endm
+
+.section .text.vectors, "ax"
+aid_vtable aid_vectors_el1, el1, 1
+aid_vtable aid_vectors_el2, el2, 2
+aid_exc_common el1
+aid_exc_common el2
+aid_user_common el1
+aid_user_common el2

@@ -1,0 +1,239 @@
+//! Каталог кодов находок: `aidctl explain <код>`.
+
+pub struct Entry {
+    pub code: &'static str,
+    pub title: &'static str,
+    /// Почему это важно.
+    pub why: &'static str,
+    /// Как исправить.
+    pub fix: &'static str,
+}
+
+pub fn lookup(code: &str) -> Option<&'static Entry> {
+    CATALOG.iter().find(|e| e.code.eq_ignore_ascii_case(code))
+}
+
+pub const CATALOG: &[Entry] = &[
+    Entry {
+        code: "AID-ENV-0001",
+        title: "rustc не найден или старше 1.88",
+        why: "Ядро использует edition 2024, const-операнды в global_asm! и offset_of! вложенных полей.",
+        fix: "rustup update stable",
+    },
+    Entry {
+        code: "AID-ENV-0002",
+        title: "нет цели aarch64-unknown-none-softfloat",
+        why: "Ядро собирается без std и без FP-регистров именно под эту цель (раздел 21.2).",
+        fix: "rustup target add aarch64-unknown-none-softfloat",
+    },
+    Entry {
+        code: "AID-ENV-0003",
+        title: "не найден qemu-system-aarch64",
+        why: "Без QEMU нельзя запустить ядро и интеграционные тесты: проверяются только сборка и модульные тесты.",
+        fix: "Debian/proot: sudo apt install qemu-system-arm (в пакете есть qemu-system-aarch64). \
+              Termux: pkg install qemu-system-aarch64-headless.",
+    },
+    Entry {
+        code: "AID-ENV-0004",
+        title: "не найден gdb",
+        why: "aidctl gdb подключает отладчик к QEMU; на aarch64-хосте подходит обычный gdb.",
+        fix: "sudo apt install gdb",
+    },
+    Entry {
+        code: "AID-ENV-0005",
+        title: "не найден addr2line",
+        why: "Без него бэктрейсы паник остаются голыми адресами.",
+        fix: "sudo apt install binutils",
+    },
+    Entry {
+        code: "AID-ENV-0006",
+        title: "мало свободной памяти",
+        why: "На телефоне при нехватке памяти сборка может упасть или зависнуть; aidctl ограничивает cargo до -j2.",
+        fix: "Закрыть тяжёлые приложения; не включать LTO в отладочных сборках.",
+    },
+    Entry {
+        code: "AID-ENV-0007",
+        title: "старая версия QEMU",
+        why: "До 7.2 в QEMU нет части моделей ЦП (cortex-a76, neoverse-n2) и кластеров в -smp.",
+        fix: "Обновить QEMU (Debian trixie и новее).",
+    },
+    Entry {
+        code: "AID-ENV-0008",
+        title: "запуск внутри proot",
+        why: "KVM в proot недоступен: QEMU работает в режиме TCG, тесты медленнее (раздел 21.5).",
+        fix: "Ничего делать не нужно; полную матрицу удобнее гонять на CI.",
+    },
+    Entry {
+        code: "AID-BLD-0001",
+        title: "сборка не удалась",
+        why: "cargo вернул ошибку; в находке — первые строки с ошибками.",
+        fix: "Исправить ошибки компиляции; полный вывод: cargo build -p aid-nucleus --target aarch64-unknown-none-softfloat.",
+    },
+    Entry {
+        code: "AID-BLD-0002",
+        title: "ELF ядра не годится",
+        why: "Ожидается AArch64 static-PIE (ET_DYN) с загружаемым сегментом по адресу 0 и без PT_INTERP.",
+        fix: "Проверить kernel/nucleus/linker.ld и флаги в .cargo/config.toml.",
+    },
+    Entry {
+        code: "AID-BLD-0003",
+        title: "испорчен заголовок arm64 Image",
+        why: "Загрузчики (QEMU, U-Boot booti) ищут магию ARM\\x64 по смещению 0x38 и image_size по смещению 0x10.",
+        fix: "Заголовок — первые 64 байта boot.S (.text.head); он должен идти первым в linker.ld.",
+    },
+    Entry {
+        code: "AID-BLD-0004",
+        title: "недопустимые динамические релокации",
+        why: "boot.S применяет только R_AARCH64_RELATIVE; на любой другой релокации ядро встанет в WFE до консоли.",
+        fix: "Найти символ через readelf -r: обычно это внешний символ, TLS или ifunc. В ядре таких быть не должно.",
+    },
+    Entry {
+        code: "AID-BLD-0005",
+        title: "предупреждения компилятора или clippy",
+        why: "В ядре предупреждения считаются ошибками (раздел 21.3).",
+        fix: "Исправить замечания из находки; полный вывод — cargo build/clippy (для ядра с --target aarch64-unknown-none-softfloat).",
+    },
+    Entry {
+        code: "AID-TST-0001",
+        title: "модульные тесты упали",
+        why: "Логика hwgraph/fdt/aidctl проверяется на хосте до запуска ядра.",
+        fix: "cargo test -p aid-hwgraph -p aid-fdt -p aidctl",
+    },
+    Entry {
+        code: "AID-TST-0002",
+        title: "ожидание интеграционного теста не выполнено",
+        why: "Ядро загрузилось, но сообщило не то, что ожидает кейс (режим, EL, число ЦП-ядер, уровень ISA).",
+        fix: "Сравнить строки @aid: в логе кейса с ожиданиями в tools/aidctl/src/matrix.rs.",
+    },
+    Entry {
+        code: "AID-TST-0003",
+        title: "самопроверка ядра провалилась",
+        why: "Например, brk не вернулся через вектор исключений: сломаны vectors.S или диспетчер.",
+        fix: "Запустить: cargo aidctl run --selftest brk и посмотреть лог.",
+    },
+    Entry {
+        code: "AID-TST-0004",
+        title: "кейс пропущен: модели ЦП нет в этой QEMU",
+        why: "Матрица включает модели, которых нет в старых версиях QEMU.",
+        fix: "Обновить QEMU или игнорировать.",
+    },
+    Entry {
+        code: "AID-RUN-0001",
+        title: "QEMU не запустился или завершился с ошибкой",
+        why: "Неверные параметры машины, нет модели ЦП, нет файла образа.",
+        fix: "Смотреть stderr QEMU в находке; список моделей: qemu-system-aarch64 -machine virt -cpu help.",
+    },
+    Entry {
+        code: "AID-RUN-0002",
+        title: "таймаут: ядро не дошло до @aid:done",
+        why: "Зависание после вывода: бесконечный цикл, ожидание ЦП-ядра, не сработал PSCI SYSTEM_OFF.",
+        fix: "Последние строки лога показывают, где остановилось; дальше — aidctl gdb.",
+    },
+    Entry {
+        code: "AID-RUN-0003",
+        title: "ядро ничего не вывело",
+        why: "Консоль не поднялась: нет или испорчен DTB, нет PL011 в DT, падение до консоли, неверная релокация.",
+        fix: "aidctl gdb и пошагово от _start; проверить aidctl build (AID-BLD-0004).",
+    },
+    Entry {
+        code: "AID-CRS-0001",
+        title: "паника ядра",
+        why: "Ядро вызвало panic!: в находке сообщение, место и символизированный бэктрейс.",
+        fix: "Исправить причину по месту паники и стеку вызовов.",
+    },
+    Entry {
+        code: "AID-CRS-0002",
+        title: "необработанное исключение",
+        why: "Синхронное исключение, IRQ, FIQ или SError без обработчика; ESR расшифрован, ELR символизирован.",
+        fix: "Смотреть класс исключения (EC) и сбойную инструкцию в бэктрейсе.",
+    },
+    Entry {
+        code: "AID-LAB-0001",
+        title: "замер недостоверен: init завершился с провалами",
+        why: "Цифры замера что-то значат только при зелёном init: проваленная проверка — путь работал не так, как его меряют.",
+        fix: "Сначала aidctl run и исправить провалы init, затем повторить aidctl bench.",
+    },
+    Entry {
+        code: "AID-LAB-0002",
+        title: "замер не дал метрики",
+        why: "Метрики печатает init (@ipc, @ipcx, @ring) и ядро (@aid:ipc); нет строки — прогон не дошёл до замера или сменился формат.",
+        fix: "Смотреть вывод aidctl run; формат — user/init (функции замеров) и user::on_process_exit в ядре.",
+    },
+    Entry {
+        code: "AID-LAB-0003",
+        title: "трасса не снята",
+        why: "Точка входа окна — условная остановка на aid_user_exception — не сработала: сменился сценарий init или номер вызова, gdb не подключился к QEMU.",
+        fix: "Проверить aidctl gdb; условие окна — Scenario::condition в tools/aidctl/src/lab.rs.",
+    },
+    Entry {
+        code: "AID-LAB-0004",
+        title: "раскладка окна по функциям",
+        why: "Сколько инструкций окна пришлось на каждую функцию образа (по таблице символов); встроенный код считается за функцию, в которую встроен.",
+        fix: "Сравнивать с базовой линией программы исследований (AID Labs, раздел 8).",
+    },
+    Entry {
+        code: "AID-LAB-0005",
+        title: "раскладка окна по строкам исходника",
+        why: "Самое внутреннее место проекта в цепочке встраивания (addr2line -i): точнее функций, но во встроенном коде границы частей приблизительны.",
+        fix: "Подробности по шагам — target/aidctl/trace-annot.txt.",
+    },
+    Entry {
+        code: "AID-LAB-0006",
+        title: "окно трассы обрезано",
+        why: "Трасса упёрлась в --limit раньше конца окна: раскладка неполная.",
+        fix: "Повторить с большим --limit.",
+    },
+    Entry {
+        code: "AID-LAB-0007",
+        title: "символы EL0 в трассе недостоверны",
+        why: "Трасса подписывает код EL0 символами init со сдвигом на базу загрузки программ; журнал ядра показал другой адрес входа init.",
+        fix: "Сверить USER_IMAGE_BASE в tools/aidctl/src/lab.rs с IMAGE_BASE в kernel/nucleus/src/user.rs.",
+    },
+    Entry {
+        code: "AID-UNS-0001",
+        title: "превышен бюджет unsafe",
+        why: "Цель — не больше 5 % строк ядра внутри unsafe (раздел 1.4).",
+        fix: "Вынести логику из unsafe-блоков, оставив в них минимальные операции.",
+    },
+    Entry {
+        code: "AID-UNS-0002",
+        title: "unsafe без комментария SAFETY",
+        why: "Каждый unsafe-блок обязан объяснять, почему он корректен (раздел 15.4).",
+        fix: "Добавить строку `// SAFETY: …` прямо над блоком.",
+    },
+    Entry {
+        code: "AID-UNS-0003",
+        title: "unsafe в крейте, где он запрещён",
+        why: "Чистые крейты (hwgraph) объявляют #![forbid(unsafe_code)] (раздел 15.4).",
+        fix: "Убрать unsafe или перенести код в разрешённый крейт.",
+    },
+    Entry {
+        code: "AID-UNS-0004",
+        title: "индекс из дескриптора без маскирования против спекуляции",
+        why: "Раздел 6.9: индекс, выведенный из пользовательского значения, после проверки границ маскируется (CSEL + CSDB) — иначе Spectre v1 прочитает за таблицей capabilities.",
+        fix: "Брать индекс дескриптора только как G::clamp(h.index(), N) в CSpace::index; остальной код получает слот через self.index(h).",
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_unique_and_well_formed() {
+        for (i, a) in CATALOG.iter().enumerate() {
+            assert!(
+                a.code.starts_with("AID-") && a.code.len() == 12,
+                "{}",
+                a.code
+            );
+            assert!(
+                CATALOG[i + 1..].iter().all(|b| b.code != a.code),
+                "дубль {}",
+                a.code
+            );
+        }
+        assert!(lookup("aid-env-0003").is_some());
+        assert!(lookup("AID-XXX-0000").is_none());
+    }
+}

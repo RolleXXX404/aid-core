@@ -1,0 +1,251 @@
+//! `aidctl test`: модульные тесты хоста и интеграционная матрица в QEMU.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use aid_hwgraph::IsaLevel;
+
+use crate::json::Json;
+use crate::matrix::CASES;
+use crate::qemu::{self, Machine};
+use crate::report::{Report, Severity};
+use crate::run::{self, Expected};
+use crate::{kbuild, util};
+
+pub const HOST_CRATES: [&str; 11] = [
+    "aid-abi",
+    "aid-bootpkg",
+    "aid-cap",
+    "aid-sched",
+    "aid-elf",
+    "aid-hwgraph",
+    "aid-fdt",
+    "aid-mm",
+    "aid-time",
+    "aid-sync",
+    "aidctl",
+];
+
+/// Число перед словом `key` в строке `test result: ok. 20 passed; 0 failed; …`.
+fn count(line: &str, key: &str) -> u64 {
+    let words: Vec<&str> = line
+        .split([' ', ';', '.'])
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .windows(2)
+        .find(|w| w[1] == key)
+        .and_then(|w| w[0].parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn unit(root: &Path) -> Report {
+    let mut r = Report::new("test unit");
+    let mut cmd = Command::new(util::cargo());
+    cmd.current_dir(root)
+        .args(["test", "-q", "-j", &util::jobs().to_string()]);
+    for krate in HOST_CRATES {
+        cmd.args(["-p", krate]);
+    }
+    let Some(out) = util::capture(&mut cmd) else {
+        r.error(
+            "AID-ENV-0001",
+            format!("не удалось запустить {}", util::cargo()),
+        );
+        return r;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let (mut passed, mut failed) = (0, 0);
+    for line in stdout.lines().filter(|l| l.starts_with("test result:")) {
+        passed += count(line, "passed");
+        failed += count(line, "failed");
+    }
+    if out.status.success() {
+        r.ok(
+            "модульные тесты",
+            format!("прошли {passed} ({})", HOST_CRATES.join(", ")),
+        );
+    } else {
+        let mut details: Vec<String> = stdout
+            .lines()
+            .filter(|l| l.contains("FAILED") || l.contains("panicked"))
+            .take(12)
+            .map(str::to_string)
+            .collect();
+        if details.is_empty() {
+            details = util::error_lines(&stderr, 12);
+        }
+        r.error(
+            "AID-TST-0001",
+            format!("модульные тесты: прошли {passed}, упали {failed}"),
+        )
+        .details = details;
+    }
+    r.data = Json::obj().with("passed", passed).with("failed", failed);
+    r
+}
+
+pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
+    let mut r = Report::new("test integ");
+    let Some((ver, _)) = qemu::version() else {
+        r.error(
+            "AID-ENV-0003",
+            format!(
+                "не найден {} — интеграционные тесты не запускались",
+                qemu::binary()
+            ),
+        );
+        return r;
+    };
+    let models = qemu::cpu_models().unwrap_or_default();
+    let mut images: HashMap<IsaLevel, (PathBuf, PathBuf, PathBuf)> = HashMap::new();
+    let mut results = Vec::new();
+    for case in CASES {
+        if !models.iter().any(|m| m == case.cpu) {
+            r.warn(
+                "AID-TST-0004",
+                format!(
+                    "{}: модели {} нет в QEMU {}.{}.{}",
+                    case.name, case.cpu, ver.0, ver.1, ver.2
+                ),
+            );
+            results.push(Json::obj().with("case", case.name).with("skipped", true));
+            continue;
+        }
+        let level = case.level.unwrap_or_else(|| run::auto_level(case.cpu));
+        let (elf, image, package) = match images.get(&level) {
+            Some(paths) => paths.clone(),
+            None => match kbuild::build(root, level, release, &mut r) {
+                Some(b) => {
+                    images.insert(level, (b.elf.clone(), b.image.clone(), b.package.clone()));
+                    (b.elf, b.image, b.package)
+                }
+                None => continue,
+            },
+        };
+        let machine = Machine {
+            cpu: case.cpu.to_string(),
+            smp: case.smp,
+            clusters: case.clusters,
+            gic: case.gic,
+            el2: case.el2,
+            append: run::bootargs(Some(case.selftest), false, case.append),
+            timeout: Duration::from_secs(90),
+            initrd: Some(package),
+            console: run::console_files(root),
+            ..Machine::default()
+        };
+        if echo {
+            println!(
+                "── кейс {} ({}, smp {}, GICv{}, EL{})",
+                case.name,
+                case.cpu,
+                case.smp,
+                case.gic,
+                if case.el2 { 2 } else { 1 }
+            );
+        }
+        let started = Instant::now();
+        let outcome = qemu::run(&machine, &image, &[], echo);
+        let mut sub = Report::new(case.name);
+        let data = run::analyze(
+            root,
+            &elf,
+            &outcome,
+            Expected::from_selftest(case.selftest),
+            &mut sub,
+        );
+        if outcome.event("init").is_some() {
+            run::check_console(root, &machine.console, &mut sub);
+        }
+        let mut failures = Vec::new();
+        for f in sub
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+        {
+            failures.push(format!("{} {}", f.code, f.message));
+            failures.extend(f.details.iter().map(|d| format!("  {d}")));
+        }
+        for (event, key, want) in case.expect {
+            let got: Vec<&str> = outcome
+                .events_named(event)
+                .filter_map(|e| e.get(key))
+                .collect();
+            if !got.contains(want) {
+                let got = if got.is_empty() {
+                    "—".to_string()
+                } else {
+                    got.join(", ")
+                };
+                failures.push(format!("ожидалось {event}.{key}={want}, получено {got}"));
+            }
+        }
+        if let Some(symbol) = case.crash_symbol {
+            let found = matches!(data.get("backtrace"), Some(Json::Arr(frames))
+                if frames.iter().any(|f| matches!(f, Json::Str(s) if s.contains(symbol))));
+            if !found {
+                failures.push(format!("в бэктрейсе нет «{symbol}»"));
+            }
+        }
+        let secs = started.elapsed().as_secs_f32();
+        if failures.is_empty() {
+            let what = match Expected::from_selftest(case.selftest) {
+                Expected::Clean => run::boot_summary(&outcome),
+                _ => "сбой самопроверки пойман и символизирован, как ожидалось".to_string(),
+            };
+            r.ok(
+                &format!("кейс {}", case.name),
+                format!("{what} · {secs:.1} с"),
+            );
+        } else {
+            // Провалы, о которых сообщили сами программы EL0 (init печатает «ПРОВАЛ: …»).
+            failures.extend(
+                outcome
+                    .events_named("user")
+                    .filter_map(|e| e.get("text"))
+                    .filter(|t| t.starts_with("ПРОВАЛ") || t.contains("завершился с кодом"))
+                    .take(8)
+                    .map(|t| format!("программа: {t}")),
+            );
+            failures.extend(
+                outcome
+                    .lines
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .rev()
+                    .map(|l| format!("лог: {l}")),
+            );
+            r.error("AID-TST-0002", format!("кейс {} не прошёл", case.name))
+                .details = failures.clone();
+        }
+        results.push(
+            Json::obj()
+                .with("case", case.name)
+                .with("ok", failures.is_empty())
+                .with("cpu", case.cpu)
+                .with("level", level.name())
+                .with("seconds", format!("{secs:.2}"))
+                .with("data", data),
+        );
+    }
+    r.data = Json::obj()
+        .with("qemu", format!("{}.{}.{}", ver.0, ver.1, ver.2))
+        .with("cases", results);
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_from_test_summary() {
+        let line = "test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s";
+        assert_eq!((count(line, "passed"), count(line, "failed")), (6, 2));
+    }
+}

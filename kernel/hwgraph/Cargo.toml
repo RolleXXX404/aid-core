@@ -1,0 +1,10 @@
+[package]
+name = "aid-hwgraph"
+description = "AID: модель оборудования — разбор ID-регистров, функции, классы ЦП-ядер, уровни ISA"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"

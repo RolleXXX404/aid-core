@@ -1,0 +1,364 @@
+//! Запуск ядра в QEMU `virt`: параметры, таймаут, захват консоли, события `@aid:`.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::util;
+
+/// Адрес загрузки образа в QEMU `virt`: начало ОЗУ + 2 МиБ (text_offset = 0).
+pub const LOAD_BASE: u64 = 0x4000_0000 + 0x20_0000;
+
+pub fn binary() -> String {
+    std::env::var("AID_QEMU").unwrap_or_else(|_| "qemu-system-aarch64".to_string())
+}
+
+/// Версия QEMU и строка `--version`.
+pub fn version() -> Option<((u32, u32, u32), String)> {
+    let line = util::tool_version(&binary(), &["--version"])?;
+    Some((util::parse_version(&line)?, line))
+}
+
+/// Модели ЦП, которые знает эта QEMU для машины virt.
+pub fn cpu_models() -> Option<Vec<String>> {
+    let out = util::capture(Command::new(binary()).args(["-machine", "virt", "-cpu", "help"]))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let models: Vec<String> = text
+        .lines()
+        .filter(|l| l.starts_with(' ') || l.starts_with('\t'))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_string)
+        .collect();
+    (!models.is_empty()).then_some(models)
+}
+
+/// Параметры машины.
+#[derive(Clone, Debug)]
+pub struct Machine {
+    pub cpu: String,
+    pub smp: u32,
+    /// 0 — топологию не задавать.
+    pub clusters: u32,
+    pub gic: u8,
+    /// `virtualization=on`: ядро стартует в EL2.
+    pub el2: bool,
+    pub mem_mib: u32,
+    pub append: String,
+    pub timeout: Duration,
+    /// Куда вести консоль; `None` — в stdio (её читает aidctl).
+    pub serial: Option<String>,
+    /// Загрузочный пакет (`-initrd`).
+    pub initrd: Option<PathBuf>,
+    /// virtio-console: файл ввода и файл вывода (оболочка AID, драйвер в EL0).
+    pub console: Option<(PathBuf, PathBuf)>,
+}
+
+impl Default for Machine {
+    fn default() -> Machine {
+        Machine {
+            cpu: "cortex-a53".to_string(),
+            smp: 4,
+            clusters: 0,
+            gic: 3,
+            el2: true,
+            mem_mib: 512,
+            append: String::new(),
+            timeout: Duration::from_secs(60),
+            serial: None,
+            initrd: None,
+            console: None,
+        }
+    }
+}
+
+impl Machine {
+    pub fn args(&self, image: &Path) -> Vec<String> {
+        let mut machine = format!("virt,gic-version={}", self.gic);
+        if self.el2 {
+            machine.push_str(",virtualization=on");
+        }
+        let smp = if self.clusters > 1 && self.smp.is_multiple_of(self.clusters) {
+            format!(
+                "{},sockets=1,clusters={},cores={},threads=1",
+                self.smp,
+                self.clusters,
+                self.smp / self.clusters
+            )
+        } else {
+            self.smp.to_string()
+        };
+        let serial = self.serial.as_deref().unwrap_or("stdio");
+        let mut args: Vec<String> = [
+            "-machine",
+            &machine,
+            "-cpu",
+            &self.cpu,
+            "-smp",
+            &smp,
+            "-m",
+            &format!("{}M", self.mem_mib),
+            "-display",
+            "none",
+            "-serial",
+            serial,
+            "-monitor",
+            "none",
+            // Сеть ядру не нужна, а NIC по умолчанию тянет ROM efi-virtio.rom.
+            "-nic",
+            "none",
+            "-no-reboot",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        args.push("-kernel".into());
+        args.push(image.display().to_string());
+        if let Some(pkg) = &self.initrd {
+            // Загрузочный пакет: QEMU кладёт его в ОЗУ и пишет границы в /chosen.
+            args.push("-initrd".into());
+            args.push(pkg.display().to_string());
+        }
+        if let Some((input, output)) = &self.console {
+            // virtio 1.x поверх MMIO; консоль — файлы ввода и вывода.
+            for a in [
+                "-global",
+                "virtio-mmio.force-legacy=false",
+                "-device",
+                "virtio-serial-device",
+                "-chardev",
+                &format!(
+                    "file,id=vcon,path={},input-path={}",
+                    output.display(),
+                    input.display()
+                ),
+                "-device",
+                "virtconsole,chardev=vcon",
+            ] {
+                args.push(a.to_string());
+            }
+        }
+        if !self.append.is_empty() {
+            args.push("-append".into());
+            args.push(self.append.clone());
+        }
+        args
+    }
+}
+
+/// Машинная строка ядра `@aid:имя ключ=значение …`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    pub name: String,
+    pub fields: Vec<(String, String)>,
+}
+
+impl Event {
+    /// Событие строки и вложенное: программа EL0 сообщает метрики строкой журнала,
+    /// начатой с `@` (`@aid:user text="@ipc fast_ns=…"` → событие `ipc`).
+    pub fn parse_all(line: &str) -> Vec<Event> {
+        let Some(ev) = Event::parse(line) else {
+            return Vec::new();
+        };
+        let nested = (ev.name == "user")
+            .then(|| ev.get("text").and_then(|t| t.strip_prefix('@')))
+            .flatten()
+            .and_then(|t| Event::parse(&format!("@aid:{t}")));
+        let mut out = vec![ev];
+        out.extend(nested);
+        out
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn parse(line: &str) -> Option<Event> {
+        let rest = line.trim_end().strip_prefix("@aid:")?;
+        let (name, mut rest) = rest.split_once(' ').unwrap_or((rest, ""));
+        let mut fields = Vec::new();
+        loop {
+            rest = rest.trim_start();
+            let Some((key, after)) = rest.split_once('=') else {
+                break;
+            };
+            let (value, tail) = if let Some(quoted) = after.strip_prefix('"') {
+                let mut value = String::new();
+                let mut chars = quoted.char_indices();
+                let mut end = quoted.len();
+                while let Some((i, c)) = chars.next() {
+                    match c {
+                        '\\' => match chars.next() {
+                            Some((_, 'n')) => value.push('\n'),
+                            Some((_, other)) => value.push(other),
+                            None => {}
+                        },
+                        '"' => {
+                            end = i + 1;
+                            break;
+                        }
+                        c => value.push(c),
+                    }
+                }
+                (value, &quoted[end.min(quoted.len())..])
+            } else {
+                let (v, tail) = after.split_once(' ').unwrap_or((after, ""));
+                (v.to_string(), tail)
+            };
+            fields.push((key.to_string(), value));
+            rest = tail;
+        }
+        Some(Event {
+            name: name.to_string(),
+            fields,
+        })
+    }
+}
+
+/// Итог запуска.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub lines: Vec<String>,
+    pub events: Vec<Event>,
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    pub stderr: String,
+    pub spawn_error: Option<String>,
+}
+
+impl Outcome {
+    pub fn event(&self, name: &str) -> Option<&Event> {
+        self.events.iter().find(|e| e.name == name)
+    }
+
+    pub fn events_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Event> + 'a {
+        self.events.iter().filter(move |e| e.name == name)
+    }
+}
+
+/// Запустить QEMU, вывести консоль (если `echo`) и дождаться выключения или таймаута.
+pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outcome {
+    let mut out = Outcome::default();
+    let mut cmd = Command::new(binary());
+    cmd.args(machine.args(image))
+        .args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            out.spawn_error = Some(format!("{}: {e}", binary()));
+            return out;
+        }
+    };
+    let (tx, rx) = mpsc::channel::<String>();
+    let stdout = child.stdout.take().expect("stdout piped");
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+            let line = String::from_utf8_lossy(&buf)
+                .trim_end_matches(['\n', '\r'])
+                .to_string();
+            if tx.send(line).is_err() {
+                break;
+            }
+            buf.clear();
+        }
+    });
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + machine.timeout;
+    let mut done_at: Option<Instant> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                if echo {
+                    println!("│ {line}");
+                }
+                for ev in Event::parse_all(&line) {
+                    if ev.name == "done" {
+                        done_at = Some(Instant::now());
+                    }
+                    out.events.push(ev);
+                }
+                out.lines.push(line);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    // Дочитать хвост и выйти.
+                    while let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+                        out.events.extend(Event::parse_all(&line));
+                        out.lines.push(line);
+                    }
+                    break;
+                }
+                let grace_over = done_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
+                if Instant::now() > deadline || grace_over {
+                    out.timed_out = done_at.is_none();
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+    }
+    out.exit = child.wait().ok().and_then(|s| s.code());
+    out.stderr = err_thread.join().unwrap_or_default();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_user_event() {
+        let evs = Event::parse_all(r#"@aid:user name=init text="@ipc fast_ns=12 slow_ns=34""#);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1].name, "ipc");
+        assert_eq!(evs[1].get("slow_ns"), Some("34"));
+        assert_eq!(
+            Event::parse_all(r#"@aid:user name=init text="привет""#).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn parse_events() {
+        let e =
+            Event::parse(r#"@aid:cpu n=0 mpidr=0x0 model="Cortex-A53 r0p4" state=boot"#).unwrap();
+        assert_eq!(e.name, "cpu");
+        assert_eq!(e.get("model"), Some("Cortex-A53 r0p4"));
+        assert_eq!(e.get("state"), Some("boot"));
+        let p = Event::parse(r#"@aid:panic core=0x0 msg="a \"b\" \\ c\nd" line=7"#).unwrap();
+        assert_eq!(p.get("msg"), Some("a \"b\" \\ c\nd"));
+        assert_eq!(p.get("line"), Some("7"));
+        assert_eq!(Event::parse("@aid:done").unwrap().fields.len(), 0);
+        assert!(Event::parse("обычная строка").is_none());
+    }
+
+    #[test]
+    fn machine_args() {
+        let m = Machine {
+            cpu: "max".into(),
+            smp: 8,
+            clusters: 2,
+            append: "aid.selftest=brk".into(),
+            ..Machine::default()
+        };
+        let args = m.args(Path::new("/x/aid.img")).join(" ");
+        assert!(args.contains("-machine virt,gic-version=3,virtualization=on"));
+        assert!(args.contains("-smp 8,sockets=1,clusters=2,cores=4,threads=1"));
+        assert!(args.ends_with("-kernel /x/aid.img -append aid.selftest=brk"));
+    }
+}

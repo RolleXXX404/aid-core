@@ -1,0 +1,338 @@
+//! Самопроверки при загрузке (`aid.selftest=…`): векторы исключений, путь паники
+//! и соблюдение W^X таблицами страниц (`rodata`, `nx`).
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use aid_time::TimerId;
+
+use crate::console::Quoted;
+use crate::ipi::{self, Message};
+use crate::smp::MAX_CORES;
+use crate::{arch, bootargs, frames, irq, kprintln, mm, percore, timer};
+
+/// Метка BRK, которую диспетчер исключений считает самопроверкой.
+pub const BRK_IMM: u16 = 0xa1d0;
+
+static BRK_HITS: AtomicU32 = AtomicU32::new(0);
+
+/// Неизменяемое — лежит в .rodata (страница только для чтения).
+static RO_PROBE: u64 = 0x5afe_5afe;
+/// Инструкция `ret` в .data: если страница исполнима, переход сюда просто вернётся.
+static NX_PROBE: AtomicU32 = AtomicU32::new(0xd65f_03c0);
+
+/// Зовётся из диспетчера исключений. Без RMW-атомиков (MMU выключен).
+pub fn on_brk() {
+    BRK_HITS.store(BRK_HITS.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+pub fn run() {
+    let tests = bootargs::selftests();
+    if tests & bootargs::SELFTEST_BRK != 0 {
+        let before = BRK_HITS.load(Ordering::Relaxed);
+        // SAFETY: BRK уходит в наш вектор синхронных исключений, тот узнаёт метку,
+        // сдвигает ELR на следующую инструкцию и возвращается. Память asm может
+        // менять (обработчик пишет BRK_HITS), поэтому без `nomem`.
+        unsafe { asm!("brk #{imm}", imm = const BRK_IMM, options(nostack)) };
+        let ok = BRK_HITS.load(Ordering::Relaxed) == before + 1;
+        kprintln!(
+            "Самопроверка brk: {}",
+            if ok {
+                "исключение поймано, обработано, возврат выполнен"
+            } else {
+                "ОШИБКА"
+            }
+        );
+        kprintln!(
+            "@aid:selftest name=brk result={}",
+            if ok { "ok" } else { "fail" }
+        );
+    }
+    if tests & bootargs::SELFTEST_UNDEF != 0 {
+        kprintln!("Самопроверка undef: ожидается отчёт о неопределённой инструкции");
+        // SAFETY: UDF вызывает синхронное исключение; диспетчер завершит загрузку отчётом.
+        unsafe { asm!("udf #0", options(noreturn, nostack)) };
+    }
+    if tests & bootargs::SELFTEST_FRAMES != 0 {
+        let result = frames_check();
+        match result {
+            Ok(()) => kprintln!(
+                "Самопроверка frames: блоки выданы, проверены узором, возвращены; инварианты целы"
+            ),
+            Err(why) => kprintln!("Самопроверка frames: ОШИБКА — {why}"),
+        }
+        match result {
+            Ok(()) => kprintln!("@aid:selftest name=frames result=ok"),
+            Err(why) => kprintln!(
+                "@aid:selftest name=frames result=fail reason={}",
+                Quoted(why)
+            ),
+        }
+    }
+    if tests & bootargs::SELFTEST_IRQ != 0 {
+        match irq_check() {
+            Ok(late_us) => {
+                kprintln!(
+                    "Самопроверка irq: таймер (INTID {}) пришёл через GICv{}, опоздание {late_us} мкс",
+                    timer::intid(),
+                    irq::version()
+                );
+                kprintln!(
+                    "@aid:selftest name=irq result=ok latency_us={late_us} handled={} spurious={}",
+                    irq::handled(),
+                    irq::spurious()
+                );
+            }
+            Err(why) => {
+                kprintln!("Самопроверка irq: ОШИБКА — {why}");
+                kprintln!("@aid:selftest name=irq result=fail reason={}", Quoted(why));
+            }
+        }
+    }
+    if tests & bootargs::SELFTEST_TIMERS != 0 {
+        match timers_check() {
+            Ok((irqs, idle)) => {
+                kprintln!(
+                    "Самопроверка timers: 3 таймера за {irqs} прерыв., порядок верный, без тика ({idle} за 10 мс простоя), периодический отменился сам"
+                );
+                kprintln!("@aid:selftest name=timers result=ok irqs={irqs} idle_irqs={idle}");
+            }
+            Err(why) => {
+                kprintln!("Самопроверка timers: ОШИБКА — {why}");
+                kprintln!(
+                    "@aid:selftest name=timers result=fail reason={}",
+                    Quoted(why)
+                );
+            }
+        }
+    }
+    if tests & bootargs::SELFTEST_SMP != 0 {
+        match smp_check() {
+            Ok((peers, us)) => {
+                let (received, rings, dropped) = ipi::stats();
+                kprintln!(
+                    "Самопроверка smp: {peers} ЦП-ядер ответили на ping через почтовые ящики и SGI за {us} мкс"
+                );
+                kprintln!(
+                    "@aid:selftest name=smp result=ok peers={peers} rtt_us={us} received={received} rings={rings} dropped={dropped}"
+                );
+            }
+            Err(why) => {
+                kprintln!("Самопроверка smp: ОШИБКА — {why}");
+                kprintln!("@aid:selftest name=smp result=fail reason={}", Quoted(why));
+            }
+        }
+    }
+    if tests & bootargs::SELFTEST_RODATA != 0 {
+        kprintln!("Самопроверка rodata: запись в .rodata — ожидается отказ доступа (W^X)");
+        let target = (&raw const RO_PROBE) as usize;
+        // SAFETY: намеренная запись в страницу только для чтения: при верных таблицах
+        // это отказ доступа, и диспетчер завершит загрузку отчётом.
+        unsafe { asm!("str {v}, [{p}]", v = in(reg) 1u64, p = in(reg) target, options(nostack)) };
+        kprintln!("@aid:selftest name=rodata result=fail");
+    }
+    if tests & bootargs::SELFTEST_NX != 0 {
+        kprintln!("Самопроверка nx: переход в .data — ожидается отказ исполнения (W^X)");
+        let target = (&raw const NX_PROBE) as usize;
+        // SAFETY: намеренный переход на страницу данных (PXN): при верных таблицах
+        // это отказ исполнения; иначе там `ret`, и выполнение вернётся сюда.
+        unsafe { asm!("blr {}", in(reg) target, out("x30") _, options(nostack)) };
+        kprintln!("@aid:selftest name=nx result=fail");
+    }
+    if tests & bootargs::SELFTEST_PANIC != 0 {
+        kprintln!("Самопроверка panic: ожидается паника с бэктрейсом");
+        selftest_panic();
+    }
+}
+
+#[inline(never)]
+fn selftest_panic() -> ! {
+    panic!("самопроверка: намеренная паника")
+}
+
+/// Блоки разных порядков: узор в первом и последнем слове каждого (настоящая память,
+/// без пересечений), списание с пула, возврат, двойное освобождение, инварианты.
+fn frames_check() -> Result<(), &'static str> {
+    let pool = frames::get().kernel_pool;
+    let shift = frames::get().shift;
+    let words = |order: usize| ((1usize << order) << shift) / 8;
+    let before = frames::free_frames();
+    let pool_before = frames::pool_used(pool);
+    let mut got = [(0u64, 0usize); 5];
+    for (slot, order) in got.iter_mut().zip([0usize, 1, 3, 5, 8]) {
+        let pa = frames::alloc(order, pool).map_err(|_| "нет памяти")?;
+        let va = mm::phys_to_virt(pa as usize) as *mut u64;
+        // SAFETY: блок только что выдан нам и отображён линейно (RW).
+        unsafe {
+            va.write_volatile(pa);
+            va.add(words(order) - 1).write_volatile(!pa);
+        }
+        *slot = (pa, order);
+    }
+    for &(pa, order) in &got {
+        let va = mm::phys_to_virt(pa as usize) as *const u64;
+        // SAFETY: блок наш до free ниже.
+        let (head, tail) =
+            unsafe { (va.read_volatile(), va.add(words(order) - 1).read_volatile()) };
+        if head != pa || tail != !pa {
+            return Err("узор испорчен — блоки пересекаются");
+        }
+    }
+    if frames::pool_used(pool) <= pool_before {
+        return Err("пул не списан");
+    }
+    for &(pa, order) in &got {
+        frames::free(pa, order, pool).map_err(|_| "ошибка освобождения")?;
+    }
+    if frames::free_frames() != before {
+        return Err("кадры не вернулись");
+    }
+    if frames::pool_used(pool) != pool_before {
+        return Err("пул не вернулся к исходному значению");
+    }
+    if frames::free(got[0].0, got[0].1, pool).is_ok() {
+        return Err("двойное освобождение не поймано");
+    }
+    frames::check()
+}
+
+static FIRED_AT: AtomicU64 = AtomicU64::new(0);
+static ORDER: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static ORDER_LEN: AtomicUsize = AtomicUsize::new(0);
+static PERIODIC: AtomicU32 = AtomicU32::new(0);
+
+fn mark_fired(_: TimerId, _: u64) {
+    FIRED_AT.store(arch::counter(), Ordering::Relaxed);
+}
+
+fn record(tag: u32) {
+    let i = ORDER_LEN.fetch_add(1, Ordering::Relaxed);
+    if let Some(slot) = ORDER.get(i) {
+        slot.store(tag, Ordering::Relaxed);
+    }
+}
+
+fn first(_: TimerId, _: u64) {
+    record(1);
+}
+
+fn second(_: TimerId, _: u64) {
+    record(2);
+}
+
+fn third(_: TimerId, _: u64) {
+    record(3);
+}
+
+fn periodic(id: TimerId, _: u64) {
+    if PERIODIC.fetch_add(1, Ordering::Relaxed) + 1 == 3 {
+        timer::cancel(id);
+    }
+}
+
+fn wake(_: TimerId, _: u64) {}
+
+/// Ждать в WFI (IRQ разрешены), пока `done()` не станет истиной, но не дольше `ms`.
+/// Таймер на дедлайн гарантирует пробуждение, даже если ожидаемые прерывания не придут.
+fn wait_irq(ms: u64, done: impl Fn() -> bool) -> bool {
+    let freq = arch::counter_freq().max(1);
+    let limit = arch::counter() + freq * ms / 1000;
+    let guard = timer::add(ms * 1_000_000, 0, 0, wake);
+    arch::irq_enable();
+    while !done() && arch::counter() < limit {
+        arch::wfi();
+    }
+    arch::irq_disable();
+    if let Some(id) = guard {
+        timer::cancel(id);
+    }
+    done()
+}
+
+/// Одиночный таймер через 1 мс через GIC: опоздание обработчика в мкс.
+fn irq_check() -> Result<u64, &'static str> {
+    let c = timer::clock();
+    FIRED_AT.store(0, Ordering::Relaxed);
+    let deadline = arch::counter() + c.ticks(1_000_000);
+    timer::add(1_000_000, 0, 0, mark_fired).ok_or("очередь таймеров заполнена")?;
+    if !wait_irq(2000, || FIRED_AT.load(Ordering::Relaxed) != 0) {
+        return Err("прерывание таймера не пришло за 2 с");
+    }
+    Ok(c.ns(FIRED_AT.load(Ordering::Relaxed).saturating_sub(deadline)) / 1000)
+}
+
+/// Очередь таймеров: объединение по допуску, порядок, отсутствие тика, периодический таймер.
+/// Возвращает (прерываний на три таймера, прерываний за 10 мс простоя).
+fn timers_check() -> Result<(u64, u64), &'static str> {
+    ORDER_LEN.store(0, Ordering::Relaxed);
+    PERIODIC.store(0, Ordering::Relaxed);
+    let irqs0 = timer::irqs();
+    // Сроки — от одного снимка счётчика: пауза хоста между вызовами (TCG на загруженной
+    // машине) не должна разводить пару, которую обязан объединить допуск.
+    let c = timer::clock();
+    let base = arch::counter();
+    let add = |after_ns: u64, slack_ns: u64, callback: timer::Callback| {
+        let at = base + c.ticks(after_ns);
+        timer::add_at(timer::Class::Kernel, at, c.ticks(slack_ns), 0, callback, 0)
+            .ok_or("очередь заполнена")
+    };
+    // Первый может ждать до 3 мс, второй обязывает к 2,5 мс — они придут одним прерыванием.
+    add(2_000_000, 1_000_000, first)?;
+    add(2_500_000, 0, second)?;
+    add(6_000_000, 0, third)?;
+    if !wait_irq(2000, || ORDER_LEN.load(Ordering::Relaxed) >= 3) {
+        return Err("не все таймеры сработали за 2 с");
+    }
+    let irqs = timer::irqs() - irqs0;
+    let order: [u32; 3] = core::array::from_fn(|i| ORDER[i].load(Ordering::Relaxed));
+    if order != [1, 2, 3] {
+        return Err("нарушен порядок срабатывания");
+    }
+    if !(1..=2).contains(&irqs) {
+        return Err("допуск не объединил срабатывания");
+    }
+    if timer::pending() != 0 || timer::armed() {
+        return Err("очередь пуста, а аппаратный таймер взведён");
+    }
+    // Без тика: 10 мс с разрешёнными IRQ — ни одного прерывания таймера.
+    let idle0 = timer::irqs();
+    let freq = arch::counter_freq().max(1);
+    let until = arch::counter() + freq / 100;
+    arch::irq_enable();
+    while arch::counter() < until {
+        core::hint::spin_loop();
+    }
+    arch::irq_disable();
+    let idle = timer::irqs() - idle0;
+    if idle != 0 {
+        return Err("прерывания таймера без таймеров — это тик");
+    }
+    timer::add(1_000_000, 0, 1_000_000, periodic).ok_or("очередь заполнена")?;
+    if !wait_irq(2000, || PERIODIC.load(Ordering::Relaxed) >= 3) || timer::pending() != 0 {
+        return Err("периодический таймер не отработал трижды и не отменился");
+    }
+    Ok((irqs, idle))
+}
+
+/// Ping всем ЦП-ядрам в сети, Pong назад: почтовые ящики, SGI, обработчики на каждом
+/// ЦП-ядре. Возвращает (число собеседников, время до последнего ответа в мкс).
+fn smp_check() -> Result<(usize, u64), &'static str> {
+    let me = percore::current_index().ok_or("номер ЦП-ядра не задан")?;
+    let online = |i: usize| percore::get(i).is_some_and(|c| c.online.load(Ordering::Acquire) != 0);
+    let peers: usize = (0..MAX_CORES).filter(|&i| i != me && online(i)).count();
+    let before = ipi::pongs();
+    let start = arch::counter();
+    for i in (0..MAX_CORES).filter(|&i| i != me && online(i)) {
+        ipi::send(
+            i,
+            Message::Ping {
+                from: me as u16,
+                seq: i as u32,
+            },
+        )?;
+    }
+    if !wait_irq(5000, || ipi::pongs() - before >= peers as u64) {
+        return Err("не все ЦП-ядра ответили за 5 с");
+    }
+    Ok((peers, timer::clock().ns(arch::counter() - start) / 1000))
+}

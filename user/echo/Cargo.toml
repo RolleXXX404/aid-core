@@ -1,0 +1,17 @@
+[package]
+name = "aid-echo"
+description = "AID: эхо-сервер IPC — отдельный процесс из загрузочного пакета (веха M2.4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-echo"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }

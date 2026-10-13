@@ -1,0 +1,108 @@
+//! Параметры ядра из `/chosen/bootargs`:
+//! `aid.selftest=brk,frames,irq,timers,smp,panic,undef,rodata,nx|none` (по умолчанию
+//! `brk,frames,irq,timers,smp`), `aid.halt=1`,
+//! `aid.kaslr=0`, `aid.granule=4k|16k`. Чужие параметры (например, для Linux) пропускаются.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use aid_mm::Granule;
+
+use crate::kprintln;
+
+pub const SELFTEST_BRK: u32 = 1 << 0;
+pub const SELFTEST_PANIC: u32 = 1 << 1;
+pub const SELFTEST_UNDEF: u32 = 1 << 2;
+pub const SELFTEST_RODATA: u32 = 1 << 3;
+pub const SELFTEST_NX: u32 = 1 << 4;
+pub const SELFTEST_FRAMES: u32 = 1 << 5;
+pub const SELFTEST_IRQ: u32 = 1 << 6;
+pub const SELFTEST_TIMERS: u32 = 1 << 7;
+pub const SELFTEST_SMP: u32 = 1 << 8;
+const SELFTEST_MASK: u32 = SELFTEST_BRK
+    | SELFTEST_PANIC
+    | SELFTEST_UNDEF
+    | SELFTEST_RODATA
+    | SELFTEST_NX
+    | SELFTEST_FRAMES
+    | SELFTEST_IRQ
+    | SELFTEST_TIMERS
+    | SELFTEST_SMP;
+/// Самопроверки по умолчанию — дешёвые и безопасные.
+const SELFTEST_DEFAULT: u32 =
+    SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP;
+const GRANULE_4K: u32 = 1 << 28;
+const GRANULE_16K: u32 = 1 << 29;
+const KASLR_OFF: u32 = 1 << 30;
+const HALT: u32 = 1 << 31;
+
+static FLAGS: AtomicU32 = AtomicU32::new(SELFTEST_DEFAULT);
+
+pub fn parse(args: &str) {
+    let mut flags = SELFTEST_DEFAULT;
+    for token in args.split_ascii_whitespace() {
+        let (key, value) = token.split_once('=').unwrap_or((token, "1"));
+        match key {
+            "aid.selftest" => {
+                flags &= !SELFTEST_MASK;
+                for name in value.split(',') {
+                    flags |= match name {
+                        "brk" => SELFTEST_BRK,
+                        "panic" => SELFTEST_PANIC,
+                        "undef" => SELFTEST_UNDEF,
+                        "rodata" => SELFTEST_RODATA,
+                        "nx" => SELFTEST_NX,
+                        "frames" => SELFTEST_FRAMES,
+                        "irq" => SELFTEST_IRQ,
+                        "timers" => SELFTEST_TIMERS,
+                        "smp" => SELFTEST_SMP,
+                        "none" | "" => 0,
+                        other => {
+                            kprintln!("Предупреждение: неизвестная самопроверка «{other}»");
+                            0
+                        }
+                    };
+                }
+            }
+            "aid.halt" if value == "1" => flags |= HALT,
+            "aid.halt" => flags &= !HALT,
+            "aid.kaslr" if value == "0" => flags |= KASLR_OFF,
+            "aid.kaslr" => flags &= !KASLR_OFF,
+            "aid.granule" => {
+                flags &= !(GRANULE_4K | GRANULE_16K);
+                match value {
+                    "4k" | "4K" => flags |= GRANULE_4K,
+                    "16k" | "16K" => flags |= GRANULE_16K,
+                    other => kprintln!("Предупреждение: неизвестная гранула «{other}» (4k|16k)"),
+                }
+            }
+            _ => {}
+        }
+    }
+    FLAGS.store(flags, Ordering::Relaxed);
+}
+
+pub fn selftests() -> u32 {
+    FLAGS.load(Ordering::Relaxed) & SELFTEST_MASK
+}
+
+/// `aid.halt=1`: после загрузки не выключать машину (для отладки в gdb).
+pub fn halt_after_boot() -> bool {
+    FLAGS.load(Ordering::Relaxed) & HALT != 0
+}
+
+/// `aid.kaslr=0` выключает случайный сдвиг ядра (адреса совпадают с ELF — удобно в gdb).
+pub fn kaslr_enabled() -> bool {
+    FLAGS.load(Ordering::Relaxed) & KASLR_OFF == 0
+}
+
+/// Гранула, заданная `aid.granule`.
+pub fn granule() -> Option<Granule> {
+    let flags = FLAGS.load(Ordering::Relaxed);
+    if flags & GRANULE_4K != 0 {
+        Some(Granule::K4)
+    } else if flags & GRANULE_16K != 0 {
+        Some(Granule::K16)
+    } else {
+        None
+    }
+}

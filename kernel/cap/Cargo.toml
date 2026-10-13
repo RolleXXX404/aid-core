@@ -1,0 +1,10 @@
+[package]
+name = "aid-cap"
+description = "AID: capabilities без unsafe — права, дескрипторы с поколениями, CSpace, отзыв"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aid-abi = { path = "../../abi" }

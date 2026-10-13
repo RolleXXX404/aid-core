@@ -1,0 +1,237 @@
+//! Отчёт команды: проверки, находки, данные; вывод для человека и JSON.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::catalog;
+use crate::json::Json;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+}
+
+impl Severity {
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        }
+    }
+
+    fn mark(self) -> &'static str {
+        match self {
+            Severity::Error => "✗",
+            Severity::Warning => "!",
+            Severity::Info => "i",
+        }
+    }
+}
+
+pub struct Finding {
+    pub code: &'static str,
+    pub severity: Severity,
+    pub message: String,
+    /// Подробности: строки ошибок, бэктрейс.
+    pub details: Vec<String>,
+}
+
+pub struct Check {
+    pub name: String,
+    pub detail: String,
+}
+
+pub struct Report {
+    pub command: String,
+    pub checks: Vec<Check>,
+    pub findings: Vec<Finding>,
+    pub data: Json,
+    started: Instant,
+}
+
+impl Report {
+    pub fn new(command: &str) -> Report {
+        Report {
+            command: command.to_string(),
+            checks: Vec::new(),
+            findings: Vec::new(),
+            data: Json::obj(),
+            started: Instant::now(),
+        }
+    }
+
+    /// Успешная проверка.
+    pub fn ok(&mut self, name: &str, detail: impl Into<String>) {
+        self.checks.push(Check {
+            name: name.to_string(),
+            detail: detail.into(),
+        });
+    }
+
+    pub fn add(
+        &mut self,
+        code: &'static str,
+        severity: Severity,
+        message: impl Into<String>,
+    ) -> &mut Finding {
+        self.findings.push(Finding {
+            code,
+            severity,
+            message: message.into(),
+            details: Vec::new(),
+        });
+        self.findings.last_mut().expect("только что добавлено")
+    }
+
+    pub fn error(&mut self, code: &'static str, message: impl Into<String>) -> &mut Finding {
+        self.add(code, Severity::Error, message)
+    }
+
+    pub fn warn(&mut self, code: &'static str, message: impl Into<String>) -> &mut Finding {
+        self.add(code, Severity::Warning, message)
+    }
+
+    pub fn info(&mut self, code: &'static str, message: impl Into<String>) -> &mut Finding {
+        self.add(code, Severity::Info, message)
+    }
+
+    pub fn count(&self, severity: Severity) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.severity == severity)
+            .count()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.count(Severity::Error) > 0
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        i32::from(self.has_errors())
+    }
+
+    /// Вложить отчёт подкоманды (для `run all`).
+    pub fn absorb(&mut self, sub: Report) {
+        let prefix = sub.command.clone();
+        for c in sub.checks {
+            self.checks.push(Check {
+                name: format!("{prefix}: {}", c.name),
+                detail: c.detail,
+            });
+        }
+        self.findings.extend(sub.findings);
+        self.data.set(&prefix, sub.data);
+    }
+
+    pub fn to_json(&self) -> Json {
+        let checks = self
+            .checks
+            .iter()
+            .map(|c| {
+                Json::obj()
+                    .with("name", &c.name)
+                    .with("ok", true)
+                    .with("detail", &c.detail)
+            })
+            .collect::<Vec<_>>();
+        let findings = self
+            .findings
+            .iter()
+            .map(|f| {
+                let entry = catalog::lookup(f.code);
+                Json::obj()
+                    .with("code", f.code)
+                    .with("severity", f.severity.name())
+                    .with("title", entry.map(|e| e.title))
+                    .with("message", &f.message)
+                    .with(
+                        "details",
+                        f.details.iter().map(Json::from).collect::<Vec<_>>(),
+                    )
+                    .with("fix", entry.map(|e| e.fix))
+            })
+            .collect::<Vec<_>>();
+        let status = if self.has_errors() { "fail" } else { "ok" };
+        Json::obj()
+            .with("tool", "aidctl")
+            .with("version", env!("CARGO_PKG_VERSION"))
+            .with("command", &self.command)
+            .with("status", status)
+            .with("exit_code", i64::from(self.exit_code()))
+            .with("elapsed_ms", self.started.elapsed().as_millis() as u64)
+            .with("checks", checks)
+            .with("findings", findings)
+            .with("data", self.data.clone())
+    }
+
+    pub fn print_pretty(&self) {
+        println!("aidctl {}", self.command);
+        for c in &self.checks {
+            println!("  ✓ {} — {}", c.name, c.detail);
+        }
+        for f in &self.findings {
+            println!("  {} {} {}", f.severity.mark(), f.code, f.message);
+            for d in &f.details {
+                println!("      {d}");
+            }
+            if f.severity != Severity::Info
+                && let Some(entry) = catalog::lookup(f.code)
+            {
+                println!("      как исправить: {}", entry.fix);
+            }
+        }
+        let (e, w) = (self.count(Severity::Error), self.count(Severity::Warning));
+        println!(
+            "Итог: ошибок {e}, предупреждений {w} → код выхода {} (подробно: aidctl explain <код>)",
+            self.exit_code()
+        );
+    }
+
+    /// Сохранить `target/aidctl/last-report.json`.
+    pub fn save(&self, root: &Path) -> std::io::Result<PathBuf> {
+        let dir = root.join("target").join("aidctl");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("last-report.json");
+        std::fs::write(&path, self.to_json().pretty() + "\n")?;
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_follows_errors() {
+        let mut r = Report::new("t");
+        r.warn("AID-ENV-0004", "нет gdb");
+        assert_eq!(r.exit_code(), 0);
+        r.error("AID-ENV-0003", "нет qemu").details.push("x".into());
+        assert_eq!(r.exit_code(), 1);
+        let j = r.to_json();
+        assert_eq!(j.get("status"), Some(&Json::Str("fail".into())));
+        let Some(Json::Arr(findings)) = j.get("findings") else {
+            panic!()
+        };
+        assert_eq!(findings.len(), 2);
+        assert_eq!(
+            findings[1].get("title"),
+            Some(&Json::Str("не найден qemu-system-aarch64".into()))
+        );
+    }
+
+    #[test]
+    fn absorb_prefixes_checks() {
+        let mut all = Report::new("run all");
+        let mut sub = Report::new("doctor");
+        sub.ok("rustc", "1.98");
+        sub.error("AID-ENV-0002", "нет цели");
+        all.absorb(sub);
+        assert_eq!(all.checks[0].name, "doctor: rustc");
+        assert!(all.has_errors());
+        assert!(all.data.get("doctor").is_some());
+    }
+}

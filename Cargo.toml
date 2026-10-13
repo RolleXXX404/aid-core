@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "abi",
+    "kernel/nucleus",
+    "kernel/hwgraph",
+    "kernel/fdt",
+    "kernel/mm",
+    "kernel/time",
+    "kernel/sync",
+    "kernel/elf",
+    "kernel/cap",
+    "kernel/sched",
+    "kernel/bootpkg",
+    "user/init",
+    "user/sys",
+    "user/launch",
+    "user/echo",
+    "user/probe",
+    "user/shm",
+    "user/chan",
+    "user/vcon",
+    "user/shell",
+    "tools/aidctl",
+]
+# Ядро (nucleus) собирается только под aarch64-unknown-none-softfloat через aidctl;
+# обычный `cargo build`/`cargo test` в корне трогает лишь крейты, работающие на хосте.
+default-members = [
+    "abi",
+    "kernel/hwgraph",
+    "kernel/fdt",
+    "kernel/mm",
+    "kernel/time",
+    "kernel/sync",
+    "kernel/elf",
+    "kernel/cap",
+    "kernel/sched",
+    "kernel/bootpkg",
+    "tools/aidctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+debug = true
+
+[profile.release.package.aid-nucleus]
+codegen-units = 1

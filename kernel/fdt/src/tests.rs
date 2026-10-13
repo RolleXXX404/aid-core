@@ -1,0 +1,183 @@
+use crate::builder::{Builder, qemu_virt_like};
+use crate::{CellSizes, Error, Fdt};
+
+#[test]
+fn header_checks() {
+    assert_eq!(Fdt::new(&[0u8; 64]).err(), Some(Error::BadMagic));
+    let blob = qemu_virt_like();
+    assert_eq!(
+        Fdt::new(&blob[..blob.len() - 8]).err(),
+        Some(Error::Truncated)
+    );
+    let mut old = blob.clone();
+    old[20..24].copy_from_slice(&16u32.to_be_bytes());
+    assert_eq!(Fdt::new(&old).err(), Some(Error::BadVersion(16)));
+    assert!(Fdt::new(&blob).is_ok());
+}
+
+#[test]
+fn find_nodes_and_properties() {
+    let blob = qemu_virt_like();
+    let fdt = Fdt::new(&blob).unwrap();
+    let root = fdt.root();
+    assert_eq!(root.name(), "");
+    assert_eq!(
+        root.property("model").unwrap().as_str(),
+        Some("linux,dummy-virt")
+    );
+    let psci = fdt.find_node("/psci").unwrap();
+    assert_eq!(psci.property("method").unwrap().as_str(), Some("smc"));
+    assert!(psci.is_compatible("arm,psci-0.2"));
+    assert_eq!(psci.compatible().count(), 3);
+    // Адрес узла можно опустить.
+    let mem = fdt.find_node("/memory").unwrap();
+    assert_eq!(mem.name(), "memory@40000000");
+    assert_eq!(mem.unit_address(), Some("40000000"));
+    assert_eq!(mem.device_type(), Some("memory"));
+    assert!(fdt.find_node("/nope").is_none());
+}
+
+#[test]
+fn reg_uses_parent_cells() {
+    let blob = qemu_virt_like();
+    let fdt = Fdt::new(&blob).unwrap();
+    let mem = fdt.find_node("/memory@40000000").unwrap();
+    assert_eq!(mem.reg().collect::<Vec<_>>(), [(0x4000_0000, 0x2000_0000)]);
+    let gic = fdt.find_compatible("arm,gic-v3").unwrap();
+    assert_eq!(
+        gic.reg().collect::<Vec<_>>(),
+        [(0x0800_0000, 0x1_0000), (0x080a_0000, 0xf6_0000)]
+    );
+    let cpus = fdt.find_node("/cpus").unwrap();
+    assert_eq!(
+        cpus.cells(),
+        CellSizes {
+            address: 1,
+            size: 0
+        }
+    );
+    let mpidrs: Vec<u64> = cpus
+        .children()
+        .filter(|c| c.device_type() == Some("cpu"))
+        .flat_map(|c| c.reg().next().map(|(a, _)| a))
+        .collect();
+    assert_eq!(mpidrs, [0, 1]);
+}
+
+#[test]
+fn nodes_walk_depths_and_cells() {
+    let blob = qemu_virt_like();
+    let fdt = Fdt::new(&blob).unwrap();
+    let its = fdt
+        .nodes()
+        .find(|e| e.node.is_compatible("arm,gic-v3-its"))
+        .unwrap();
+    assert_eq!(its.depth, 2);
+    assert_eq!(its.node.reg().next(), Some((0x0808_0000, 0x2_0000)));
+    let core1 = fdt.nodes().find(|e| e.node.name() == "core1").unwrap();
+    assert_eq!(core1.depth, 5);
+    assert_eq!(fdt.nodes().count(), 17);
+}
+
+#[test]
+fn phandles_aliases_status() {
+    let blob = qemu_virt_like();
+    let fdt = Fdt::new(&blob).unwrap();
+    let core0 = fdt
+        .find_node("/cpus/cpu-map/socket0/cluster0/core0")
+        .unwrap();
+    let ph = core0.property("cpu").unwrap().as_u32().unwrap();
+    assert_eq!(fdt.node_by_phandle(ph).unwrap().name(), "cpu@0");
+    assert_eq!(
+        fdt.resolve("serial0:115200n8").unwrap().name(),
+        "pl011@9000000"
+    );
+    let stdout = fdt
+        .find_node("/chosen")
+        .unwrap()
+        .property("stdout-path")
+        .unwrap();
+    assert_eq!(
+        fdt.resolve(stdout.as_str().unwrap()).unwrap().reg().next(),
+        Some((0x0900_0000, 0x1000))
+    );
+    assert!(!fdt.find_node("/disabled").unwrap().is_enabled());
+    assert!(fdt.find_node("/psci").unwrap().is_enabled());
+    let args: Vec<_> = fdt
+        .find_node("/chosen")
+        .unwrap()
+        .property("bootargs")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(args, ["aid.selftest=brk,panic", "aid.halt=0"]);
+}
+
+#[test]
+fn rejects_malformed_structure() {
+    // Свойство после дочернего узла.
+    let mut b = Builder::new();
+    b.begin("").begin("a").end().cells("late", &[1]).end();
+    assert_eq!(Fdt::new(&b.finish()).err(), Some(Error::BadLayout));
+    // Несбалансированный узел.
+    let mut b = Builder::new();
+    b.begin("").begin("a").end();
+    assert_eq!(Fdt::new(&b.finish()).err(), Some(Error::BadLayout));
+    // Корень с именем.
+    let mut b = Builder::new();
+    b.begin("root").end();
+    assert_eq!(Fdt::new(&b.finish()).err(), Some(Error::BadLayout));
+    // Второй корень.
+    let mut b = Builder::new();
+    b.begin("").end().begin("").end();
+    assert_eq!(Fdt::new(&b.finish()).err(), Some(Error::BadLayout));
+}
+
+#[test]
+fn garbage_never_panics() {
+    let blob = qemu_virt_like();
+    // Портим каждый байт структуры по очереди: разбор не должен паниковать.
+    for i in 40..blob.len() {
+        let mut bad = blob.clone();
+        bad[i] ^= 0xa5;
+        if let Ok(fdt) = Fdt::new(&bad) {
+            for e in fdt.nodes() {
+                let _ = e.node.reg().count();
+                let _ = e.node.compatible().count();
+                let _ = e.node.children().count();
+            }
+        }
+    }
+}
+
+#[test]
+fn from_raw_reads_header_length() {
+    let blob = qemu_virt_like();
+    let mut padded = blob.clone();
+    padded.resize(blob.len().next_multiple_of(4), 0);
+    let words: Vec<u32> = padded
+        .chunks(4)
+        .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+        .collect();
+    // SAFETY: буфер выровнен по 4 и содержит весь блоб.
+    let fdt = unsafe { Fdt::from_raw(words.as_ptr().cast()) }.unwrap();
+    assert_eq!(fdt.total_size(), blob.len());
+}
+
+#[test]
+fn memory_reservations() {
+    let blob = qemu_virt_like();
+    assert_eq!(Fdt::new(&blob).unwrap().mem_reservations().count(), 0);
+    let mut b = Builder::new();
+    b.reserve(0x4000_0000, 0x1_0000)
+        .reserve(0x5000_0000, 0x20_0000);
+    b.begin("").end();
+    let blob = b.finish();
+    let fdt = Fdt::new(&blob).unwrap();
+    assert_eq!(
+        fdt.mem_reservations().collect::<Vec<_>>(),
+        [(0x4000_0000, 0x1_0000), (0x5000_0000, 0x20_0000)]
+    );
+}

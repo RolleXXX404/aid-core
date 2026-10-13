@@ -1,0 +1,7 @@
+[package]
+name = "aid-abi"
+description = "AID: ABI ядра — номера системных вызовов и коды ошибок, общие для ядра и программ"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true

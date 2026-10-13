@@ -1,0 +1,738 @@
+//! Архитектурный слой AArch64 (раздел 6): вход, векторы, системные регистры.
+//! Единственное место ядра с ассемблером.
+
+pub mod exception;
+pub mod psci;
+
+use core::arch::{asm, global_asm};
+use core::mem::{offset_of, size_of};
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use aid_hwgraph::IdRegs;
+
+pub use exception::TrapFrame;
+
+use crate::smp::{PROBE_DONE, ProbeSlot, SecondaryBoot};
+
+/// SCTLR_EL1 с выключенными MMU и кэшами: RES1-биты ARMv8.0 (11, 20, 22, 23, 28, 29).
+pub const SCTLR_EL1_INIT: u32 = 0x30d0_0800;
+/// SCTLR_EL2 при `E2H = 0` с выключенными MMU и кэшами: RES1-биты.
+pub const SCTLR_EL2_INIT: u32 = 0x30c5_0830;
+/// Размер загрузочного стека.
+pub const BOOT_STACK_SIZE: usize = 64 << 10;
+
+const HCR_EL2_RW: u64 = 1 << 31;
+const HCR_EL2_TGE: u64 = 1 << 27;
+const HCR_EL2_E2H: u64 = 1 << 34;
+
+const _: () = assert!(offset_of!(ProbeSlot, regs) == 0);
+
+global_asm!(
+    include_str!("boot.S"),
+    IMAGE_FLAGS = const 0b1000,
+    SCTLR_EL1_INIT = const SCTLR_EL1_INIT,
+    SCTLR_EL2_INIT = const SCTLR_EL2_INIT,
+    R_AARCH64_RELATIVE = const 1027,
+    BOOT_STACK_SIZE = const BOOT_STACK_SIZE,
+    IR_MIDR = const offset_of!(IdRegs, midr),
+    IR_MPIDR = const offset_of!(IdRegs, mpidr),
+    IR_REVIDR = const offset_of!(IdRegs, revidr),
+    IR_PFR0 = const offset_of!(IdRegs, pfr0),
+    IR_PFR1 = const offset_of!(IdRegs, pfr1),
+    IR_DFR0 = const offset_of!(IdRegs, dfr0),
+    IR_ISAR0 = const offset_of!(IdRegs, isar0),
+    IR_ISAR1 = const offset_of!(IdRegs, isar1),
+    IR_ISAR2 = const offset_of!(IdRegs, isar2),
+    IR_MMFR0 = const offset_of!(IdRegs, mmfr0),
+    IR_MMFR1 = const offset_of!(IdRegs, mmfr1),
+    IR_MMFR2 = const offset_of!(IdRegs, mmfr2),
+    IR_MMFR3 = const offset_of!(IdRegs, mmfr3),
+    IR_ZFR0 = const offset_of!(IdRegs, zfr0),
+    IR_SMFR0 = const offset_of!(IdRegs, smfr0),
+    IR_CTR = const offset_of!(IdRegs, ctr),
+    IR_CLIDR = const offset_of!(IdRegs, clidr),
+    IR_DCZID = const offset_of!(IdRegs, dczid),
+    IR_CCSIDR = const offset_of!(IdRegs, ccsidr),
+    PS_SIZE = const size_of::<ProbeSlot>(),
+    PS_STATUS = const offset_of!(ProbeSlot, status),
+    PS_CONDUIT = const offset_of!(ProbeSlot, conduit),
+    PROBE_DONE = const PROBE_DONE,
+    PSCI_CPU_OFF = const psci::CPU_OFF,
+    HCR_EL2_RW = const HCR_EL2_RW,
+    HCR_EL2_VHE = const HCR_EL2_E2H | HCR_EL2_TGE | HCR_EL2_RW,
+    SB_MODE = const offset_of!(SecondaryBoot, mode),
+    SB_MAIR = const offset_of!(SecondaryBoot, mair),
+    SB_TCR = const offset_of!(SecondaryBoot, tcr),
+    SB_TTBR0 = const offset_of!(SecondaryBoot, ttbr0),
+    SB_TTBR1 = const offset_of!(SecondaryBoot, ttbr1),
+    SB_SCTLR = const offset_of!(SecondaryBoot, sctlr),
+    SB_ENTRY = const offset_of!(SecondaryBoot, entry),
+    SB_STACK = const offset_of!(SecondaryBoot, stack),
+    SB_INDEX = const offset_of!(SecondaryBoot, index),
+    CPTR_EL2_INIT = const 0x33ff,
+    SPSR_EL1H_MASKED = const 0x3c5,
+);
+
+global_asm!(
+    include_str!("vectors.S"),
+    TF_SIZE = const size_of::<TrapFrame>(),
+    TF_SP_EL0 = const offset_of!(TrapFrame, sp_el0),
+    TF_ELR = const offset_of!(TrapFrame, elr),
+    TF_SPSR = const offset_of!(TrapFrame, spsr),
+    TF_ESR = const offset_of!(TrapFrame, esr),
+    TF_FAR = const offset_of!(TrapFrame, far),
+    TF_FPREC = const offset_of!(TrapFrame, fp_rec),
+    TF_KSTACK = const crate::thread::KSTACK_OFFSET,
+);
+
+// Сохранение и восстановление FP/SIMD (раздел 6.5). Ядро собрано softfloat и само этих
+// регистров не трогает; инструкции разрешены только здесь.
+global_asm!(
+    ".arch_extension fp",
+    ".arch_extension simd",
+    ".section .text.aid_fp, \"ax\"",
+    ".global aid_fp_save",
+    "aid_fp_save:",
+    "    stp q0, q1, [x0, #0]",
+    "    stp q2, q3, [x0, #32]",
+    "    stp q4, q5, [x0, #64]",
+    "    stp q6, q7, [x0, #96]",
+    "    stp q8, q9, [x0, #128]",
+    "    stp q10, q11, [x0, #160]",
+    "    stp q12, q13, [x0, #192]",
+    "    stp q14, q15, [x0, #224]",
+    "    stp q16, q17, [x0, #256]",
+    "    stp q18, q19, [x0, #288]",
+    "    stp q20, q21, [x0, #320]",
+    "    stp q22, q23, [x0, #352]",
+    "    stp q24, q25, [x0, #384]",
+    "    stp q26, q27, [x0, #416]",
+    "    stp q28, q29, [x0, #448]",
+    "    stp q30, q31, [x0, #480]",
+    "    mrs x1, fpcr",
+    "    mrs x2, fpsr",
+    "    str x1, [x0, #{FP_CTRL}]",
+    "    str x2, [x0, #{FP_CTRL} + 8]",
+    "    ret",
+    ".global aid_fp_restore",
+    "aid_fp_restore:",
+    "    ldp q0, q1, [x0, #0]",
+    "    ldp q2, q3, [x0, #32]",
+    "    ldp q4, q5, [x0, #64]",
+    "    ldp q6, q7, [x0, #96]",
+    "    ldp q8, q9, [x0, #128]",
+    "    ldp q10, q11, [x0, #160]",
+    "    ldp q12, q13, [x0, #192]",
+    "    ldp q14, q15, [x0, #224]",
+    "    ldp q16, q17, [x0, #256]",
+    "    ldp q18, q19, [x0, #288]",
+    "    ldp q20, q21, [x0, #320]",
+    "    ldp q22, q23, [x0, #352]",
+    "    ldp q24, q25, [x0, #384]",
+    "    ldp q26, q27, [x0, #416]",
+    "    ldp q28, q29, [x0, #448]",
+    "    ldp q30, q31, [x0, #480]",
+    "    ldr x1, [x0, #{FP_CTRL}]",
+    "    ldr x2, [x0, #{FP_CTRL} + 8]",
+    "    msr fpcr, x1",
+    "    msr fpsr, x2",
+    "    ret",
+    FP_CTRL = const offset_of!(crate::thread::FpState, fpcr),
+);
+
+const _: () = assert!(offset_of!(crate::thread::FpState, fpcr) == 512);
+const _: () = assert!(offset_of!(crate::thread::FpState, fpsr) == 520);
+
+unsafe extern "C" {
+    static _start: u8;
+    static aid_boot_stack: u8;
+    static __boot_stack_top: u8;
+    fn aid_read_id_regs(regs: *mut IdRegs);
+    fn aid_drop_to_el1(entry: extern "C" fn(usize) -> !, sp: usize, arg: usize) -> !;
+    pub fn aid_probe_entry();
+    pub fn aid_secondary_entry();
+    fn aid_resume_el1(frame: *mut TrapFrame) -> !;
+    fn aid_resume_el2(frame: *mut TrapFrame) -> !;
+    fn aid_fp_save(state: *mut crate::thread::FpState);
+    fn aid_fp_restore(state: *const crate::thread::FpState);
+    fn aid_relocate(delta: usize) -> usize;
+    #[allow(clippy::too_many_arguments)]
+    fn aid_mmu_on(
+        mair: u64,
+        tcr: u64,
+        ttbr0: u64,
+        ttbr1: u64,
+        sctlr: u64,
+        cont: usize,
+        sp: usize,
+        arg: usize,
+    ) -> !;
+    static aid_vectors_el1: u8;
+    static aid_vectors_el2: u8;
+    static __rodata_start: u8;
+    static __data_start: u8;
+    static __image_end: u8;
+}
+
+/// Текущий уровень исключений.
+pub fn current_el() -> u8 {
+    let v: u64;
+    // SAFETY: чтение CurrentEL не имеет побочных эффектов.
+    unsafe { asm!("mrs {}, currentel", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    ((v >> 2) & 3) as u8
+}
+
+/// MPIDR_EL1 текущего ЦП-ядра.
+pub fn mpidr() -> u64 {
+    let v: u64;
+    // SAFETY: чтение ID-регистра.
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// Физический счётчик (CNTPCT_EL0); ISB — чтобы чтение не выполнилось раньше времени.
+/// Счётчик без барьера: для учёта времени планировщиком, где чтение на несколько
+/// инструкций раньше ничего не меняет, а ISB стоит десятки тактов.
+pub fn counter_relaxed() -> u64 {
+    let v: u64;
+    // SAFETY: как в counter.
+    unsafe { asm!("mrs {}, cntpct_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+pub fn counter() -> u64 {
+    let v: u64;
+    // SAFETY: счётчик доступен в EL2 и в EL1 (EL1PCTEN выставлен или EL2 нет).
+    unsafe {
+        asm!("isb", "mrs {}, cntpct_el0", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
+    v
+}
+
+/// Частота системного счётчика, Гц.
+pub fn counter_freq() -> u64 {
+    let v: u64;
+    // SAFETY: чтение CNTFRQ_EL0.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// Указатель кадра (x29) вызывающей функции — начало бэктрейса.
+#[inline(always)]
+pub fn frame_pointer() -> usize {
+    let v: usize;
+    // SAFETY: копирование регистра.
+    unsafe { asm!("mov {}, x29", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// Физическая база образа (MMU выключен, адреса совпадают).
+pub fn image_base() -> usize {
+    (&raw const _start) as usize
+}
+
+static LOAD_DELTA: AtomicUsize = AtomicUsize::new(0);
+
+/// Запомнить смещение загрузки (физический адрес − адрес связывания) из boot.S.
+pub fn set_load_delta(delta: usize) {
+    LOAD_DELTA.store(delta, Ordering::Relaxed);
+}
+
+/// Адрес связывания для физического адреса кода — его понимают ELF и aidctl.
+pub fn link_address(addr: u64) -> u64 {
+    addr.wrapping_sub(LOAD_DELTA.load(Ordering::Relaxed) as u64)
+}
+
+/// Адрес, с которым связан образ.
+pub fn link_base() -> usize {
+    image_base().wrapping_sub(LOAD_DELTA.load(Ordering::Relaxed))
+}
+
+/// Регистр данных ЦП-ядра текущего EL: TPIDR_EL2 в режиме H, иначе TPIDR_EL1.
+pub fn tpidr() -> u64 {
+    let v: u64;
+    // SAFETY: чтение системного регистра своего EL.
+    unsafe {
+        if current_el() == 2 {
+            asm!("mrs {}, tpidr_el2", out(reg) v, options(nomem, nostack, preserves_flags));
+        } else {
+            asm!("mrs {}, tpidr_el1", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+    }
+    v
+}
+
+pub fn set_tpidr(v: u64) {
+    // SAFETY: запись системного регистра своего EL; им пользуется только percore.
+    unsafe {
+        if current_el() == 2 {
+            asm!("msr tpidr_el2, {}", in(reg) v, options(nomem, nostack, preserves_flags));
+        } else {
+            asm!("msr tpidr_el1, {}", in(reg) v, options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+/// Границы загрузочного стека.
+pub fn boot_stack() -> (usize, usize) {
+    (
+        (&raw const aid_boot_stack) as usize,
+        (&raw const __boot_stack_top) as usize,
+    )
+}
+
+/// Снимок ID-регистров текущего ЦП-ядра.
+pub fn read_id_regs() -> IdRegs {
+    let mut regs = IdRegs::ZERO;
+    // SAFETY: процедура пишет ровно в поля IdRegs по смещениям offset_of!.
+    unsafe { aid_read_id_regs(&mut regs) };
+    regs
+}
+
+/// Режим H: включить VHE (`HCR_EL2.E2H = TGE = 1`), оставаясь в EL2.
+///
+/// # Safety
+/// Только в EL2 при выключенном MMU, на ЦП-ядре с FEAT_VHE.
+pub unsafe fn enter_vhe() {
+    let hcr = HCR_EL2_E2H | HCR_EL2_TGE | HCR_EL2_RW;
+    // SAFETY: условия описаны в контракте функции. После E2H регистры SCTLR_EL2
+    // и CPTR_EL2 читаются в раскладке EL1, поэтому задаются заново: MMU выключен,
+    // FP/SIMD/SVE/SME в ядре — ловушка (ядро softfloat).
+    unsafe {
+        asm!(
+            "msr hcr_el2, {hcr}",
+            "isb",
+            "msr sctlr_el2, {sctlr}",
+            "msr cptr_el2, xzr",
+            "isb",
+            hcr = in(reg) hcr,
+            sctlr = in(reg) SCTLR_EL1_INIT as u64,
+            options(nostack),
+        )
+    };
+}
+
+/// Режим K: настроить заглушку EL2 и перейти в EL1, продолжив с `entry(arg)`
+/// на стеке `sp`.
+pub fn drop_to_el1(entry: extern "C" fn(usize) -> !, sp: usize, arg: usize) -> ! {
+    // SAFETY: зовётся из EL2 при выключенном MMU; asm не возвращается.
+    unsafe { aid_drop_to_el1(entry, sp, arg) }
+}
+
+/// SCTLR текущего EL с включёнными MMU и кэшами: M, C, SA, SA0, I, WXN поверх RES1-битов.
+pub const SCTLR_MMU_ON: u64 =
+    SCTLR_EL1_INIT as u64 | 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12) | (1 << 19);
+
+/// Части образа по текущим адресам: код, только чтение, данные вместе с .bss.
+pub fn image_sections() -> [(usize, usize); 3] {
+    let base = image_base();
+    let rodata = (&raw const __rodata_start) as usize;
+    let data = (&raw const __data_start) as usize;
+    let end = (&raw const __image_end) as usize;
+    [(base, rodata), (rodata, data), (data, end)]
+}
+
+/// Таблица векторов текущего режима: EL2 (режим H) или EL1 (режимы K и E).
+pub fn vectors(el2: bool) -> usize {
+    if el2 {
+        (&raw const aid_vectors_el2) as usize
+    } else {
+        (&raw const aid_vectors_el1) as usize
+    }
+}
+
+/// Применить релокации заново со смещением `delta`; `false` — чужой тип релокации.
+///
+/// # Safety
+/// Все цели релокаций должны быть доступны на запись по текущим адресам.
+pub unsafe fn relocate(delta: usize) -> bool {
+    // SAFETY: условия — в контракте функции.
+    unsafe { aid_relocate(delta) == 0 }
+}
+
+/// Значения регистров для включения MMU.
+pub struct MmuRegs {
+    pub mair: u64,
+    pub tcr: u64,
+    pub ttbr0: u64,
+    pub ttbr1: u64,
+    pub sctlr: u64,
+}
+
+/// Включить MMU и перейти на `cont(arg)` по виртуальному адресу со стеком `sp`.
+///
+/// # Safety
+/// Таблицы корректны: TTBR0 тождественно отображает исполняемый код, TTBR1 —
+/// продолжение и стек; MMU сейчас выключен.
+pub unsafe fn mmu_on(r: &MmuRegs, cont: usize, sp: usize, arg: usize) -> ! {
+    // SAFETY: условия — в контракте функции; asm не возвращается.
+    unsafe { aid_mmu_on(r.mair, r.tcr, r.ttbr0, r.ttbr1, r.sctlr, cont, sp, arg) }
+}
+
+/// VBAR текущего EL (в режиме H запись в VBAR_EL1 перенаправляется в VBAR_EL2).
+pub fn set_vbar(addr: usize) {
+    // SAFETY: адрес — таблица векторов ядра, выровненная на 2 КиБ.
+    unsafe { asm!("msr vbar_el1, {}", "isb", in(reg) addr, options(nostack, preserves_flags)) };
+}
+
+/// Сделать недействительными строки D-кэша до PoC (DC IVAC) — для памяти,
+/// которую писали при выключенном MMU: в кэше могут жить её старые копии.
+pub fn dcache_invalidate(start: usize, end: usize) {
+    let ctr: u64;
+    // SAFETY: чтение CTR_EL0.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4usize << ((ctr >> 16) & 0xf);
+    let mut addr = start & !(line - 1);
+    while addr < end {
+        // SAFETY: инвалидация строки не меняет содержимого памяти.
+        unsafe { asm!("dc ivac, {}", in(reg) addr, options(nostack, preserves_flags)) };
+        addr += line;
+    }
+    // SAFETY: барьер.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+/// Сбросить весь TLB текущего режима трансляции на всех ЦП-ядрах.
+pub fn tlb_flush_all() {
+    // SAFETY: только барьеры и инвалидация TLB.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Включить нижнюю половину для пространства пользователя: TTBR0 (с ASID в битах
+/// 63:48) и обход TTBR0 (TCR.EPD0 = 0). Записи пользователя — nG, привязаны к ASID,
+/// поэтому TLB чистить не нужно.
+pub fn set_user_ttbr0(ttbr0: u64) {
+    // SAFETY: таблицы пользователя построены ядром; ядро в верхней половине не затронуто.
+    unsafe {
+        asm!(
+            "msr ttbr0_el1, {t}",
+            "isb",
+            "mrs {c}, tcr_el1",
+            "bic {c}, {c}, #(1 << 7)",
+            "msr tcr_el1, {c}",
+            "isb",
+            t = in(reg) ttbr0,
+            c = out(reg) _,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Вернуться в EL0 в поток с кадром `frame`. SP_ELx после этого указывает на конец
+/// кадра: следующее исключение из EL0 сохранит регистры прямо в TCB потока.
+///
+/// # Safety
+/// `frame` — кадр TCB готового потока этого ЦП-ядра; TTBR0 — таблицы его процесса;
+/// поле стека ядра в TCB — стек этого ЦП-ядра.
+pub unsafe fn resume(frame: *mut TrapFrame) -> ! {
+    // SAFETY: условия — в контракте; asm не возвращается.
+    unsafe {
+        if current_el() == 2 {
+            aid_resume_el2(frame)
+        } else {
+            aid_resume_el1(frame)
+        }
+    }
+}
+
+/// Разрешить EL0 доступ к FP/SIMD (CPACR.FPEN = 0b11; в режиме H имя перенаправлено
+/// в CPTR_EL2 с раскладкой CPACR).
+/// Разрешить или запретить FP/SIMD для EL0. Без ISB: изменение вступит в силу с ERET в
+/// EL0 (он синхронизирует контекст), а само ядро FP не использует.
+pub fn fp_el0(enable: bool) {
+    // SAFETY: только поле FPEN; ядро FP не использует.
+    unsafe {
+        if enable {
+            asm!(
+                "mrs {t}, cpacr_el1",
+                "orr {t}, {t}, #(3 << 20)",
+                "msr cpacr_el1, {t}",
+                t = out(reg) _,
+                options(nomem, nostack, preserves_flags)
+            )
+        } else {
+            asm!(
+                "mrs {t}, cpacr_el1",
+                "bic {t}, {t}, #(3 << 20)",
+                "msr cpacr_el1, {t}",
+                t = out(reg) _,
+                options(nomem, nostack, preserves_flags)
+            )
+        }
+    };
+}
+
+/// TTBR0 другого процесса, когда обходы по TTBR0 уже разрешены. Без ISB: смену
+/// синхронизирует ERET в EL0, а до него ядро память пользователя не трогает; таблицы и
+/// прежнего, и нового процесса живы, так что спекулятивный обход по любым безопасен.
+pub fn switch_user_ttbr0(ttbr0: u64) {
+    // SAFETY: таблицы пользователя построены ядром; ядро в верхней половине не затронуто.
+    unsafe { asm!("msr ttbr0_el1, {}", in(reg) ttbr0, options(nostack, preserves_flags)) };
+}
+
+pub fn fp_enable() {
+    // SAFETY: только поле FPEN; ядро FP не использует.
+    unsafe {
+        asm!(
+            "mrs {t}, cpacr_el1",
+            "orr {t}, {t}, #(3 << 20)",
+            "msr cpacr_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            options(nomem, nostack, preserves_flags)
+        )
+    };
+}
+
+/// Сохранить регистры FP/SIMD (доступ должен быть разрешён: `fp_enable`).
+pub fn fp_save(state: &mut crate::thread::FpState) {
+    // SAFETY: запись 528 байт в выровненную структуру; FP разрешён вызывающим.
+    unsafe { aid_fp_save(state) };
+}
+
+/// Загрузить регистры FP/SIMD (доступ должен быть разрешён: `fp_enable`).
+pub fn fp_restore(state: &crate::thread::FpState) {
+    // SAFETY: чтение 528 байт из выровненной структуры; FP разрешён вызывающим.
+    unsafe { aid_fp_restore(state) };
+}
+
+/// Маскирование индекса против Spectre v1 (раздел 6.9): `CMP + CSEL`, затем `CSDB` —
+/// дальнейший код не увидит спекулятивного значения индекса, пока условие не разрешено.
+pub struct Nospec;
+
+impl aid_cap::IndexGuard for Nospec {
+    #[inline(always)]
+    fn clamp(i: usize, len: usize) -> usize {
+        let r: usize;
+        // SAFETY: только регистры и флаги; `hint #20` — CSDB, на ЦП-ядрах без него — NOP.
+        unsafe {
+            asm!(
+                "cmp {i}, {len}",
+                "csel {r}, {i}, xzr, lo",
+                "hint #20",
+                i = in(reg) i,
+                len = in(reg) len,
+                r = lateout(reg) r,
+                options(pure, nomem, nostack),
+            )
+        };
+        r
+    }
+}
+
+/// Сбросить строки D-кэша до PoU и сделать I-кэш недействительным — перед исполнением
+/// кода, записанного через данные (загрузчик программ, JIT).
+pub fn sync_icache(start: usize, end: usize) {
+    let ctr: u64;
+    // SAFETY: чтение CTR_EL0.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4usize << ((ctr >> 16) & 0xf);
+    let mut addr = start & !(line - 1);
+    while addr < end {
+        // SAFETY: очистка строки не меняет памяти.
+        unsafe { asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+        addr += line;
+    }
+    // SAFETY: барьеры и инвалидация I-кэша.
+    unsafe {
+        asm!(
+            "dsb ish",
+            "ic ialluis",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Отключить обход TTBR0 (TCR.EPD0) и обнулить TTBR0: нижняя половина больше не нужна.
+pub fn disable_ttbr0() {
+    // SAFETY: ядро исполняется из верхней половины (TTBR1); после смены — сброс TLB.
+    unsafe {
+        asm!(
+            "mrs {t}, tcr_el1",
+            "orr {t}, {t}, #(1 << 7)",
+            "msr tcr_el1, {t}",
+            "isb",
+            "msr ttbr0_el1, xzr",
+            "isb",
+            t = out(reg) _,
+            options(nostack, preserves_flags)
+        )
+    };
+    tlb_flush_all();
+}
+
+/// Отключить обходы по TTBR0 (TCR.EPD0 = 1), не сбрасывая TLB: записи помечены ASID и
+/// чужим процессам не видны. Так простаивающее ЦП-ядро не держит таблиц процесса.
+pub fn park_ttbr0() {
+    // SAFETY: ядро исполняется из верхней половины (TTBR1); меняется только EPD0.
+    unsafe {
+        asm!(
+            "mrs {t}, tcr_el1",
+            "orr {t}, {t}, #(1 << 7)",
+            "msr tcr_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Сбросить записи ASID из TLB всех ЦП-ядер (адресное пространство разобрано).
+pub fn tlb_flush_asid(asid: u16) {
+    // SAFETY: только обслуживание TLB; в режиме H (E2H = TGE = 1) операция действует
+    // на режим трансляции EL2&0.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "tlbi aside1is, {a}",
+            "dsb ish",
+            "isb",
+            a = in(reg) u64::from(asid) << 48,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Вытолкнуть строки D-кэша до PoC (DC CVAC) — данные для ЦП-ядра с выключенным MMU.
+pub fn dcache_clean(start: usize, end: usize) {
+    let ctr: u64;
+    // SAFETY: чтение CTR_EL0.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let line = 4usize << ((ctr >> 16) & 0xf);
+    let mut addr = start & !(line - 1);
+    while addr < end {
+        // SAFETY: очистка строки не меняет содержимого памяти.
+        unsafe { asm!("dc cvac, {}", in(reg) addr, options(nostack, preserves_flags)) };
+        addr += line;
+    }
+    // SAFETY: барьер.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
+/// Записи в память видны другим ЦП-ядрам раньше последующего сигнала (DSB ISHST).
+pub fn dsb_ishst() {
+    // SAFETY: только барьер.
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+}
+
+/// Новые записи таблиц страниц видны обходу таблиц (DSB ISHST; ISB).
+pub fn mapping_barrier() {
+    // SAFETY: только барьеры.
+    unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+}
+
+/// Разрешить IRQ (DAIF.I = 0).
+pub fn irq_enable() {
+    // SAFETY: обработчик IRQ установлен (векторы ядра).
+    unsafe { asm!("msr daifclr, #2", options(nomem, nostack, preserves_flags)) };
+}
+
+/// Запретить IRQ (DAIF.I = 1).
+pub fn irq_disable() {
+    // SAFETY: только маска прерываний.
+    unsafe { asm!("msr daifset, #2", options(nomem, nostack, preserves_flags)) };
+}
+
+/// IRQ замаскированы (DAIF.I = 1).
+pub fn irqs_masked() -> bool {
+    let daif: u64;
+    // SAFETY: чтение DAIF.
+    unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
+    daif & (1 << 7) != 0
+}
+
+/// Замаскировать IRQ и вернуть прежнее DAIF (для критической секции).
+pub fn irq_save() -> u64 {
+    let daif: u64;
+    // SAFETY: чтение DAIF и маска IRQ.
+    unsafe {
+        asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif, options(nomem, nostack, preserves_flags))
+    };
+    daif
+}
+
+/// Вернуть DAIF, сохранённое `irq_save`.
+pub fn irq_restore(daif: u64) {
+    // SAFETY: восстанавливается ранее прочитанное значение.
+    unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack, preserves_flags)) };
+}
+
+/// Ждать прерывания.
+pub fn wfi() {
+    // SAFETY: WFI лишь ждёт события; память не трогает, но обработчик может — без nomem.
+    unsafe { asm!("wfi", options(nostack, preserves_flags)) };
+}
+
+/// Регистры процессорного интерфейса GICv3 (кодировки — LLVM знает не все имена).
+pub mod icc {
+    use core::arch::asm;
+
+    macro_rules! rd {
+        ($name:ident, $enc:literal) => {
+            pub fn $name() -> u64 {
+                let v: u64;
+                // SAFETY: чтение регистра GIC CPU interface (доступ разрешён SRE).
+                unsafe { asm!(concat!("mrs {}, ", $enc), out(reg) v, options(nomem, nostack, preserves_flags)) };
+                v
+            }
+        };
+    }
+
+    macro_rules! wr {
+        ($name:ident, $enc:literal) => {
+            pub fn $name(v: u64) {
+                // SAFETY: запись регистра GIC CPU interface; значения задаёт драйвер GIC.
+                unsafe { asm!(concat!("msr ", $enc, ", {}"), "isb", in(reg) v, options(nostack, preserves_flags)) };
+            }
+        };
+    }
+
+    rd!(iar1, "s3_0_c12_c12_0");
+    wr!(set_eoir1, "s3_0_c12_c12_1");
+    wr!(set_dir, "s3_0_c12_c11_1");
+    wr!(set_pmr, "s3_0_c4_c6_0");
+    wr!(set_bpr1, "s3_0_c12_c12_3");
+    rd!(ctlr, "s3_0_c12_c12_4");
+    wr!(set_ctlr, "s3_0_c12_c12_4");
+    rd!(sre_el1, "s3_0_c12_c12_5");
+    wr!(set_sre_el1, "s3_0_c12_c12_5");
+    wr!(set_igrpen1, "s3_0_c12_c12_7");
+    wr!(set_sgi1r, "s3_0_c12_c11_5");
+    rd!(sre_el2, "s3_4_c12_c9_5");
+    wr!(set_sre_el2, "s3_4_c12_c9_5");
+}
+
+/// Аппаратное случайное число (RNDRRS, FEAT_RNG); `None`, если генератор не готов.
+/// Звать только при наличии FEAT_RNG — иначе инструкция не определена.
+pub fn random() -> Option<u64> {
+    let (value, ok): (u64, u64);
+    // SAFETY: чтение RNDRRS; меняет только флаги NZCV.
+    unsafe {
+        asm!(
+            "mrs {v}, s3_3_c2_c4_1",
+            "cset {ok}, ne",
+            v = out(reg) value,
+            ok = out(reg) ok,
+            options(nomem, nostack)
+        )
+    };
+    (ok != 0).then_some(value)
+}
+
+/// Остановить ЦП-ядро навсегда (прерывания замаскированы, поэтому WFE).
+pub fn halt() -> ! {
+    loop {
+        // SAFETY: WFE лишь ждёт события.
+        unsafe { asm!("wfe", options(nomem, nostack, preserves_flags)) };
+    }
+}

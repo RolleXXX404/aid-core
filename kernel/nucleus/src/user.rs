@@ -1,0 +1,1783 @@
+//! Пространство пользователя (вехи M2.1–M2.4): загрузка ELF в адресное пространство
+//! EL0, процессы из загрузочного пакета (init и `PROCESS_SPAWN`), системные вызовы через
+//! capabilities, потоки, IPC.
+
+use core::sync::atomic::Ordering;
+
+use aid_abi::ipc::MsgInfo;
+use aid_abi::{
+    ABI_VERSION, DEBUG_WRITE_MAX, Error, SPAWN_CAPS_MAX, StartInfo, features, sys, thread_state,
+};
+use aid_bootpkg::{Kind, Package};
+use aid_cap::{Cap, CapError, Granted, Handle, ObjKind, ObjRef, Objects, Rights};
+use aid_elf::{PF_W, PF_X, Program};
+use aid_mm::physmap::{align_down, align_up};
+use aid_mm::{Attrs, Mapper};
+
+use crate::arch::exception::Vector;
+use crate::arch::{self, TrapFrame};
+use crate::cap::{self, AUDIT, OBJECTS};
+use crate::console::Quoted;
+use crate::ipc::{self, Flow};
+use crate::mm::{self, FrameStore};
+use crate::racy::RacyCell;
+use crate::thread::{self, State};
+use crate::{
+    frames, kprintln, nest, notify, percore, process, sched, schedctx, smp, timer, wait, waitaddr,
+};
+
+/// Загрузочный пакет: его принёс загрузчик, ядро проверило при запуске init.
+static PKG: RacyCell<Option<Package<'static>>> = RacyCell::new(None);
+
+fn package() -> Option<&'static Package<'static>> {
+    // SAFETY: PKG пишет только run_init до первого потока; дальше — только чтение.
+    unsafe { (*PKG.get()).as_ref() }
+}
+
+/// Пакет в памяти `[start, end)`, оставленной загрузчиком.
+fn open_package(initrd: Option<(u64, u64)>) -> Result<Package<'static>, &'static str> {
+    let (start, end) = initrd.ok_or("нет загрузочного пакета (в QEMU — -initrd)")?;
+    // Границы — из DT (недоверенного): пакет обязан лежать в ОЗУ, иначе линейного
+    // отображения под ним нет.
+    let inside =
+        aid_mm::Range::new(start, end - start).is_some_and(|r| mm::state().ram.contains(r));
+    if !inside {
+        return Err("загрузочный пакет вне ОЗУ");
+    }
+    let len = usize::try_from(end - start).map_err(|_| "пакет слишком велик")?;
+    // SAFETY: диапазон — ОЗУ, исключённое из аллокатора кадров (mm::switch), отображён
+    // линейно; ядро его не пишет и не освобождает — срез живёт всё время работы.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(mm::phys_to_virt(start as usize) as *const u8, len) };
+    Package::parse(bytes).map_err(|e| e.describe())
+}
+
+/// База образа программы (ASLR пространства пользователя — позже).
+const IMAGE_BASE: u64 = 0x40_0000;
+/// Вершина стека: ниже 2^47 — годится и для VA 47 бит (16K), и для 48 бит (4K).
+const STACK_TOP: u64 = 0x7fff_fff0_0000;
+const STACK_BYTES: u64 = 64 << 10;
+
+/// Общие права начальных capabilities корневой задачи (10.7): init раздаёт их дальше.
+const ROOT_RIGHTS: Rights = Rights::DUPLICATE
+    .union(Rights::TRANSFER)
+    .union(Rights::INSPECT);
+/// Права capability нового отзывателя.
+const REVOKER_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MANAGE);
+/// Права capability новой точки входа: получать, посылать, раздавать.
+const ENDPOINT_RIGHTS: Rights = ROOT_RIGHTS
+    .union(Rights::READ)
+    .union(Rights::WRITE)
+    .union(Rights::MANAGE);
+/// Права capability нового уведомления.
+const NOTIFY_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::SIGNAL).union(Rights::WAIT);
+/// Права capability нового объекта памяти: W и X проверяются у каждого отображения.
+const MEMOBJ_RIGHTS: Rights = ROOT_RIGHTS
+    .union(Rights::READ)
+    .union(Rights::WRITE)
+    .union(Rights::EXECUTE)
+    .union(Rights::MAP);
+/// Права capability конца канала.
+const CHANNEL_RIGHTS: Rights = ROOT_RIGHTS
+    .union(Rights::READ)
+    .union(Rights::WRITE)
+    .union(Rights::WAIT);
+/// Права capability таймера.
+const TIMER_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MANAGE);
+/// Права capability кольца: входить в него — WRITE.
+const RING_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::READ).union(Rights::WRITE);
+/// Права capability нового потока и процесса init на себя.
+const THREAD_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MANAGE).union(Rights::TERMINATE);
+
+/// init: номер процесса и что делать после его завершения.
+struct Init {
+    pid: u32,
+    exit: fn(i64) -> !,
+}
+
+static INIT: RacyCell<Option<Init>> = RacyCell::new(None);
+
+fn init() -> Option<&'static Init> {
+    // SAFETY: INIT пишет только run_init до первого потока; дальше — только чтение.
+    unsafe { (*INIT.get()).as_ref() }
+}
+
+fn store() -> FrameStore {
+    let mm = mm::state();
+    FrameStore::new(mm.granule, mm.linear_offset)
+}
+
+/// VA ядра (линейное отображение) для байта пользователя по `va`; `need_user` —
+/// требовать доступ EL0 (данные системного вызова), иначе — для загрузчика.
+fn kernel_ptr(mapper: &Mapper, va: u64, need_user: bool) -> Option<*mut u8> {
+    let (pa, attrs) = mapper.translate(&store(), va)?;
+    if need_user && !attrs.user {
+        return None;
+    }
+    Some(mm::phys_to_virt(pa as usize) as *mut u8)
+}
+
+/// Записать байты в память пользователя (загрузчик; права EL0 не проверяются).
+fn copy_in(mapper: &Mapper, va: u64, bytes: &[u8]) -> Result<(), &'static str> {
+    let g = mm::state().granule.size();
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let cur = va + done as u64;
+        let chunk = ((g - cur % g) as usize).min(bytes.len() - done);
+        let dst = kernel_ptr(mapper, cur, false).ok_or("страница образа не отображена")?;
+        // SAFETY: кадр принадлежит этому адресному пространству и отображён линейно;
+        // кусок не пересекает границу страницы.
+        unsafe { core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), dst, chunk) };
+        done += chunk;
+    }
+    Ok(())
+}
+
+/// Отобразить нулевые страницы `[start, end)`; число новых кадров копится в `pages`.
+fn map_zeroed(
+    mapper: &Mapper,
+    s: &mut FrameStore,
+    pages: &mut u64,
+    start: u64,
+    end: u64,
+    attrs: Attrs,
+) -> Result<(), &'static str> {
+    let g = mm::state().granule.size();
+    let pool = frames::get().kernel_pool;
+    let mut va = start;
+    while va < end {
+        let pa = frames::alloc(0, pool).map_err(|_| "нет памяти под страницу")?;
+        // SAFETY: кадр только что выдан и отображён линейно.
+        unsafe { core::ptr::write_bytes(mm::phys_to_virt(pa as usize) as *mut u8, 0, g as usize) };
+        if mapper.map(s, va, pa, g, attrs).is_err() {
+            let _ = frames::free(pa, 0, pool);
+            return Err("ошибка таблиц пользователя");
+        }
+        *pages += 1;
+        va += g;
+    }
+    Ok(())
+}
+
+/// Загрузить проверенную программу в новое адресное пространство: дерево, точка входа
+/// и число занятых кадров (страницы и таблицы). При сбое всё занятое возвращается.
+fn load(prog: &Program<'_>) -> Result<(Mapper, u64, u64), &'static str> {
+    let mm = mm::state();
+    let mut s = store();
+    let mapper =
+        Mapper::new(&mut s, mm.granule, mm.va_bits).map_err(|_| "нет памяти под таблицы")?;
+    let mut pages = 0u64;
+    match fill(prog, &mapper, &mut s, &mut pages) {
+        Ok(entry) => Ok((mapper, entry, pages + s.count as u64)),
+        Err(why) => {
+            process::destroy_tree(mapper.root);
+            Err(why)
+        }
+    }
+}
+
+fn fill(
+    prog: &Program<'_>,
+    mapper: &Mapper,
+    s: &mut FrameStore,
+    pages: &mut u64,
+) -> Result<u64, &'static str> {
+    let mapper = *mapper;
+    let g = mm::state().granule.size();
+    for seg in prog.segments() {
+        let attrs = match (seg.flags & PF_W != 0, seg.flags & PF_X != 0) {
+            (true, _) => Attrs::USER_DATA,
+            (false, true) => Attrs::USER_TEXT,
+            (false, false) => Attrs::USER_RODATA,
+        };
+        let (start, end) = (
+            align_down(IMAGE_BASE + seg.vaddr, g),
+            align_up(IMAGE_BASE + seg.end(), g),
+        );
+        map_zeroed(&mapper, s, pages, start, end, attrs)?;
+        copy_in(&mapper, IMAGE_BASE + seg.vaddr, prog.file_bytes(seg))?;
+        if attrs.exec {
+            let mut va = start;
+            while va < end {
+                if let Some(p) = kernel_ptr(&mapper, va, false) {
+                    arch::sync_icache(p as usize, p as usize + g as usize);
+                }
+                va += g;
+            }
+        }
+    }
+    for (offset, addend) in prog.relocations() {
+        copy_in(
+            &mapper,
+            IMAGE_BASE + offset,
+            &(IMAGE_BASE + addend).to_le_bytes(),
+        )?;
+    }
+    map_zeroed(
+        &mapper,
+        s,
+        pages,
+        STACK_TOP - STACK_BYTES,
+        STACK_TOP,
+        Attrs::USER_DATA,
+    )?;
+    Ok(IMAGE_BASE + prog.entry)
+}
+
+/// Проверить загрузочный пакет, загрузить из него init и отдать ЦП-ядро планировщику;
+/// по завершении init — `exit(код)`.
+pub fn run_init(initrd: Option<(u64, u64)>, exit: fn(i64) -> !) -> ! {
+    let pkg = match open_package(initrd) {
+        Ok(p) => p,
+        Err(why) => {
+            kprintln!("загрузочный пакет: {why}");
+            exit(-1);
+        }
+    };
+    // SAFETY: единственная запись, до запуска первого потока.
+    unsafe { *PKG.get() = Some(pkg) };
+    let bytes = initrd.map_or(0, |(s, e)| e - s);
+    kprintln!(
+        "Загрузочный пакет: записей {}, {} КиБ",
+        pkg.len(),
+        bytes.div_ceil(1024)
+    );
+    kprintln!("@aid:bootpkg entries={} bytes={bytes}", pkg.len());
+    let Some(elf) = pkg.find("init").filter(|e| e.kind == Kind::Program) else {
+        kprintln!("в загрузочном пакете нет программы init");
+        exit(-1);
+    };
+    let prog = match Program::parse(elf.data) {
+        Ok(p) => p,
+        Err(e) => {
+            kprintln!("init отвергнут загрузчиком: {}", e.describe());
+            exit(-2);
+        }
+    };
+    let (mapper, entry, pages) = match load(&prog) {
+        Ok(v) => v,
+        Err(why) => {
+            kprintln!("init не загружен: {why}");
+            exit(-3);
+        }
+    };
+    let Some(pid) = process::asid_alloc().and_then(|asid| process::create(mapper.root, asid))
+    else {
+        kprintln!("init: нет слота процесса");
+        exit(-4);
+    };
+    process::add_pages(pid, pages);
+    process::set_name(pid, "init");
+    // Ссылка главного потока — его capability в стартовом сообщении.
+    let Some(tid) = thread::alloc(pid, 1) else {
+        kprintln!("init: нет слота потока");
+        exit(-4);
+    };
+    let info = match grant_initial(pid, tid) {
+        Ok(info) => info,
+        Err(e) => {
+            kprintln!("init: начальные capabilities не выданы: {}", e.name());
+            exit(-4);
+        }
+    };
+    // Стартовое сообщение — на вершине стека, SP — под ним (выровнен на 16).
+    let info_va = STACK_TOP - align_up(StartInfo::BYTES as u64, 16);
+    if let Err(why) = copy_in(&mapper, info_va, &info.to_bytes()) {
+        kprintln!("init: стартовое сообщение не записано: {why}");
+        exit(-3);
+    }
+    {
+        // SAFETY: поток только что создан и не запущен — кадр трогаем только мы.
+        let f = unsafe { thread::frame_mut(tid) };
+        f.elr = entry;
+        f.sp_el0 = info_va;
+        f.x[0] = info_va;
+        f.spsr = 0;
+    }
+    let (lo, hi) = prog.span();
+    kprintln!(
+        "init: {} байт ELF, образ {:#x}..{:#x}, вход {entry:#x}, стек {:#x}; capabilities: {}; главный поток {tid}",
+        elf.data.len(),
+        IMAGE_BASE + lo,
+        IMAGE_BASE + hi,
+        STACK_TOP,
+        info.count
+    );
+    kprintln!(
+        "@aid:init start elf_bytes={} entry={entry:#x} segments={} relocs={} caps={}",
+        elf.data.len(),
+        prog.segments().count(),
+        prog.relocations().count(),
+        info.count
+    );
+    // SAFETY: единственная запись, до запуска первого потока.
+    unsafe { *INIT.get() = Some(Init { pid, exit }) };
+    if !sched::start(tid) {
+        kprintln!("init: главный поток не запущен");
+        exit(-4);
+    }
+    sched::idle()
+}
+
+/// Начальные capabilities корневой задачи: журнал, часы, топология, сам процесс, его
+/// главный поток и право распоряжаться процессорным временем.
+fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
+    let p = process::get(pid).ok_or(Error::Internal)?;
+    let mut cs = p.cspace.lock();
+    let mut info = StartInfo::default();
+    for (kind, id, rights) in [
+        (ObjKind::Log, 0, ROOT_RIGHTS.union(Rights::WRITE)),
+        (ObjKind::Clock, 0, ROOT_RIGHTS.union(Rights::READ)),
+        (ObjKind::Topology, 0, ROOT_RIGHTS.union(Rights::READ)),
+        (ObjKind::Process, pid, THREAD_RIGHTS),
+        (ObjKind::SchedControl, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
+        (ObjKind::Thread, tid, THREAD_RIGHTS),
+        (ObjKind::BootPackage, 0, ROOT_RIGHTS.union(Rights::READ)),
+        (ObjKind::Devices, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
+        (ObjKind::Dma, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
+    ] {
+        let obj = ObjRef { kind, id };
+        let h = cs.insert(Cap::new(obj, rights)).map_err(cap::to_abi)?;
+        // Ссылку главного потока уже учёл thread::alloc.
+        if kind != ObjKind::Thread {
+            OBJECTS.lock().retain(obj);
+        }
+        if !info.push(kind.code(), h.0) {
+            return Err(Error::Internal);
+        }
+    }
+    Ok(info)
+}
+
+/// Отложенная работа — в точке без блокировок, после каждого входа в ядро и в простое:
+/// освобождения, которые нельзя было сделать под блокировками CSpace и таблицы
+/// объектов, и процессы без последней capability.
+pub fn deferred_work() {
+    cap::drain_deferred();
+    process::reap();
+}
+
+/// Текущий поток и его процесс.
+fn current() -> Option<(u32, u32)> {
+    let tid = sched::current()?;
+    let pid = thread::get(tid)?.process.load(Ordering::Relaxed);
+    Some((tid, pid))
+}
+
+/// Быстрый путь IPC (6.4), до общего разбора исключения: `IPC_CALL` и `IPC_REPLY_RECV` в
+/// общем случае. `None` — обычный путь. Отложенная работа ждёт — тоже обычный путь: он
+/// её и разберёт.
+#[inline(always)]
+pub fn fast_syscall(frame: *mut TrapFrame) -> Option<*mut TrapFrame> {
+    // SAFETY: кадр текущего потока этого ЦП-ядра; поток в ядре, других ссылок на кадр нет.
+    let f = unsafe { &*frame };
+    if (f.esr >> 26) & 0x3f != 0x15 || cap::deferred_pending() || process::orphans_pending() {
+        return None;
+    }
+    let nr = aid_abi::ipc::syscall_nr(f.x[8]);
+    if nr != sys::IPC_CALL && nr != sys::IPC_REPLY_RECV {
+        return None;
+    }
+    let here = percore::here()?;
+    let next = if nr == sys::IPC_CALL {
+        ipc::fast_call(here, f)
+    } else {
+        ipc::fast_reply_recv(here, f)
+    };
+    // Прямые переключения считает сам планировщик (`ipc_fast`), здесь — отказы.
+    if next.is_none()
+        && let Some(c) = percore::get(here.index())
+    {
+        percore::bump(&c.ipc_slow);
+    }
+    next
+}
+
+/// Синхронное исключение из EL0: системный вызов, ловушка FP/SIMD или отказ.
+pub fn on_sync(frame: *mut TrapFrame) {
+    // SAFETY: кадр текущего потока этого ЦП-ядра; поток в ядре, других ссылок на кадр
+    // нет. Копия снимается сразу: дальше поток может завершиться.
+    let (esr, elr, far, nr, args) = unsafe {
+        let f = &*frame;
+        (
+            f.esr,
+            f.elr,
+            f.far,
+            f.x[8],
+            [
+                f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5], f.x[6], f.x[7],
+            ],
+        )
+    };
+    let ec = (esr >> 26) & 0x3f;
+    match ec {
+        0x15 => syscall(frame, nr, args),
+        0x07 if sched::fp_trap() => {}
+        0x20 | 0x24 if page_fault(esr, ec, far) => {}
+        _ => fault(frame, ec, elr, far),
+    }
+}
+
+/// Отказ трансляции в EL0 (инструкции — EC 0x20, данных — 0x24): страница региона
+/// появляется при первом обращении. `true` — обработан, поток повторит инструкцию.
+fn page_fault(esr: u64, ec: u64, far: u64) -> bool {
+    let fsc = esr & 0x3f;
+    // Только отказы трансляции и только с достоверным FAR (ISS.FnV = 0).
+    if !(0x04..=0x07).contains(&fsc) || (ec == 0x24 && esr & (1 << 10) != 0) {
+        return false;
+    }
+    let Some((_, pid)) = current() else {
+        return false;
+    };
+    let write = ec == 0x24 && esr & (1 << 6) != 0;
+    crate::vm::fault(pid, far, write, ec == 0x20)
+}
+
+/// FIQ, SError или исключение AArch32 из EL0 — процесс завершается.
+pub fn on_async(frame: *mut TrapFrame, vector: Vector) {
+    // SAFETY: как в on_sync.
+    let (elr, esr) = unsafe { ((*frame).elr, (*frame).esr) };
+    kprintln!(
+        "EL0: {} ({}), ELR {elr:#x}, ESR {esr:#x}",
+        vector.class(),
+        vector.source()
+    );
+    fault(frame, (esr >> 26) & 0x3f, elr, 0);
+}
+
+/// Исключение потока: сообщение обработчику (раздел 8.4); без обработчика процесс
+/// завершается с кодом −11.
+fn fault(frame: *mut TrapFrame, ec: u64, elr: u64, far: u64) {
+    let Some((tid, pid)) = current() else {
+        panic!("исключение из EL0 без текущего потока");
+    };
+    if crate::excmsg::deliver(tid, pid, frame, ec) {
+        kprintln!("@aid:exception-msg thread={tid} pid={pid} ec={ec:#x} elr={elr:#x}");
+        return;
+    }
+    kprintln!(
+        "поток {tid} процесса {pid}: исключение в EL0 — {} (EC {ec:#04x}), ELR {elr:#x}, FAR {far:#x}; процесс завершён",
+        arch::exception::ec_name(ec)
+    );
+    let (name, n) = process::name(pid);
+    let name = core::str::from_utf8(&name[..n]).unwrap_or("?");
+    kprintln!(
+        "@aid:user-fault name={name} pid={pid} thread={tid} ec={ec:#x} elr={elr:#x} far={far:#x}"
+    );
+    process::kill(pid, -11);
+}
+
+/// Процесс завершился (последний поток ушёл, capabilities закрыты).
+pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
+    let Some(init) = init().filter(|i| i.pid == pid) else {
+        kprintln!(
+            "процесс {pid} завершён с кодом {code}: закрыто дескрипторов {closed}, адресное пространство разобрано{}",
+            if leaked == 0 {
+                ""
+            } else {
+                " — КАДРЫ НЕ СОШЛИСЬ"
+            }
+        );
+        kprintln!("@aid:proc-exit pid={pid} code={code} closed={closed} leaked_pages={leaked}");
+        return;
+    };
+    arch::disable_ttbr0();
+    let revokers = OBJECTS.lock().live_revokers();
+    let n = |c: &core::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+    let st = sched::stats();
+    kprintln!(
+        "init: закрыто дескрипторов {closed}, живых отзывателей {revokers}; отказы: дескриптор {}, отозвано {}, тип {}, права {}, прочее {}",
+        n(&AUDIT.invalid),
+        n(&AUDIT.revoked),
+        n(&AUDIT.wrong_type),
+        n(&AUDIT.denied),
+        n(&AUDIT.other)
+    );
+    kprintln!(
+        "Планировщик: переключений {}, перепланирований по таймеру {}, обменов FP {}, исчерпаний бюджета {}; потоков не разобрано {}",
+        st.switches,
+        st.preemptions,
+        st.fp_switches,
+        st.throttles,
+        thread::live()
+    );
+    kprintln!(
+        "@aid:caps closed={closed} revokers={revokers} invalid={} revoked={} wrong_type={} denied={} other={}",
+        n(&AUDIT.invalid),
+        n(&AUDIT.revoked),
+        n(&AUDIT.wrong_type),
+        n(&AUDIT.denied),
+        n(&AUDIT.other)
+    );
+    kprintln!(
+        "@aid:sched switches={} preemptions={} fp_switches={} throttles={} live_threads={}",
+        st.switches,
+        st.preemptions,
+        st.fp_switches,
+        st.throttles,
+        thread::live()
+    );
+    kprintln!(
+        "@aid:proc live={} leaked_pages={}",
+        process::live(),
+        process::leaked_pages()
+    );
+    kprintln!("@aid:vm memobjs={}", crate::vm::live());
+    kprintln!(
+        "@aid:ipc fast={} slow={}",
+        percore::total(|c| &c.ipc_fast),
+        percore::total(|c| &c.ipc_slow)
+    );
+    kprintln!(
+        "@aid:objs channels={} timers={} rings={} sleeps={}",
+        crate::channel::live(),
+        crate::ktimer::live(),
+        crate::ring::live(),
+        crate::ring::sleep_timers()
+    );
+    kprintln!(
+        "@aid:devices claimed={} irqs={}",
+        crate::dev::claimed(),
+        crate::irq::user_fired()
+    );
+    kprintln!("@aid:init exit={code}");
+    (init.exit)(code)
+}
+
+fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
+    let Some((tid, pid)) = current() else {
+        panic!("системный вызов без текущего потока");
+    };
+    let nr = aid_abi::ipc::syscall_nr(x8);
+    if waiting_call(nr) {
+        if let Err(e) = waiting(tid, pid, nr, x8, a) {
+            // SAFETY: при ошибке поток не уходил в ожидание — кадр его.
+            unsafe { (*frame).x[0] = e.status() as u64 };
+        }
+        return;
+    }
+    let result = if x8 >> 16 != 0 {
+        Err(Error::InvalidArgs)
+    } else if nr == sys::THREAD_EXIT {
+        // Отвечать некому: кадр уходит вместе с потоком.
+        sched::exit_current(a[0] as i64);
+        return;
+    } else {
+        call(pid, nr, a)
+    };
+    // SAFETY: поток жив и в ядре — кадр по-прежнему его, и ссылок на него нет.
+    let f = unsafe { &mut *frame };
+    match result {
+        Ok(v) => {
+            f.x[0] = 0;
+            f.x[1..5].copy_from_slice(&v);
+        }
+        Err(e) => f.x[0] = e.status() as u64,
+    }
+}
+
+/// Вызов, который завершается сразу (без ожидания), — общий для системного вызова и
+/// операции кольца: одни и те же разбор и проверки (11.4).
+fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    match nr {
+        sys::DEBUG_WRITE => debug_write(pid, a[0], a[1], a[2]),
+        sys::SYSTEM_INFO => Ok([
+            u64::from(ABI_VERSION),
+            features::HANDLES
+                | features::THREADS
+                | features::SCHEDCTX
+                | features::IPC
+                | features::WAIT_ADDR
+                | features::SPAWN
+                | features::EXCEPTIONS
+                | features::VM
+                | features::LAUNCH
+                | features::CHANNELS
+                | features::EVENTS
+                | features::DEVICES
+                | features::RINGS
+                | features::RING_MULTISHOT
+                | features::SLEEP
+                | features::RING_DRAIN
+                | features::RING_FIXED,
+            mm::state().granule.size(),
+            0,
+        ]),
+        sys::CLOCK_READ => {
+            lookup(pid, a[0], ObjKind::Clock, Rights::READ).map(|_| [timer::now_ns(), 0, 0, 0])
+        }
+        sys::HANDLE_CLOSE => handle_close(pid, a[0]),
+        sys::HANDLE_DUP => handle_mint(pid, a[0], a[1], 0, 0),
+        sys::HANDLE_MINT => handle_mint(pid, a[0], a[1], a[2], a[3]),
+        sys::HANDLE_INSPECT => handle_inspect(pid, a[0]),
+        sys::REVOKER_CREATE => revoker_create(pid),
+        sys::REVOKE => revoke(pid, a[0]),
+        sys::TOPOLOGY_INFO => lookup(pid, a[0], ObjKind::Topology, Rights::READ).map(|_| {
+            let online = (0..smp::MAX_CORES)
+                .filter(|&i| percore::get(i).is_some_and(|c| c.online.load(Ordering::Relaxed) != 0))
+                .count();
+            [online as u64, smp::table().count as u64, 0, 0]
+        }),
+        sys::THREAD_CREATE => thread_create(pid, [a[0], a[1], a[2], a[3]]),
+        sys::THREAD_START => lookup(pid, a[0], ObjKind::Thread, Rights::MANAGE).and_then(|c| {
+            if sched::start(c.obj.id) {
+                Ok([0; 4])
+            } else {
+                Err(Error::BadState)
+            }
+        }),
+        sys::THREAD_YIELD => {
+            sched::yield_now();
+            Ok([0; 4])
+        }
+        sys::THREAD_INFO => thread_info(pid, a[0]),
+        sys::SCHEDCTX_CREATE => schedctx_create(pid),
+        sys::SCHEDCTX_CONFIGURE => schedctx_configure(pid, a),
+        sys::SCHEDCTX_BIND => schedctx_bind(pid, a[0], a[1]),
+        sys::PROCESS_SPAWN => process_spawn(pid, a),
+        sys::EXCEPTION_SET => exception_set(pid, a[0], a[1]),
+        sys::CHANNEL_CREATE => channel_create(pid),
+        sys::CHANNEL_WRITE => channel_write(pid, a),
+        sys::CHANNEL_BIND => channel_bind(pid, a),
+        sys::TIMER_CREATE => timer_create(pid, a),
+        sys::TIMER_SET => lookup(pid, a[0], ObjKind::Timer, Rights::MANAGE)
+            .and_then(|c| crate::ktimer::set(c.obj.id, a[1], a[2], a[3]))
+            .map(|_| [0; 4]),
+        sys::DEVICE_INFO => lookup(pid, a[0], ObjKind::Devices, Rights::INSPECT).and_then(|_| {
+            let d = u32::try_from(a[1])
+                .ok()
+                .and_then(crate::dev::info)
+                .ok_or(Error::NotFound)?;
+            Ok([d.kind, d.base, d.size, u64::from(d.intid)])
+        }),
+        sys::DEVICE_CLAIM => device_claim(pid, a[0], a[1]),
+        sys::MMIO_READ => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
+            .and_then(|c| crate::dev::mmio_read(c.obj.id, a[1], a[2]))
+            .map(|v| [v, 0, 0, 0]),
+        sys::MMIO_WRITE => lookup(pid, a[0], ObjKind::Mmio, Rights::WRITE)
+            .and_then(|c| crate::dev::mmio_write(c.obj.id, a[1], a[2], a[3]))
+            .map(|_| [0; 4]),
+        sys::IRQ_BIND => irq_bind(pid, a[0], a[1], a[2]),
+        sys::IRQ_ACK => lookup(pid, a[0], ObjKind::Interrupt, Rights::MANAGE)
+            .and_then(|c| crate::dev::irq_ack(c.obj.id))
+            .map(|_| [0; 4]),
+        sys::DMA_ADDR => lookup(pid, a[0], ObjKind::Dma, Rights::MANAGE)
+            .and_then(|_| lookup(pid, a[1], ObjKind::MemObj, Rights::MAP))
+            .and_then(|c| crate::vm::dma_addr(c.obj.id, a[2]))
+            .map(|pa| [pa, 0, 0, 0]),
+        sys::PROCESS_CREATE => process_create(pid, a),
+        sys::HANDLE_GIVE => handle_give(pid, a[0], a[1]),
+        sys::BOOTPKG_READ => bootpkg_read(pid, a),
+        sys::MEMOBJ_CREATE => crate::vm::create(a[0])
+            .and_then(|id| grant_new(pid, ObjKind::MemObj, Some(id), MEMOBJ_RIGHTS)),
+        sys::MEMOBJ_INFO => lookup(pid, a[0], ObjKind::MemObj, Rights::INSPECT)
+            .and_then(|c| crate::vm::info(c.obj.id))
+            .map(|(size, committed)| [size, committed, 0, 0]),
+        sys::ASPACE_MAP => aspace_map(pid, a),
+        sys::ASPACE_UNMAP => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
+            .and_then(|c| crate::vm::unmap(c.obj.id, a[1], a[2]))
+            .map(|_| [0; 4]),
+        sys::ASPACE_PROTECT => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
+            .and_then(|c| crate::vm::protect(c.obj.id, a[1], a[2], a[3]))
+            .map(|_| [0; 4]),
+        sys::PROCESS_INFO => lookup(pid, a[0], ObjKind::Process, Rights::INSPECT).map(|c| {
+            let (state, code, threads) = process::info(c.obj.id);
+            [state, code as u64, u64::from(threads), 0]
+        }),
+        sys::ENDPOINT_CREATE => grant_new(pid, ObjKind::Endpoint, ipc::create(), ENDPOINT_RIGHTS),
+        sys::NOTIFY_CREATE => {
+            grant_new(pid, ObjKind::Notification, notify::create(), NOTIFY_RIGHTS)
+        }
+        sys::NOTIFY_SIGNAL => lookup(pid, a[0], ObjKind::Notification, Rights::SIGNAL)
+            .and_then(|c| notify::signal(c.obj.id, a[1]))
+            .map(|_| [0; 4]),
+        sys::WAKE_ADDR => {
+            if !a[0].is_multiple_of(4) {
+                Err(Error::InvalidArgs)
+            } else {
+                Ok([waitaddr::wake(pid, a[0], a[1]), 0, 0, 0])
+            }
+        }
+        sys::SCHEDCTX_INFO => lookup(pid, a[0], ObjKind::SchedCtx, Rights::INSPECT).map(|c| {
+            let (total, throttles) = schedctx::get(c.obj.id).map_or((0, 0), |ctx| ctx.stats());
+            [total, throttles, 0, 0]
+        }),
+        sys::RING_CREATE => ring_create(pid, a[0], a[1]),
+        sys::RING_CANCEL => lookup(pid, a[0], ObjKind::Ring, Rights::WRITE)
+            .and_then(|r| crate::ring::cancel(r.obj.id, a[1]))
+            .map(|n| [n, 0, 0, 0]),
+        sys::RING_BUFFERS => lookup(pid, a[0], ObjKind::Ring, Rights::WRITE)
+            .and_then(|r| crate::ring::set_buffers(r.obj.id, pid, a[1], a[2], a[3], a[4]))
+            .map(|()| [0; 4]),
+        sys::RING_BUF_RETURN => lookup(pid, a[0], ObjKind::Ring, Rights::WRITE)
+            .and_then(|r| crate::ring::return_buffers(r.obj.id, a[1], a[2]))
+            .map(|()| [0; 4]),
+        sys::RING_REGISTER => ring_register(pid, a[0], a[1], a[2]),
+        _ => Err(Error::NotSupported),
+    }
+}
+
+/// Операция кольца (11.4): заявка — тот же вызов с теми же проверками, что системный.
+/// Результат — статус и x1, x2 (в CQE больше не помещается). `None` — операция встала ждать
+/// объект (её завершения положит в кольцо тот, кто её разбудит). Ждущая операция не несёт
+/// `LINK`: от неё не может зависеть следующая. `MULTISHOT` — у `NOTIFY_WAIT` и у
+/// `CHANNEL_READ` (x1 — группа буферов кольца, x2–x5 — нули).
+pub fn ring_op(
+    pid: u32,
+    origin: crate::ring::Origin,
+    sqe: &aid_abi::ring::Sqe,
+) -> Option<(i32, [u64; 2])> {
+    use aid_abi::ring::{LINK, MULTISHOT};
+    let nr = u64::from(sqe.op);
+    let link = sqe.flags & LINK != 0;
+    let multishot = sqe.flags & MULTISHOT != 0;
+    let mut a = [0u64; 8];
+    a[..6].copy_from_slice(&sqe.args);
+    let status = |e: Error| e.status() as i32;
+    let result = match nr {
+        _ if multishot && (link || !matches!(nr, sys::NOTIFY_WAIT | sys::CHANNEL_READ)) => {
+            Err(Error::InvalidArgs)
+        }
+        sys::NOTIFY_WAIT if link => Err(Error::InvalidArgs),
+        sys::NOTIFY_WAIT => {
+            let n = match lookup(pid, a[0], ObjKind::Notification, Rights::WAIT) {
+                Ok(c) => c,
+                Err(e) => return Some((status(e), [0, 0])),
+            };
+            match crate::ring::arm_notify(origin, n.obj.id, multishot) {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            }
+        }
+        sys::CLOCK_SLEEP if link => Err(Error::InvalidArgs),
+        sys::CLOCK_SLEEP => {
+            let _clock = match lookup(pid, a[0], ObjKind::Clock, Rights::READ) {
+                Ok(c) => c,
+                Err(e) => return Some((status(e), [0, 0])),
+            };
+            if a[2] != 0 {
+                return Some((status(Error::InvalidArgs), [0, 0]));
+            }
+            if a[1] == 0 {
+                return Some((0, [0, 0]));
+            }
+            match crate::ring::arm_sleep(origin, a[1]) {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            }
+        }
+        sys::CHANNEL_READ if multishot => {
+            if a[2..6].iter().any(|&x| x != 0) {
+                return Some((status(Error::InvalidArgs), [0, 0]));
+            }
+            let end = match lookup(pid, a[0], ObjKind::Channel, Rights::READ) {
+                Ok(c) => c,
+                Err(e) => return Some((status(e), [0, 0])),
+            };
+            match crate::ring::arm_channel(origin, end.obj.id, a[1], pid) {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            }
+        }
+        // Однократное чтение канала — без ожидания: результат с размерами и при ошибке.
+        sys::CHANNEL_READ if a[5] & aid_abi::channel::WAIT == 0 => {
+            return Some(
+                lookup(pid, a[0], ObjKind::Channel, Rights::READ)
+                    .and_then(|c| {
+                        let args = crate::channel::ReadArgs {
+                            buf: a[1],
+                            buf_len: a[2],
+                            caps: a[3],
+                            caps_len: a[4],
+                        };
+                        crate::channel::try_read(c.obj.id, pid, args)
+                    })
+                    .map_or_else(|e| (status(e), [0, 0]), |(st, v)| (st as i32, v)),
+            );
+        }
+        // Выход потока, вложенный вход в кольцо и прочие ожидания — только системным
+        // вызовом.
+        // Слоты кольца в его же подаче не меняются (`RING_REGISTER` — `BUSY` и вызовом).
+        sys::THREAD_EXIT | sys::RING_ENTER | sys::RING_REGISTER => Err(Error::NotSupported),
+        _ if waiting_call(nr) => Err(Error::NotSupported),
+        _ => call(pid, nr, a),
+    };
+    Some(match result {
+        Ok(v) => (0, [v[0], v[1]]),
+        Err(e) => (status(e), [0, 0]),
+    })
+}
+
+/// Вызовы, которые могут уйти в ожидание и сами пишут регистры результата.
+fn waiting_call(nr: u64) -> bool {
+    matches!(
+        nr,
+        sys::IPC_CALL
+            | sys::IPC_REPLY_RECV
+            | sys::IPC_SEND
+            | sys::IPC_RECV
+            | sys::IPC_TRY_SEND
+            | sys::IPC_REPLY
+            | sys::NOTIFY_WAIT
+            | sys::WAIT_ADDR
+            | sys::CHANNEL_READ
+            | sys::RING_ENTER
+            | sys::CLOCK_SLEEP
+    )
+}
+
+/// IPC, ожидание уведомления и адреса: результат кладёт сам вызов (или тот, кто
+/// разбудит поток).
+fn waiting(tid: u32, pid: u32, nr: u64, x8: u64, a: [u64; 8]) -> Result<Flow, Error> {
+    let msg = || -> Result<ipc::Msg, Error> {
+        let info = MsgInfo::decode(x8).ok_or(Error::InvalidArgs)?;
+        if info.caps != 0 {
+            // Передача capabilities через IPC — вместе с буфером IPC в UCB.
+            return Err(Error::NotSupported);
+        }
+        let mut words = [0u64; 7];
+        words.copy_from_slice(&a[1..8]);
+        Ok(ipc::Msg { info, words })
+    };
+    let ipc_call = matches!(
+        nr,
+        sys::IPC_CALL | sys::IPC_SEND | sys::IPC_TRY_SEND | sys::IPC_REPLY_RECV | sys::IPC_REPLY
+    );
+    if !ipc_call && x8 >> 16 != 0 {
+        return Err(Error::InvalidArgs);
+    }
+    match nr {
+        sys::IPC_CALL | sys::IPC_SEND | sys::IPC_TRY_SEND => {
+            let m = msg()?;
+            let cap = lookup(pid, a[0], ObjKind::Endpoint, Rights::WRITE)?;
+            let reply = nr == sys::IPC_CALL;
+            let block = nr != sys::IPC_TRY_SEND;
+            ipc::send(cap.obj.id, cap.badge, tid, m, reply, block)
+        }
+        sys::IPC_REPLY_RECV => {
+            let m = msg()?;
+            let cap = lookup(pid, a[0], ObjKind::Endpoint, Rights::READ)?;
+            ipc::recv(cap.obj.id, tid, Some(m))
+        }
+        sys::IPC_RECV => {
+            let cap = lookup(pid, a[0], ObjKind::Endpoint, Rights::READ)?;
+            ipc::recv(cap.obj.id, tid, None)
+        }
+        sys::IPC_REPLY => ipc::reply(tid, msg()?),
+        sys::NOTIFY_WAIT => {
+            let cap = lookup(pid, a[0], ObjKind::Notification, Rights::WAIT)?;
+            notify::wait_bits(cap.obj.id, tid)
+        }
+        sys::WAIT_ADDR => {
+            let expected = u32::try_from(a[1]).map_err(|_| Error::InvalidArgs)?;
+            waitaddr::wait_on(tid, pid, a[0], expected, a[2])
+        }
+        sys::CHANNEL_READ => {
+            let end = lookup(pid, a[0], ObjKind::Channel, Rights::READ)?;
+            let args = crate::channel::ReadArgs {
+                buf: a[1],
+                buf_len: a[2],
+                caps: a[3],
+                caps_len: a[4],
+            };
+            crate::channel::read(
+                end.obj.id,
+                pid,
+                tid,
+                args,
+                a[5] & aid_abi::channel::WAIT != 0,
+            )
+        }
+        sys::CLOCK_SLEEP => {
+            // Время — тоже ресурс по capability (ADR 007): спать можно по своим часам.
+            let _clock = lookup(pid, a[0], ObjKind::Clock, Rights::READ)?;
+            if a[2] != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            if a[1] == 0 {
+                wait::set_result(tid, 0, &[]);
+                return Ok(Flow::Written);
+            }
+            crate::sleep::sleep(tid, a[1])
+        }
+        sys::RING_ENTER => {
+            // Кольцо удержано на время входа: его память не уйдёт, даже если дескриптор
+            // закроют посреди подачи.
+            let ring = lookup(pid, a[0], ObjKind::Ring, Rights::WRITE)?;
+            crate::ring::enter(ring.obj.id, tid, pid, a[1], a[2], a[3])
+        }
+        _ => Err(Error::NotSupported),
+    }
+}
+
+/// Перебрать куски `[va, va + len)` в пределах страниц: (адрес в ядре, смещение, длина).
+/// Каждый кусок — под блокировкой регионов процесса (`vm::with_user_page`): страницу
+/// региона не снимут и не освободят, пока `f` с ней работает.
+fn for_user_chunks(
+    pid: u32,
+    va: u64,
+    len: usize,
+    write: bool,
+    mut f: impl FnMut(*mut u8, usize, usize),
+) -> Result<(), Error> {
+    let mm = mm::state();
+    let g = mm.granule.size();
+    let end = va.checked_add(len as u64).ok_or(Error::OutOfRange)?;
+    if end > 1 << mm.va_bits {
+        return Err(Error::OutOfRange);
+    }
+    let mut done = 0usize;
+    while done < len {
+        let cur = va + done as u64;
+        let chunk = ((g - cur % g) as usize).min(len - done);
+        crate::vm::with_user_page(pid, cur, write, |p| f(p, done, chunk))?;
+        done += chunk;
+    }
+    Ok(())
+}
+
+/// Прочитать байты процесса `pid` (только из страниц EL0).
+pub fn read_user(pid: u32, va: u64, buf: &mut [u8]) -> Result<(), Error> {
+    let dst = buf.as_mut_ptr();
+    for_user_chunks(pid, va, buf.len(), false, |src, off, n| {
+        // SAFETY: src — страница EL0 процесса в линейном отображении, кусок не
+        // пересекает её границу; dst[off..off + n] — внутри buf.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst.add(off), n) };
+    })
+}
+
+/// Записать байты в память процесса `pid` (только в записываемые страницы EL0).
+pub fn write_user(pid: u32, va: u64, bytes: &[u8]) -> Result<(), Error> {
+    for_user_chunks(pid, va, bytes.len(), true, |dst, off, n| {
+        // SAFETY: dst — записываемая страница EL0 процесса в линейном отображении, кусок
+        // не пересекает её границу; bytes[off..off + n] — внутри среза.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), dst, n) };
+    })
+}
+
+/// Новый объект ядра с capability на него у процесса `pid`.
+fn grant_new(pid: u32, kind: ObjKind, id: Option<u32>, rights: Rights) -> Result<[u64; 4], Error> {
+    let id = id.ok_or(Error::NoResources)?;
+    let obj = ObjRef { kind, id };
+    let mut cs = cspace(pid).lock();
+    let mut objs = OBJECTS.lock();
+    match cs.insert(Cap::new(obj, rights)) {
+        Ok(h) => Ok([h.raw(), 0, 0, 0]),
+        Err(e) => {
+            objs.release(obj);
+            Err(cap::to_abi(e))
+        }
+    }
+}
+
+/// Дескриптор из регистра: старшие 32 бита — нули.
+fn handle(v: u64) -> Result<Handle, Error> {
+    Handle::from_raw(v).ok_or_else(|| cap::to_abi(CapError::InvalidHandle))
+}
+
+fn cspace(pid: u32) -> &'static crate::lock::SpinLock<crate::cap::KCSpace> {
+    match process::get(pid) {
+        Some(p) => &p.cspace,
+        None => panic!("нет процесса {pid}"),
+    }
+}
+
+/// Capability с удержанным объектом: ссылка взята под блокировкой CSpace, пока
+/// capability ещё держала объект, и отпускается вместе со значением. Пока оно живо,
+/// закрытие дескриптора другим потоком не уничтожит объект и не отдаст его слот новому
+/// — вызов не подействует на чужой объект. Копию из слота кольца (`ring::fixed`) держит
+/// сам слот на время подачи — тогда своей ссылки нет.
+pub struct Held {
+    granted: Granted,
+    owned: bool,
+}
+
+impl Held {
+    fn owned(granted: Granted) -> Held {
+        Held {
+            granted,
+            owned: true,
+        }
+    }
+
+    fn borrowed(granted: Granted) -> Held {
+        Held {
+            granted,
+            owned: false,
+        }
+    }
+}
+
+impl core::ops::Deref for Held {
+    type Target = Granted;
+
+    fn deref(&self) -> &Granted {
+        &self.granted
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.owned {
+            cap::release_held(self.granted.obj);
+        }
+    }
+}
+
+/// Проверка capability для вызова: тип, права, отзыв. Объект удержан, пока жив ответ, —
+/// держать его до конца операции.
+///
+/// Глобальную таблицу объектов (`OBJECTS`) берёт только capability с цепочкой отзыва или на
+/// отзыватель: эпохи и счётчики отзывателей живут в ней. Остальным хватает своей CSpace —
+/// поколение слота она проверила, а объект удерживает собственный атомарный счётчик
+/// (AID Labs, гипотеза H7).
+fn lookup(pid: u32, h: u64, kind: ObjKind, need: Rights) -> Result<Held, Error> {
+    // Зарегистрированный дескриптор — только в операции кольца (вне подачи — неверный).
+    if h & aid_abi::ring::FIXED != 0 {
+        return crate::ring::fixed(pid, h & !aid_abi::ring::FIXED, kind, need).map(Held::borrowed);
+    }
+    let h = handle(h)?;
+    let mut cs = cspace(pid).lock();
+    if kind != ObjKind::Revoker
+        && let Some(granted) = cs.lookup_simple(h, kind, need).map_err(cap::to_abi)?
+    {
+        cap::retain_object(granted.obj);
+        return Ok(Held::owned(granted));
+    }
+    let mut objs = OBJECTS.lock();
+    let granted = cs.lookup(h, kind, need, &mut *objs).map_err(cap::to_abi)?;
+    objs.retain(granted.obj);
+    Ok(Held::owned(granted))
+}
+
+fn handle_close(pid: u32, h: u64) -> Result<[u64; 4], Error> {
+    let h = handle(h)?;
+    let mut cs = cspace(pid).lock();
+    cs.close(h, &mut *OBJECTS.lock()).map_err(cap::to_abi)?;
+    Ok([0; 4])
+}
+
+fn handle_mint(pid: u32, h: u64, mask: u64, badge: u64, revoker: u64) -> Result<[u64; 4], Error> {
+    let h = handle(h)?;
+    let mask = u32::try_from(mask).map_err(|_| cap::to_abi(CapError::InvalidRights))?;
+    let revoker = match revoker {
+        0 => None,
+        v => Some(handle(v)?),
+    };
+    let mut cs = cspace(pid).lock();
+    let new = cs
+        .mint(h, mask, badge, revoker, &mut *OBJECTS.lock())
+        .map_err(cap::to_abi)?;
+    Ok([new.raw(), 0, 0, 0])
+}
+
+fn handle_inspect(pid: u32, h: u64) -> Result<[u64; 4], Error> {
+    let h = handle(h)?;
+    let mut cs = cspace(pid).lock();
+    let (kind, rights) = cs.inspect(h, &mut *OBJECTS.lock()).map_err(cap::to_abi)?;
+    Ok([u64::from(kind.code()), u64::from(rights.bits()), 0, 0])
+}
+
+fn revoker_create(pid: u32) -> Result<[u64; 4], Error> {
+    let mut cs = cspace(pid).lock();
+    let mut objs = OBJECTS.lock();
+    let id = objs.create_revoker().ok_or(Error::NoResources)?;
+    let obj = ObjRef {
+        kind: ObjKind::Revoker,
+        id,
+    };
+    match cs.insert(Cap::new(obj, REVOKER_RIGHTS)) {
+        Ok(h) => Ok([h.raw(), 0, 0, 0]),
+        Err(e) => {
+            objs.release(obj);
+            Err(cap::to_abi(e))
+        }
+    }
+}
+
+fn revoke(pid: u32, h: u64) -> Result<[u64; 4], Error> {
+    let h = handle(h)?;
+    let mut cs = cspace(pid).lock();
+    let mut objs = OBJECTS.lock();
+    let rv = cs
+        .lookup(h, ObjKind::Revoker, Rights::MANAGE, &mut *objs)
+        .map_err(cap::to_abi)?;
+    if !objs.revoke(rv.obj.id) {
+        return Err(Error::Internal);
+    }
+    Ok([0; 4])
+}
+
+/// Новый поток в процессе (по capability на процесс с MANAGE); не запущен.
+fn thread_create(pid: u32, a: [u64; 4]) -> Result<[u64; 4], Error> {
+    let ph = handle(a[0])?;
+    let (entry, sp, arg) = (a[1], a[2], a[3]);
+    let user_top = 1u64 << mm::state().va_bits;
+    if entry % 4 != 0 || entry >= user_top || sp % 16 != 0 || sp == 0 || sp > user_top {
+        return Err(Error::InvalidArgs);
+    }
+    let mut cs = cspace(pid).lock();
+    let mut objs = OBJECTS.lock();
+    let target = cs
+        .lookup(ph, ObjKind::Process, Rights::MANAGE, &mut *objs)
+        .map_err(cap::to_abi)?
+        .obj
+        .id;
+    if !process::is_alive(target) {
+        return Err(Error::BadState);
+    }
+    let tid = thread::alloc(target, 1).ok_or(Error::NoResources)?;
+    {
+        // SAFETY: поток только что создан этим вызовом и не запущен.
+        let f = unsafe { thread::frame_mut(tid) };
+        f.elr = entry;
+        f.sp_el0 = sp;
+        f.x[0] = arg;
+        f.spsr = 0;
+    }
+    let obj = ObjRef {
+        kind: ObjKind::Thread,
+        id: tid,
+    };
+    match cs.insert(Cap::new(obj, THREAD_RIGHTS)) {
+        Ok(h) => Ok([h.raw(), u64::from(tid), 0, 0]),
+        Err(e) => {
+            objs.release(obj);
+            Err(cap::to_abi(e))
+        }
+    }
+}
+
+fn thread_info(pid: u32, h: u64) -> Result<[u64; 4], Error> {
+    let cap = lookup(pid, h, ObjKind::Thread, Rights::INSPECT)?;
+    let t = thread::get(cap.obj.id).ok_or(Error::Internal)?;
+    let state = match t.state() {
+        State::New => thread_state::NEW,
+        State::Runnable => thread_state::RUNNABLE,
+        State::Blocked => thread_state::BLOCKED,
+        State::Dead | State::Free => thread_state::DEAD,
+    };
+    Ok([
+        state,
+        t.exit_code.load(Ordering::Relaxed) as u64,
+        t.cpu_ns.load(Ordering::Relaxed),
+        t.home().map_or(u64::MAX, |h| h as u64),
+    ])
+}
+
+fn debug_write(pid: u32, h: u64, va: u64, len: u64) -> Result<[u64; 4], Error> {
+    lookup(pid, h, ObjKind::Log, Rights::WRITE)?;
+    let len = usize::try_from(len).map_err(|_| Error::InvalidArgs)?;
+    if len > DEBUG_WRITE_MAX {
+        return Err(Error::InvalidArgs);
+    }
+    let mut buf = [0u8; DEBUG_WRITE_MAX];
+    read_user(pid, va, &mut buf[..len])?;
+    let text = core::str::from_utf8(&buf[..len]).map_err(|_| Error::InvalidArgs)?;
+    let (name, n) = process::name(pid);
+    let name = core::str::from_utf8(&name[..n]).unwrap_or("?");
+    kprintln!("[{name}] {text}");
+    kprintln!("@aid:user name={name} text={}", Quoted(text));
+    Ok([len as u64, 0, 0, 0])
+}
+
+fn schedctx_create(pid: u32) -> Result<[u64; 4], Error> {
+    let mut cs = cspace(pid).lock();
+    let mut objs = OBJECTS.lock();
+    let id = schedctx::create().ok_or(Error::NoResources)?;
+    let obj = ObjRef {
+        kind: ObjKind::SchedCtx,
+        id,
+    };
+    match cs.insert(Cap::new(obj, THREAD_RIGHTS)) {
+        Ok(h) => Ok([h.raw(), 0, 0, 0]),
+        Err(e) => {
+            objs.release(obj);
+            Err(cap::to_abi(e))
+        }
+    }
+}
+
+/// Параметры контекста: нужен `SchedControl` — процессорным временем распоряжается его
+/// держатель.
+fn schedctx_configure(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    lookup(pid, a[0], ObjKind::SchedControl, Rights::MANAGE)?;
+    let sc = lookup(pid, a[1], ObjKind::SchedCtx, Rights::MANAGE)?;
+    let cores = smp::table().count.clamp(1, smp::MAX_CORES);
+    let p = schedctx::Params::from_abi(a[2], a[3], a[4], a[5], a[6], cores)
+        .ok_or(Error::InvalidArgs)?;
+    schedctx::configure(sc.obj.id, p);
+    Ok([0; 4])
+}
+
+fn schedctx_bind(pid: u32, sc_h: u64, th: u64) -> Result<[u64; 4], Error> {
+    let sc = lookup(pid, sc_h, ObjKind::SchedCtx, Rights::MANAGE)?;
+    let th = lookup(pid, th, ObjKind::Thread, Rights::MANAGE)?;
+    match schedctx::bind(sc.obj.id, th.obj.id) {
+        Ok(()) => Ok([0; 4]),
+        Err(schedctx::BindError::Busy) => Err(Error::Busy),
+        Err(schedctx::BindError::NoSuchThread) => Err(Error::BadState),
+    }
+}
+
+/// Новый процесс из программы загрузочного пакета (раздел 8.2): своё адресное
+/// пространство и ASID, перемещённые родителем capabilities в стартовом сообщении —
+/// и ничего больше.
+fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    lookup(pid, a[0], ObjKind::BootPackage, Rights::READ)?;
+    let len = usize::try_from(a[2])
+        .ok()
+        .filter(|&l| l > 0 && l <= aid_bootpkg::NAME_BYTES)
+        .ok_or(Error::InvalidArgs)?;
+    let mut name = [0u8; aid_bootpkg::NAME_BYTES];
+    read_user(pid, a[1], &mut name[..len])?;
+    let name = core::str::from_utf8(&name[..len]).map_err(|_| Error::InvalidArgs)?;
+    let elf = package()
+        .and_then(|p| p.find(name))
+        .filter(|e| e.kind == Kind::Program)
+        .ok_or(Error::NotFound)?;
+    let prog = Program::parse(elf.data).map_err(|_| Error::BadState)?;
+    let n = usize::try_from(a[4])
+        .ok()
+        .filter(|&n| n <= SPAWN_CAPS_MAX)
+        .ok_or(Error::InvalidArgs)?;
+    let mut raw = [0u8; 4 * SPAWN_CAPS_MAX];
+    if n > 0 {
+        read_user(pid, a[3], &mut raw[..4 * n])?;
+    }
+    let mut handles = [Handle::INVALID; SPAWN_CAPS_MAX];
+    for (h, b) in handles.iter_mut().zip(raw.as_chunks::<4>().0).take(n) {
+        *h = Handle(u32::from_le_bytes(*b));
+    }
+    let handles = &handles[..n];
+    let sc = match a[5] {
+        0 => None,
+        h => Some(lookup(pid, h, ObjKind::SchedCtx, Rights::MANAGE)?),
+    };
+    // Адресное пространство, процесс и главный поток — пока без capabilities.
+    let asid = process::asid_alloc().ok_or(Error::NoResources)?;
+    let (mapper, entry, pages) = match load(&prog) {
+        Ok(v) => v,
+        Err(_) => {
+            process::asid_release(asid);
+            return Err(Error::NoMemory);
+        }
+    };
+    let Some(child) = process::create(mapper.root, asid) else {
+        process::destroy_tree(mapper.root);
+        process::asid_release(asid);
+        return Err(Error::NoResources);
+    };
+    process::add_pages(child, pages);
+    process::set_name(child, name);
+    let info_va = STACK_TOP - align_up(StartInfo::BYTES as u64, 16);
+    let Some(tid) = thread::alloc(child, 1) else {
+        process::discard(child);
+        return Err(Error::NoResources);
+    };
+    {
+        // SAFETY: поток только что создан и не запущен — кадр трогаем только мы.
+        let f = unsafe { thread::frame_mut(tid) };
+        f.elr = entry;
+        f.sp_el0 = info_va;
+        f.x[0] = info_va;
+        f.spsr = 0;
+    }
+    // Отказ: последняя ссылка на поток уйдёт вместе с ним, а с ней — последняя ссылка
+    // на процесс; его разберёт `process::reap` (не здесь: иначе разбор был бы двойным).
+    let abort = |e: Error| {
+        thread::release(tid);
+        Err(e)
+    };
+    if let Some(sc) = &sc
+        && schedctx::bind(sc.obj.id, tid).is_err()
+    {
+        return abort(Error::Busy);
+    }
+    // Перемещение capabilities: проверка и перенос — под одной блокировкой CSpace
+    // родителя; CSpace потомка ещё никому не видна (порядок: родитель, потомок).
+    let mut info = StartInfo::default();
+    let result = {
+        let mut pcs = cspace(pid).lock();
+        let mut ccs = cspace(child).lock();
+        let mut objs = OBJECTS.lock();
+        let mut check = Ok(());
+        for (i, &h) in handles.iter().enumerate() {
+            match pcs.resolve(h, &mut *objs) {
+                Ok(cap) if !cap.rights.contains(Rights::TRANSFER) => {
+                    check = Err(Error::AccessDenied)
+                }
+                Ok(_) if handles[..i].contains(&h) => check = Err(Error::InvalidArgs),
+                Ok(_) => {}
+                Err(e) => check = Err(cap::to_abi(e)),
+            }
+        }
+        if check.is_ok() && pcs.capacity() - pcs.count() + n < 2 {
+            check = Err(Error::NoResources);
+        }
+        check.and_then(|()| {
+            for &h in handles {
+                let ch =
+                    aid_cap::transfer(&mut *pcs, h, &mut *ccs, &mut *objs).map_err(cap::to_abi)?;
+                let kind = ccs.get(ch).map_err(cap::to_abi)?.obj.kind;
+                info.push(kind.code(), ch.0);
+            }
+            let proc_obj = ObjRef {
+                kind: ObjKind::Process,
+                id: child,
+            };
+            let ph = pcs
+                .insert(Cap::new(proc_obj, THREAD_RIGHTS))
+                .map_err(cap::to_abi)?;
+            objs.retain(proc_obj);
+            let th_obj = ObjRef {
+                kind: ObjKind::Thread,
+                id: tid,
+            };
+            let th = pcs
+                .insert(Cap::new(th_obj, THREAD_RIGHTS))
+                .map_err(cap::to_abi)?;
+            Ok([ph.raw(), th.raw(), 0, 0])
+        })
+    };
+    let handles_out = match result {
+        Ok(v) => v,
+        Err(e) => return abort(e),
+    };
+    if copy_in(&process::mapper(child), info_va, &info.to_bytes()).is_err() || !sched::start(tid) {
+        // Capabilities процесса уже у родителя: потомок просто не начнёт работу.
+        kprintln!("процесс {child}: стартовое сообщение или запуск не удались");
+        return Err(Error::Internal);
+    }
+    kprintln!(
+        "процесс {child} ({name}): {} байт ELF, кадров {pages}, передано capabilities {n}, главный поток {tid}",
+        elf.data.len()
+    );
+    kprintln!("@aid:proc-spawn pid={child} name={name} caps={n} pages={pages} thread={tid}");
+    Ok(handles_out)
+}
+
+/// Обработчик исключений потока или процесса (`ep` = 0 — снять).
+fn exception_set(pid: u32, target: u64, ep: u64) -> Result<[u64; 4], Error> {
+    let th = handle(target)?;
+    let cap = {
+        let mut cs = cspace(pid).lock();
+        let mut objs = OBJECTS.lock();
+        let cap = cs.resolve(th, &mut *objs).map_err(cap::to_abi)?;
+        objs.retain(cap.obj);
+        Held::owned(cap.granted())
+    };
+    // Сначала тип, затем права — как у всех вызовов (CSpace::lookup).
+    let target = match cap.obj.kind {
+        ObjKind::Thread => crate::excmsg::Target::Thread(cap.obj.id),
+        ObjKind::Process => crate::excmsg::Target::Process(cap.obj.id),
+        _ => return Err(cap::to_abi(CapError::WrongType)),
+    };
+    if !cap.rights.contains(Rights::MANAGE) {
+        return Err(cap::to_abi(CapError::AccessDenied));
+    }
+    let handler = match ep {
+        0 => None,
+        h => Some(lookup(pid, h, ObjKind::Endpoint, Rights::WRITE)?),
+    };
+    crate::excmsg::set(target, handler.as_ref().map(|c| (c.obj.id, c.badge)));
+    Ok([0; 4])
+}
+
+/// Отобразить объект памяти в процесс: права отображения не шире capability объекта.
+fn aspace_map(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let target = lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)?;
+    let mo = lookup(pid, a[1], ObjKind::MemObj, Rights::MAP)?;
+    let mut max = 0;
+    for (right, prot) in [
+        (Rights::READ, aid_abi::vm::PROT_READ),
+        (Rights::WRITE, aid_abi::vm::PROT_WRITE),
+        (Rights::EXECUTE, aid_abi::vm::PROT_EXEC),
+    ] {
+        if mo.rights.contains(right) {
+            max |= prot;
+        }
+    }
+    crate::vm::map(target.obj.id, mo.obj.id, a[2], a[3], a[4], a[5], max)?;
+    Ok([0; 4])
+}
+
+/// Имя для журнала из памяти программы (1..=16 байт UTF-8).
+fn name_arg(
+    pid: u32,
+    ptr: u64,
+    len: u64,
+    buf: &mut [u8; process::NAME_MAX],
+) -> Result<usize, Error> {
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&l| l > 0 && l <= process::NAME_MAX)
+        .ok_or(Error::InvalidArgs)?;
+    read_user(pid, ptr, &mut buf[..len])?;
+    core::str::from_utf8(&buf[..len]).map_err(|_| Error::InvalidArgs)?;
+    Ok(len)
+}
+
+/// Пустой процесс: адресное пространство без отображений, пустая CSpace, без потоков.
+fn process_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)?;
+    let mut name = [0u8; process::NAME_MAX];
+    let len = name_arg(pid, a[1], a[2], &mut name)?;
+    let name = core::str::from_utf8(&name[..len]).map_err(|_| Error::InvalidArgs)?;
+    let asid = process::asid_alloc().ok_or(Error::NoResources)?;
+    let mm = mm::state();
+    let mut s = store();
+    let Ok(mapper) = Mapper::new(&mut s, mm.granule, mm.va_bits) else {
+        process::asid_release(asid);
+        return Err(Error::NoMemory);
+    };
+    let Some(child) = process::create(mapper.root, asid) else {
+        process::destroy_tree(mapper.root);
+        process::asid_release(asid);
+        return Err(Error::NoResources);
+    };
+    process::add_pages(child, s.count as u64);
+    process::set_name(child, name);
+    let obj = ObjRef {
+        kind: ObjKind::Process,
+        id: child,
+    };
+    let mut cs = cspace(pid).lock();
+    let mut objs = OBJECTS.lock();
+    match cs.insert(Cap::new(obj, THREAD_RIGHTS)) {
+        Ok(h) => {
+            objs.retain(obj);
+            kprintln!("@aid:proc-create pid={child} name={name}");
+            Ok([h.raw(), 0, 0, 0])
+        }
+        Err(e) => {
+            drop(objs);
+            drop(cs);
+            process::discard(child);
+            Err(cap::to_abi(e))
+        }
+    }
+}
+
+/// Переместить capability в CSpace процесса (обе CSpace — в порядке номеров процессов,
+/// чтобы встречные передачи не заперли друг друга).
+fn handle_give(pid: u32, target_h: u64, h: u64) -> Result<[u64; 4], Error> {
+    let target_cap = lookup(pid, target_h, ObjKind::Process, Rights::MANAGE)?;
+    let target = target_cap.obj.id;
+    let h = handle(h)?;
+    if target == pid {
+        return Err(Error::InvalidArgs);
+    }
+    let (first, second) = if pid < target {
+        (pid, target)
+    } else {
+        (target, pid)
+    };
+    let mut a = cspace(first).lock();
+    let mut b = cspace(second).lock();
+    let (from, to) = if pid < target {
+        (&mut *a, &mut *b)
+    } else {
+        (&mut *b, &mut *a)
+    };
+    // Под блокировкой CSpace приёмника: разобранному процессу capability не отдаётся.
+    if !process::get(target).is_some_and(process::Process::accepts_caps) {
+        return Err(Error::BadState);
+    }
+    // CSpace ещё не запущенного приёмника — контейнер (`nest`).
+    if process::unstarted(target) {
+        nest::movable(&from.get(h).map_err(cap::to_abi)?)?;
+    }
+    let new = aid_cap::transfer(from, h, to, &mut *OBJECTS.lock()).map_err(cap::to_abi)?;
+    Ok([new.raw(), 0, 0, 0])
+}
+
+/// Прочитать запись загрузочного пакета в память программы.
+fn bootpkg_read(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    lookup(pid, a[0], ObjKind::BootPackage, Rights::READ)?;
+    let mut name = [0u8; aid_bootpkg::NAME_BYTES];
+    let len = usize::try_from(a[2])
+        .ok()
+        .filter(|&l| l > 0 && l <= aid_bootpkg::NAME_BYTES)
+        .ok_or(Error::InvalidArgs)?;
+    read_user(pid, a[1], &mut name[..len])?;
+    let name = core::str::from_utf8(&name[..len]).map_err(|_| Error::InvalidArgs)?;
+    let entry = package()
+        .and_then(|p| p.find(name))
+        .ok_or(Error::NotFound)?;
+    let size = entry.data.len();
+    let offset = usize::try_from(a[3])
+        .ok()
+        .filter(|&o| o <= size)
+        .ok_or(Error::OutOfRange)?;
+    let count = usize::try_from(a[5])
+        .unwrap_or(usize::MAX)
+        .min(size - offset);
+    write_user(pid, a[4], &entry.data[offset..offset + count])?;
+    Ok([count as u64, size as u64, 0, 0])
+}
+
+/// Канал: два конца — две capability у вызывающего.
+fn channel_create(pid: u32) -> Result<[u64; 4], Error> {
+    let (e0, e1) = crate::channel::create()?;
+    let mut cs = cspace(pid).lock();
+    let mut objs = OBJECTS.lock();
+    let obj = |id| ObjRef {
+        kind: ObjKind::Channel,
+        id,
+    };
+    match cs.insert(Cap::new(obj(e0), CHANNEL_RIGHTS)) {
+        Ok(h0) => match cs.insert(Cap::new(obj(e1), CHANNEL_RIGHTS)) {
+            Ok(h1) => Ok([h0.raw(), h1.raw(), 0, 0]),
+            Err(e) => {
+                let _ = cs.close(h0, &mut *objs);
+                objs.release(obj(e1));
+                Err(cap::to_abi(e))
+            }
+        },
+        Err(e) => {
+            objs.release(obj(e0));
+            objs.release(obj(e1));
+            Err(cap::to_abi(e))
+        }
+    }
+}
+
+/// Записать сообщение: capabilities изымаются из CSpace писателя только после того, как
+/// сообщение встало в очередь (всё — под блокировкой CSpace).
+fn channel_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    use aid_abi::channel::{CAPS_MAX, DATA_MAX};
+    let len = usize::try_from(a[2])
+        .ok()
+        .filter(|&l| l <= DATA_MAX)
+        .ok_or(Error::InvalidArgs)?;
+    let n = usize::try_from(a[4])
+        .ok()
+        .filter(|&n| n <= CAPS_MAX)
+        .ok_or(Error::InvalidArgs)?;
+    let mut data = [0u8; DATA_MAX];
+    read_user(pid, a[1], &mut data[..len])?;
+    let mut raw = [0u8; 4 * CAPS_MAX];
+    if n > 0 {
+        read_user(pid, a[3], &mut raw[..4 * n])?;
+    }
+    let mut handles = [Handle::INVALID; CAPS_MAX];
+    for (h, b) in handles.iter_mut().zip(raw.as_chunks::<4>().0).take(n) {
+        *h = Handle(u32::from_le_bytes(*b));
+    }
+    let handles = &handles[..n];
+    let end_h = handle(a[0])?;
+    // Вложение контейнеров проверяется под `nest::LOCK`, а он берётся до CSpace: увидев
+    // контейнер среди capabilities без него, проход начинается заново уже с ним.
+    let mut nesting = None;
+    let (held, pushed) = loop {
+        let mut cs = cspace(pid).lock();
+        let mut objs = OBJECTS.lock();
+        let end_cap = cs
+            .lookup(end_h, ObjKind::Channel, Rights::WRITE, &mut *objs)
+            .map_err(cap::to_abi)?;
+        let end = end_cap.obj;
+        let mut caps = [Cap::NULL; CAPS_MAX];
+        for (i, &h) in handles.iter().enumerate() {
+            let c = cs.resolve(h, &mut *objs).map_err(cap::to_abi)?;
+            if !c.rights.contains(Rights::TRANSFER) {
+                return Err(Error::AccessDenied);
+            }
+            // Конец нельзя отправить в собственный канал; дескриптор — не дважды.
+            if handles[..i].contains(&h)
+                || c.obj.kind == ObjKind::Channel && c.obj.id >> 1 == end.id >> 1
+            {
+                return Err(Error::InvalidArgs);
+            }
+            nest::movable(&c)?;
+            caps[i] = c;
+        }
+        let caps = &caps[..n];
+        if caps.iter().any(|c| nest::is_container(c.obj.kind)) {
+            if nesting.is_none() {
+                drop(objs);
+                drop(cs);
+                nesting = Some(nest::LOCK.lock());
+                continue;
+            }
+            // Сообщение ляжет в очередь другого конца: достижимый из передаваемых, он
+            // замкнул бы цикл.
+            let into = ObjRef {
+                kind: ObjKind::Channel,
+                id: end.id ^ 1,
+            };
+            if nest::reaches(caps, into) {
+                return Err(Error::InvalidArgs);
+            }
+        }
+        // Конец удержан до конца вызова: доставка читателю идёт уже без блокировок, и
+        // канал не должен уйти из-под неё.
+        objs.retain(end);
+        let held = Held::owned(end_cap);
+        let pushed = crate::channel::push_msg(end.id, &data[..len], caps)?;
+        for &h in handles {
+            // Проверено выше под той же блокировкой: изъятие не откажет.
+            let _ = cs.take(h, &mut *objs);
+        }
+        break (held, pushed);
+    };
+    // Доставка ниже сама берёт `nest::LOCK` для сообщения с контейнерами.
+    drop(nesting);
+    let end = held.obj;
+    if let Some(t) = pushed.reader {
+        crate::channel::complete_for(end.id ^ 1, t);
+    }
+    if pushed.pump {
+        crate::channel::pump(end.id ^ 1);
+    }
+    if let Some((n, bits)) = pushed.bind {
+        let _ = notify::signal(n, bits);
+    }
+    Ok([0; 4])
+}
+
+/// Привязать конец канала к уведомлению (привязка держит ссылку на уведомление).
+fn channel_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let end = lookup(pid, a[0], ObjKind::Channel, Rights::READ)?;
+    let notif = match a[1] {
+        0 => None,
+        h => Some(lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?),
+    };
+    let to = notif.as_ref().map(|n| (n.obj.id, a[2]));
+    if let Some((n, _)) = to {
+        notify::retain(n);
+    }
+    let (old, pending) = match crate::channel::bind(end.obj.id, to) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some((n, _)) = to {
+                notify::release(n);
+            }
+            return Err(e);
+        }
+    };
+    if let Some((n, _)) = old {
+        notify::release(n);
+    }
+    if let (Some((n, bits)), true) = (to, pending) {
+        let _ = notify::signal(n, bits);
+    }
+    Ok([0; 4])
+}
+
+/// Таймер, привязанный к уведомлению.
+fn timer_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let notif = lookup(pid, a[0], ObjKind::Notification, Rights::SIGNAL)?;
+    let n = notif.obj.id;
+    notify::retain(n);
+    match crate::ktimer::create(n, a[1]) {
+        Ok(id) => grant_new(pid, ObjKind::Timer, Some(id), TIMER_RIGHTS),
+        Err(e) => {
+            notify::release(n);
+            Err(e)
+        }
+    }
+}
+
+/// Кольцо в объекте памяти; ссылку на объект держит кольцо.
+/// `RING_REGISTER` (11.4): копия capability `h` (право `DUPLICATE`) — в слот `slot` кольца;
+/// `h` = 0 — очистить слот. Кольцо в слот не кладётся: копия держит объект, и кольцо,
+/// державшее себя — прямо или через другое кольцо, — не освободилось бы никогда.
+fn ring_register(pid: u32, ring: u64, slot: u64, h: u64) -> Result<[u64; 4], Error> {
+    // Вложение проверяется под `nest::LOCK` — он берётся до CSpace и держится до записи в
+    // слот.
+    let _nesting = (h != 0).then(|| nest::LOCK.lock());
+    let ring = lookup(pid, ring, ObjKind::Ring, Rights::WRITE)?;
+    let slot = usize::try_from(slot)
+        .ok()
+        .filter(|&s| (s as u64) < aid_abi::ring::FIXED_MAX)
+        .ok_or(Error::InvalidArgs)?;
+    let copy = if h == 0 {
+        None
+    } else {
+        let h = handle(h)?;
+        let mut cs = cspace(pid).lock();
+        let mut objs = OBJECTS.lock();
+        let cap = cs.resolve(h, &mut *objs).map_err(cap::to_abi)?;
+        if !cap.rights.contains(Rights::DUPLICATE) {
+            return Err(cap::to_abi(CapError::AccessDenied));
+        }
+        if cap.obj.kind == ObjKind::Ring {
+            return Err(Error::InvalidArgs);
+        }
+        nest::movable(&cap)?;
+        // Конец канала, из которого достижимо само кольцо, замкнул бы цикл.
+        if nest::reaches(core::slice::from_ref(&cap), ring.obj) {
+            return Err(Error::InvalidArgs);
+        }
+        objs.retain(cap.obj);
+        Some(cap)
+    };
+    if let Err(e) = crate::ring::register(ring.obj.id, pid, slot, copy) {
+        if let Some(cap) = copy {
+            cap::release_held(cap.obj);
+        }
+        return Err(e);
+    }
+    Ok([0; 4])
+}
+
+fn ring_create(pid: u32, mo: u64, entries: u64) -> Result<[u64; 4], Error> {
+    let entries = u32::try_from(entries).map_err(|_| Error::InvalidArgs)?;
+    let mo = lookup(pid, mo, ObjKind::MemObj, Rights::READ.union(Rights::WRITE))?;
+    // Своя ссылка кольца на объект памяти.
+    crate::vm::retain(mo.obj.id);
+    let id = crate::ring::create(mo.obj.id, entries)?;
+    grant_new(pid, ObjKind::Ring, Some(id), RING_RIGHTS)
+}
+
+/// Взять устройство: capability на его регистры и на его прерывание.
+fn device_claim(pid: u32, devs: u64, index: u64) -> Result<[u64; 4], Error> {
+    lookup(pid, devs, ObjKind::Devices, Rights::MANAGE)?;
+    let i = u32::try_from(index).map_err(|_| Error::NotFound)?;
+    crate::dev::claim(i)?;
+    let mmio = ObjRef {
+        kind: ObjKind::Mmio,
+        id: i,
+    };
+    let irq = ObjRef {
+        kind: ObjKind::Interrupt,
+        id: i,
+    };
+    let mut cs = cspace(pid).lock();
+    let mut objs = OBJECTS.lock();
+    if cs.capacity() - cs.count() < 2 {
+        drop(cs);
+        objs.release(mmio);
+        objs.release(irq);
+        return Err(Error::NoResources);
+    }
+    let rights = ROOT_RIGHTS
+        .union(Rights::READ)
+        .union(Rights::WRITE)
+        .union(Rights::MANAGE);
+    // Место проверено: вставки не откажут.
+    let hm = cs.insert(Cap::new(mmio, rights)).map_err(cap::to_abi)?;
+    let hi = cs.insert(Cap::new(irq, rights)).map_err(cap::to_abi)?;
+    Ok([hm.raw(), hi.raw(), 0, 0])
+}
+
+/// Привязать прерывание устройства к уведомлению (привязка держит ссылку на него).
+fn irq_bind(pid: u32, irq_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], Error> {
+    let dev = lookup(pid, irq_h, ObjKind::Interrupt, Rights::MANAGE)?;
+    let notif = lookup(pid, notif_h, ObjKind::Notification, Rights::SIGNAL)?;
+    let n = notif.obj.id;
+    notify::retain(n);
+    match crate::dev::irq_bind(dev.obj.id, n, bits) {
+        Ok(old) => {
+            if let Some(o) = old {
+                notify::release(o);
+            }
+            Ok([0; 4])
+        }
+        Err(e) => {
+            notify::release(n);
+            Err(e)
+        }
+    }
+}

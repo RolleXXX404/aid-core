@@ -1,0 +1,12 @@
+[package]
+name = "aidctl"
+description = "Отладочная утилита AID (debugCLI): doctor, build, run, test, gdb, explain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-bootpkg = { path = "../../kernel/bootpkg", features = ["std"] }
+aid-hwgraph = { path = "../../kernel/hwgraph" }

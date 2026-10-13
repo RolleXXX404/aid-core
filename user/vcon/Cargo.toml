@@ -1,0 +1,17 @@
+[package]
+name = "aid-vcon"
+description = "AID: драйвер virtio-console в EL0 (веха M3.4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-vcon"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }

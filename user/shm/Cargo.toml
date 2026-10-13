@@ -1,0 +1,17 @@
+[package]
+name = "aid-shm"
+description = "AID: проверка общей памяти — объект памяти, отображённый родителем (веха M2.6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-shm"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }

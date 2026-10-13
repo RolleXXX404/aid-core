@@ -1,0 +1,539 @@
+//! aidctl — отладочная утилита AID (debugCLI, раздел 18.7 AID-Kernel-Design.md).
+//!
+//! Контракт: отчёт для человека или JSON (`--json`); находки со стабильными
+//! кодами (`aidctl explain <код>`); коды выхода: 0 — порядок, 1 — есть ошибки,
+//! 2 — ошибка использования, 3 — сбой самой утилиты. Последний отчёт —
+//! `target/aidctl/last-report.json`.
+
+mod audit;
+mod catalog;
+mod doctor;
+mod elf;
+mod gdb;
+mod json;
+mod kbuild;
+mod lab;
+mod matrix;
+mod qemu;
+mod report;
+mod run;
+mod symbolize;
+mod test;
+mod util;
+
+use std::path::Path;
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+use aid_hwgraph::IsaLevel;
+
+use crate::json::Json;
+use crate::report::Report;
+use crate::run::RunOptions;
+
+const USAGE: &str = "\
+Использование: aidctl [--json] <команда> [параметры]
+
+Команды:
+  doctor                    проверить окружение: Rust, цель ядра, QEMU, gdb, память
+  check                     быстро: модульные тесты, clippy (ядро и хост), unsafe-audit
+  build [--level a0..a3|all] [--release]
+                            собрать образы arm64 Image в target/aid/
+  run [параметры машины]    собрать и запустить ядро в QEMU virt
+  run all [--release]       doctor + check + сборка всех уровней + матрица QEMU
+  test [unit|integ]         модульные тесты хоста и/или интеграционная матрица
+  gdb [параметры машины]    QEMU на паузе и gdb с символами ядра
+  symbolize <адрес>… [--level L] [--release] [--exact]
+                            адреса из @aid:bt → функция и строка (вычитает 4)
+  lab bench [--debug] [--save] [--level L]
+                            AID Labs: замер в инструкциях (QEMU -icount) — IPC, кольца,
+                            быстрый путь; release по умолчанию; --save — базовая линия
+  lab trace ipc|ring [--debug] [--level L] [--limit N]
+                            AID Labs: пошаговая трасса окна — раскладка по функциям и строкам
+  unsafe-audit              бюджет unsafe и комментарии SAFETY
+  explain [код]             объяснить код находки; без кода — список
+
+Параметры машины:
+  --cpu МОДЕЛЬ (cortex-a53)   --smp N (4)   --clusters N   --gic 2|3 (3)
+  --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
+  --release   --selftest brk,panic,undef|none   --halt   --timeout СЕК (60)
+  --append \"параметры ядра\"
+
+Коды выхода: 0 — порядок, 1 — есть ошибки, 2 — ошибка использования, 3 — сбой aidctl.";
+
+/// Разбор параметров без внешних крейтов.
+struct Args {
+    items: Vec<String>,
+}
+
+impl Args {
+    fn flag(&mut self, name: &str) -> bool {
+        match self.items.iter().position(|a| a == name) {
+            Some(i) => {
+                self.items.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn value(&mut self, name: &str) -> Result<Option<String>, String> {
+        if let Some(i) = self.items.iter().position(|a| a == name) {
+            if i + 1 >= self.items.len() {
+                return Err(format!("{name}: нужно значение"));
+            }
+            let value = self.items.remove(i + 1);
+            self.items.remove(i);
+            return Ok(Some(value));
+        }
+        let prefix = format!("{name}=");
+        Ok(self
+            .items
+            .iter()
+            .position(|a| a.starts_with(&prefix))
+            .map(|i| self.items.remove(i)[prefix.len()..].to_string()))
+    }
+
+    fn number(&mut self, name: &str, default: u32) -> Result<u32, String> {
+        match self.value(name)? {
+            Some(v) => v
+                .parse()
+                .map_err(|_| format!("{name}: ожидается число, получено «{v}»")),
+            None => Ok(default),
+        }
+    }
+
+    fn level(&mut self) -> Result<Option<IsaLevel>, String> {
+        match self.value("--level")? {
+            Some(v) => IsaLevel::parse(&v)
+                .map(Some)
+                .ok_or_else(|| format!("--level: неизвестный уровень «{v}» (a0..a3)")),
+            None => Ok(None),
+        }
+    }
+
+    /// Остаток — позиционные аргументы; неизвестный `--параметр` — ошибка.
+    fn finish(self) -> Result<Vec<String>, String> {
+        match self.items.iter().find(|a| a.starts_with("--")) {
+            Some(opt) => Err(format!("неизвестный параметр {opt}")),
+            None => Ok(self.items),
+        }
+    }
+}
+
+fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
+    let defaults = qemu::Machine::default();
+    let gic = match args.number("--gic", 3)? {
+        g @ (2 | 3) => g as u8,
+        g => return Err(format!("--gic: {g} (бывает 2 или 3)")),
+    };
+    let machine = qemu::Machine {
+        cpu: args.value("--cpu")?.unwrap_or(defaults.cpu),
+        smp: args.number("--smp", defaults.smp)?,
+        clusters: args.number("--clusters", 0)?,
+        gic,
+        el2: !args.flag("--el1"),
+        mem_mib: args.number("--mem", defaults.mem_mib)?,
+        append: args.value("--append")?.unwrap_or_default(),
+        timeout: Duration::from_secs(u64::from(args.number("--timeout", 60)?)),
+        serial: None,
+        initrd: None,
+        console: None,
+    };
+    if machine.smp == 0 || machine.smp > 512 {
+        return Err(format!("--smp: {} (1..512)", machine.smp));
+    }
+    if machine.gic == 2 && machine.smp > 8 {
+        return Err("GICv2 поддерживает не больше 8 ЦП-ядер".to_string());
+    }
+    Ok(RunOptions {
+        level: args.level()?,
+        release: args.flag("--release"),
+        selftest: args.value("--selftest")?,
+        halt: args.flag("--halt"),
+        echo,
+        machine,
+    })
+}
+
+enum Outcome {
+    Report(Report),
+    Done(u8),
+}
+
+fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> {
+    if args.items.is_empty() {
+        println!("{USAGE}");
+        return Ok(Outcome::Done(2));
+    }
+    let cmd = args.items.remove(0);
+    let report = match cmd.as_str() {
+        "help" | "-h" | "--help" => {
+            println!("{USAGE}");
+            return Ok(Outcome::Done(0));
+        }
+        "doctor" => {
+            args.finish()?;
+            doctor::run(root)
+        }
+        "check" => {
+            args.finish()?;
+            check(root)
+        }
+        "build" => {
+            let release = args.flag("--release");
+            let levels = match args.value("--level")?.as_deref() {
+                None => vec![IsaLevel::A0],
+                Some("all") => IsaLevel::ALL.to_vec(),
+                Some(v) => vec![
+                    IsaLevel::parse(v)
+                        .ok_or_else(|| format!("--level: неизвестный уровень «{v}»"))?,
+                ],
+            };
+            args.finish()?;
+            kbuild::run(root, &levels, release)
+        }
+        "run" if args.items.first().is_some_and(|a| a == "all") => {
+            args.items.remove(0);
+            let release = args.flag("--release");
+            args.finish()?;
+            run_all(root, release, !json)
+        }
+        "run" => {
+            let opts = run_options(&mut args, !json)?;
+            args.finish()?;
+            run::run(root, &opts)
+        }
+        "test" => {
+            let release = args.flag("--release");
+            let which = args.finish()?;
+            match which.first().map(String::as_str) {
+                None => {
+                    let mut r = Report::new("test");
+                    r.absorb(test::unit(root));
+                    r.absorb(test::integ(root, release, !json));
+                    r
+                }
+                Some("unit") => test::unit(root),
+                Some("integ") => test::integ(root, release, !json),
+                Some(other) => {
+                    return Err(format!("test: неизвестный набор «{other}» (unit|integ)"));
+                }
+            }
+        }
+        "gdb" => {
+            let opts = run_options(&mut args, true)?;
+            args.finish()?;
+            gdb::run(root, &opts)
+        }
+        "symbolize" => {
+            let level = args.level()?.unwrap_or(IsaLevel::A0);
+            let release = args.flag("--release");
+            let exact = args.flag("--exact");
+            let raw = args.finish()?;
+            if raw.is_empty() {
+                return Err("symbolize: нужен хотя бы один адрес".to_string());
+            }
+            let mut addrs = Vec::new();
+            for a in &raw {
+                let v = symbolize::parse_hex(a)
+                    .ok_or_else(|| format!("symbolize: «{a}» — не шестнадцатеричный адрес"))?;
+                addrs.push(if exact { v } else { v.saturating_sub(4) });
+            }
+            symbolize_cmd(root, level, release, &addrs)
+        }
+        "lab" if args.items.first().is_some_and(|a| a == "bench") => {
+            args.items.remove(0);
+            let release = !args.flag("--debug");
+            let save = args.flag("--save");
+            let level = args.level()?.unwrap_or(IsaLevel::A0);
+            args.finish()?;
+            lab::bench(root, level, release, save)
+        }
+        "lab" if args.items.first().is_some_and(|a| a == "trace") => {
+            args.items.remove(0);
+            let release = !args.flag("--debug");
+            let level = args.level()?.unwrap_or(IsaLevel::A0);
+            let limit = args.number("--limit", 200_000)?;
+            let which = args.finish()?;
+            let scenario = match which.first().map(String::as_str) {
+                Some(s) => lab::Scenario::parse(s)
+                    .ok_or_else(|| format!("lab trace: неизвестное окно «{s}» (ipc|ring)"))?,
+                None => return Err("lab trace: нужно окно — ipc или ring".to_string()),
+            };
+            lab::trace(root, scenario, level, release, limit)
+        }
+        "lab" => return Err("lab: нужна подкоманда — bench или trace".to_string()),
+        "unsafe-audit" => {
+            args.finish()?;
+            audit::run(root)
+        }
+        "explain" => return explain(&args.finish()?, json),
+        other => return Err(format!("неизвестная команда «{other}»")),
+    };
+    Ok(Outcome::Report(report))
+}
+
+/// Быстрая проверка после правок: модульные тесты, clippy, unsafe-audit.
+fn check(root: &Path) -> Report {
+    let mut r = Report::new("check");
+    r.absorb(test::unit(root));
+    r.absorb(clippy(root));
+    r.absorb(audit::run(root));
+    r
+}
+
+fn clippy(root: &Path) -> Report {
+    let mut r = Report::new("clippy");
+    let jobs = util::jobs().to_string();
+    let runs: [(&str, Vec<&str>); 2] = [
+        (
+            "хост",
+            vec![
+                "-p",
+                "aid-hwgraph",
+                "-p",
+                "aid-fdt",
+                "-p",
+                "aid-mm",
+                "-p",
+                "aid-time",
+                "-p",
+                "aid-sync",
+                "-p",
+                "aid-abi",
+                "-p",
+                "aid-elf",
+                "-p",
+                "aid-cap",
+                "-p",
+                "aid-sched",
+                "-p",
+                "aid-bootpkg",
+                "-p",
+                "aidctl",
+                "--all-targets",
+            ],
+        ),
+        (
+            "ядро и EL0",
+            vec![
+                "-p",
+                "aid-nucleus",
+                "-p",
+                "aid-init",
+                "-p",
+                "aid-sys",
+                "-p",
+                "aid-launch",
+                "-p",
+                "aid-echo",
+                "-p",
+                "aid-probe",
+                "-p",
+                "aid-shm",
+                "-p",
+                "aid-chan",
+                "-p",
+                "aid-vcon",
+                "-p",
+                "aid-shell",
+                "--target",
+                kbuild::TARGET,
+            ],
+        ),
+    ];
+    for (name, extra) in runs {
+        let mut cmd = Command::new(util::cargo());
+        cmd.current_dir(root)
+            .args(["clippy", "-q", "-j", &jobs])
+            .args(&extra)
+            .args(["--", "-D", "warnings"]);
+        let Some(out) = util::capture(&mut cmd) else {
+            r.error(
+                "AID-ENV-0001",
+                format!("не удалось запустить {}", util::cargo()),
+            );
+            continue;
+        };
+        if out.status.success() {
+            r.ok(&format!("clippy {name}"), "без замечаний");
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            r.error("AID-BLD-0005", format!("clippy {name}: есть замечания"))
+                .details = util::error_lines(&stderr, 16);
+        }
+    }
+    r
+}
+
+fn run_all(root: &Path, release: bool, echo: bool) -> Report {
+    let mut r = Report::new("run all");
+    r.absorb(doctor::run(root));
+    r.absorb(check(root));
+    r.absorb(kbuild::run(root, &IsaLevel::ALL, release));
+    if qemu::version().is_some() {
+        r.absorb(test::integ(root, release, echo));
+    }
+    r
+}
+
+fn symbolize_cmd(root: &Path, level: IsaLevel, release: bool, addrs: &[u64]) -> Report {
+    let mut r = Report::new("symbolize");
+    let elf = root
+        .join("target")
+        .join("aid")
+        .join(format!("{}.elf", kbuild::artifact_stem(level, release)));
+    if !elf.is_file() {
+        r.error(
+            "AID-BLD-0002",
+            format!("нет {} — сначала aidctl build", util::rel(root, &elf)),
+        );
+        return r;
+    }
+    if !symbolize::available() {
+        r.error("AID-ENV-0005", "addr2line не найден");
+        return r;
+    }
+    let texts = symbolize::lookup(root, &elf, addrs);
+    let mut items = Vec::new();
+    for (addr, text) in addrs.iter().zip(&texts) {
+        r.ok(&format!("{addr:#x}"), text.clone());
+        items.push(
+            Json::obj()
+                .with("addr", format!("{addr:#x}"))
+                .with("symbol", text),
+        );
+    }
+    r.data = Json::obj()
+        .with("elf", util::rel(root, &elf))
+        .with("frames", items);
+    r
+}
+
+fn explain(codes: &[String], json: bool) -> Result<Outcome, String> {
+    let entries: Vec<&catalog::Entry> = if codes.is_empty() {
+        catalog::CATALOG.iter().collect()
+    } else {
+        let mut found = Vec::new();
+        for code in codes {
+            found.push(
+                catalog::lookup(code)
+                    .ok_or_else(|| format!("explain: неизвестный код «{code}»"))?,
+            );
+        }
+        found
+    };
+    if json {
+        let list: Vec<Json> = entries
+            .iter()
+            .map(|e| {
+                Json::obj()
+                    .with("code", e.code)
+                    .with("title", e.title)
+                    .with("why", e.why)
+                    .with("fix", e.fix)
+            })
+            .collect();
+        println!("{}", Json::Arr(list).pretty());
+    } else if codes.is_empty() {
+        for e in entries {
+            println!("{}  {}", e.code, e.title);
+        }
+    } else {
+        for e in entries {
+            println!(
+                "{} — {}\n  Почему: {}\n  Как исправить: {}\n",
+                e.code, e.title, e.why, e.fix
+            );
+        }
+    }
+    Ok(Outcome::Done(0))
+}
+
+fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("aidctl: внутренняя ошибка: {info}");
+        std::process::exit(3);
+    }));
+    let mut items: Vec<String> = std::env::args().skip(1).collect();
+    let json = match items.iter().position(|a| a == "--json") {
+        Some(i) => {
+            items.remove(i);
+            true
+        }
+        None => false,
+    };
+    let root = util::workspace_root();
+    let report = match dispatch(&root, Args { items }, json) {
+        Ok(Outcome::Report(r)) => r,
+        Ok(Outcome::Done(code)) => return ExitCode::from(code),
+        Err(msg) => {
+            eprintln!("aidctl: {msg}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let saved = report.save(&root);
+    if json {
+        println!("{}", report.to_json().pretty());
+    } else {
+        report.print_pretty();
+        if let Ok(path) = &saved {
+            println!("Отчёт: {}", util::rel(&root, path));
+        }
+    }
+    match saved {
+        Ok(_) => ExitCode::from(report.exit_code() as u8),
+        Err(e) => {
+            eprintln!("aidctl: не удалось сохранить отчёт: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Args {
+        Args {
+            items: list.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn parse_run_options() {
+        let mut a = args(&[
+            "--cpu",
+            "max",
+            "--smp=8",
+            "--clusters",
+            "2",
+            "--el1",
+            "--selftest",
+            "brk,panic",
+            "x",
+        ]);
+        let o = run_options(&mut a, false).unwrap();
+        assert_eq!(
+            (
+                o.machine.cpu.as_str(),
+                o.machine.smp,
+                o.machine.clusters,
+                o.machine.el2
+            ),
+            ("max", 8, 2, false)
+        );
+        assert_eq!(o.selftest.as_deref(), Some("brk,panic"));
+        assert_eq!(a.finish().unwrap(), ["x"]);
+    }
+
+    #[test]
+    fn usage_errors() {
+        assert!(run_options(&mut args(&["--gic", "4"]), false).is_err());
+        assert!(run_options(&mut args(&["--gic", "2", "--smp", "16"]), false).is_err());
+        assert!(run_options(&mut args(&["--smp", "abc"]), false).is_err());
+        assert!(args(&["--bogus"]).finish().is_err());
+        assert!(args(&["--level"]).level().is_err());
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "aid-bootpkg"
+description = "AID: загрузочный пакет без unsafe — формат, разбор с проверками, сборка (std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Сборка пакета (aidctl на хосте).
+std = []

@@ -1,0 +1,412 @@
+//! `aidctl run`: собрать образ, запустить в QEMU, разобрать вывод ядра.
+
+use std::path::{Path, PathBuf};
+
+use aid_hwgraph::IsaLevel;
+
+use crate::json::Json;
+use crate::kbuild;
+use crate::qemu::{self, Event, Machine, Outcome};
+use crate::report::Report;
+use crate::symbolize::{self, parse_hex};
+
+/// Чем должна закончиться загрузка.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Expected {
+    Clean,
+    Panic,
+    Exception,
+}
+
+impl Expected {
+    pub fn from_selftest(list: &str) -> Expected {
+        let names: Vec<&str> = list.split(',').collect();
+        if names
+            .iter()
+            .any(|n| matches!(*n, "undef" | "rodata" | "nx"))
+        {
+            Expected::Exception
+        } else if names.contains(&"panic") {
+            Expected::Panic
+        } else {
+            Expected::Clean
+        }
+    }
+}
+
+pub struct RunOptions {
+    pub machine: Machine,
+    pub level: Option<IsaLevel>,
+    pub release: bool,
+    pub selftest: Option<String>,
+    pub halt: bool,
+    pub echo: bool,
+}
+
+/// Лучший уровень ISA для модели ЦП QEMU.
+pub fn auto_level(cpu: &str) -> IsaLevel {
+    match cpu {
+        "cortex-a55" | "cortex-a76" | "cortex-a78ae" | "neoverse-n1" | "neoverse-v1" => {
+            IsaLevel::A1
+        }
+        "cortex-a710" | "neoverse-n2" | "max" => IsaLevel::A2,
+        _ => IsaLevel::A0,
+    }
+}
+
+/// Строка параметров ядра (`-append`).
+pub fn bootargs(selftest: Option<&str>, halt: bool, extra: &str) -> String {
+    let mut parts = Vec::new();
+    if let Some(list) = selftest {
+        parts.push(format!("aid.selftest={list}"));
+    }
+    if halt {
+        parts.push("aid.halt=1".to_string());
+    }
+    if !extra.is_empty() {
+        parts.push(extra.to_string());
+    }
+    parts.join(" ")
+}
+
+pub fn run(root: &Path, opts: &RunOptions) -> Report {
+    let mut r = Report::new("run");
+    if qemu::version().is_none() {
+        r.error("AID-ENV-0003", format!("не найден {}", qemu::binary()));
+        return r;
+    }
+    let level = opts.level.unwrap_or_else(|| auto_level(&opts.machine.cpu));
+    let Some(built) = kbuild::build(root, level, opts.release, &mut r) else {
+        return r;
+    };
+    let mut machine = opts.machine.clone();
+    machine.append = bootargs(opts.selftest.as_deref(), opts.halt, &machine.append);
+    machine.initrd = Some(built.package.clone());
+    machine.console = console_files(root);
+    let outcome = qemu::run(&machine, &built.image, &[], opts.echo);
+    if outcome.event("init").is_some() {
+        check_console(root, &machine.console, &mut r);
+    }
+    let expected = Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""));
+    let data = analyze(root, &built.elf, &outcome, expected, &mut r);
+    r.data = data
+        .with("image", built.to_json(root))
+        .with("qemu", machine.args(&built.image).join(" "));
+    r
+}
+
+fn event_json(e: &Event) -> Json {
+    Json::Obj(
+        e.fields
+            .iter()
+            .map(|(k, v)| (k.clone(), Json::Str(v.clone())))
+            .collect(),
+    )
+}
+
+/// Разобрать вывод ядра: находки — в `r`, данные — в результат.
+pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &mut Report) -> Json {
+    let mut data = Json::obj()
+        .with("exit_code", out.exit.map(i64::from))
+        .with("timed_out", out.timed_out)
+        .with("log", out.lines.iter().map(Json::from).collect::<Vec<_>>());
+    if let Some(err) = &out.spawn_error {
+        r.error("AID-RUN-0001", err.clone());
+        return data;
+    }
+    if out.lines.iter().all(|l| l.trim().is_empty()) {
+        r.error("AID-RUN-0003", "ядро ничего не вывело в консоль")
+            .details = out.stderr.lines().take(5).map(str::to_string).collect();
+        return data;
+    }
+    for name in ["boot", "platform", "hw", "features", "done"] {
+        if let Some(e) = out.event(name) {
+            data.set(name, event_json(e));
+        }
+    }
+    data.set(
+        "cpus",
+        out.events_named("cpu").map(event_json).collect::<Vec<_>>(),
+    );
+
+    let frames = symbolize::backtrace(root, elf, out);
+    let frame_lines: Vec<String> = frames
+        .iter()
+        .map(|f| format!("#{} {:#x} {}", f.n, f.pc, f.text))
+        .collect();
+    data.set(
+        "backtrace",
+        frame_lines.iter().map(Json::from).collect::<Vec<_>>(),
+    );
+
+    if let Some(p) = out.event("panic") {
+        let msg = format!(
+            "паника: {} ({}:{})",
+            p.get("msg").unwrap_or("?"),
+            p.get("file").unwrap_or("?"),
+            p.get("line").unwrap_or("?")
+        );
+        if expected == Expected::Panic {
+            r.ok("ожидаемая паника", msg);
+        } else {
+            r.error("AID-CRS-0001", msg).details = frame_lines.clone();
+        }
+    }
+    if let Some(e) = out.event("exception") {
+        let place = e
+            .get("elr")
+            .and_then(parse_hex)
+            .and_then(|a| symbolize::lookup(root, elf, &[a]).pop())
+            .unwrap_or_else(|| "?".to_string());
+        let msg = format!(
+            "исключение {} (EC {}) в {place}",
+            e.get("class").unwrap_or("?"),
+            e.get("ec").unwrap_or("?")
+        );
+        if expected == Expected::Exception {
+            r.ok("ожидаемое исключение", msg);
+        } else {
+            r.error("AID-CRS-0002", msg).details = frame_lines.clone();
+        }
+    }
+    for st in out.events_named("selftest") {
+        let name = st.get("name").unwrap_or("?");
+        match st.get("result") {
+            Some("ok") => r.ok(&format!("самопроверка {name}"), "ok"),
+            other => {
+                let reason = st
+                    .get("reason")
+                    .map(|r| format!(" — {r}"))
+                    .unwrap_or_default();
+                r.error(
+                    "AID-TST-0003",
+                    format!("самопроверка {name}: {}{reason}", other.unwrap_or("?")),
+                );
+            }
+        }
+    }
+    for (event, title) in [("ipc", "IPC ping-pong"), ("ipcx", "IPC между процессами")]
+    {
+        if let Some(ipc) = out.event(event) {
+            let slow = match ipc.get("slow_ns") {
+                Some("0") | None => "нет второго ЦП-ядра".to_string(),
+                Some(ns) => format!("{ns} нс между ЦП-ядрами"),
+            };
+            r.ok(
+                title,
+                format!(
+                    "{} нс за круг на одном ЦП-ядре, {slow}",
+                    ipc.get("fast_ns").unwrap_or("?")
+                ),
+            );
+        }
+    }
+    if let Some(ring) = out.event("ring") {
+        r.ok(
+            "кольца",
+            format!(
+                "{} нс за вход с 32 операциями ({} — на зарегистрированном дескрипторе), {} нс \
+                 за 32 системных вызова",
+                ring.get("enter32_ns").unwrap_or("?"),
+                ring.get("fixed32_ns").unwrap_or("?"),
+                ring.get("sys32_ns").unwrap_or("?")
+            ),
+        );
+    }
+    let tail: Vec<String> = out.lines.iter().rev().take(6).rev().cloned().collect();
+    match out.event("done").and_then(|e| e.get("status")) {
+        Some("ok") if expected != Expected::Clean => {
+            r.error(
+                "AID-TST-0002",
+                "ожидался сбой самопроверки, а загрузка завершилась штатно",
+            );
+        }
+        Some("ok") => r.ok("загрузка", boot_summary(out)),
+        Some(_) => {}
+        None if out.timed_out => {
+            r.error("AID-RUN-0002", "ядро не дошло до @aid:done")
+                .details = tail;
+        }
+        None => {
+            let mut details = tail;
+            details.extend(out.stderr.lines().take(4).map(str::to_string));
+            r.error(
+                "AID-RUN-0001",
+                format!("QEMU завершился (код {:?}) до @aid:done", out.exit),
+            )
+            .details = details;
+        }
+    }
+    data
+}
+
+/// «режим K, EL1, ЦП-ядер 4/4, кластеров 1, уровень A0».
+pub fn boot_summary(out: &Outcome) -> String {
+    let get = |ev: &str, key: &str| {
+        out.event(ev)
+            .and_then(|e| e.get(key))
+            .unwrap_or("?")
+            .to_string()
+    };
+    format!(
+        "режим {}, EL{}, ЦП-ядер {}/{}, кластеров {}, уровень системы {}, образ {}",
+        get("boot", "mode"),
+        get("boot", "el"),
+        get("hw", "probed"),
+        get("hw", "cores"),
+        get("hw", "clusters"),
+        get("hw", "sys_level"),
+        get("boot", "image")
+    )
+}
+
+/// Файлы virtio-console: ввод (сценарий для оболочки) и вывод; ввод пересоздаётся.
+pub fn console_files(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dir = root.join("target").join("aidctl");
+    std::fs::create_dir_all(&dir).ok()?;
+    let (input, output) = (dir.join("vcon.in"), dir.join("vcon.out"));
+    std::fs::write(&input, CONSOLE_SCRIPT).ok()?;
+    let _ = std::fs::remove_file(&output);
+    Some((input, output))
+}
+
+/// Что «набирает» на консоли сценарий проверки: команды оболочки AID.
+pub const CONSOLE_SCRIPT: &str = "help\necho привет из оболочки\nuptime\ncores\nexit\n";
+/// Что должно быть в выводе консоли: строки init до и после перезапуска драйвера и
+/// ответы оболочки на сценарий.
+pub const CONSOLE_MARKERS: [&str; 6] = [
+    "AID: консоль virtio работает",
+    "AID: консоль после перезапуска драйвера",
+    "оболочка AID",
+    "привет из оболочки",
+    "время работы:",
+    "до свидания",
+];
+
+/// Проверить вывод virtio-console после запуска.
+pub fn check_console(root: &Path, console: &Option<(PathBuf, PathBuf)>, r: &mut Report) {
+    let Some((_, output)) = console else {
+        return;
+    };
+    let text = std::fs::read_to_string(output).unwrap_or_default();
+    let missing: Vec<&str> = CONSOLE_MARKERS
+        .iter()
+        .copied()
+        .filter(|m| !text.contains(m))
+        .collect();
+    if missing.is_empty() {
+        r.ok(
+            "virtio-console",
+            format!(
+                "драйвер перезапущен, оболочка выполнила сценарий — {} ({} байт)",
+                crate::util::rel(root, output),
+                text.len()
+            ),
+        );
+    } else {
+        r.error(
+            "AID-TST-0002",
+            format!("в выводе virtio-console нет: {}", missing.join(", ")),
+        )
+        .details = text.lines().take(12).map(str::to_string).collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_and_args() {
+        assert_eq!(auto_level("cortex-a53"), IsaLevel::A0);
+        assert_eq!(auto_level("cortex-a76"), IsaLevel::A1);
+        assert_eq!(auto_level("max"), IsaLevel::A2);
+        assert_eq!(
+            bootargs(Some("brk,panic"), true, "x=1"),
+            "aid.selftest=brk,panic aid.halt=1 x=1"
+        );
+        assert_eq!(Expected::from_selftest("brk,undef"), Expected::Exception);
+        assert_eq!(Expected::from_selftest("brk"), Expected::Clean);
+    }
+
+    #[test]
+    fn analyze_clean_boot_and_panic() {
+        let lines = [
+            "@aid:boot ver=0.1.0 image=A0 entry_el=2 mode=K el=1",
+            "@aid:hw cores=4 probed=4 clusters=1 classes=1 sys_level=A0",
+            "@aid:selftest name=brk result=ok",
+            "@aid:done status=ok",
+        ];
+        let out = Outcome {
+            events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            exit: Some(0),
+            ..Outcome::default()
+        };
+        let mut r = Report::new("run");
+        analyze(
+            Path::new("/"),
+            Path::new("/nonexistent.elf"),
+            &out,
+            Expected::Clean,
+            &mut r,
+        );
+        assert!(
+            !r.has_errors(),
+            "{:?}",
+            r.findings.iter().map(|f| &f.message).collect::<Vec<_>>()
+        );
+        assert!(
+            r.checks
+                .iter()
+                .any(|c| c.detail.contains("режим K, EL1, ЦП-ядер 4/4"))
+        );
+
+        let lines = [
+            "@aid:panic core=0x0 file=\"a.rs\" line=3 msg=\"boom\"",
+            "@aid:done status=panic",
+        ];
+        let out = Outcome {
+            events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            ..Outcome::default()
+        };
+        let mut r = Report::new("run");
+        analyze(
+            Path::new("/"),
+            Path::new("/nonexistent.elf"),
+            &out,
+            Expected::Clean,
+            &mut r,
+        );
+        assert_eq!(r.findings[0].code, "AID-CRS-0001");
+        assert!(r.findings[0].message.contains("boom (a.rs:3)"));
+    }
+
+    #[test]
+    fn analyze_silence_and_timeout() {
+        let mut r = Report::new("run");
+        analyze(
+            Path::new("/"),
+            Path::new("/x"),
+            &Outcome::default(),
+            Expected::Clean,
+            &mut r,
+        );
+        assert_eq!(r.findings[0].code, "AID-RUN-0003");
+        let out = Outcome {
+            lines: vec!["AID Nucleus".into()],
+            timed_out: true,
+            ..Outcome::default()
+        };
+        let mut r = Report::new("run");
+        analyze(
+            Path::new("/"),
+            Path::new("/x"),
+            &out,
+            Expected::Clean,
+            &mut r,
+        );
+        assert_eq!(r.findings[0].code, "AID-RUN-0002");
+    }
+}

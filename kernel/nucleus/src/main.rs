@@ -1,0 +1,267 @@
+//! AID Nucleus — ядро ОС AID для AArch64 (ARMv8.0+). Веха M1 «Каркас».
+//!
+//! Путь загрузки: `boot.S` (заголовок arm64 Image, .bss, релокации, стек,
+//! векторы) → [`aid_boot_main`] в EL входа: DT, консоль, опрос ЦП-ядер, выбор
+//! режима H/K/E → [`kmain`] в EL ядра: сводка, таблицы страниц, включение MMU →
+//! [`kmain_va`] по виртуальным адресам: релокации KASLR, W^X, самопроверки.
+#![no_std]
+#![no_main]
+
+mod arch;
+mod bootargs;
+mod cap;
+mod channel;
+mod console;
+mod dev;
+mod excmsg;
+mod frames;
+mod ipc;
+mod ipi;
+mod irq;
+mod ktimer;
+mod lock;
+mod mm;
+mod mmio;
+mod nest;
+mod notify;
+mod panic;
+mod percore;
+mod platform;
+mod process;
+mod racy;
+mod ring;
+mod sched;
+mod schedctx;
+mod selftest;
+mod sleep;
+mod smp;
+mod summary;
+mod thread;
+mod timer;
+mod user;
+mod vm;
+mod wait;
+mod waitaddr;
+
+use aid_fdt::Fdt;
+use aid_hwgraph::{BootMode, FeatureSet, IdRegs, IsaLevel};
+
+use crate::arch::psci;
+use crate::platform::Platform;
+use crate::racy::RacyCell;
+use crate::smp::MAX_CORES;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Уровень ISA, под который собран образ: задаёт aidctl через `AID_ISA_LEVEL`.
+pub const IMAGE_LEVEL: IsaLevel = level_from_env(option_env!("AID_ISA_LEVEL"));
+
+const fn level_from_env(value: Option<&str>) -> IsaLevel {
+    let Some(value) = value else {
+        return IsaLevel::A0;
+    };
+    match value.as_bytes() {
+        [b'a' | b'A', b'1'] => IsaLevel::A1,
+        [b'a' | b'A', b'2'] => IsaLevel::A2,
+        [b'a' | b'A', b'3'] => IsaLevel::A3,
+        _ => IsaLevel::A0,
+    }
+}
+
+/// Итог ранней загрузки — общий для пути через EL2 и через EL1.
+pub struct BootState {
+    pub dtb: usize,
+    pub base: usize,
+    pub entry_el: u8,
+    pub mode: BootMode,
+    pub system: FeatureSet,
+    pub best: IsaLevel,
+    pub classes: usize,
+    pub platform: Platform,
+}
+
+static STATE: RacyCell<Option<BootState>> = RacyCell::new(None);
+
+/// Первая функция на Rust; зовётся из boot.S в EL входа.
+#[unsafe(no_mangle)]
+extern "C" fn aid_boot_main(dtb: usize, load_delta: usize, entry_el: u64) -> ! {
+    arch::set_load_delta(load_delta);
+    let base = arch::image_base();
+    // SAFETY: загрузчик передал адрес DTB в x0 (протокол arm64 Image); блоб неизменен.
+    let Ok(fdt) = (unsafe { Fdt::from_raw(dtb as *const u8) }) else {
+        // Без DT нет ни консоли, ни описания железа — сообщить некуда.
+        arch::halt();
+    };
+    let platform = platform::discover(&fdt);
+    if let Some(uart) = platform.uart {
+        console::init_pl011(uart as usize);
+    }
+    kprintln!();
+    kprintln!(
+        "AID Nucleus {VERSION} · образ {} ({}) · веха M0",
+        IMAGE_LEVEL.name(),
+        IMAGE_LEVEL.title()
+    );
+    bootargs::parse(platform.bootargs);
+    psci::set_conduit(platform.psci);
+
+    let entry_el = entry_el as u8;
+    smp::discover(&fdt);
+    smp::probe(entry_el);
+    summary::stage("probe");
+
+    let mut regs = [IdRegs::ZERO; MAX_CORES];
+    let mut n = 0;
+    for cpu in smp::table().cpus().iter().filter(|c| c.state.ok()) {
+        regs[n] = cpu.regs;
+        n += 1;
+    }
+    let system = aid_hwgraph::system_features(&regs[..n]);
+    let mut class_of = [0u8; MAX_CORES];
+    let classes = aid_hwgraph::classify(&regs[..n], &mut class_of);
+    smp::set_classes(&class_of[..n]);
+
+    let Some(mode) = BootMode::choose(entry_el, system) else {
+        panic!("неподдерживаемый уровень исключений при входе: EL{entry_el}");
+    };
+    let best = IsaLevel::best(system);
+    if IMAGE_LEVEL > best {
+        panic!(
+            "образ {} требует функций, которых нет у всех ЦП-ядер: {}",
+            IMAGE_LEVEL.name(),
+            summary::Missing(system, IMAGE_LEVEL)
+        );
+    }
+    // SAFETY: единственная запись, до любого чтения; работает одно ЦП-ядро.
+    unsafe {
+        *STATE.get() = Some(BootState {
+            dtb,
+            base,
+            entry_el,
+            mode,
+            system,
+            best,
+            classes,
+            platform,
+        })
+    };
+
+    kprintln!(
+        "Вход в EL{entry_el} → режим {}: {}",
+        mode.letter(),
+        mode.description()
+    );
+    match mode {
+        BootMode::Vhe => {
+            // SAFETY: EL2, MMU выключен, VHE есть у всех ЦП-ядер (BootMode::choose).
+            unsafe { arch::enter_vhe() };
+            kmain()
+        }
+        BootMode::Classic => {
+            let (_, stack_top) = arch::boot_stack();
+            arch::drop_to_el1(kmain_el1, stack_top, 0)
+        }
+        BootMode::El1Only => kmain(),
+    }
+}
+
+extern "C" fn kmain_el1(_arg: usize) -> ! {
+    kmain()
+}
+
+fn boot_state() -> &'static mut BootState {
+    // SAFETY: STATE записан в aid_boot_main до перехода сюда; дальше его правит
+    // только загрузочное ЦП-ядро.
+    match unsafe { (*STATE.get()).as_mut() } {
+        Some(state) => state,
+        None => panic!("BootState не заполнен"),
+    }
+}
+
+/// Ядро в своём EL, MMU выключен: сводка, таблицы страниц, включение MMU.
+fn kmain() -> ! {
+    let state = boot_state();
+    summary::print(state);
+    mm::switch(state, kmain_va)
+}
+
+/// Вторичное ЦП-ядро по VA (из `aid_secondary_entry` через `aid_mmu_on`).
+extern "C" fn secondary_main(index: usize) -> ! {
+    let state = boot_state();
+    arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe));
+    arch::disable_ttbr0();
+    let stack = percore::get(index)
+        .and_then(|c| c.stack())
+        .unwrap_or((0, 0));
+    percore::set_current(index, stack);
+    if let Err(e) = irq::init_cpu() {
+        panic!("GIC ЦП-ядра {index}: {e}");
+    }
+    timer::init_cpu();
+    if let Some(core) = percore::current() {
+        core.online.store(1, core::sync::atomic::Ordering::Release);
+    }
+    sched::idle()
+}
+
+/// Ядро по виртуальным адресам (верхняя половина, TTBR1).
+extern "C" fn kmain_va(_arg: usize) -> ! {
+    let mm = mm::state();
+    // Консоль — первой: UART больше не доступен по физическому адресу.
+    console::init_pl011(mm.uart_va);
+    // Указатели в данных (vtable, GOT) пока физические: их видно через TTBR0.
+    // SAFETY: образ отображён по kva_base, .rodata ещё доступна на запись.
+    if !unsafe { arch::relocate(mm.kaslr_offset) } {
+        panic!("релокация не R_AARCH64_RELATIVE");
+    }
+    arch::set_load_delta(mm.kaslr_offset);
+    // Память теперь Normal: RMW-атомики разрешены — включить блокировку консоли
+    // и данные загрузочного ЦП-ядра.
+    console::enable_lock();
+    percore::set_current(smp::boot_index(), arch::boot_stack());
+    let state = boot_state();
+    arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe));
+    mm::finish_switch();
+    // Старые ссылки в DTB были физическими — перечитать через линейное отображение.
+    // SAFETY: DTB лежит в ОЗУ, а ОЗУ отображено линейно; содержимое не менялось.
+    match unsafe { Fdt::from_raw(mm::phys_to_virt(state.dtb) as *const u8) } {
+        Ok(fdt) => state.platform = platform::discover(&fdt),
+        Err(e) => panic!("DTB по линейному адресу: {e}"),
+    }
+    summary::stage("mmu");
+    summary::print_mm(state);
+    frames::init();
+    if let Err(e) = percore::attach_data(smp::boot_index()) {
+        panic!("данные ядра: {e}");
+    }
+    thread::init();
+    summary::print_frames();
+    let vhe = state.mode == BootMode::Vhe;
+    if let Err(e) = irq::init(&state.platform).and_then(|_| timer::init(&state.platform, vhe)) {
+        panic!("прерывания: {e}");
+    }
+    if let Err(e) = ipi::init() {
+        panic!("почтовые ящики: {e}");
+    }
+    let devices = dev::init(&state.platform);
+    kprintln!("Устройства для драйверов EL0: {devices} (virtio-mmio)");
+    kprintln!("@aid:devices count={devices}");
+    if let Some(core) = percore::current() {
+        core.online.store(1, core::sync::atomic::Ordering::Release);
+    }
+    summary::print_irq();
+    summary::stage("irq");
+    let smp = smp::start_secondaries(state.mode, secondary_main);
+    summary::stage("smp");
+    summary::print_smp(&smp);
+    selftest::run();
+    summary::stage("selftests");
+    user::run_init(state.platform.initrd, after_init)
+}
+
+/// После завершения init (код уже напечатан строкой `@aid:init exit=…`).
+fn after_init(_code: i64) -> ! {
+    summary::stage("init");
+    summary::print_time();
+    panic::finish(true)
+}

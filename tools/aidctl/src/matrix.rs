@@ -1,0 +1,452 @@
+//! Интеграционная матрица QEMU: модели ЦП × EL входа × GIC × топология × память.
+
+use aid_hwgraph::IsaLevel;
+
+/// Кейс: машина, параметры ядра и ожидания `(событие, ключ, значение)` по строкам `@aid:`.
+pub struct Case {
+    pub name: &'static str,
+    pub cpu: &'static str,
+    pub smp: u32,
+    pub clusters: u32,
+    pub gic: u8,
+    pub el2: bool,
+    /// `None` — уровень по модели ЦП (run::auto_level).
+    pub level: Option<IsaLevel>,
+    pub selftest: &'static str,
+    /// Дополнительные параметры ядра.
+    pub append: &'static str,
+    pub expect: &'static [(&'static str, &'static str, &'static str)],
+    /// Подстрока, которая должна найтись в символизированном бэктрейсе.
+    pub crash_symbol: Option<&'static str>,
+}
+
+type Expect = (&'static str, &'static str, &'static str);
+
+const OK: Expect = ("done", "status", "ok");
+const BRK_OK: Expect = ("selftest", "result", "ok");
+const MMU_ON: Expect = ("mm", "mmu", "on");
+const G4K: Expect = ("mm", "granule", "4K");
+const G16K: Expect = ("mm", "granule", "16K");
+const KASLR_ON: Expect = ("mm", "kaslr", "on");
+const FRAMES: Expect = ("selftest", "name", "frames");
+const IRQ: Expect = ("selftest", "name", "irq");
+const TIMERS: Expect = ("selftest", "name", "timers");
+/// Без тика: за 10 мс простоя — ни одного прерывания таймера.
+const TICKLESS: Expect = ("selftest", "idle_irqs", "0");
+const SMP_TEST: Expect = ("selftest", "name", "smp");
+const NO_DROPS: Expect = ("selftest", "dropped", "0");
+/// init отработал в EL0 и вышел с кодом 0.
+const INIT_OK: Expect = ("init", "exit", "0");
+const INIT_SPOKE: Expect = ("user", "name", "init");
+/// Завершение init закрыло все его capabilities: отзывателей-сирот не осталось.
+const CAPS_CLEAN: Expect = ("caps", "revokers", "0");
+/// Все потоки init разобраны: слоты TCB вернулись в таблицу.
+const THREADS_CLEAN: Expect = ("sched", "live_threads", "0");
+/// Процессы из загрузочного пакета завершились, их адресные пространства разобраны без
+/// расхождений в кадрах.
+const PROCS_CLEAN: Expect = ("proc", "live", "0");
+const PAGES_CLEAN: Expect = ("proc", "leaked_pages", "0");
+/// Объекты памяти освобождены вместе с последними ссылками на них.
+const MEMOBJS_CLEAN: Expect = ("vm", "memobjs", "0");
+/// Каналы освобождены вместе с последними capabilities на их концы.
+const CHANNELS_CLEAN: Expect = ("objs", "channels", "0");
+const TIMERS_CLEAN: Expect = ("objs", "timers", "0");
+const RINGS_CLEAN: Expect = ("objs", "rings", "0");
+/// Сроки колец (`CLOCK_SLEEP` в кольце) не остались в очередях таймеров: отменённые и
+/// разобранные сняты, в том числе на чужих ЦП-ядрах.
+const SLEEPS_CLEAN: Expect = ("objs", "sleeps", "0");
+/// Устройства, взятые драйверами, возвращены вместе с последними capabilities.
+const DEVICES_CLEAN: Expect = ("devices", "claimed", "0");
+/// Таймер ядра: физический EL1 (режимы K, E) или EL2 (режим H).
+const TIMER_EL1: Expect = ("irq", "timer_intid", "30");
+const TIMER_EL2: Expect = ("irq", "timer_intid", "26");
+
+/// Основа кейса: cortex-a53, 4 ЦП-ядра, GICv3, вход в EL2, самопроверки по умолчанию.
+const BASE: Case = Case {
+    name: "",
+    cpu: "cortex-a53",
+    smp: 4,
+    clusters: 0,
+    gic: 3,
+    el2: true,
+    level: None,
+    selftest: "brk,frames,irq,timers,smp",
+    append: "",
+    expect: &[],
+    crash_symbol: None,
+};
+
+pub const CASES: &[Case] = &[
+    Case {
+        name: "a53-el2-classic",
+        expect: &[
+            ("boot", "entry_el", "2"),
+            ("boot", "mode", "K"),
+            ("boot", "el", "1"),
+            ("hw", "cores", "4"),
+            ("hw", "probed", "4"),
+            ("hw", "sys_level", "A0"),
+            ("hw", "vhe", "0"),
+            MMU_ON,
+            ("mm", "el", "1"),
+            G4K,
+            ("mm", "va_bits", "48"),
+            KASLR_ON,
+            FRAMES,
+            ("frames", "frame_bytes", "4096"),
+            IRQ,
+            ("irq", "gic", "3"),
+            TIMER_EL1,
+            TIMERS,
+            TICKLESS,
+            SMP_TEST,
+            ("smp", "online", "4"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "a53-el1-only",
+        smp: 2,
+        el2: false,
+        expect: &[
+            ("boot", "entry_el", "1"),
+            ("boot", "mode", "E"),
+            ("hw", "probed", "2"),
+            MMU_ON,
+            G4K,
+            IRQ,
+            TIMER_EL1,
+            TIMERS,
+            TICKLESS,
+            SMP_TEST,
+            ("smp", "online", "2"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "a72-gicv2",
+        cpu: "cortex-a72",
+        gic: 2,
+        expect: &[
+            ("boot", "mode", "K"),
+            ("platform", "gic", "2"),
+            ("hw", "probed", "4"),
+            MMU_ON,
+            G4K,
+            IRQ,
+            ("irq", "gic", "2"),
+            TIMER_EL1,
+            TIMERS,
+            TICKLESS,
+            SMP_TEST,
+            ("smp", "online", "4"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "a76-vhe-a1",
+        cpu: "cortex-a76",
+        level: Some(IsaLevel::A1),
+        expect: &[
+            ("boot", "image", "A1"),
+            ("boot", "mode", "H"),
+            ("boot", "el", "2"),
+            ("hw", "sys_level", "A1"),
+            ("hw", "vhe", "1"),
+            MMU_ON,
+            ("mm", "el", "2"),
+            G16K,
+            ("mm", "va_bits", "47"),
+            FRAMES,
+            ("frames", "frame_bytes", "16384"),
+            IRQ,
+            ("irq", "gic", "3"),
+            TIMER_EL2,
+            TIMERS,
+            TICKLESS,
+            SMP_TEST,
+            ("smp", "online", "4"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "max-2-clusters",
+        cpu: "max",
+        smp: 8,
+        clusters: 2,
+        level: Some(IsaLevel::A2),
+        expect: &[
+            ("boot", "mode", "H"),
+            ("hw", "cores", "8"),
+            ("hw", "probed", "8"),
+            ("hw", "clusters", "2"),
+            MMU_ON,
+            G16K,
+            ("mm", "kaslr_src", "rndr"),
+            IRQ,
+            TIMER_EL2,
+            TIMERS,
+            TICKLESS,
+            SMP_TEST,
+            ("smp", "online", "8"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "max-granule-4k",
+        cpu: "max",
+        smp: 2,
+        level: Some(IsaLevel::A2),
+        append: "aid.granule=4k",
+        expect: &[
+            ("boot", "mode", "H"),
+            MMU_ON,
+            G4K,
+            ("mm", "va_bits", "48"),
+            IRQ,
+            TIMER_EL2,
+            SMP_TEST,
+            ("smp", "online", "2"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "n2-a2",
+        cpu: "neoverse-n2",
+        smp: 2,
+        level: Some(IsaLevel::A2),
+        expect: &[
+            ("boot", "mode", "H"),
+            ("hw", "sys_level", "A2"),
+            MMU_ON,
+            G16K,
+            IRQ,
+            TIMER_EL2,
+            TIMERS,
+            TICKLESS,
+            SMP_TEST,
+            ("smp", "online", "2"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "a53-64-cores",
+        smp: 64,
+        expect: &[
+            ("hw", "probed", "64"),
+            ("smp", "online", "64"),
+            SMP_TEST,
+            ("selftest", "peers", "63"),
+            NO_DROPS,
+            MMU_ON,
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "kaslr-off",
+        smp: 1,
+        append: "aid.kaslr=0",
+        expect: &[
+            MMU_ON,
+            ("mm", "kaslr", "off"),
+            ("mm", "offset", "0x0"),
+            ("mm", "kva", "0xffffc00000000000"),
+            SMP_TEST,
+            ("smp", "online", "1"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "panic-backtrace",
+        smp: 1,
+        selftest: "panic",
+        expect: &[
+            ("panic", "msg", "самопроверка: намеренная паника"),
+            ("done", "status", "panic"),
+        ],
+        crash_symbol: Some("selftest_panic"),
+        ..BASE
+    },
+    Case {
+        name: "undef-exception",
+        cpu: "cortex-a72",
+        smp: 1,
+        el2: false,
+        selftest: "undef",
+        expect: &[("exception", "ec", "0x0"), ("done", "status", "panic")],
+        crash_symbol: Some("selftest::run"),
+        ..BASE
+    },
+    Case {
+        name: "wx-rodata-write",
+        cpu: "cortex-a76",
+        smp: 1,
+        level: Some(IsaLevel::A1),
+        selftest: "rodata",
+        expect: &[("exception", "ec", "0x25"), ("done", "status", "panic")],
+        crash_symbol: Some("selftest::run"),
+        ..BASE
+    },
+    Case {
+        name: "wx-data-exec",
+        smp: 1,
+        selftest: "nx",
+        expect: &[("exception", "ec", "0x21"), ("done", "status", "panic")],
+        crash_symbol: Some("kmain_va"),
+        ..BASE
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cases_are_consistent() {
+        for (i, a) in CASES.iter().enumerate() {
+            assert!(!a.name.is_empty());
+            assert!(
+                CASES[i + 1..].iter().all(|b| b.name != a.name),
+                "{}",
+                a.name
+            );
+            assert!(
+                a.clusters == 0 || a.smp.is_multiple_of(a.clusters),
+                "{}",
+                a.name
+            );
+            assert!(
+                a.gic != 2 || a.smp <= 8,
+                "GICv2 — не больше 8 ЦП-ядер: {}",
+                a.name
+            );
+            assert!(!a.expect.is_empty(), "{}: нет ожиданий", a.name);
+        }
+    }
+}

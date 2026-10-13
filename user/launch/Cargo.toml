@@ -1,0 +1,16 @@
+[package]
+name = "aid-launch"
+description = "AID: сборка процессов в EL0 — загрузчик ELF поверх объектов памяти (раздел 8.2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-elf = { path = "../../kernel/elf" }
+aid-sys = { path = "../sys" }

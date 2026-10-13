@@ -1,0 +1,426 @@
+//! Сводка загрузки — что ядро узнало о железе (раздел 4). Печатает строки для
+//! человека и машинные строки `@aid:…`, которые разбирает aidctl.
+
+use core::fmt::{self, Write};
+
+use aid_hwgraph::{Feature, FeatureSet, IdRegs, IsaLevel, Midr, cache};
+
+use crate::arch::psci;
+use crate::console::{Hz, Quoted, Size};
+use crate::smp::{self, ProbeState};
+use crate::{BootState, IMAGE_LEVEL, VERSION, arch, kprint, kprintln};
+
+/// Имена функций через пробел.
+pub struct FeatureList(pub FeatureSet);
+
+impl fmt::Display for FeatureList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, feature) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_char(' ')?;
+            }
+            f.write_str(feature.name())?;
+        }
+        Ok(())
+    }
+}
+
+/// Функции уровня ISA, которых нет в наборе.
+pub struct Missing(pub FeatureSet, pub IsaLevel);
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, feature) in self.0.missing(self.1.required()).enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            f.write_str(feature.name())?;
+        }
+        Ok(())
+    }
+}
+
+pub fn print(s: &BootState) {
+    let el = arch::current_el();
+    kprintln!(
+        "@aid:boot ver={VERSION} image={} entry_el={} mode={} el={el} base={:#x} link={:#x} dtb={:#x}",
+        IMAGE_LEVEL.name(),
+        s.entry_el,
+        s.mode.letter(),
+        s.base,
+        arch::link_base(),
+        s.dtb
+    );
+    kprintln!(
+        "  ядро работает в EL{el}; образ по адресу {:#x}, DTB {:#x}",
+        s.base,
+        s.dtb
+    );
+    print_platform(s);
+    print_cpus(s);
+    print_system(s);
+}
+
+fn print_platform(s: &BootState) {
+    let p = &s.platform;
+    kprintln!("Платформа: {}", p.model);
+    for (base, size) in p.memory() {
+        kprintln!("  память: {base:#x}, {}", Size(*size));
+    }
+    match p.gic {
+        Some(g) if g.version >= 3 => {
+            kprint!(
+                "  GIC v{}: GICD {:#x}, GICR {:#x}",
+                g.version,
+                g.dist,
+                g.cpu_or_redist
+            );
+            match g.its {
+                Some(its) => kprintln!(", ITS {its:#x}"),
+                None => kprintln!(", без ITS"),
+            }
+        }
+        Some(g) => kprintln!(
+            "  GIC v{}: GICD {:#x}, GICC {:#x}",
+            g.version,
+            g.dist,
+            g.cpu_or_redist
+        ),
+        None => kprintln!("  GIC: не найден в DT"),
+    }
+    let freq = arch::counter_freq();
+    let timer = if p.timer {
+        "Generic Timer"
+    } else {
+        "узла таймера нет в DT"
+    };
+    kprintln!("  таймер: {timer}, счётчик {}", Hz(freq));
+    match p.uart {
+        Some(uart) => kprintln!("  консоль: PL011 {uart:#x}"),
+        None => kprintln!("  консоль: нет"),
+    }
+    let (major, minor) = psci::version().unwrap_or((0, 0));
+    match p.psci {
+        Some(c) => kprintln!("  PSCI {major}.{minor} через {}", c.name()),
+        None => kprintln!("  PSCI: нет узла /psci — вторичные ЦП-ядра недоступны"),
+    }
+    kprintln!(
+        "@aid:platform model={} mem_bytes={} gic={} timer_hz={freq} uart={:#x} psci={} psci_ver={major}.{minor}",
+        Quoted(p.model),
+        p.memory_total(),
+        p.gic.map_or(0, |g| g.version),
+        p.uart.unwrap_or(0),
+        p.psci.map_or("none", |c| c.name())
+    );
+}
+
+fn print_cpus(s: &BootState) {
+    let t = smp::table();
+    let probed = t.cpus().iter().filter(|c| c.state.ok()).count();
+    let topo = if t.from_cpu_map {
+        "по cpu-map"
+    } else {
+        "по MPIDR"
+    };
+    kprintln!(
+        "ЦП-ядра: {} в DT, опрошено {probed}; кластеров {} ({topo}), классов {}",
+        t.count,
+        t.clusters,
+        s.classes
+    );
+    if t.truncated {
+        kprintln!(
+            "  предупреждение: в DT больше {} ЦП-ядер, лишние пропущены",
+            smp::MAX_CORES
+        );
+    }
+    for (n, c) in t.cpus().iter().enumerate() {
+        let mpidr = c.mpidr.affinity();
+        if !c.state.ok() {
+            match c.state {
+                ProbeState::OnFailed(code) => kprintln!(
+                    "  #{n} MPIDR {mpidr:#x}: CPU_ON вернул {} ({code})",
+                    psci::error_name(code)
+                ),
+                other => kprintln!("  #{n} MPIDR {mpidr:#x}: не опрошено ({})", other.name()),
+            }
+            kprintln!(
+                "@aid:cpu n={n} mpidr={mpidr:#x} state={} cluster={}",
+                c.state.name(),
+                c.cluster
+            );
+            continue;
+        }
+        let midr = Midr(c.regs.midr);
+        let level = IsaLevel::best(FeatureSet::detect(&c.regs));
+        let boot = if c.state == ProbeState::Boot {
+            ", загрузочное"
+        } else {
+            ""
+        };
+        kprintln!(
+            "  #{n} MPIDR {mpidr:#x}: {midr}, кластер {}, класс {}, уровень {}{boot}",
+            c.cluster,
+            c.class,
+            level.name()
+        );
+        kprint!("     ");
+        for (i, info) in cache::caches(&c.regs).enumerate() {
+            let sep = if i > 0 { " · " } else { "" };
+            kprint!(
+                "{sep}L{}{} {} {}-way",
+                info.level,
+                info.kind.suffix(),
+                Size(info.size()),
+                info.ways
+            );
+        }
+        kprintln!(
+            " · строка {} Б · PA {} бит",
+            c.regs.dcache_line(),
+            c.regs.pa_bits()
+        );
+        kprintln!(
+            "@aid:cpu n={n} mpidr={mpidr:#x} midr={:#x} model={} state={} cluster={} class={} level={}",
+            c.regs.midr,
+            Quoted(midr),
+            c.state.name(),
+            c.cluster,
+            c.class,
+            level.name()
+        );
+    }
+    kprintln!("Классы ЦП-ядер (предварительно — по MIDR и L2; калибровка в M4):");
+    for class in 0..s.classes {
+        let mut members = t
+            .cpus()
+            .iter()
+            .filter(|c| c.state.ok() && c.class as usize == class);
+        if let Some(first) = members.next() {
+            kprintln!(
+                "  класс {class}: {} ×{}",
+                Midr(first.regs.midr),
+                1 + members.count()
+            );
+            print_idregs(class, &first.regs);
+        }
+    }
+}
+
+fn print_system(s: &BootState) {
+    kprintln!("Функции, общие для всех ЦП-ядер ({}):", s.system.len());
+    let mut col = 0usize;
+    kprint!(" ");
+    for feature in s.system.iter() {
+        let name = feature.name();
+        if col + name.len() > 72 {
+            kprintln!();
+            kprint!(" ");
+            col = 0;
+        }
+        kprint!(" {name}");
+        col += name.len() + 1;
+    }
+    kprintln!();
+    let granule = if s.system.contains(Feature::Gran16K) {
+        "16K"
+    } else if s.system.contains(Feature::Gran4K) {
+        "4K"
+    } else {
+        "64K"
+    };
+    kprintln!(
+        "Уровень ISA системы: {} ({}); образ {} совместим",
+        s.best.name(),
+        s.best.title(),
+        IMAGE_LEVEL.name()
+    );
+    let note = if granule == "16K" {
+        ""
+    } else {
+        " — 16K поддерживают не все ЦП-ядра"
+    };
+    kprintln!("Гранула по возможностям ЦП-ядер: {granule}{note}");
+    let t = smp::table();
+    kprintln!(
+        "@aid:hw cores={} probed={} clusters={} classes={} sys_level={} vhe={} granule={granule} features={}",
+        t.count,
+        t.cpus().iter().filter(|c| c.state.ok()).count(),
+        t.clusters,
+        s.classes,
+        s.best.name(),
+        u8::from(s.system.contains(Feature::Vhe)),
+        s.system.len()
+    );
+    kprintln!("@aid:features list={}", Quoted(FeatureList(s.system)));
+}
+
+/// Сырые ID-регистры класса — для диагностики и будущего `aidctl hw dump`.
+fn print_idregs(class: usize, r: &IdRegs) {
+    kprintln!(
+        "@aid:idregs class={class} midr={:#x} revidr={:#x} pfr0={:#x} pfr1={:#x} dfr0={:#x} isar0={:#x} isar1={:#x} isar2={:#x}",
+        r.midr,
+        r.revidr,
+        r.pfr0,
+        r.pfr1,
+        r.dfr0,
+        r.isar0,
+        r.isar1,
+        r.isar2
+    );
+    kprintln!(
+        "@aid:idregs class={class} mmfr0={:#x} mmfr1={:#x} mmfr2={:#x} mmfr3={:#x} zfr0={:#x} smfr0={:#x} ctr={:#x} clidr={:#x} dczid={:#x} ccsidr={:#x},{:#x},{:#x},{:#x}",
+        r.mmfr0,
+        r.mmfr1,
+        r.mmfr2,
+        r.mmfr3,
+        r.zfr0,
+        r.smfr0,
+        r.ctr,
+        r.clidr,
+        r.dczid,
+        r.ccsidr[0],
+        r.ccsidr[1],
+        r.ccsidr[2],
+        r.ccsidr[3]
+    );
+}
+
+/// Память после включения MMU: гранула, KASLR, раскладка, W^X.
+pub fn print_mm(_s: &BootState) {
+    let mm = crate::mm::state();
+    let el = arch::current_el();
+    let kaslr = if mm.kaslr == crate::mm::KaslrSource::Off {
+        "off"
+    } else {
+        "on"
+    };
+    kprintln!(
+        "Память: MMU включён (EL{el}), гранула {}, VA {} бит; ядро по {:#x}, KASLR {} ({}), сдвиг {:#x}",
+        mm.granule.name(),
+        mm.va_bits,
+        mm.kva_base,
+        kaslr,
+        mm.kaslr.name(),
+        mm.kaslr_offset
+    );
+    kprintln!(
+        "  ОЗУ {}, свободно {}, таблиц страниц {} ({}); линейное отображение {:#x}, MMIO {:#x}",
+        Size(mm.ram.total()),
+        Size(mm.free.total()),
+        mm.tables,
+        Size(mm.tables as u64 * mm.granule.size()),
+        aid_mm::layout::LINEAR_BASE,
+        aid_mm::layout::MMIO_BASE
+    );
+    kprintln!("  W^X: код RX, .rodata R, данные и стек RW+XN; TTBR0 отключён");
+    kprintln!(
+        "@aid:mm mmu=on el={el} granule={} va_bits={} kaslr={kaslr} kaslr_src={} kva={:#x} offset={:#x} linear={:#x} ram_bytes={} free_bytes={} tables={} ttbr1={:#x} idmap={:#x} mmio_bytes={}",
+        mm.granule.name(),
+        mm.va_bits,
+        mm.kaslr.name(),
+        mm.kva_base,
+        mm.kaslr_offset,
+        aid_mm::layout::LINEAR_BASE,
+        mm.ram.total(),
+        mm.free.total(),
+        mm.tables,
+        mm.kernel.root,
+        mm.idmap.root,
+        mm.mmio_next - aid_mm::layout::MMIO_BASE
+    );
+}
+
+/// Аллокатор кадров: объём, метаданные, крупнейший блок.
+pub fn print_frames() {
+    let f = crate::frames::get();
+    let frame = 1u64 << f.shift;
+    let largest = (0..f.max_order)
+        .rev()
+        .find(|&o| crate::frames::free_blocks(o) > 0)
+        .unwrap_or(0);
+    kprintln!(
+        "Кадры: buddy, {} по {} ({}), свободно {}, метаданные {}; крупнейший свободный блок {}",
+        f.managed,
+        Size(frame),
+        Size(f.managed * frame),
+        Size(crate::frames::free_frames() * frame),
+        Size(f.meta_bytes),
+        Size(frame << largest)
+    );
+    kprintln!(
+        "@aid:frames managed={} free={} frame_bytes={frame} meta_bytes={} max_order={} largest_order={largest}",
+        f.managed,
+        crate::frames::free_frames(),
+        f.meta_bytes,
+        f.max_order
+    );
+}
+
+/// Контроллер прерываний и таймер ядра.
+pub fn print_irq() {
+    kprintln!(
+        "Прерывания: GICv{}, линий {}, таймер ядра — INTID {} ({})",
+        crate::irq::version(),
+        crate::irq::lines(),
+        crate::timer::intid(),
+        if arch::current_el() == 2 {
+            "CNTHP, EL2"
+        } else {
+            "CNTP, EL1"
+        }
+    );
+    kprintln!(
+        "@aid:irq gic={} lines={} timer_intid={}",
+        crate::irq::version(),
+        crate::irq::lines(),
+        crate::timer::intid()
+    );
+}
+
+/// Время и таймеры к концу загрузки.
+pub fn print_time() {
+    let uptime = crate::timer::now_ns();
+    kprintln!(
+        "Время: {} мс с включения счётчика; прерываний таймера {}, обработчиков {}, ждёт {}",
+        uptime / 1_000_000,
+        crate::timer::irqs(),
+        crate::timer::callbacks(),
+        crate::timer::pending()
+    );
+    kprintln!(
+        "@aid:time freq_hz={} uptime_ns={uptime} timer_irqs={} callbacks={} pending={}",
+        crate::timer::clock().freq(),
+        crate::timer::irqs(),
+        crate::timer::callbacks(),
+        crate::timer::pending()
+    );
+}
+
+/// Вторичные ЦП-ядра в ядре.
+pub fn print_smp(r: &smp::SmpResult) {
+    let cores = smp::table().count;
+    kprintln!(
+        "SMP: в ядре {} из {cores} ЦП-ядер{}",
+        r.online,
+        if r.failed > 0 {
+            " — часть не запустилась"
+        } else {
+            ""
+        }
+    );
+    kprintln!(
+        "@aid:smp online={} cores={cores} failed={}",
+        r.online,
+        r.failed
+    );
+}
+
+/// Метка этапа загрузки: миллисекунды по системному счётчику (с запуска машины).
+pub fn stage(name: &str) {
+    let freq = arch::counter_freq().max(1);
+    kprintln!(
+        "@aid:stage name={name} ms={}",
+        arch::counter() * 1000 / freq
+    );
+}

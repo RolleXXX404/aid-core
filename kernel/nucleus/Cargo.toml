@@ -1,0 +1,25 @@
+[package]
+name = "aid-nucleus"
+description = "AID Nucleus — ядро ОС AID для AArch64 (ARMv8.0+)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-nucleus"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-hwgraph = { path = "../hwgraph" }
+aid-fdt = { path = "../fdt" }
+aid-mm = { path = "../mm" }
+aid-time = { path = "../time" }
+aid-sync = { path = "../sync" }
+aid-elf = { path = "../elf" }
+aid-abi = { path = "../../abi" }
+aid-bootpkg = { path = "../bootpkg" }
+aid-cap = { path = "../cap" }
+aid-sched = { path = "../sched" }

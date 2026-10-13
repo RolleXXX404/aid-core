@@ -1,0 +1,18 @@
+[package]
+name = "aid-init"
+description = "AID: init — первая программа пространства пользователя (вехи M2.1–M2.4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-init"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-launch = { path = "../launch" }
+aid-sys = { path = "../sys" }

@@ -1,0 +1,223 @@
+//! Объекты ядра и capabilities (веха M2.2, раздел 10): таблица объектов, учёт ссылок,
+//! отзыватели и аудит отказов (10.8). Логика прав — в крейте `aid-cap` (без unsafe).
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use aid_abi::Error;
+use aid_cap::{CSpace, CapError, ObjKind, ObjRef, Objects, Revokers};
+
+use crate::arch::Nospec;
+use crate::lock::SpinLock;
+use crate::{channel, dev, ipc, ktimer, notify, process, ring, schedctx, thread, vm};
+
+/// Слотов в CSpace процесса. Пока плоская таблица; радикс-дерево (10.1) — когда
+/// процессам понадобятся тысячи дескрипторов.
+pub const CSPACE_SLOTS: usize = 256;
+/// Отзывателей в системе (позже — из бюджета пула домена).
+pub const REVOKERS: usize = 64;
+
+/// CSpace процесса: поиск слота маскируется через CSDB.
+pub type KCSpace = CSpace<CSPACE_SLOTS, Nospec>;
+
+/// Таблица объектов ядра. Журнал, часы и топология существуют всё время жизни ядра —
+/// учёт ссылок им не нужен. Отзыватели живут здесь же; потоки и процессы — в своих
+/// таблицах, со счётчиками ссылок в самих объектах.
+pub struct KernelObjects {
+    revokers: Revokers<REVOKERS>,
+}
+
+impl KernelObjects {
+    const fn new() -> Self {
+        KernelObjects {
+            revokers: Revokers::new(),
+        }
+    }
+
+    /// Новый отзыватель с одной ссылкой — на capability, которую положит вызывающий.
+    pub fn create_revoker(&mut self) -> Option<u32> {
+        self.revokers.create()
+    }
+
+    pub fn revoke(&mut self, id: u32) -> bool {
+        self.revokers.revoke(id)
+    }
+
+    pub fn live_revokers(&self) -> usize {
+        self.revokers.live()
+    }
+}
+
+impl Objects for KernelObjects {
+    fn retain(&mut self, obj: ObjRef) {
+        match obj.kind {
+            ObjKind::Revoker => self.revokers.retain(obj.id),
+            _ => retain_object(obj),
+        }
+    }
+
+    fn release(&mut self, obj: ObjRef) {
+        match obj.kind {
+            ObjKind::Revoker => self.revokers.release(obj.id),
+            _ => release_object(obj),
+        }
+    }
+
+    fn revoker_epoch(&self, id: u32) -> Option<u32> {
+        self.revokers.epoch(id)
+    }
+}
+
+/// Ссылка на объект, кроме отзывателя (ему нужна таблица объектов): счётчики объектов
+/// атомарны, блокировка не нужна.
+pub fn retain_object(obj: ObjRef) {
+    match obj.kind {
+        ObjKind::Thread => thread::retain(obj.id),
+        ObjKind::Process => process::retain(obj.id),
+        ObjKind::SchedCtx => schedctx::retain(obj.id),
+        ObjKind::Endpoint => ipc::retain(obj.id),
+        ObjKind::Notification => notify::retain(obj.id),
+        ObjKind::MemObj => vm::retain(obj.id),
+        ObjKind::Channel => channel::retain(obj.id),
+        ObjKind::Timer => ktimer::retain(obj.id),
+        ObjKind::Mmio => dev::retain_mmio(obj.id),
+        ObjKind::Interrupt => dev::retain_irq(obj.id),
+        ObjKind::Ring => ring::retain(obj.id),
+        _ => {}
+    }
+}
+
+fn release_object(obj: ObjRef) {
+    match obj.kind {
+        ObjKind::Thread => thread::release(obj.id),
+        ObjKind::Process => process::release(obj.id),
+        ObjKind::SchedCtx => schedctx::release(obj.id),
+        ObjKind::Endpoint => ipc::release(obj.id),
+        ObjKind::Notification => notify::release(obj.id),
+        ObjKind::MemObj => vm::release(obj.id),
+        ObjKind::Channel => channel::release(obj.id),
+        ObjKind::Timer => {
+            if let Some(n) = ktimer::release(obj.id) {
+                notify::release(n);
+            }
+        }
+        ObjKind::Mmio => dev::release_mmio(obj.id),
+        ObjKind::Interrupt => dev::release_irq(obj.id),
+        ObjKind::Ring => ring::release(obj.id),
+        _ => {}
+    }
+}
+
+/// Отпустить ссылку, взятую на время вызова (`user::Held`). Звать без блокировки
+/// таблицы объектов: отзывателю она нужна.
+pub fn release_held(obj: ObjRef) {
+    match obj.kind {
+        ObjKind::Revoker => OBJECTS.lock().release(obj),
+        _ => release_object(obj),
+    }
+}
+
+/// Порядок блокировок: сначала CSpace процесса, затем OBJECTS.
+pub static OBJECTS: SpinLock<KernelObjects> = SpinLock::new(KernelObjects::new());
+
+/// Счётчики аудита (10.8): отказы по причинам.
+pub struct Audit {
+    pub invalid: AtomicU64,
+    pub revoked: AtomicU64,
+    pub wrong_type: AtomicU64,
+    pub denied: AtomicU64,
+    pub other: AtomicU64,
+}
+
+pub static AUDIT: Audit = Audit {
+    invalid: AtomicU64::new(0),
+    revoked: AtomicU64::new(0),
+    wrong_type: AtomicU64::new(0),
+    denied: AtomicU64::new(0),
+    other: AtomicU64::new(0),
+};
+
+/// Ошибка capability → код ABI, с учётом в аудите. Отозванная capability для программы
+/// неотличима от закрытой: слот уже освобождён.
+pub fn to_abi(e: CapError) -> Error {
+    let (counter, err) = match e {
+        CapError::InvalidHandle => (&AUDIT.invalid, Error::InvalidHandle),
+        CapError::Revoked => (&AUDIT.revoked, Error::InvalidHandle),
+        CapError::WrongType => (&AUDIT.wrong_type, Error::WrongType),
+        CapError::AccessDenied => (&AUDIT.denied, Error::AccessDenied),
+        CapError::Full | CapError::TooDeep => (&AUDIT.other, Error::NoResources),
+        CapError::AlreadyBadged => (&AUDIT.other, Error::BadState),
+        CapError::InvalidRights => (&AUDIT.other, Error::InvalidArgs),
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    err
+}
+
+/// Отложенное освобождение (раздел 6.1, рабочие элементы): ссылки, которые нельзя
+/// отпустить на месте — под блокировками CSpace и таблицы объектов (например, capabilities
+/// из сообщений закрытого канала). Разбор — без блокировок, в конце системного вызова;
+/// вложенные объекты попадают сюда же — без рекурсии.
+///
+/// Ёмкость — по построению: отложенная ссылка до этого лежала в контейнере ядра (очереди
+/// сообщений каналов с привязками концов к уведомлениям, слоты колец) и лежит ровно в одном
+/// месте — в контейнере или здесь. Поэтому очередь не переполняется, сколько бы контейнеров
+/// ни закрылось разом; новый контейнер capabilities обязан прибавить свою ёмкость.
+const DEFERRED_MAX: usize = channel::DEFERRABLE + ring::DEFERRABLE;
+
+/// Пустой элемент очереди (нули — очередь в .bss).
+const NO_REF: ObjRef = ObjRef {
+    kind: ObjKind::Null,
+    id: 0,
+};
+
+struct Deferred {
+    items: [ObjRef; DEFERRED_MAX],
+    len: usize,
+}
+
+static DEFERRED: SpinLock<Deferred> = SpinLock::new(Deferred {
+    items: [NO_REF; DEFERRED_MAX],
+    len: 0,
+});
+/// Копия `Deferred::len` для быстрой проверки без блокировки: поток, отложивший
+/// освобождение, сам увидит его в конце своего вызова.
+static DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Отпустить ссылку позже.
+pub fn defer_release(obj: ObjRef) {
+    let mut d = DEFERRED.lock();
+    if d.len == DEFERRED_MAX {
+        // Не бывает по построению (DEFERRED_MAX): значит, у контейнера неучтённая ёмкость.
+        panic!("очередь отложенных освобождений переполнена");
+    }
+    let i = d.len;
+    d.items[i] = obj;
+    d.len += 1;
+    DEFERRED_LEN.store(d.len, Ordering::Release);
+}
+
+/// Ждут ли отложенные освобождения.
+pub fn deferred_pending() -> bool {
+    DEFERRED_LEN.load(Ordering::Acquire) != 0
+}
+
+/// Разобрать отложенные освобождения; звать без блокировок.
+pub fn drain_deferred() {
+    if DEFERRED_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    loop {
+        let next = {
+            let mut d = DEFERRED.lock();
+            if d.len == 0 {
+                return;
+            }
+            d.len -= 1;
+            DEFERRED_LEN.store(d.len, Ordering::Release);
+            let i = d.len;
+            core::mem::replace(&mut d.items[i], NO_REF)
+        };
+        if next != NO_REF {
+            OBJECTS.lock().release(next);
+        }
+    }
+}
