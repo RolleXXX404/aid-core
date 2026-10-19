@@ -40,6 +40,9 @@ const USAGE: &str = "\
   build [--level a0..a3|all] [--release]
                             собрать образы arm64 Image в target/aid/
   run [параметры машины]    собрать и запустить ядро в QEMU virt
+  esp [--level L] [--release] [--out КАТАЛОГ] [--append \"параметры\"]
+                            ESP для настоящей платы (UEFI, раздел 5.1): aid-boot, ядро и
+                            пакет — скопировать на раздел FAT32 (карта, флешка, NVMe)
   run all [--release]       doctor + check + сборка всех уровней + матрица QEMU
   test [unit|integ]         модульные тесты хоста и/или интеграционная матрица
   gdb [параметры машины]    QEMU на паузе и gdb с символами ядра
@@ -56,7 +59,8 @@ const USAGE: &str = "\
 Параметры машины:
   --cpu МОДЕЛЬ (cortex-a53)   --smp N (4)   --clusters N   --gic 2|3 (3)
   --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
-  --release   --selftest brk,panic,undef|none   --halt   --timeout СЕК (60)
+  --release   --selftest brk,panic,undef,stackend|none   --halt   --timeout СЕК (60)
+  --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
   --append \"параметры ядра\"
 
 Коды выхода: 0 — порядок, 1 — есть ошибки, 2 — ошибка использования, 3 — сбой aidctl.";
@@ -139,6 +143,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         serial: None,
         initrd: None,
         console: None,
+        uefi: None,
     };
     if machine.smp == 0 || machine.smp > 512 {
         return Err(format!("--smp: {} (1..512)", machine.smp));
@@ -152,6 +157,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         selftest: args.value("--selftest")?,
         halt: args.flag("--halt"),
         echo,
+        uefi: args.flag("--uefi"),
         machine,
     })
 }
@@ -192,6 +198,18 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             };
             args.finish()?;
             kbuild::run(root, &levels, release)
+        }
+        "esp" => {
+            let release = args.flag("--release");
+            let level = match args.value("--level")?.as_deref() {
+                None => IsaLevel::A0,
+                Some(v) => IsaLevel::parse(v)
+                    .ok_or_else(|| format!("--level: неизвестный уровень «{v}»"))?,
+            };
+            let out = args.value("--out")?;
+            let append = args.value("--append")?.unwrap_or_default();
+            args.finish()?;
+            run::esp(root, level, release, out.as_deref(), &append)
         }
         "run" if args.items.first().is_some_and(|a| a == "all") => {
             args.items.remove(0);
@@ -286,7 +304,7 @@ fn check(root: &Path) -> Report {
 fn clippy(root: &Path) -> Report {
     let mut r = Report::new("clippy");
     let jobs = util::jobs().to_string();
-    let runs: [(&str, Vec<&str>); 2] = [
+    let runs: [(&str, Vec<&str>); 3] = [
         (
             "хост",
             vec![
@@ -310,6 +328,8 @@ fn clippy(root: &Path) -> Report {
                 "aid-sched",
                 "-p",
                 "aid-bootpkg",
+                "-p",
+                "aid-bootinfo",
                 "-p",
                 "aidctl",
                 "--all-targets",
@@ -338,9 +358,15 @@ fn clippy(root: &Path) -> Report {
                 "aid-vcon",
                 "-p",
                 "aid-shell",
+                "-p",
+                "aid-fuzz",
                 "--target",
                 kbuild::TARGET,
             ],
+        ),
+        (
+            "загрузчик UEFI",
+            vec!["-p", "aid-boot", "--target", kbuild::UEFI_TARGET],
         ),
     ];
     for (name, extra) in runs {

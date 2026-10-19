@@ -126,7 +126,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
                 None => continue,
             },
         };
-        let machine = Machine {
+        let mut machine = Machine {
             cpu: case.cpu.to_string(),
             smp: case.smp,
             clusters: case.clusters,
@@ -134,10 +134,28 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             el2: case.el2,
             append: run::bootargs(Some(case.selftest), false, case.append),
             timeout: Duration::from_secs(90),
-            initrd: Some(package),
+            initrd: Some(package.clone()),
             console: run::console_files(root),
             ..Machine::default()
         };
+        if case.uefi {
+            let esp = root
+                .join("target")
+                .join("aidctl")
+                .join(format!("esp-{}", case.name));
+            if !run::setup_uefi(
+                root,
+                &mut machine,
+                (&image, &package),
+                release,
+                &esp,
+                true,
+                &mut r,
+            ) {
+                results.push(Json::obj().with("case", case.name).with("skipped", true));
+                continue;
+            }
+        }
         if echo {
             println!(
                 "── кейс {} ({}, smp {}, GICv{}, EL{})",

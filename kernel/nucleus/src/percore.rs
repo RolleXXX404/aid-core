@@ -35,6 +35,10 @@ pub struct PerCore {
     /// отказов (вызов ушёл обычному пути).
     pub ipc_fast: AtomicU64,
     pub ipc_slow: AtomicU64,
+    /// Наибольшая глубина стека ядра, байт: меряет само ЦП-ядро (`measure_stack`).
+    pub stack_peak: AtomicUsize,
+    /// Замеров стека: растёт после каждого — по нему ждут ответа на просьбу замерить.
+    pub stack_marks: AtomicU64,
     /// `CoreData` этого ЦП-ядра (адрес в линейном отображении), 0 — ещё нет.
     data: AtomicUsize,
 }
@@ -54,6 +58,8 @@ impl PerCore {
             throttles: AtomicU64::new(0),
             ipc_fast: AtomicU64::new(0),
             ipc_slow: AtomicU64::new(0),
+            stack_peak: AtomicUsize::new(0),
+            stack_marks: AtomicU64::new(0),
             data: AtomicUsize::new(0),
         }
     }
@@ -87,6 +93,139 @@ pub fn total(counter: impl Fn(&PerCore) -> &AtomicU64) -> u64 {
         .iter()
         .map(|c| counter(c).load(Ordering::Relaxed))
         .sum()
+}
+
+/// Узор незанятого стека ядра: глубину стека меряют по самому нижнему слову без него. У
+/// стеков ЦП-ядер нет защитной страницы — переполнение молча портит соседние кадры, и замер
+/// (`stack_peaks`, `@aid:stack`) показывает, далеко ли до него.
+const PAINT: u64 = 0x57ac_57ac_57ac_57ac;
+/// Метка в нижнем слове стека (как `CONFIG_SCHED_STACK_END_CHECK` в Linux): стёрта — стек
+/// исчерпан, и переполнение уже портит соседние кадры. Сверяет планировщик
+/// (`check_stack_end`) — так исчерпание даёт внятную панику, а не тихую порчу памяти.
+const STACK_END: u64 = 0x57ac_e2d0_57ac_e2d0;
+/// Запас ниже текущего кадра, который закраска своего стека не трогает.
+const PAINT_GAP: usize = 4096;
+
+/// Закрасить узором стек `[lo, hi)`, на котором ещё никто не исполняется (стек вторичного
+/// ЦП-ядра до его запуска); в нижнее слово — метку конца.
+pub fn paint_stack(lo: usize, hi: usize) {
+    let lo = lo.next_multiple_of(8);
+    let mut p = lo;
+    while p + 8 <= hi {
+        let v = if p == lo { STACK_END } else { PAINT };
+        // SAFETY: [lo, hi) — блок стека, только что выданный под это ЦП-ядро и отображённый
+        // линейно на запись (или часть своего стека ниже текущего кадра); на нём никто не
+        // исполняется, слово выровнено на 8.
+        unsafe { (p as *mut u64).write_volatile(v) };
+        p += 8;
+    }
+}
+
+/// Метка конца стека текущего ЦП-ядра цела; стёрта — паника: стек исчерпан. Звать на самом
+/// ЦП-ядре (планировщик, простой).
+#[inline]
+pub fn check_stack_end() {
+    let Some((lo, _)) = current().and_then(PerCore::stack) else {
+        return;
+    };
+    // SAFETY: нижнее слово стека этого ЦП-ядра, выровнено на 8 (`paint_stack`); ниже своего
+    // кадра его пишет только само ЦП-ядро, а оно исполняет эту проверку.
+    let end = unsafe { (lo.next_multiple_of(8) as *const u64).read_volatile() };
+    if end != STACK_END {
+        stack_exhausted();
+    }
+}
+
+/// Самопроверка `stackend`: стереть метку конца стека текущего ЦП-ядра, как её стёрло бы
+/// переполнение.
+pub fn clobber_stack_end() {
+    if let Some((lo, _)) = current().and_then(PerCore::stack) {
+        // SAFETY: нижнее слово своего стека, ниже текущего кадра; пишет только это ЦП-ядро.
+        unsafe { (lo.next_multiple_of(8) as *mut u64).write_volatile(PAINT) };
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stack_exhausted() -> ! {
+    panic!("стек ядра этого ЦП-ядра исчерпан: метка конца стёрта — переполнение");
+}
+
+/// Закрасить свободную часть стека текущего ЦП-ядра — ниже текущего кадра с запасом
+/// (загрузочное ЦП-ядро: его стек уже в работе). Звать с замаскированными IRQ.
+pub fn paint_own_stack() {
+    let Some((lo, _)) = current().and_then(PerCore::stack) else {
+        return;
+    };
+    let here = 0u8;
+    let sp = core::hint::black_box(core::ptr::addr_of!(here)) as usize;
+    if let Some(top) = sp.checked_sub(PAINT_GAP).filter(|&t| t > lo) {
+        paint_stack(lo, top);
+    }
+}
+
+/// Замерить глубину стека текущего ЦП-ядра: от вершины до самого нижнего слова без узора.
+/// Слова ниже своего кадра пишет только само ЦП-ядро, а оно сейчас здесь (IRQ замаскированы
+/// входом в обработчик или вызывающим), — поэтому чужой стек меряет его владелец, по
+/// просьбе `ipi::Work::StackMark`.
+pub fn measure_stack(_: u32) {
+    let Some(core) = current() else {
+        return;
+    };
+    let Some((lo, hi)) = core.stack() else {
+        return;
+    };
+    let here = 0u8;
+    let sp = core::hint::black_box(core::ptr::addr_of!(here)) as usize;
+    // Нижнее слово — метка конца (`STACK_END`), узор — над ней; стёртая метка — весь стек.
+    let mut p = lo.next_multiple_of(8) + 8;
+    while p + 8 <= sp.min(hi) {
+        // SAFETY: p — в стеке этого ЦП-ядра, ниже текущего кадра и выровнен на 8; ниже
+        // кадра никто, кроме этого ЦП-ядра, не пишет, а оно исполняет этот цикл.
+        if unsafe { (p as *const u64).read_volatile() } != PAINT {
+            break;
+        }
+        p += 8;
+    }
+    // SAFETY: как в цикле выше — нижнее слово своего стека.
+    let end = unsafe { (lo.next_multiple_of(8) as *const u64).read_volatile() };
+    let peak = if end == STACK_END { hi - p } else { hi - lo };
+    core.stack_peak.fetch_max(peak, Ordering::Relaxed);
+    core.stack_marks.fetch_add(1, Ordering::Release);
+}
+
+/// Наибольшая глубина стеков ядра по ЦП-ядрам в сети: (байт, размер стека, ЦП-ядро). Чужие
+/// ЦП-ядра меряют себя сами по просьбе; ответа ждём не дольше 100 мс (не ответившее —
+/// с прежним замером).
+pub fn stack_peaks() -> (usize, usize, usize) {
+    let me = current_index();
+    let mut before = [0u64; MAX_CORES];
+    for (i, c) in CORES.iter().enumerate() {
+        if c.online.load(Ordering::Acquire) == 0 || c.stack().is_none() {
+            continue;
+        }
+        before[i] = c.stack_marks.load(Ordering::Acquire);
+        if Some(i) == me {
+            measure_stack(0);
+        } else {
+            crate::ipi::post(i, crate::ipi::Work::StackMark, 0);
+        }
+    }
+    let deadline = arch::counter() + arch::counter_freq() / 10;
+    let mut best = (0, 0, 0);
+    for (i, c) in CORES.iter().enumerate() {
+        let Some((lo, hi)) = c.stack().filter(|_| c.online.load(Ordering::Acquire) != 0) else {
+            continue;
+        };
+        while c.stack_marks.load(Ordering::Acquire) == before[i] && arch::counter() < deadline {
+            core::hint::spin_loop();
+        }
+        let peak = c.stack_peak.load(Ordering::Relaxed);
+        if peak >= best.0 {
+            best = (peak, hi - lo, i);
+        }
+    }
+    best
 }
 
 /// Назначить текущему ЦП-ядру номер `index` и его стек.

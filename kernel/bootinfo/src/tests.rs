@@ -1,0 +1,109 @@
+use super::*;
+
+fn build(buf: &mut [u8]) -> usize {
+    let mut b = Builder::new(buf, 0x4000_0000).unwrap();
+    b.set_dtb(&[0xd0, 0x0d, 0xfe, 0xed, 1, 2, 3]).unwrap();
+    b.set_cmdline("aid.selftest=none").unwrap();
+    b.set_bundle(0x4800_0000, 0x1234);
+    b.set_acpi_rsdp(0x5000_0000);
+    b.set_rng_seed(&[7; 32]);
+    b.set_flags(FLAG_UEFI);
+    b.set_entry_el(2);
+    let regions = [
+        MemRegion {
+            base: 0x4000_0000,
+            size: 0x2000_0000,
+            kind: MemKind::Usable,
+        },
+        MemRegion {
+            base: 0x6000_0000,
+            size: 0x10_0000,
+            kind: MemKind::Firmware,
+        },
+    ];
+    b.set_regions(regions.iter().copied()).unwrap();
+    b.finish()
+}
+
+#[test]
+fn roundtrip() {
+    let mut buf = [0u8; 512];
+    let size = build(&mut buf);
+    let info = BootInfo::parse(&buf).unwrap();
+    assert_eq!(info.size(), size);
+    assert_eq!(info.flags(), FLAG_UEFI);
+    assert_eq!(info.entry_el(), 2);
+    assert_eq!(info.cmdline(), "aid.selftest=none");
+    assert_eq!(info.bundle(), Some((0x4800_0000, 0x4800_1234)));
+    assert_eq!(info.acpi_rsdp(), Some(0x5000_0000));
+    assert_eq!(info.rng_seed(), [7; 32]);
+    // DTB — копия в блоке: адрес — база блока плюс смещение копии.
+    let dtb = info.dtb().unwrap() - 0x4000_0000;
+    assert_eq!(
+        &buf[dtb as usize..dtb as usize + 4],
+        &[0xd0, 0x0d, 0xfe, 0xed]
+    );
+    let regions: Vec<_> = info.regions().collect();
+    assert_eq!(regions.len(), 2);
+    assert_eq!(regions[1].kind, MemKind::Firmware);
+}
+
+#[test]
+fn regions_rewritten_in_place() {
+    let mut buf = [0u8; 512];
+    let mut b = Builder::new(&mut buf, 0).unwrap();
+    let one = MemRegion {
+        base: 1 << 30,
+        size: 1 << 20,
+        kind: MemKind::Usable,
+    };
+    b.set_regions([one, one, one].into_iter()).unwrap();
+    // Повтор (карта UEFI изменилась): та же позиция, другое число записей.
+    b.set_regions([one].into_iter()).unwrap();
+    let size = b.finish();
+    let info = BootInfo::parse(&buf[..size]).unwrap();
+    assert_eq!(info.regions().count(), 1);
+    assert_eq!(size, HEADER + REGION);
+}
+
+#[test]
+fn rejects_damage() {
+    let mut buf = [0u8; 512];
+    let size = build(&mut buf);
+    assert_eq!(
+        BootInfo::parse(&buf[..HEADER - 1]).unwrap_err(),
+        Error::Truncated
+    );
+    assert_eq!(
+        BootInfo::parse(&buf[..size - 1]).unwrap_err(),
+        Error::Truncated
+    );
+    let mut bad = buf;
+    bad[0] ^= 1;
+    assert_eq!(BootInfo::parse(&bad).unwrap_err(), Error::BadMagic);
+    let mut bad = buf;
+    bad[OFF_VERSION] = 9;
+    assert_eq!(BootInfo::parse(&bad).unwrap_err(), Error::BadVersion);
+    // Карта памяти за пределами блока и переполнение в счёте.
+    let mut bad = buf;
+    bad[OFF_MEM + 4..OFF_MEM + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(BootInfo::parse(&bad).unwrap_err(), Error::BadLayout);
+    // Строка параметров залезает в заголовок.
+    let mut bad = buf;
+    bad[OFF_CMDLINE..OFF_CMDLINE + 4].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(BootInfo::parse(&bad).unwrap_err(), Error::BadLayout);
+    // Не UTF-8.
+    let mut bad = buf;
+    let at = u32_at(&bad, OFF_CMDLINE) as usize;
+    bad[at] = 0xff;
+    assert_eq!(BootInfo::parse(&bad).unwrap_err(), Error::BadCmdline);
+}
+
+#[test]
+fn unknown_kind_is_reserved_and_no_space_reported() {
+    assert_eq!(MemKind::from_code(77), MemKind::Reserved);
+    let mut small = [0u8; HEADER + 4];
+    let mut b = Builder::new(&mut small, 0).unwrap();
+    assert_eq!(b.set_cmdline("longer than four"), Err(Error::NoSpace));
+    assert!(Builder::new(&mut [0u8; 8], 0).is_err());
+}

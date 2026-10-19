@@ -4,15 +4,15 @@
 //! те же регистры перенаправлены на таймер EL2 (CNTHP). Очередь — своя у каждого
 //! ЦП-ядра (в `CoreData`), как и аппаратный таймер: обработчик срабатывает на том
 //! ЦП-ядре, где таймер поставлен.
+#![forbid(unsafe_code)]
 
-use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_time::queue::CAPACITY;
 use aid_time::{Clock, TimerId, TimerQueue};
 
 use crate::platform::Platform;
-use crate::racy::RacyCell;
+use crate::racy::InitCell;
 use crate::{arch, irq, percore};
 
 /// Приоритет таймера ядра: выше обычных устройств.
@@ -42,7 +42,7 @@ impl Class {
     }
 }
 
-static CLOCK: RacyCell<Clock> = RacyCell::new(Clock::new(1));
+static CLOCK: InitCell<Clock> = InitCell::new();
 static INTID: AtomicU64 = AtomicU64::new(0);
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -56,17 +56,17 @@ pub fn init(p: &Platform, vhe: bool) -> Result<u32, &'static str> {
     if intid == 0 {
         return Err("в DT нет прерывания таймера");
     }
-    // SAFETY: до разрешения прерываний, работает одно ЦП-ядро.
-    unsafe { *CLOCK.get() = Clock::new(arch::counter_freq()) };
+    // Повторный вызов часы не меняет.
+    let _ = CLOCK.set(Clock::new(arch::counter_freq()));
     disarm();
     irq::register(intid, on_irq, PRIORITY)?;
     INTID.store(u64::from(intid), Ordering::Relaxed);
     Ok(intid)
 }
 
+/// Часы счётчика; до `init` — с частотой 1 Гц (сроки огрубляются, но не ломаются).
 pub fn clock() -> Clock {
-    // SAFETY: CLOCK пишется один раз в init, дальше только читается.
-    unsafe { *CLOCK.get() }
+    CLOCK.get().copied().unwrap_or(Clock::new(1))
 }
 
 /// Таймер ЦП-ядра выключен до первого `add` (после сброса CNTP_CTL не определён).
@@ -180,39 +180,17 @@ fn on_irq(_intid: u32) {
     with_queue(|q| reprogram(q));
 }
 
-/// Взвести аппаратный таймер на значение счётчика `deadline`.
 fn arm(deadline: u64) {
-    // SAFETY: регистры таймера текущего EL; в режиме K доступ разрешён EL1PCEN.
-    unsafe {
-        asm!(
-            "msr cntp_cval_el0, {d}",
-            "msr cntp_ctl_el0, {on}",
-            "isb",
-            d = in(reg) deadline,
-            on = in(reg) 1u64,
-            options(nostack, preserves_flags)
-        )
-    };
+    arch::timer_arm(deadline);
 }
 
-/// Выключить аппаратный таймер (линия прерывания снимается).
 fn disarm() {
-    // SAFETY: как в arm.
-    unsafe {
-        asm!(
-            "msr cntp_ctl_el0, xzr",
-            "isb",
-            options(nostack, preserves_flags)
-        )
-    };
+    arch::timer_disarm();
 }
 
 /// Взведён ли аппаратный таймер.
 pub fn armed() -> bool {
-    let ctl: u64;
-    // SAFETY: чтение CNTP_CTL_EL0.
-    unsafe { asm!("mrs {}, cntp_ctl_el0", out(reg) ctl, options(nomem, nostack, preserves_flags)) };
-    ctl & 1 != 0
+    arch::timer_armed()
 }
 
 pub fn intid() -> u32 {

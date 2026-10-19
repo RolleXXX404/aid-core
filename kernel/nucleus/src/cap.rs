@@ -1,6 +1,7 @@
 //! Объекты ядра и capabilities (веха M2.2, раздел 10): таблица объектов, учёт ссылок,
 //! отзыватели и аудит отказов (10.8). Логика прав — в крейте `aid-cap` (без unsafe).
 
+#![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use aid_abi::Error;
@@ -65,6 +66,23 @@ impl Objects for KernelObjects {
     fn revoker_epoch(&self, id: u32) -> Option<u32> {
         self.revokers.epoch(id)
     }
+}
+
+/// Объект живёт по ссылкам. Вечные объекты ядра (журнал, часы, топология, загрузочный
+/// пакет, список устройств, право DMA, `SchedControl`) ссылок не считают: удерживать их на
+/// время вызова незачем. Новый тип объекта по умолчанию считать — список вечных закрыт.
+pub const fn counted(kind: ObjKind) -> bool {
+    !matches!(
+        kind,
+        ObjKind::Null
+            | ObjKind::Log
+            | ObjKind::Clock
+            | ObjKind::Topology
+            | ObjKind::BootPackage
+            | ObjKind::Devices
+            | ObjKind::Dma
+            | ObjKind::SchedControl
+    )
 }
 
 /// Ссылка на объект, кроме отзывателя (ему нужна таблица объектов): счётчики объектов

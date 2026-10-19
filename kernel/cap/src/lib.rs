@@ -371,9 +371,14 @@ impl<const N: usize> Revokers<N> {
     }
 }
 
+/// Слот скрыт (`CSpace::hide`): capability на месте, но ни один дескриптор её не находит.
+const HIDDEN: u16 = 1 << 8;
+
 #[derive(Clone, Copy)]
 struct Slot {
-    generation: u8,
+    /// Поколение (младшие 8 бит) и признак `HIDDEN` — одно слово: скрытый слот не совпадает
+    /// ни с одним дескриптором, и проверка дескриптора остаётся одним сравнением.
+    tag: u16,
     cap: Cap,
 }
 
@@ -400,7 +405,7 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
         assert!(N >= 2 && N <= 1 << 24);
         CSpace {
             slots: [Slot {
-                generation: 0,
+                tag: 0,
                 cap: Cap::NULL,
             }; N],
             used: 0,
@@ -422,19 +427,28 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
     fn index(&self, h: Handle) -> Result<usize, CapError> {
         let i = G::clamp(h.index(), N);
         let slot = &self.slots[i];
-        if i == 0 || slot.cap.is_null() || slot.generation != h.generation() {
+        if i == 0 || slot.cap.is_null() || slot.tag != u16::from(h.generation()) {
             return Err(CapError::InvalidHandle);
         }
         Ok(i)
     }
 
-    /// Освободить слот: поколение растёт, старые копии номера протухают.
+    /// Освободить слот: поколение растёт, старые копии номера протухают; признак скрытия
+    /// снимается.
     fn take_slot(&mut self, i: usize) -> Cap {
         let slot = &mut self.slots[i];
         let cap = core::mem::replace(&mut slot.cap, Cap::NULL);
-        slot.generation = slot.generation.wrapping_add(1);
+        slot.tag = u16::from((slot.tag as u8).wrapping_add(1));
         self.used -= 1;
         cap
+    }
+
+    /// Слот скрытой capability дескриптора `h` (`hide`): тот самый слот, всё ещё скрытый.
+    fn hidden_slot(&self, h: Handle) -> Option<usize> {
+        let i = G::clamp(h.index(), N);
+        let slot = &self.slots[i];
+        (i != 0 && !slot.cap.is_null() && slot.tag == u16::from(h.generation()) | HIDDEN)
+            .then_some(i)
     }
 
     /// Положить capability; ссылку на объект вызывающий уже учёл.
@@ -450,7 +464,8 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
         self.slots[i].cap = cap;
         self.used += 1;
         self.cursor = i % (N - 1);
-        Ok(Handle::new(i, self.slots[i].generation))
+        // Свободный слот не скрыт: `take_slot` снимает признак.
+        Ok(Handle::new(i, self.slots[i].tag as u8))
     }
 
     /// Забрать capability из слота как есть — без проверки прав и отзыва и без учёта
@@ -619,6 +634,47 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
     ) -> Result<(ObjKind, Rights), CapError> {
         let cap = self.resolve(h, objs)?;
         Ok((cap.obj.kind, cap.rights))
+    }
+
+    /// Скрыть действующую capability до решения (откат цепочки кольца, 11.4): дескриптор
+    /// перестаёт находить её, как закрытую или переданную, но слот с ней не освобождается и
+    /// не достаётся вставке. Права — как у операции, которую так откладывают (`TRANSFER` у
+    /// передачи, никаких — у закрытия). В ответе — копия capability; её ссылку на объект
+    /// держит по-прежнему слот. Дальше — `unhide` (вернуть как было) или `drop_hidden`.
+    pub fn hide(
+        &mut self,
+        h: Handle,
+        need: Rights,
+        objs: &mut impl Objects,
+    ) -> Result<Cap, CapError> {
+        let i = self.live_slot(h, objs)?;
+        let slot = &mut self.slots[i];
+        if !slot.cap.rights.contains(need) {
+            return Err(CapError::AccessDenied);
+        }
+        slot.tag |= HIDDEN;
+        Ok(slot.cap)
+    }
+
+    /// Вернуть скрытую capability: дескриптор `h` снова действителен. `false` — слота уже
+    /// нет (CSpace очистили).
+    pub fn unhide(&mut self, h: Handle) -> bool {
+        let Some(i) = self.hidden_slot(h) else {
+            return false;
+        };
+        self.slots[i].tag &= !HIDDEN;
+        true
+    }
+
+    /// Скрытая capability уходит насовсем: слот освобождается, ссылка на объект
+    /// отпускается. `false` — слота уже нет.
+    pub fn drop_hidden(&mut self, h: Handle, objs: &mut impl Objects) -> bool {
+        let Some(i) = self.hidden_slot(h) else {
+            return false;
+        };
+        let cap = self.take_slot(i);
+        objs.release(cap.obj);
+        true
     }
 
     /// Закрыть всё (завершение процесса); возвращает число закрытых.
@@ -1058,6 +1114,51 @@ mod tests {
             1,
             "ссылка ушла вместе с capability, не отпущена"
         );
+    }
+
+    #[test]
+    fn hidden_slot_is_invisible_and_kept() {
+        let (mut cs, mut o) = (CSpace::<4>::new(), Objs::default());
+        let h = o.grant(&mut cs, LOG, Rights::TRANSFER);
+        let k = o.grant(&mut cs, CLOCK, Rights::READ);
+        assert_eq!(
+            cs.hide(k, Rights::TRANSFER, &mut o),
+            Err(CapError::AccessDenied)
+        );
+        assert_eq!(cs.hide(h, Rights::TRANSFER, &mut o).unwrap().obj, LOG);
+        assert_eq!(cs.get(h), Err(CapError::InvalidHandle), "дескриптор не находит");
+        assert_eq!(
+            cs.hide(h, Rights::NONE, &mut o),
+            Err(CapError::InvalidHandle),
+            "дважды не скрыть"
+        );
+        // Скрытый слот не достаётся вставке: в CSpace на 3 слота ещё одна capability, и всё.
+        let third = o.grant(&mut cs, CLOCK, Rights::READ);
+        assert_eq!(cs.insert(Cap::new(CLOCK, Rights::READ)), Err(CapError::Full));
+        assert_eq!(cs.count(), 3);
+        assert!(cs.unhide(h));
+        assert!(!cs.unhide(h), "уже не скрыт");
+        assert_eq!(cs.get(h).unwrap().obj, LOG, "прежний дескриптор снова годен");
+        assert_eq!(o.log_refs(), 1);
+        cs.hide(h, Rights::NONE, &mut o).unwrap();
+        assert!(cs.drop_hidden(h, &mut o));
+        assert!(!cs.drop_hidden(h, &mut o));
+        assert_eq!((cs.count(), o.log_refs()), (2, 0), "ссылка отпущена");
+        let reused = cs.insert(Cap::new(LOG, Rights::READ)).unwrap();
+        assert_eq!(reused.index(), h.index());
+        assert_ne!(reused, h, "поколение выросло: старый номер протух");
+        assert!(!cs.unhide(h));
+        let _ = (k, third);
+    }
+
+    #[test]
+    fn clear_takes_hidden_too() {
+        let (mut cs, mut o) = (CSpace::<8>::new(), Objs::default());
+        let h = o.grant(&mut cs, LOG, Rights::ALL);
+        cs.hide(h, Rights::NONE, &mut o).unwrap();
+        assert_eq!(cs.clear(&mut o), 1);
+        assert_eq!((cs.count(), o.log_refs()), (0, 0));
+        assert!(!cs.unhide(h) && !cs.drop_hidden(h, &mut o), "слота больше нет");
     }
 
     #[test]

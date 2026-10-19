@@ -64,6 +64,19 @@ pub const CATALOG: &[Entry] = &[
         fix: "Ничего делать не нужно; полную матрицу удобнее гонять на CI.",
     },
     Entry {
+        code: "AID-ENV-0009",
+        title: "нет прошивки UEFI для QEMU",
+        why: "Путь UEFI (run --uefi, кейс матрицы uefi-dt) загружает ядро через EDK2 и aid-boot, как на плате (раздел 5.1).",
+        fix: "Debian/Ubuntu: sudo apt install qemu-efi-aarch64 (файл /usr/share/qemu-efi-aarch64/QEMU_EFI.fd). \
+              Fedora: sudo dnf install edk2-aarch64. Без неё кейс пропускается.",
+    },
+    Entry {
+        code: "AID-ENV-0010",
+        title: "нет цели aarch64-unknown-uefi",
+        why: "Загрузчик aid-boot — UEFI-приложение; rustc собирает его под отдельную цель.",
+        fix: "rustup target add aarch64-unknown-uefi",
+    },
+    Entry {
         code: "AID-BLD-0001",
         title: "сборка не удалась",
         why: "cargo вернул ошибку; в находке — первые строки с ошибками.",
@@ -92,6 +105,19 @@ pub const CATALOG: &[Entry] = &[
         title: "предупреждения компилятора или clippy",
         why: "В ядре предупреждения считаются ошибками (раздел 21.3).",
         fix: "Исправить замечания из находки; полный вывод — cargo build/clippy (для ядра с --target aarch64-unknown-none-softfloat).",
+    },
+    Entry {
+        code: "AID-BLD-0006",
+        title: "загрузчик aid-boot не собрался",
+        why: "cargo вернул ошибку при сборке UEFI-приложения aid-boot (boot/aid-boot).",
+        fix: "Полный вывод: cargo build -p aid-boot --target aarch64-unknown-uefi.",
+    },
+    Entry {
+        code: "AID-UNS-0005",
+        title: "модуль ядра без #![forbid(unsafe_code)]",
+        why: "unsafe в ядре разрешён только перечисленным модулям (раздел 15.4); остальные закрыты запретом, чтобы unsafe не расползался.",
+        fix: "Добавить #![forbid(unsafe_code)] в начало модуля или — если unsafe там действительно нужен — вынести его в безопасную обёртку; \
+              расширять список NUCLEUS_UNSAFE в tools/aidctl/src/audit.rs — только с обоснованием.",
     },
     Entry {
         code: "AID-TST-0001",
@@ -134,6 +160,24 @@ pub const CATALOG: &[Entry] = &[
         title: "ядро ничего не вывело",
         why: "Консоль не поднялась: нет или испорчен DTB, нет PL011 в DT, падение до консоли, неверная релокация.",
         fix: "aidctl gdb и пошагово от _start; проверить aidctl build (AID-BLD-0004).",
+    },
+    Entry {
+        code: "AID-RUN-0004",
+        title: "не удалось разложить ESP",
+        why: "Для пути UEFI aidctl копирует загрузчик, ядро и пакет в каталог, который QEMU отдаёт EDK2 как диск FAT.",
+        fix: "Проверить место на диске и права на target/aidctl.",
+    },
+    Entry {
+        code: "AID-RUN-0005",
+        title: "init провалил проверки",
+        why: "Код выхода init — число проваленных проверок (строки «ПРОВАЛ:» в журнале).",
+        fix: "Найти проверку по строке «ПРОВАЛ:» в находке и разобрать её в user/init.",
+    },
+    Entry {
+        code: "AID-RUN-0006",
+        title: "стек ядра: мало запаса или переполнен",
+        why: "У стеков ЦП-ядер (64 КиБ) нет защитной страницы: переполнение молча портит соседние кадры. Замер — по узору незанятого стека (@aid:stack).",
+        fix: "Найти глубокий путь (большие значения на стеке, копии структур в отладочной сборке) и уменьшить его; стек не наращивать вслепую.",
     },
     Entry {
         code: "AID-CRS-0001",

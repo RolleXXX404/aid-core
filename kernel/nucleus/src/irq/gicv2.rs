@@ -1,5 +1,6 @@
 //! GICv2 (раздел 12.2, Tier 2): дистрибьютор и memory-mapped интерфейс ЦП.
 
+#![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::mmio::Mmio;

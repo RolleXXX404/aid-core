@@ -18,7 +18,7 @@ use aid_abi::Error;
 use crate::lock::SpinLock;
 use crate::mmio::Mmio;
 use crate::platform::{Device, MAX_DEVICES, Platform};
-use crate::racy::RacyCell;
+use crate::racy::InitCell;
 use crate::{irq, mm, notify};
 
 /// Взятость устройства: capabilities на регистры и на прерывание, привязка прерывания.
@@ -50,7 +50,9 @@ impl State {
     }
 }
 
-static DEVICES: RacyCell<([Device; MAX_DEVICES], usize)> = RacyCell::new((
+static DEVICES: InitCell<([Device; MAX_DEVICES], usize)> = InitCell::new();
+/// До `init` устройств нет.
+static NO_DEVICES: ([Device; MAX_DEVICES], usize) = (
     [Device {
         kind: 0,
         base: 0,
@@ -59,15 +61,16 @@ static DEVICES: RacyCell<([Device; MAX_DEVICES], usize)> = RacyCell::new((
         edge: false,
     }; MAX_DEVICES],
     0,
-));
+);
 static STATE: [State; MAX_DEVICES] = [const { State::new() }; MAX_DEVICES];
 
 /// Записать устройства и отобразить их регистры в ядро — до запуска init, на одном
 /// ЦП-ядре (ioremap меняет таблицы ядра).
 pub fn init(p: &Platform) -> usize {
     let n = p.device_count.min(MAX_DEVICES);
-    // SAFETY: единственная запись, до запуска пространства пользователя.
-    unsafe { *DEVICES.get() = (p.devices, n) };
+    if DEVICES.set((p.devices, n)).is_err() {
+        return devices().1;
+    }
     for (i, d) in p.devices[..n].iter().enumerate() {
         if let Some(va) = mm::ioremap(d.base, d.size) {
             STATE[i].va.store(va, Ordering::Release);
@@ -77,8 +80,7 @@ pub fn init(p: &Platform) -> usize {
 }
 
 fn devices() -> &'static ([Device; MAX_DEVICES], usize) {
-    // SAFETY: DEVICES пишет только init до запуска пространства пользователя.
-    unsafe { &*DEVICES.get() }
+    DEVICES.get().unwrap_or(&NO_DEVICES)
 }
 
 pub fn info(i: u32) -> Option<Device> {

@@ -12,6 +12,8 @@ members = [
     "kernel/cap",
     "kernel/sched",
     "kernel/bootpkg",
+    "kernel/bootinfo",
+    "boot/aid-boot",
     "user/init",
     "user/sys",
     "user/launch",
@@ -21,6 +23,7 @@ members = [
     "user/chan",
     "user/vcon",
     "user/shell",
+    "user/fuzz",
     "tools/aidctl",
 ]
 # Ядро (nucleus) собирается только под aarch64-unknown-none-softfloat через aidctl;
@@ -36,6 +39,7 @@ default-members = [
     "kernel/cap",
     "kernel/sched",
     "kernel/bootpkg",
+    "kernel/bootinfo",
     "tools/aidctl",
 ]
 

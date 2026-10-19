@@ -18,6 +18,8 @@ pub struct Case {
     pub expect: &'static [(&'static str, &'static str, &'static str)],
     /// Подстрока, которая должна найтись в символизированном бэктрейсе.
     pub crash_symbol: Option<&'static str>,
+    /// Через EDK2 и aid-boot (раздел 5.1); нет прошивки — кейс пропускается.
+    pub uefi: bool,
 }
 
 type Expect = (&'static str, &'static str, &'static str);
@@ -55,6 +57,8 @@ const RINGS_CLEAN: Expect = ("objs", "rings", "0");
 /// Сроки колец (`CLOCK_SLEEP` в кольце) не остались в очередях таймеров: отменённые и
 /// разобранные сняты, в том числе на чужих ЦП-ядрах.
 const SLEEPS_CLEAN: Expect = ("objs", "sleeps", "0");
+/// Режим опроса колец снят вместе с кольцами: ни одно ЦП-ядро ничего не опрашивает.
+const POLLS_CLEAN: Expect = ("objs", "polls", "0");
 /// Устройства, взятые драйверами, возвращены вместе с последними capabilities.
 const DEVICES_CLEAN: Expect = ("devices", "claimed", "0");
 /// Таймер ядра: физический EL1 (режимы K, E) или EL2 (режим H).
@@ -74,6 +78,7 @@ const BASE: Case = Case {
     append: "",
     expect: &[],
     crash_symbol: None,
+    uefi: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -112,6 +117,7 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -145,6 +151,7 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -155,8 +162,12 @@ pub const CASES: &[Case] = &[
         name: "a72-gicv2",
         cpu: "cortex-a72",
         gic: 2,
+        // Обход эрраты Cortex-A520/A510 на всех ЦП-ядрах: вариант векторов EL1 с TLBI перед
+        // возвратом в EL0 (затронутых моделей в QEMU нет).
+        append: "aid.errata=spec-unpriv",
         expect: &[
             ("boot", "mode", "K"),
+            ("errata", "forced", "1"),
             ("platform", "gic", "2"),
             ("hw", "probed", "4"),
             MMU_ON,
@@ -179,6 +190,7 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -219,6 +231,7 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -256,6 +269,7 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -288,6 +302,7 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -299,8 +314,11 @@ pub const CASES: &[Case] = &[
         cpu: "neoverse-n2",
         smp: 2,
         level: Some(IsaLevel::A2),
+        // То же для векторов EL2 (режим H).
+        append: "aid.errata=spec-unpriv",
         expect: &[
             ("boot", "mode", "H"),
+            ("errata", "forced", "1"),
             ("hw", "sys_level", "A2"),
             MMU_ON,
             G16K,
@@ -321,6 +339,7 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -348,6 +367,37 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    // Путь платы (Orange Pi 6 Plus, CIX P1): прошивка EDK2 в режиме Device Tree, aid-boot с
+    // ESP, BootInfo с картой памяти UEFI.
+    Case {
+        name: "uefi-dt",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        uefi: true,
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            MMU_ON,
+            KASLR_ON,
+            SMP_TEST,
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            CHANNELS_CLEAN,
+            TIMERS_CLEAN,
+            RINGS_CLEAN,
+            SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -376,6 +426,7 @@ pub const CASES: &[Case] = &[
             TIMERS_CLEAN,
             RINGS_CLEAN,
             SLEEPS_CLEAN,
+            POLLS_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -391,6 +442,21 @@ pub const CASES: &[Case] = &[
             ("done", "status", "panic"),
         ],
         crash_symbol: Some("selftest_panic"),
+        ..BASE
+    },
+    Case {
+        name: "stack-end-check",
+        smp: 1,
+        selftest: "stackend",
+        expect: &[
+            (
+                "panic",
+                "msg",
+                "стек ядра этого ЦП-ядра исчерпан: метка конца стёрта — переполнение",
+            ),
+            ("done", "status", "panic"),
+        ],
+        crash_symbol: Some("check_stack_end"),
         ..BASE
     },
     Case {

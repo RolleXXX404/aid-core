@@ -7,6 +7,17 @@ name = "aid-abi"
 version = "0.1.0"
 
 [[package]]
+name = "aid-boot"
+version = "0.1.0"
+dependencies = [
+ "aid-bootinfo",
+]
+
+[[package]]
+name = "aid-bootinfo"
+version = "0.1.0"
+
+[[package]]
 name = "aid-bootpkg"
 version = "0.1.0"
 
@@ -42,6 +53,14 @@ name = "aid-fdt"
 version = "0.1.0"
 
 [[package]]
+name = "aid-fuzz"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+]
+
+[[package]]
 name = "aid-hwgraph"
 version = "0.1.0"
 
@@ -72,6 +91,7 @@ name = "aid-nucleus"
 version = "0.1.0"
 dependencies = [
  "aid-abi",
+ "aid-bootinfo",
  "aid-bootpkg",
  "aid-cap",
  "aid-elf",

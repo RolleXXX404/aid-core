@@ -9,7 +9,16 @@
 //! ЦП-ядра будится сообщением (медленный путь). Получателей нет — отправитель ждёт в
 //! очереди точки входа.
 //!
-//! Порядок блокировок: точка входа — внутренняя (под ней не зовётся планировщик).
+//! Кольца (11.4, ADR 031): отправителем и получателем бывает и заявка кольца — без потока.
+//! Отправитель-заявка ждёт в той же очереди, что потоки, по порядку постановки
+//! (`Tcb::wait_ticket`), с копией сообщения в запасе ядра (`SENDS`). Получатель-заявка
+//! берёт сообщение в буфер группы своего кольца; право ответа на `call` тогда — у кольца
+//! (`ring::grant_reply`), а ответ клиенту-заявке ложится в буфер, взятый при подаче.
+//! Получатели-потоки идут раньше заявок; заявки сервер не одалживает себе контекст клиента.
+//!
+//! Порядок блокировок: точка входа — внутренняя (под ней не зовётся планировщик), под ней —
+//! только запас `SENDS`; блокировки точки входа и кольца не вкладываются.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -19,19 +28,39 @@ use aid_cap::{Handle, ObjKind, Rights};
 
 use crate::arch::TrapFrame;
 use crate::lock::SpinLock;
+use crate::ring::{self, NoBuffer, Origin, Outcome};
 use crate::wait::{self, Link, WaitList};
 use crate::{percore, process, sched, thread};
 
 pub const MAX_ENDPOINTS: usize = 128;
+/// Отправителей-заявок колец, ждущих получателя, — на все точки входа: копии их сообщений
+/// лежат в запасе ядра (`SENDS`).
+pub const RING_SENDS: usize = 64;
+/// Получателей-заявок колец на одной точке входа.
+const RING_RECEIVERS: usize = 4;
 
 const FREE: u32 = 0;
 const LIVE: u32 = 1;
 
 struct Queues {
-    /// Отправители, ждущие получателя (FIFO): `send` и `call`.
+    /// Отправители-потоки, ждущие получателя (FIFO): `send` и `call`.
     senders: WaitList,
     /// Получатели, ждущие сообщения (LIFO: последний пришедший — с самым тёплым кэшем).
     receivers: WaitList,
+    /// Отправителей-заявок колец в очереди (сами — в `SENDS`).
+    ring_sends: u32,
+    /// Получатели-заявки колец.
+    ring_recvs: [RingRecv; RING_RECEIVERS],
+    /// Номер следующего отправителя: потоки и заявки — в одной очереди по порядку.
+    ticket: u32,
+}
+
+impl Queues {
+    fn next_ticket(&mut self) -> u32 {
+        let t = self.ticket;
+        self.ticket = t.wrapping_add(1);
+        t
+    }
 }
 
 pub struct Endpoint {
@@ -48,8 +77,95 @@ impl Endpoint {
             q: SpinLock::new(Queues {
                 senders: WaitList::new(),
                 receivers: WaitList::new(),
+                ring_sends: 0,
+                ring_recvs: [RingRecv::FREE; RING_RECEIVERS],
+                ticket: 0,
             }),
         }
+    }
+}
+
+/// Отправитель — заявка кольца: копия сообщения (при подаче), бэдж capability, ждёт ли
+/// ответа и номер в общей очереди отправителей точки входа `ep`.
+#[derive(Clone, Copy)]
+struct RingSend {
+    used: bool,
+    ep: u32,
+    ticket: u32,
+    origin: Origin,
+    badge: u64,
+    call: bool,
+    msg: Msg,
+}
+
+impl RingSend {
+    const FREE: RingSend = RingSend {
+        used: false,
+        ep: 0,
+        ticket: 0,
+        origin: Origin::NONE,
+        badge: 0,
+        call: false,
+        msg: Msg::EMPTY,
+    };
+}
+
+/// Запас отправителей-заявок всех точек входа.
+static SENDS: SpinLock<[RingSend; RING_SENDS]> = SpinLock::new([RingSend::FREE; RING_SENDS]);
+
+/// Получатель — заявка кольца: сообщения кладёт в буферы группы своего кольца.
+#[derive(Clone, Copy)]
+struct RingRecv {
+    used: bool,
+    origin: Origin,
+}
+
+impl RingRecv {
+    const FREE: RingRecv = RingRecv {
+        used: false,
+        origin: Origin::NONE,
+    };
+}
+
+/// Кто ждёт ответа: поток (его ожидание — `wait::Link`) или заявка кольца (`IPC_CALL`).
+/// Слово `Tcb::reply_to`: у потока — `Link` (номер потока меньше 2³¹), у заявки — бит 31,
+/// поколение кольца (32 бита), номер кольца (5 бит) и номер заявки (26 бит,
+/// `ring::REQ_MASK`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Client {
+    Thread(Link),
+    Ring(Origin),
+}
+
+impl Client {
+    const RING: u64 = 1 << 31;
+
+    pub fn encode(self) -> u64 {
+        match self {
+            Client::Thread(link) => link.0,
+            Client::Ring(o) => {
+                (u64::from(o.version) << 32)
+                    | Self::RING
+                    | (u64::from(o.ring) << 26)
+                    | u64::from(o.req & ring::REQ_MASK)
+            }
+        }
+    }
+
+    /// `None` — права ответа нет (`Link::NONE`).
+    pub fn decode(v: u64) -> Option<Client> {
+        if v == Link::NONE.0 {
+            return None;
+        }
+        if v & Self::RING == 0 {
+            return Some(Client::Thread(Link(v)));
+        }
+        Some(Client::Ring(Origin {
+            ring: ((v >> 26) & 0x1f) as u32,
+            version: (v >> 32) as u32,
+            req: v as u32 & ring::REQ_MASK,
+            user_data: 0,
+        }))
     }
 }
 
@@ -68,6 +184,11 @@ pub fn create() -> Option<u32> {
             .compare_exchange(FREE, LIVE, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            {
+                let mut q = e.q.lock();
+                q.ring_sends = 0;
+                q.ring_recvs = [RingRecv::FREE; RING_RECEIVERS];
+            }
             e.refs.store(1, Ordering::Release);
             return Some(id as u32);
         }
@@ -81,7 +202,8 @@ pub fn retain(id: u32) {
     }
 }
 
-/// Последняя ссылка: все ждущие получают `PEER_CLOSED`, слот освобождается.
+/// Последняя ссылка: все ждущие — потоки и заявки колец — получают `PEER_CLOSED`, слот
+/// освобождается.
 pub fn release(id: u32) {
     let Some(e) = ep(id) else {
         return;
@@ -89,22 +211,35 @@ pub fn release(id: u32) {
     if e.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
+    // Заявки колец — по одной: завершение кладётся без блокировки точки входа.
+    loop {
+        let origin = {
+            let mut q = e.q.lock();
+            take_ring_recv(&mut q)
+                .map(|r| r.origin)
+                .or_else(|| take_ring_send(&mut q, id).map(|s| s.origin))
+        };
+        let Some(o) = origin else {
+            break;
+        };
+        ring::end(o, Error::PeerClosed);
+    }
     loop {
         let waiter = {
             let mut q = e.q.lock();
             q.senders
-                .take_first(|t| wait::claim(t, wait::SEND) || wait::claim(t, wait::CALL))
-                .or_else(|| q.receivers.take_first(|t| wait::claim(t, wait::RECV)))
+                .take_claim(|t| wait::claim(t, wait::SEND).or_else(|| wait::claim(t, wait::CALL)))
+                .or_else(|| q.receivers.take_claim(|t| wait::claim(t, wait::RECV)))
         };
-        let Some(t) = waiter else {
+        let Some(mut w) = waiter else {
             break;
         };
-        if in_exception(t) {
-            crate::excmsg::abandoned(t);
+        if in_exception(w.tid()) {
+            crate::excmsg::abandoned(w);
             continue;
         }
-        wait::set_result(t, Error::PeerClosed.status(), &[]);
-        wait::finish(t);
+        w.set_result(Error::PeerClosed.status(), &[]);
+        wait::finish(w);
     }
     e.state.store(FREE, Ordering::Release);
 }
@@ -122,13 +257,13 @@ pub struct Msg {
 }
 
 impl Msg {
+    const EMPTY: Msg = Msg {
+        info: MsgInfo::new(0, 0),
+        words: [0; 7],
+    };
+
     /// Из регистров потока (x1–x7, метка — старшие биты x8).
-    ///
-    /// # Safety
-    /// Вызывающий владеет кадром потока (см. `thread::frame_mut`).
-    unsafe fn from_thread(id: u32) -> Msg {
-        // SAFETY: условия — в контракте.
-        let f = unsafe { thread::frame_mut(id) };
+    fn from_frame(f: &TrapFrame) -> Msg {
         let info = MsgInfo::decode(f.x[8]).unwrap_or_default();
         Msg {
             info,
@@ -145,13 +280,8 @@ fn message_words(f: &TrapFrame) -> [u64; 7] {
 }
 
 /// Положить сообщение в регистры получателя: x0 = 0, x1–x7, метка в x8, бэдж в x9.
-///
-/// # Safety
-/// Вызывающий владеет кадром получателя.
 #[inline(always)]
-unsafe fn deliver(to: u32, msg: &Msg, badge: u64) {
-    // SAFETY: условия — в контракте.
-    let f = unsafe { thread::frame_mut(to) };
+fn deliver(f: &mut TrapFrame, msg: &Msg, badge: u64) {
     f.x[0] = 0;
     // Все семь слов, затем нули сверх длины — прямыми записями (переход по таблице):
     // memset/memcpy на таких малых копиях дороже самих копий.
@@ -174,12 +304,43 @@ unsafe fn deliver(to: u32, msg: &Msg, badge: u64) {
     f.x[9] = badge;
 }
 
-/// Чем закончился вызов для текущего потока.
+/// Чем закончился вызов для текущего потока. Кадр текущего потока пишет только диспетчер
+/// вызова (`user::syscall`): пока поток не встал в ожидание, кадр его.
 pub enum Flow {
-    /// Регистры результата уже записаны.
-    Written,
+    /// Готово: статус (x0) и первые `n` значений (x1…).
+    Done {
+        status: i64,
+        values: [u64; 2],
+        n: usize,
+    },
+    /// Сообщение текущему потоку (`recv`) с бэджем отправителя.
+    Message(Msg, u64),
     /// Поток ждёт; результат положит тот, кто его разбудит.
     Blocked,
+}
+
+impl Flow {
+    /// Готово без значений: x0 = 0.
+    pub const OK: Flow = Flow::Done {
+        status: 0,
+        values: [0; 2],
+        n: 0,
+    };
+
+    pub const fn done(status: i64, values: [u64; 2], n: usize) -> Flow {
+        Flow::Done { status, values, n }
+    }
+
+    /// Записать итог в кадр текущего потока (у `Blocked` итога нет).
+    pub fn write(&self, f: &mut TrapFrame) {
+        match self {
+            Flow::Done { status, values, n } => {
+                wait::write_result(f, *status, &values[..(*n).min(values.len())]);
+            }
+            Flow::Message(msg, badge) => deliver(f, msg, *badge),
+            Flow::Blocked => {}
+        }
+    }
 }
 
 fn home(id: u32) -> Option<usize> {
@@ -187,11 +348,17 @@ fn home(id: u32) -> Option<usize> {
 }
 
 /// Забрать получателя: сначала ждущего на этом ЦП-ядре, затем любого.
-fn take_receiver(q: &mut Queues) -> Option<u32> {
+fn take_receiver(q: &mut Queues) -> Option<wait::Claimed> {
     let me = percore::current_index();
     q.receivers
-        .take_first(|r| home(r) == me && wait::claim(r, wait::RECV))
-        .or_else(|| q.receivers.take_first(|r| wait::claim(r, wait::RECV)))
+        .take_claim(|r| {
+            if home(r) == me {
+                wait::claim(r, wait::RECV)
+            } else {
+                None
+            }
+        })
+        .or_else(|| q.receivers.take_claim(|r| wait::claim(r, wait::RECV)))
 }
 
 /// `call` и `send`: отправить сообщение `msg` с бэджем `badge` от текущего `me`.
@@ -226,13 +393,22 @@ fn send_ex(
     let e = ep(ep_id).ok_or(Error::PeerClosed)?;
     loop {
         let mut q = e.q.lock();
-        let Some(r) = take_receiver(&mut q) else {
+        let Some(mut r) = take_receiver(&mut q) else {
+            if let Some(rr) = take_ring_recv(&mut q) {
+                drop(q);
+                if thread_to_ring(ep_id, rr, me, &msg, badge, reply) {
+                    return Ok(if reply { Flow::Blocked } else { Flow::OK });
+                }
+                continue;
+            }
             if !block {
                 return Err(Error::WouldBlock);
             }
             // Ждать получателя: сообщение остаётся в собственных регистрах.
+            let ticket = q.next_ticket();
             if let Some(t) = thread::get(me) {
                 t.wait_key.store(badge, Ordering::Relaxed);
+                t.wait_ticket.store(ticket, Ordering::Relaxed);
             }
             wait::prepare(me, if reply { wait::CALL } else { wait::SEND }, ep_id);
             q.senders.push_back(me);
@@ -241,49 +417,53 @@ fn send_ex(
             return Ok(Flow::Blocked);
         };
         drop(q);
-        // SAFETY: получатель забран (claim) — его кадр наш.
-        unsafe { deliver(r, &msg, badge) };
-        let local = home(r) == percore::current_index();
+        deliver(r.frame(), &msg, badge);
+        let rid = r.tid();
+        let local = home(rid) == percore::current_index();
         if reply {
             // Получатель забран и не исполняется: право ответа ставится до его запуска.
             let link = Link::new(me, wait::prepare(me, wait::REPLY, ep_id));
-            if let Some(t) = thread::get(r) {
+            if let Some(t) = thread::get(rid) {
                 t.reply_to.store(link.0, Ordering::Release);
             }
-            if !wait::ready(r) {
-                // Получатель снят, пока мы писали: вызов достанется следующему.
-                if let Some(t) = thread::get(r) {
-                    t.reply_to.store(Link::NONE.0, Ordering::Relaxed);
+            let woken = match wait::ready(r) {
+                Ok(w) => w,
+                Err(r) => {
+                    // Получатель снят, пока мы писали: вызов достанется следующему.
+                    if let Some(t) = thread::get(rid) {
+                        t.reply_to.store(Link::NONE.0, Ordering::Relaxed);
+                    }
+                    wait::abandon(r);
+                    unblock_self(link);
+                    continue;
                 }
-                wait::abandon(r);
-                unblock_self(link);
-                continue;
-            }
+            };
             if local && donate {
                 // Быстрый путь: сервер исполняется вместо клиента, на его контексте.
-                sched::handoff(me, r, Some(link));
+                sched::handoff(me, rid, Some(link));
             } else {
                 sched::block_current(me);
-                sched::wake(r);
+                sched::wake(rid);
             }
-            thread::release(r);
+            woken.release();
             return Ok(Flow::Blocked);
         }
-        if let Some(t) = thread::get(r) {
+        if let Some(t) = thread::get(rid) {
             t.reply_to.store(Link::NONE.0, Ordering::Release);
         }
         wait::finish(r);
-        // SAFETY: me — текущий поток этого ЦП-ядра, он в ядре.
-        unsafe { thread::frame_mut(me).x[0] = 0 };
-        return Ok(Flow::Written);
+        return Ok(Flow::OK);
     }
 }
 
 /// Отменить подготовленное ожидание текущего потока (вызов не состоялся).
 fn unblock_self(link: Link) {
-    if wait::claim_link(link, wait::REPLY) {
-        wait::ready(link.tid());
-        thread::release(link.tid());
+    if let Some(c) = wait::claim_link(link, wait::REPLY) {
+        // Это текущий поток: в очередь его не ставят — он и так исполняется.
+        match wait::ready(c) {
+            Ok(w) => w.release(),
+            Err(c) => wait::abandon(c),
+        }
     }
 }
 
@@ -291,30 +471,37 @@ fn unblock_self(link: Link) {
 /// сообщение (место клиенту возвращается через быстрый путь), иначе `me` продолжает.
 fn reply_part(me: u32, msg: &Msg, then_recv: bool) -> Result<(), Error> {
     let t = thread::get(me).ok_or(Error::Internal)?;
-    let link = Link(t.reply_to.swap(Link::NONE.0, Ordering::AcqRel));
-    if link.is_none() {
-        return Err(Error::BadState);
-    }
+    let link = match Client::decode(t.reply_to.swap(Link::NONE.0, Ordering::AcqRel)) {
+        None => return Err(Error::BadState),
+        Some(Client::Thread(link)) => link,
+        // Клиент — заявка кольца: ответ — в её буфер; контекста она не одалживала.
+        Some(Client::Ring(o)) => {
+            reply_to_ring(o, msg);
+            return Ok(());
+        }
+    };
     let client = link.tid();
     let donated = Link(t.donor.load(Ordering::Acquire)) == link;
     // Забрать можно только то самое ожидание: слот клиента мог уйти другому потоку.
-    if !wait::claim_link(link, wait::REPLY) {
+    let Some(mut c) = wait::claim_link(link, wait::REPLY) else {
         // Клиент снят — ответ некому; одолженное место тоже уже не вернуть.
         t.donor.store(Link::NONE.0, Ordering::Release);
         return Ok(());
-    }
+    };
     if in_exception(client) {
         // Решение обработчика исключения, а не сообщение: регистры потока не трогаются.
-        crate::excmsg::on_reply(client, msg);
+        crate::excmsg::on_reply(c, msg);
         return Ok(());
     }
-    // SAFETY: клиент забран — его кадр наш.
-    unsafe { deliver(client, msg, 0) };
-    if !wait::ready(client) {
-        wait::abandon(client);
-        t.donor.store(Link::NONE.0, Ordering::Release);
-        return Ok(());
-    }
+    deliver(c.frame(), msg, 0);
+    let woken = match wait::ready(c) {
+        Ok(w) => w,
+        Err(c) => {
+            wait::abandon(c);
+            t.donor.store(Link::NONE.0, Ordering::Release);
+            return Ok(());
+        }
+    };
     if donated && home(client) == percore::current_index() {
         sched::handoff(me, client, None);
         if !then_recv {
@@ -325,16 +512,14 @@ fn reply_part(me: u32, msg: &Msg, then_recv: bool) -> Result<(), Error> {
         t.donor.store(Link::NONE.0, Ordering::Release);
         sched::wake(client);
     }
-    thread::release(client);
+    woken.release();
     Ok(())
 }
 
 /// Ответить без ожидания следующего сообщения.
 pub fn reply(me: u32, msg: Msg) -> Result<Flow, Error> {
     reply_part(me, &msg, false)?;
-    // SAFETY: me — текущий поток этого ЦП-ядра, он в ядре.
-    unsafe { thread::frame_mut(me).x[0] = 0 };
-    Ok(Flow::Written)
+    Ok(Flow::OK)
 }
 
 /// Ждать сообщение (после ответа, если `reply` есть).
@@ -349,53 +534,64 @@ pub fn recv(ep_id: u32, me: u32, reply: Option<Msg>) -> Result<Flow, Error> {
         // Новое сообщение без ответа на прежнее: прежний клиент ответа уже не дождётся.
         None => drop_reply_right(me),
     }
-    let mut q = e.q.lock();
-    let mut kind = wait::NONE;
-    let sender = q.senders.take_first(|s| {
-        for k in [wait::CALL, wait::SEND] {
-            if wait::claim(s, k) {
-                kind = k;
-                return true;
+    let (mut s, kind) = loop {
+        let mut q = e.q.lock();
+        match take_sender(&mut q, ep_id) {
+            None => {
+                wait::prepare(me, wait::RECV, ep_id);
+                q.receivers.push_front(me);
+                drop(q);
+                sched::block_current(me);
+                return Ok(Flow::Blocked);
+            }
+            Some(Sender::Thread(s, kind)) => break (s, kind),
+            Some(Sender::Ring(rs)) => {
+                drop(q);
+                // Отправителя-заявку успели отменить — сообщения нет, следующий.
+                if !ring::begin(rs.origin) {
+                    continue;
+                }
+                if let Some(t) = thread::get(me) {
+                    let to = if rs.call {
+                        Client::Ring(rs.origin).encode()
+                    } else {
+                        Link::NONE.0
+                    };
+                    t.reply_to.store(to, Ordering::Release);
+                }
+                sent(rs.origin, rs.call);
+                if !runnable_queued(me) {
+                    sched::enqueue_local(me);
+                }
+                return Ok(Flow::Message(rs.msg, rs.badge));
             }
         }
-        false
-    });
-    let Some(s) = sender else {
-        wait::prepare(me, wait::RECV, ep_id);
-        q.receivers.push_front(me);
-        drop(q);
-        sched::block_current(me);
-        return Ok(Flow::Blocked);
     };
-    drop(q);
-    let badge = thread::get(s).map_or(0, |t| t.wait_key.load(Ordering::Relaxed));
-    // SAFETY: отправитель забран — его кадр и TCB наши.
-    let msg = unsafe {
-        if in_exception(s) {
-            crate::excmsg::stored_msg(s)
-        } else {
-            Msg::from_thread(s)
-        }
+    let sid = s.tid();
+    let badge = thread::get(sid).map_or(0, |t| t.wait_key.load(Ordering::Relaxed));
+    let msg = if in_exception(sid) {
+        crate::excmsg::stored_msg(&s)
+    } else {
+        Msg::from_frame(s.frame())
     };
-    // SAFETY: me — текущий поток этого ЦП-ядра, он в ядре.
-    unsafe { deliver(me, &msg, badge) };
     if kind == wait::CALL {
         // Теперь отправитель ждёт ответа `me` — в том же ожидании, с тем же номером.
         if let Some(t) = thread::get(me) {
             t.reply_to
-                .store(Link::new(s, wait::seq_of(s)).0, Ordering::Release);
+                .store(Link::new(sid, wait::seq_of(sid)).0, Ordering::Release);
         }
         wait::rewait(s, wait::REPLY);
     } else {
-        // SAFETY: отправитель всё ещё наш — результат его `send`.
-        unsafe { thread::frame_mut(s).x[0] = 0 };
+        // Результат его `send`.
+        s.frame().x[0] = 0;
         wait::finish(s);
     }
     // Если ответ отдал место клиенту, сервер продолжает на своей сущности.
     if !runnable_queued(me) {
         sched::enqueue_local(me);
     }
-    Ok(Flow::Written)
+    // Само сообщение кладёт в регистры `me` диспетчер вызова.
+    Ok(Flow::Message(msg, badge))
 }
 
 fn runnable_queued(id: u32) -> bool {
@@ -427,6 +623,8 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<*mut TrapFram
     let e = ep(obj.id)?;
     let mut q = e.q.lock_masked();
     drop(cs);
+    // Пока получатель ждёт, отправителей в очереди нет — ни потоков, ни заявок колец (они
+    // забрали бы его); проверка — страховка того же обычного пути.
     if !q.senders.is_empty() {
         return None;
     }
@@ -435,19 +633,15 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<*mut TrapFram
     if rt.home() != Some(here.index()) || !process::is_alive(rt.process.load(Ordering::Relaxed)) {
         return None;
     }
-    if !wait::claim_local(r, wait::RECV) {
-        return None;
-    }
+    let mut rc = wait::claim_local(r, wait::RECV)?;
     q.receivers.pop_front();
     drop(q);
     // Получатель наш — дальше без отказов.
     let words = message_words(frame);
-    // SAFETY: получатель забран — его кадр наш.
-    unsafe { deliver(r, &Msg { info, words }, badge) };
+    deliver(rc.frame(), &Msg { info, words }, badge);
     let link = Link::new(me, wait::prepare(me, wait::REPLY, obj.id));
     rt.reply_to.store(link.0, Ordering::Release);
-    wait::ready_local(r);
-    Some(sw.switch(r, Some(link)))
+    Some(sw.switch(wait::ready_local(rc), Some(link)))
 }
 
 /// Быстрый путь `IPC_REPLY_RECV` — общий случай: клиент ждёт ответа на этом ЦП-ядре и
@@ -481,31 +675,26 @@ pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<*mut Tr
     let e = ep(obj.id)?;
     let mut q = e.q.lock_masked();
     drop(cs);
-    if !q.senders.is_empty() || !wait::claim_link_local(link, wait::REPLY) {
+    if !q.senders.is_empty() || q.ring_sends != 0 {
         return None;
     }
+    let mut cc = wait::claim_link_local(link, wait::REPLY)?;
     // Клиент наш — дальше без отказов. Ответ — из регистров сервера, пока сервер не встал
     // в очередь получателей (тогда его кадр может забрать отправитель с другого ЦП-ядра).
     t.reply_to.store(Link::NONE.0, Ordering::Release);
     let words = message_words(frame);
-    // SAFETY: клиент забран — его кадр наш.
-    unsafe { deliver(client, &Msg { info, words }, 0) };
+    deliver(cc.frame(), &Msg { info, words }, 0);
     wait::prepare(me, wait::RECV, obj.id);
     q.receivers.push_front(me);
     drop(q);
-    wait::ready_local(client);
-    Some(sw.switch(client, None))
+    Some(sw.switch(wait::ready_local(cc), None))
 }
 
-/// Снятие потока: забрать его из ожидания и убрать из очереди объекта. `true` — был в
+/// Снятие потока: забрать его из ожидания и убрать из очереди объекта. `Some` — был в
 /// ожидании (и теперь забран вызывающим).
-pub fn cancel_wait(id: u32) -> bool {
-    let Some(t) = thread::get(id) else {
-        return false;
-    };
-    let Some(kind) = wait::claim_any(id) else {
-        return false;
-    };
+pub fn cancel_wait(id: u32) -> Option<wait::Claimed> {
+    let t = thread::get(id)?;
+    let (claimed, kind) = wait::claim_any(id)?;
     let on = t.blocked_on.load(Ordering::Relaxed);
     // Очередь — по слоту, а не только живой точки входа: её освобождение могло не забрать
     // этот поток (его уже забрали мы), и запись не должна остаться в очереди слота.
@@ -528,7 +717,7 @@ pub fn cancel_wait(id: u32) -> bool {
         wait::SLEEP => {}
         _ => {}
     }
-    true
+    Some(claimed)
 }
 
 /// Поток ушёл, не ответив: его клиенту — `PEER_CLOSED`.
@@ -543,15 +732,591 @@ fn drop_reply_right(id: u32) {
         return;
     };
     t.donor.store(Link::NONE.0, Ordering::Release);
-    let link = Link(t.reply_to.swap(Link::NONE.0, Ordering::AcqRel));
-    if !wait::claim_link(link, wait::REPLY) {
+    if let Some(client) = Client::decode(t.reply_to.swap(Link::NONE.0, Ordering::AcqRel)) {
+        abandon_client(client);
+    }
+}
+
+/// Ответа клиенту `client` не будет (сервер ушёл, кольцо-сервер разобрано): потоку —
+/// `PEER_CLOSED` (в исключении — его процесс завершается, решения не будет), заявке —
+/// последнее завершение `PEER_CLOSED`.
+pub fn abandon_client(client: Client) {
+    match client {
+        Client::Thread(link) => {
+            let Some(mut c) = wait::claim_link(link, wait::REPLY) else {
+                return;
+            };
+            if in_exception(c.tid()) {
+                crate::excmsg::abandoned(c);
+                return;
+            }
+            c.set_result(Error::PeerClosed.status(), &[]);
+            wait::finish(c);
+        }
+        Client::Ring(o) => {
+            ring::end(o, Error::PeerClosed);
+        }
+    }
+}
+
+/// `a` встал в очередь раньше `b` (номера идут по кругу).
+fn before(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+fn ticket_of(t: u32) -> u32 {
+    thread::get(t).map_or(0, |t| t.wait_ticket.load(Ordering::Relaxed))
+}
+
+/// Самый ранний отправитель-заявка точки входа `ep`: место в запасе и номер в очереди.
+fn first_ring_send(sends: &[RingSend; RING_SENDS], ep: u32) -> Option<(usize, u32)> {
+    let mut best: Option<(usize, u32)> = None;
+    for (i, s) in sends.iter().enumerate() {
+        if s.used && s.ep == ep && best.is_none_or(|(_, t)| before(s.ticket, t)) {
+            best = Some((i, s.ticket));
+        }
+    }
+    best
+}
+
+/// Поставить отправителя-заявку в очередь точки входа (под её блокировкой). Запас пуст —
+/// `NO_RESOURCES`.
+fn push_ring_send(q: &mut Queues, s: RingSend) -> Result<(), Error> {
+    let mut sends = SENDS.lock();
+    let slot = sends
+        .iter_mut()
+        .find(|x| !x.used)
+        .ok_or(Error::NoResources)?;
+    *slot = s;
+    q.ring_sends += 1;
+    Ok(())
+}
+
+/// Вынуть самого раннего отправителя-заявку точки входа `ep` (под её блокировкой).
+fn take_ring_send(q: &mut Queues, ep: u32) -> Option<RingSend> {
+    if q.ring_sends == 0 {
+        return None;
+    }
+    let mut sends = SENDS.lock();
+    let (i, _) = first_ring_send(&sends, ep)?;
+    q.ring_sends -= 1;
+    Some(core::mem::replace(&mut sends[i], RingSend::FREE))
+}
+
+/// Вынуть получателя-заявку (под блокировкой точки входа).
+fn take_ring_recv(q: &mut Queues) -> Option<RingRecv> {
+    let r = q.ring_recvs.iter_mut().find(|r| r.used)?;
+    Some(core::mem::replace(r, RingRecv::FREE))
+}
+
+/// Вернуть многократного получателя-заявку после доставки; места нет (его заняли) — он
+/// кончается `NO_RESOURCES`, точки входа нет — `PEER_CLOSED`.
+fn put_ring_recv(ep_id: u32, rr: RingRecv) {
+    let placed = match ep(ep_id) {
+        None => Err(Error::PeerClosed),
+        Some(e) => {
+            let mut q = e.q.lock();
+            match q.ring_recvs.iter_mut().find(|r| !r.used) {
+                Some(slot) => {
+                    *slot = rr;
+                    Ok(())
+                }
+                None => Err(Error::NoResources),
+            }
+        }
+    };
+    if let Err(e) = placed {
+        ring::end(rr.origin, e);
+    }
+}
+
+/// Отправитель, вынутый из очереди: поток (забранный; `SEND` или `CALL`) или заявка кольца.
+enum Sender {
+    Thread(wait::Claimed, u32),
+    Ring(RingSend),
+}
+
+/// Вынуть самого раннего отправителя: потоки и заявки — по номерам постановки (под
+/// блокировкой точки входа).
+fn take_sender(q: &mut Queues, ep: u32) -> Option<Sender> {
+    let ring_ticket = if q.ring_sends == 0 {
+        None
+    } else {
+        first_ring_send(&SENDS.lock(), ep).map(|(_, t)| t)
+    };
+    let ring_first = match (ring_ticket, q.senders.first()) {
+        (Some(r), Some(t)) => before(r, ticket_of(t)),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if !ring_first
+        && let Some((c, kind)) = q.senders.take_claim(|s| {
+            wait::claim(s, wait::CALL)
+                .map(|c| (c, wait::CALL))
+                .or_else(|| wait::claim(s, wait::SEND).map(|c| (c, wait::SEND)))
+        })
+    {
+        return Some(Sender::Thread(c, kind));
+    }
+    take_ring_send(q, ep).map(Sender::Ring)
+}
+
+/// Сообщение отправителя-заявки `o` взято: `IPC_SEND` — завершение, `IPC_CALL` — ждать
+/// ответа.
+fn sent(o: Origin, call: bool) {
+    if call {
+        ring::to_reply(o);
+    } else {
+        ring::deliver(o, 0, 0, [0, 0]);
+    }
+}
+
+/// Метка и число слов сообщения — как старшие биты x8 (capabilities IPC не передаёт).
+fn info_word(msg: &Msg) -> u64 {
+    MsgInfo {
+        caps: 0,
+        ..msg.info
+    }
+    .encode()
+}
+
+/// Положить сообщение в буфер `b` (память процесса `b.pid`, раскладка
+/// `ring::MSG_BUF_BYTES`): метка и число слов, бэдж, право ответа, слова (сверх длины —
+/// нули).
+fn write_msg(b: ring::Buffer, msg: &Msg, badge: u64, token: u64) -> Result<(), Error> {
+    use aid_abi::ring::{BUF_DATA, MSG_BUF_BYTES};
+    if b.size < MSG_BUF_BYTES {
+        return Err(Error::BufferTooSmall);
+    }
+    let mut bytes = [0u8; MSG_BUF_BYTES as usize];
+    for (k, w) in [info_word(msg), badge, token].into_iter().enumerate() {
+        bytes[8 * k..8 * k + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    let n = usize::from(msg.info.words).min(msg.words.len());
+    for (k, w) in msg.words[..n].iter().enumerate() {
+        let at = BUF_DATA as usize + 8 * k;
+        bytes[at..at + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    // Буферы — в памяти кольца-получателя, возможно чужого процесса: не разобрать её, пока
+    // пишем.
+    if !process::pin_aspace(b.pid) {
+        return Err(Error::BadState);
+    }
+    let r = crate::user::write_user(b.pid, b.va, &bytes);
+    process::unpin_aspace(b.pid);
+    r
+}
+
+/// Итог доставки получателю-заявке.
+enum Taken {
+    /// Сообщение в буфере и объявлено завершением; `rearm` — многократный получатель ждёт
+    /// следующее.
+    Delivered { rearm: bool },
+    /// Не взято: заявки нет, буфера нет, записать некуда — сообщение у отправителя.
+    NotTaken,
+}
+
+/// Сообщение, уже лежащее в буфере получателя-заявки, но ещё не объявленное завершением:
+/// получатель помечен (отмена ждёт объявления), право ответа выдано.
+struct Placed {
+    o: Origin,
+    slot: u32,
+    info: u64,
+}
+
+/// Положить сообщение `msg` (бэдж `badge`) в буфер получателя-заявки `rr`, не объявляя его;
+/// `client` — отправитель ждёт ответа: право ответа — в кольце получателя, его метка — в
+/// буфере. `None` — не вышло (заявки нет, буфера нет, записать некуда): сообщение у
+/// отправителя, а получатель, если он жив, кончается ошибкой.
+fn place(rr: RingRecv, client: Option<Client>, msg: &Msg, badge: u64) -> Option<Placed> {
+    let o = rr.origin;
+    let token = match client.map(|c| ring::grant_reply(o, c)) {
+        None => 0,
+        Some(Ok(t)) => t,
+        Some(Err(Error::NoResources)) => {
+            ring::end(o, Error::NoResources);
+            return None;
+        }
+        Some(Err(_)) => return None,
+    };
+    let revoke = || {
+        if token != 0 {
+            ring::revoke_reply(o, token);
+        }
+    };
+    let b = match ring::msg_buffer(o) {
+        Ok(b) => b,
+        Err(NoBuffer::Gone) => {
+            revoke();
+            return None;
+        }
+        Err(NoBuffer::Fail(e)) => {
+            revoke();
+            ring::end(o, e);
+            return None;
+        }
+    };
+    if let Err(e) = write_msg(b, msg, badge, token) {
+        revoke();
+        ring::fail_buffer(o, b.slot, e, [0, 0]);
+        return None;
+    }
+    Some(Placed {
+        o,
+        slot: b.slot,
+        info: info_word(msg),
+    })
+}
+
+/// Объявить положенное сообщение завершением — кладётся всегда (отменённой во время
+/// доставки — без `MORE`). `true` — многократный получатель ждёт следующее.
+fn announce(p: Placed) -> bool {
+    ring::deliver(
+        p.o,
+        0,
+        aid_abi::ring::BUFFER,
+        [p.info, u64::from(p.slot)],
+    ) == Outcome::Rearm
+}
+
+/// Доставить сообщение получателю-заявке целиком: положить и объявить. Отправитель, ждущий
+/// ответа, должен уже ждать его: ответ может прийти сразу после объявления.
+fn to_ring_receiver(rr: RingRecv, client: Option<Client>, msg: &Msg, badge: u64) -> Taken {
+    match place(rr, client, msg, badge) {
+        Some(p) => Taken::Delivered { rearm: announce(p) },
+        None => Taken::NotTaken,
+    }
+}
+
+/// Сообщение текущего потока `me` — получателю-заявке `rr`. `call`: поток встаёт ждать
+/// ответа до доставки (ответ может прийти сразу), не вышло — ожидание отменяется. `true` —
+/// доставлено.
+fn thread_to_ring(ep_id: u32, rr: RingRecv, me: u32, msg: &Msg, badge: u64, call: bool) -> bool {
+    let client = call.then(|| Client::Thread(Link::new(me, wait::prepare(me, wait::REPLY, ep_id))));
+    match to_ring_receiver(rr, client, msg, badge) {
+        Taken::Delivered { rearm } => {
+            if call {
+                sched::block_current(me);
+            }
+            if rearm {
+                put_ring_recv(ep_id, rr);
+                pump(ep_id);
+            }
+            true
+        }
+        Taken::NotTaken => {
+            if call {
+                wait::cancel(me);
+            }
+            false
+        }
+    }
+}
+
+/// Отдать ждущих отправителей получателям-заявкам — по порядку постановки, пока есть и те и
+/// другие. Звать без блокировок: доставка трогает память процессов и кольца.
+fn pump(ep_id: u32) {
+    let Some(e) = ep(ep_id) else {
+        return;
+    };
+    loop {
+        let (rr, sender) = {
+            let mut q = e.q.lock();
+            let Some(rr) = take_ring_recv(&mut q) else {
+                return;
+            };
+            let Some(sender) = take_sender(&mut q, ep_id) else {
+                if let Some(slot) = q.ring_recvs.iter_mut().find(|r| !r.used) {
+                    *slot = rr;
+                }
+                return;
+            };
+            (rr, sender)
+        };
+        deliver_sender(ep_id, rr, sender);
+    }
+}
+
+/// Доставить сообщение отправителя `sender` получателю-заявке `rr`. Не вышло — отправитель
+/// возвращается в голову очереди.
+fn deliver_sender(ep_id: u32, rr: RingRecv, sender: Sender) {
+    match sender {
+        Sender::Thread(mut s, kind) => {
+            let sid = s.tid();
+            let badge = thread::get(sid).map_or(0, |t| t.wait_key.load(Ordering::Relaxed));
+            let msg = if in_exception(sid) {
+                crate::excmsg::stored_msg(&s)
+            } else {
+                Msg::from_frame(s.frame())
+            };
+            // Ожидание отправителя то же: ответ заберёт его по этому номеру.
+            let client =
+                (kind == wait::CALL).then(|| Client::Thread(Link::new(sid, wait::seq_of(sid))));
+            let Some(p) = place(rr, client, &msg, badge) else {
+                requeue_thread(ep_id, s, kind);
+                return;
+            };
+            // Отправитель ждёт ответа до объявления: сервер-кольцо может ответить сразу.
+            if kind == wait::CALL {
+                wait::rewait(s, wait::REPLY);
+            } else {
+                s.frame().x[0] = 0;
+                wait::finish(s);
+            }
+            if announce(p) {
+                put_ring_recv(ep_id, rr);
+            }
+        }
+        Sender::Ring(rs) => {
+            // Отправителя успели отменить — сообщения нет; получатель ждёт дальше.
+            if !ring::begin(rs.origin) {
+                put_ring_recv(ep_id, rr);
+                return;
+            }
+            let client = rs.call.then_some(Client::Ring(rs.origin));
+            match to_ring_receiver(rr, client, &rs.msg, rs.badge) {
+                Taken::Delivered { rearm } => {
+                    sent(rs.origin, rs.call);
+                    if rearm {
+                        put_ring_recv(ep_id, rr);
+                    }
+                }
+                Taken::NotTaken => requeue_ring(ep_id, rs),
+            }
+        }
+    }
+}
+
+/// Вернуть забранного отправителя-поток в голову очереди (доставить не вышло); точки входа
+/// уже нет — ему `PEER_CLOSED`.
+fn requeue_thread(ep_id: u32, s: wait::Claimed, kind: u32) {
+    let sid = s.tid();
+    let s = match ep(ep_id) {
+        Some(e) => {
+            let mut q = e.q.lock();
+            q.senders.push_front(sid);
+            wait::rewait(s, kind);
+            return;
+        }
+        None => s,
+    };
+    if in_exception(sid) {
+        crate::excmsg::abandoned(s);
         return;
     }
-    let client = link.tid();
-    if in_exception(client) {
-        crate::excmsg::abandoned(client);
+    let mut s = s;
+    s.set_result(Error::PeerClosed.status(), &[]);
+    wait::finish(s);
+}
+
+/// Вернуть отправителя-заявку в очередь (доставить не вышло); отменённую тем временем —
+/// снять. Вернуть некуда — её последнее завершение `PEER_CLOSED`.
+fn requeue_ring(ep_id: u32, rs: RingSend) {
+    let back = ep(ep_id).is_some_and(|e| push_ring_send(&mut e.q.lock(), rs).is_ok());
+    if !back {
+        ring::end(rs.origin, Error::PeerClosed);
         return;
     }
-    wait::set_result(client, Error::PeerClosed.status(), &[]);
-    wait::finish(client);
+    if ring::unbusy(rs.origin) {
+        cancel_req(ep_id, rs.origin);
+    }
+}
+
+/// `IPC_SEND`/`IPC_CALL` из кольца: заявка `o` (уже заведена, у `IPC_CALL` — с буфером под
+/// ответ) — отправитель точки входа `ep_id`. Получатель ждёт — сообщение ему сразу; нет —
+/// заявка встаёт в очередь отправителей с копией сообщения. Пока сообщение доставляется,
+/// заявка помечена: отмена объявит то, что уже случилось.
+pub fn ring_send(ep_id: u32, badge: u64, o: Origin, msg: &Msg, call: bool) -> Result<(), Error> {
+    let e = ep(ep_id).ok_or(Error::PeerClosed)?;
+    // Заявку успели отменить — сообщения нет (`CANCELLED` уже положено).
+    if !ring::begin(o) {
+        return Ok(());
+    }
+    loop {
+        let mut q = e.q.lock();
+        if let Some(mut r) = take_receiver(&mut q) {
+            drop(q);
+            deliver(r.frame(), msg, badge);
+            if let Some(t) = thread::get(r.tid()) {
+                let to = if call {
+                    Client::Ring(o).encode()
+                } else {
+                    Link::NONE.0
+                };
+                t.reply_to.store(to, Ordering::Release);
+            }
+            wait::finish(r);
+            sent(o, call);
+            return Ok(());
+        }
+        if let Some(rr) = take_ring_recv(&mut q) {
+            drop(q);
+            match to_ring_receiver(rr, call.then_some(Client::Ring(o)), msg, badge) {
+                Taken::Delivered { rearm } => {
+                    sent(o, call);
+                    if rearm {
+                        put_ring_recv(ep_id, rr);
+                        pump(ep_id);
+                    }
+                    return Ok(());
+                }
+                Taken::NotTaken => continue,
+            }
+        }
+        // Получателей нет — в очередь отправителей, по порядку с потоками.
+        let ticket = q.next_ticket();
+        let queued = push_ring_send(
+            &mut q,
+            RingSend {
+                used: true,
+                ep: ep_id,
+                ticket,
+                origin: o,
+                badge,
+                call,
+                msg: *msg,
+            },
+        );
+        drop(q);
+        // Отменили, пока ставили, — снять из очереди (`CANCELLED` положено).
+        if ring::unbusy(o) && queued.is_ok() {
+            cancel_req(ep_id, o);
+        }
+        return queued;
+    }
+}
+
+/// `IPC_TRY_SEND` из кольца: только получателю, который уже ждёт; иначе `WOULD_BLOCK`.
+pub fn ring_try_send(ep_id: u32, badge: u64, msg: &Msg) -> Result<(), Error> {
+    let e = ep(ep_id).ok_or(Error::PeerClosed)?;
+    loop {
+        let mut q = e.q.lock();
+        if let Some(mut r) = take_receiver(&mut q) {
+            drop(q);
+            deliver(r.frame(), msg, badge);
+            if let Some(t) = thread::get(r.tid()) {
+                t.reply_to.store(Link::NONE.0, Ordering::Release);
+            }
+            wait::finish(r);
+            return Ok(());
+        }
+        let Some(rr) = take_ring_recv(&mut q) else {
+            return Err(Error::WouldBlock);
+        };
+        drop(q);
+        if let Taken::Delivered { rearm } = to_ring_receiver(rr, None, msg, badge) {
+            if rearm {
+                put_ring_recv(ep_id, rr);
+                pump(ep_id);
+            }
+            return Ok(());
+        }
+    }
+}
+
+/// `IPC_RECV` из кольца: заявка `o` — получатель точки входа `ep_id`; отправители, уже
+/// ждущие в очереди, — сразу ей.
+pub fn arm_ring_recv(ep_id: u32, o: Origin) -> Result<(), Error> {
+    let e = ep(ep_id).ok_or(Error::PeerClosed)?;
+    {
+        let mut q = e.q.lock();
+        let slot = q
+            .ring_recvs
+            .iter_mut()
+            .find(|r| !r.used)
+            .ok_or(Error::NoResources)?;
+        *slot = RingRecv {
+            used: true,
+            origin: o,
+        };
+    }
+    pump(ep_id);
+    Ok(())
+}
+
+/// `IPC_REPLY` из кольца: ответ по праву с меткой `token` (из принятого сообщения).
+/// Устаревшая или чужая метка — `BAD_STATE`, как ответ без клиента у вызова.
+pub fn ring_reply(token: u64, msg: &Msg) -> Result<(), Error> {
+    match ring::take_reply(token)? {
+        Client::Thread(link) => {
+            // Клиент снят — ответ некому.
+            let Some(mut c) = wait::claim_link(link, wait::REPLY) else {
+                return Ok(());
+            };
+            if in_exception(c.tid()) {
+                // Решение обработчика исключения, а не сообщение: регистры не трогаются.
+                crate::excmsg::on_reply(c, msg);
+                return Ok(());
+            }
+            deliver(c.frame(), msg, 0);
+            wait::finish(c);
+        }
+        Client::Ring(o) => reply_to_ring(o, msg),
+    }
+    Ok(())
+}
+
+/// Ответ клиенту-заявке `o` (`IPC_CALL`) — в буфер, взятый при подаче; заявки уже нет
+/// (отменили, кольцо разобрано) — ответ некуда класть.
+fn reply_to_ring(o: Origin, msg: &Msg) {
+    let b = match ring::msg_buffer(o) {
+        Ok(b) => b,
+        Err(NoBuffer::Gone) => return,
+        Err(NoBuffer::Fail(e)) => {
+            ring::end(o, e);
+            return;
+        }
+    };
+    if let Err(e) = write_msg(b, msg, 0, 0) {
+        ring::fail_buffer(o, b.slot, e, [0, 0]);
+        return;
+    }
+    ring::deliver(
+        o,
+        0,
+        aid_abi::ring::BUFFER,
+        [info_word(msg), u64::from(b.slot)],
+    );
+}
+
+/// Отменённая заявка `o`: снять её с точки входа `ep_id` — из получателей или из очереди
+/// отправителей.
+pub fn cancel_req(ep_id: u32, o: Origin) {
+    let Some(e) = EPS.get(ep_id as usize) else {
+        return;
+    };
+    let mut q = e.q.lock();
+    for r in q.ring_recvs.iter_mut() {
+        if r.used && r.origin == o {
+            *r = RingRecv::FREE;
+        }
+    }
+    let mut sends = SENDS.lock();
+    for s in sends.iter_mut() {
+        if s.used && s.ep == ep_id && s.origin == o {
+            *s = RingSend::FREE;
+            q.ring_sends = q.ring_sends.saturating_sub(1);
+        }
+    }
+}
+
+/// Кольцо `ring` поколения `version` разобрано: снять его заявки с точки входа `ep_id`.
+pub fn cancel_ring(ep_id: u32, ring: u32, version: u32) {
+    let Some(e) = EPS.get(ep_id as usize) else {
+        return;
+    };
+    let mine = |o: &Origin| o.ring == ring && o.version == version;
+    let mut q = e.q.lock();
+    for r in q.ring_recvs.iter_mut() {
+        if r.used && mine(&r.origin) {
+            *r = RingRecv::FREE;
+        }
+    }
+    let mut sends = SENDS.lock();
+    for s in sends.iter_mut() {
+        if s.used && s.ep == ep_id && mine(&s.origin) {
+            *s = RingSend::FREE;
+            q.ring_sends = q.ring_sends.saturating_sub(1);
+        }
+    }
 }

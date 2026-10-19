@@ -7,12 +7,14 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod errata;
 pub mod features;
 pub mod idregs;
 pub mod level;
 pub mod midr;
 
 pub use cache::{CacheInfo, CacheKind};
+pub use errata::{Errata, errata};
 pub use features::{Feature, FeatureSet};
 pub use idregs::{IdRegs, Mpidr, Reg};
 pub use level::{BootMode, IsaLevel};

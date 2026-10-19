@@ -1,6 +1,7 @@
 //! Случайность для KASLR (раздел 5.5): RNDRRS → `/chosen/kaslr-seed` и
 //! `/chosen/rng-seed` из DT → счётчик (слабый источник, его видно в сводке).
 
+#![forbid(unsafe_code)]
 use aid_fdt::Fdt;
 use aid_hwgraph::{Feature, FeatureSet};
 
@@ -9,6 +10,7 @@ use crate::{arch, bootargs};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Rndr,
+    Loader,
     Dt,
     Counter,
     Off,
@@ -18,6 +20,7 @@ impl Source {
     pub const fn name(self) -> &'static str {
         match self {
             Source::Rndr => "rndr",
+            Source::Loader => "loader",
             Source::Dt => "dt",
             Source::Counter => "counter",
             Source::Off => "off",
@@ -34,7 +37,7 @@ const fn mix(mut x: u64) -> u64 {
 }
 
 /// Зерно сдвига и его источник; `aid.kaslr=0` — без сдвига.
-pub fn seed(fdt: &Fdt<'_>, features: FeatureSet) -> (u64, Source) {
+pub fn seed(fdt: &Fdt<'_>, features: FeatureSet, loader: Option<[u8; 32]>) -> (u64, Source) {
     if !bootargs::kaslr_enabled() {
         return (0, Source::Off);
     }
@@ -45,6 +48,15 @@ pub fn seed(fdt: &Fdt<'_>, features: FeatureSet) -> (u64, Source) {
                 return (mix(acc ^ r), Source::Rndr);
             }
         }
+    }
+    // Зерно загрузчика (`EFI_RNG_PROTOCOL`, раздел 5.5) — после RNDR.
+    if let Some(seed) = loader {
+        for chunk in seed.chunks(8) {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(chunk);
+            acc = mix(acc ^ u64::from_le_bytes(bytes));
+        }
+        return (acc, Source::Loader);
     }
     let mut found = false;
     if let Some(chosen) = fdt.find_node("/chosen") {

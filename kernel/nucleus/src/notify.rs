@@ -4,10 +4,11 @@
 //!
 //! Ждут потоки (`NOTIFY_WAIT`) и заявки колец (11.4): заявка ждёт без потока, её
 //! завершение кладёт в кольцо тот, кто выставил биты. Очередь общая, по времени
-//! постановки: номер потока — в `Tcb::wait_key`, номер заявки — в её записи.
+//! постановки: номер потока — в `Tcb::wait_ticket`, номер заявки — в её записи.
 //! Многократная заявка, забрав слово, встаёт в очередь снова — в конец. Биты, которые
 //! забрала заявка, которой уже нет (отменили, кольцо разобрано), не теряются: их получает
 //! следующий ждущий.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -51,7 +52,7 @@ struct Word {
 
 /// Кто забрал слово.
 enum Woken {
-    Thread(u32, u64),
+    Thread(wait::Claimed, u64),
     Ring(Origin, u64),
 }
 
@@ -61,7 +62,7 @@ fn before(a: u32, b: u32) -> bool {
 }
 
 fn ticket_of(t: u32) -> u32 {
-    thread::get(t).map_or(0, |t| t.wait_key.load(Ordering::Relaxed) as u32)
+    thread::get(t).map_or(0, |t| t.wait_ticket.load(Ordering::Relaxed))
 }
 
 impl Word {
@@ -90,8 +91,8 @@ impl Word {
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if !ring_first && let Some(t) = self.waiters.take_first(|t| wait::claim(t, wait::NOTIFY)) {
-            return Some(Woken::Thread(t, core::mem::take(&mut self.bits)));
+        if !ring_first && let Some(c) = self.waiters.take_claim(|t| wait::claim(t, wait::NOTIFY)) {
+            return Some(Woken::Thread(c, core::mem::take(&mut self.bits)));
         }
         let i = ring?;
         let r = core::mem::replace(&mut self.rings[i], RingWait::EMPTY);
@@ -186,12 +187,12 @@ pub fn release(id: u32) {
         let waiter =
             n.w.lock()
                 .waiters
-                .take_first(|t| wait::claim(t, wait::NOTIFY));
-        let Some(t) = waiter else {
+                .take_claim(|t| wait::claim(t, wait::NOTIFY));
+        let Some(mut c) = waiter else {
             break;
         };
-        wait::set_result(t, Error::PeerClosed.status(), &[]);
-        wait::finish(t);
+        c.set_result(Error::PeerClosed.status(), &[]);
+        wait::finish(c);
     }
     loop {
         let r = {
@@ -221,9 +222,9 @@ pub fn signal(id: u32, bits: u64) -> Result<(), Error> {
         };
         match woken {
             None => return Ok(()),
-            Some(Woken::Thread(t, value)) => {
-                wait::set_result(t, 0, &[value]);
-                wait::finish(t);
+            Some(Woken::Thread(mut c, value)) => {
+                c.set_result(0, &[value]);
+                wait::finish(c);
                 return Ok(());
             }
             Some(Woken::Ring(o, value)) => match deliver_ring(id, o, value) {
@@ -242,15 +243,11 @@ pub fn wait_bits(id: u32, me: u32) -> Result<Flow, Error> {
     if w.bits != 0 {
         let value = core::mem::take(&mut w.bits);
         drop(w);
-        // SAFETY: me — текущий поток этого ЦП-ядра, он в ядре.
-        let f = unsafe { thread::frame_mut(me) };
-        f.x[0] = 0;
-        f.x[1] = value;
-        return Ok(Flow::Written);
+        return Ok(Flow::done(0, [value, 0], 1));
     }
     let ticket = w.next_ticket();
     if let Some(t) = thread::get(me) {
-        t.wait_key.store(u64::from(ticket), Ordering::Relaxed);
+        t.wait_ticket.store(ticket, Ordering::Relaxed);
     }
     wait::prepare(me, wait::NOTIFY, id);
     w.waiters.push_back(me);

@@ -1,5 +1,6 @@
 //! GICv3 (раздел 12.2): дистрибьютор, редистрибьютор ЦП-ядра, системные регистры.
 
+#![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arch::{self, icc};

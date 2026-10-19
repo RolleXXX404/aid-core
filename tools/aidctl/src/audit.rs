@@ -7,9 +7,12 @@ use crate::report::Report;
 use crate::util;
 
 /// Крейты ядра; `false` — unsafe запрещён.
-const CRATES: [(&str, bool); 11] = [
+const CRATES: [(&str, bool); 13] = [
     ("kernel/nucleus", true),
     ("kernel/fdt", true),
+    // Привязки UEFI и переход в ядро — весь unsafe загрузчика в его модуле `uefi`.
+    ("boot/aid-boot", true),
+    ("kernel/bootinfo", false),
     ("kernel/hwgraph", false),
     ("kernel/mm", false),
     ("kernel/time", false),
@@ -19,6 +22,38 @@ const CRATES: [(&str, bool); 11] = [
     ("kernel/cap", false),
     ("kernel/sched", false),
     ("kernel/bootpkg", false),
+];
+/// Модули ядра, которым unsafe разрешён (раздел 15.4: arch, кадры и таблицы страниц,
+/// переключение контекста, MMIO, ячейки и блокировки; остальное — пока не вынесено за
+/// безопасные обёртки). Любой другой модуль `kernel/nucleus` обязан нести
+/// `#![forbid(unsafe_code)]`: новый модуль по умолчанию безопасен, а расширение списка
+/// видно в ревью.
+const NUCLEUS_UNSAFE: [&str; 25] = [
+    "arch/mod.rs",
+    "arch/exception.rs",
+    "arch/psci.rs",
+    "mm/mod.rs",
+    "mm/store.rs",
+    "frames.rs",
+    "mmio.rs",
+    "console.rs",
+    "dev.rs",
+    "lock.rs",
+    "racy.rs",
+    "percore.rs",
+    "thread.rs",
+    "smp.rs",
+    "main.rs",
+    "handoff.rs",
+    "panic.rs",
+    "selftest.rs",
+    "irq/mod.rs",
+    "vm.rs",
+    "channel.rs",
+    "ring.rs",
+    "user.rs",
+    "sched.rs",
+    "wait.rs",
 ];
 /// Доля строк внутри unsafe-блоков (раздел 1.4).
 const BUDGET_PERCENT: f64 = 5.0;
@@ -133,6 +168,28 @@ fn brace_delta(s: &str) -> i64 {
         .sum()
 }
 
+/// Модули `kernel/nucleus` вне `NUCLEUS_UNSAFE` без `#![forbid(unsafe_code)]`.
+fn unguarded_modules(root: &Path) -> Vec<String> {
+    let src = root.join("kernel/nucleus/src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files
+        .iter()
+        .filter_map(|path| {
+            let rel = path
+                .strip_prefix(&src)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if NUCLEUS_UNSAFE.contains(&rel.as_str()) {
+                return None;
+            }
+            let text = std::fs::read_to_string(path).ok()?;
+            (!text.contains("#![forbid(unsafe_code)]")).then(|| format!("kernel/nucleus/src/{rel}"))
+        })
+        .collect()
+}
+
 pub fn run(root: &Path) -> Report {
     let mut r = Report::new("unsafe-audit");
     let mut total = Stats::default();
@@ -163,6 +220,23 @@ pub fn run(root: &Path) -> Report {
         total.unsafe_lines += stats.unsafe_lines;
         total.blocks += stats.blocks;
         total.missing_safety.extend(stats.missing_safety);
+    }
+    let unguarded = unguarded_modules(root);
+    if unguarded.is_empty() {
+        r.ok(
+            "модули ядра",
+            format!(
+                "вне списка разрешённых ({}) — все под #![forbid(unsafe_code)]",
+                NUCLEUS_UNSAFE.len()
+            ),
+        );
+    } else {
+        let count = unguarded.len();
+        r.error(
+            "AID-UNS-0005",
+            format!("модули ядра без #![forbid(unsafe_code)] и вне списка разрешённых — {count}"),
+        )
+        .details = unguarded;
     }
     let share = if total.code_lines == 0 {
         0.0

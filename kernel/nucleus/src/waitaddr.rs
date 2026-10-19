@@ -3,6 +3,11 @@
 //! оно ожидаемое; `wake` будит ждущих на том же адресе того же процесса. Пробуждение не
 //! теряется: писатель меняет значение до `wake`, а сверка и постановка в очередь — под
 //! одной блокировкой.
+//!
+//! Ждут потоки (`WAIT_ADDR`) и заявки колец (11.4): заявка ждёт без потока, её завершение
+//! кладёт в кольцо тот, кто будит. Очередь корзины общая, по времени постановки: номер
+//! потока — в `Tcb::wait_ticket`, номер заявки — в её записи.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::Ordering;
 
@@ -11,12 +16,77 @@ use aid_time::TimerId;
 
 use crate::ipc::Flow;
 use crate::lock::SpinLock;
+use crate::ring::{self, Origin, Outcome};
 use crate::wait::{self, WaitList};
 use crate::{sched, thread};
 
-const BUCKETS: usize = 64;
+pub const BUCKETS: usize = 64;
+/// Заявок колец, ждущих в одной корзине.
+const RING_WAITERS: usize = 4;
 
-static TABLE: [SpinLock<WaitList>; BUCKETS] = [const { SpinLock::new(WaitList::new()) }; BUCKETS];
+#[derive(Clone, Copy)]
+struct RingWait {
+    used: bool,
+    ticket: u32,
+    pid: u32,
+    addr: u64,
+    origin: Origin,
+}
+
+impl RingWait {
+    const EMPTY: RingWait = RingWait {
+        used: false,
+        ticket: 0,
+        pid: 0,
+        addr: 0,
+        origin: Origin::NONE,
+    };
+}
+
+struct Bucket {
+    threads: WaitList,
+    rings: [RingWait; RING_WAITERS],
+    /// Номер следующего ждущего.
+    ticket: u32,
+}
+
+impl Bucket {
+    const fn new() -> Bucket {
+        Bucket {
+            threads: WaitList::new(),
+            rings: [RingWait::EMPTY; RING_WAITERS],
+            ticket: 0,
+        }
+    }
+
+    fn next_ticket(&mut self) -> u32 {
+        let t = self.ticket;
+        self.ticket = t.wrapping_add(1);
+        t
+    }
+
+    /// Самая ранняя заявка кольца, ждущая на `addr` процесса `pid`.
+    fn first_ring(&self, pid: u32, addr: u64) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, r) in self.rings.iter().enumerate() {
+            if r.used
+                && r.pid == pid
+                && r.addr == addr
+                && best.is_none_or(|b| before(r.ticket, self.rings[b].ticket))
+            {
+                best = Some(i);
+            }
+        }
+        best
+    }
+}
+
+static TABLE: [SpinLock<Bucket>; BUCKETS] = [const { SpinLock::new(Bucket::new()) }; BUCKETS];
+
+/// `a` встал в очередь раньше `b` (номера идут по кругу).
+fn before(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
 
 fn bucket(pid: u32, addr: u64) -> usize {
     let h = (addr >> 2) ^ (u64::from(pid) << 32);
@@ -29,6 +99,24 @@ fn key_matches(tid: u32, pid: u32, addr: u64) -> bool {
     })
 }
 
+fn ticket_of(t: u32) -> u32 {
+    thread::get(t).map_or(0, |t| t.wait_ticket.load(Ordering::Relaxed))
+}
+
+/// Значение u32 по `addr` — ожидаемое (`Ok`), другое — `WOULD_BLOCK`. Звать под
+/// блокировкой корзины: сверка и постановка в очередь — под одной.
+fn still(pid: u32, addr: u64, expected: u32) -> Result<(), Error> {
+    if !addr.is_multiple_of(4) {
+        return Err(Error::InvalidArgs);
+    }
+    let mut word = [0u8; 4];
+    crate::user::read_user(pid, addr, &mut word)?;
+    if u32::from_le_bytes(word) != expected {
+        return Err(Error::WouldBlock);
+    }
+    Ok(())
+}
+
 /// Ждать на `addr`, пока там `expected`; `timeout_ns` — 0 без таймаута.
 pub fn wait_on(
     me: u32,
@@ -37,29 +125,50 @@ pub fn wait_on(
     expected: u32,
     timeout_ns: u64,
 ) -> Result<Flow, Error> {
-    if !addr.is_multiple_of(4) {
-        return Err(Error::InvalidArgs);
-    }
     let b = bucket(pid, addr);
     let mut q = TABLE[b].lock();
-    let mut word = [0u8; 4];
-    crate::user::read_user(pid, addr, &mut word)?;
-    if u32::from_le_bytes(word) != expected {
-        return Err(Error::WouldBlock);
-    }
+    still(pid, addr, expected)?;
+    let ticket = q.next_ticket();
     if let Some(t) = thread::get(me) {
         t.wait_key.store(addr, Ordering::Relaxed);
+        t.wait_ticket.store(ticket, Ordering::Relaxed);
     }
     let seq = wait::prepare(me, wait::ADDR, b as u32);
     if timeout_ns > 0 && !wait::arm_timeout(me, seq, timeout_ns, on_timeout) {
         // Срок не взвести — не ждать вовсе: поток ещё ни в какой очереди.
-        wait::ready(me);
+        wait::cancel(me);
         return Err(Error::NoResources);
     }
-    q.push_back(me);
+    q.threads.push_back(me);
     drop(q);
     sched::block_current(me);
     Ok(Flow::Blocked)
+}
+
+/// Корзина адреса — место ожидания заявки кольца (`ring::Wait::Addr`).
+pub fn bucket_of(pid: u32, addr: u64) -> u32 {
+    bucket(pid, addr) as u32
+}
+
+/// Заявка кольца `o` ждёт на `addr` процесса `pid`, пока там `expected` (сверка — как у
+/// потока). `Err` — встать не вышло: значение другое (`WOULD_BLOCK`), мест нет.
+pub fn arm_ring(pid: u32, addr: u64, expected: u32, o: Origin) -> Result<(), Error> {
+    let mut q = TABLE[bucket(pid, addr)].lock();
+    still(pid, addr, expected)?;
+    let i = q
+        .rings
+        .iter()
+        .position(|r| !r.used)
+        .ok_or(Error::NoResources)?;
+    let ticket = q.next_ticket();
+    q.rings[i] = RingWait {
+        used: true,
+        ticket,
+        pid,
+        addr,
+        origin: o,
+    };
+    Ok(())
 }
 
 fn on_timeout(timer: TimerId, arg: u64) {
@@ -68,38 +177,97 @@ fn on_timeout(timer: TimerId, arg: u64) {
     let Some(t) = thread::get(tid) else {
         return;
     };
-    if !wait::claim_link(wait::Link::new(tid, seq), wait::ADDR) {
+    let Some(mut c) = wait::claim_link(wait::Link::new(tid, seq), wait::ADDR) else {
         return;
-    }
+    };
     let b = t.blocked_on.load(Ordering::Relaxed) as usize;
     if let Some(q) = TABLE.get(b) {
-        q.lock().remove(tid);
+        q.lock().threads.remove(tid);
     }
-    wait::set_result(tid, Error::TimedOut.status(), &[]);
-    wait::finish(tid);
+    c.set_result(Error::TimedOut.status(), &[]);
+    wait::finish(c);
 }
 
-/// Разбудить до `count` ждущих на `addr` процесса `pid`; сколько разбужено.
+/// Кого будить первым.
+enum Woken {
+    Thread(wait::Claimed),
+    Ring(Origin),
+}
+
+/// Разбудить до `count` ждущих на `addr` процесса `pid` — в порядке постановки; сколько
+/// разбужено. Заявка, которой уже нет (отменили, кольцо разобрано), не в счёт.
 pub fn wake(pid: u32, addr: u64, count: u64) -> u64 {
     let b = bucket(pid, addr);
     let mut woken = 0u64;
     while woken < count {
-        let t = TABLE[b]
-            .lock()
-            .take_first(|t| key_matches(t, pid, addr) && wait::claim(t, wait::ADDR));
-        let Some(t) = t else {
-            break;
+        let next = {
+            let mut q = TABLE[b].lock();
+            let ring = q.first_ring(pid, addr);
+            let thread = q.threads.find(|t| key_matches(t, pid, addr));
+            let ring_first = match (ring, thread) {
+                (Some(i), Some(t)) => before(q.rings[i].ticket, ticket_of(t)),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            match ring {
+                Some(i) if ring_first => {
+                    let r = core::mem::replace(&mut q.rings[i], RingWait::EMPTY);
+                    Some(Woken::Ring(r.origin))
+                }
+                _ => q
+                    .threads
+                    .take_claim(|t| {
+                        if key_matches(t, pid, addr) {
+                            wait::claim(t, wait::ADDR)
+                        } else {
+                            None
+                        }
+                    })
+                    .map(Woken::Thread),
+            }
         };
-        wait::set_result(t, 0, &[]);
-        wait::finish(t);
-        woken += 1;
+        match next {
+            None => break,
+            Some(Woken::Thread(mut c)) => {
+                c.set_result(0, &[]);
+                wait::finish(c);
+                woken += 1;
+            }
+            Some(Woken::Ring(o)) => {
+                if ring::deliver(o, 0, 0, [0, 0]) != Outcome::Gone {
+                    woken += 1;
+                }
+            }
+        }
     }
     woken
+}
+
+/// Отменённая заявка `o`: снять её с корзины `b`.
+pub fn cancel_req(b: u32, o: Origin) {
+    if let Some(q) = TABLE.get(b as usize) {
+        for r in q.lock().rings.iter_mut() {
+            if r.used && r.origin == o {
+                *r = RingWait::EMPTY;
+            }
+        }
+    }
+}
+
+/// Кольцо `ring` поколения `version` разобрано: снять его заявки с корзины `b`.
+pub fn cancel_ring(b: u32, ring: u32, version: u32) {
+    if let Some(q) = TABLE.get(b as usize) {
+        for r in q.lock().rings.iter_mut() {
+            if r.used && r.origin.ring == ring && r.origin.version == version {
+                *r = RingWait::EMPTY;
+            }
+        }
+    }
 }
 
 /// Снятие потока: убрать из корзины.
 pub fn remove(b: u32, tid: u32) {
     if let Some(q) = TABLE.get(b as usize) {
-        q.lock().remove(tid);
+        q.lock().threads.remove(tid);
     }
 }

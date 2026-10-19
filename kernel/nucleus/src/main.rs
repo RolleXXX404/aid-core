@@ -15,6 +15,7 @@ mod console;
 mod dev;
 mod excmsg;
 mod frames;
+mod handoff;
 mod ipc;
 mod ipi;
 mod irq;
@@ -71,6 +72,10 @@ const fn level_from_env(value: Option<&str>) -> IsaLevel {
 /// Итог ранней загрузки — общий для пути через EL2 и через EL1.
 pub struct BootState {
     pub dtb: usize,
+    /// Блок BootInfo (путь UEFI): физический диапазон — резерв.
+    pub handoff: Option<(u64, u64)>,
+    /// Зерно от загрузчика (`EFI_RNG_PROTOCOL`) для KASLR.
+    pub loader_seed: Option<[u8; 32]>,
     pub base: usize,
     pub entry_el: u8,
     pub mode: BootMode,
@@ -82,17 +87,26 @@ pub struct BootState {
 
 static STATE: RacyCell<Option<BootState>> = RacyCell::new(None);
 
-/// Первая функция на Rust; зовётся из boot.S в EL входа.
+/// Первая функция на Rust; зовётся из boot.S в EL входа. В `x0` — DTB (протокол arm64
+/// Image) или блок BootInfo от `aid-boot` (путь UEFI, раздел 5.3).
 #[unsafe(no_mangle)]
-extern "C" fn aid_boot_main(dtb: usize, load_delta: usize, entry_el: u64) -> ! {
+extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
     arch::set_load_delta(load_delta);
     let base = arch::image_base();
-    // SAFETY: загрузчик передал адрес DTB в x0 (протокол arm64 Image); блоб неизменен.
-    let Ok(fdt) = (unsafe { Fdt::from_raw(dtb as *const u8) }) else {
-        // Без DT нет ни консоли, ни описания железа — сообщить некуда.
+    // Испорченный BootInfo или путь UEFI без DT (только ACPI — позже): консоли ещё нет,
+    // описания железа тоже — сообщить некуда.
+    let Ok(handoff) = handoff::detect(x0) else {
         arch::halt();
     };
-    let platform = platform::discover(&fdt);
+    let dtb = handoff.dtb;
+    if dtb == 0 {
+        arch::halt();
+    }
+    // SAFETY: адрес DTB — из x0 или из BootInfo; MMU выключен, блоб неизменен.
+    let Ok(fdt) = (unsafe { Fdt::from_raw(dtb as *const u8) }) else {
+        arch::halt();
+    };
+    let mut platform = platform::discover(&fdt);
     if let Some(uart) = platform.uart {
         console::init_pl011(uart as usize);
     }
@@ -102,6 +116,22 @@ extern "C" fn aid_boot_main(dtb: usize, load_delta: usize, entry_el: u64) -> ! {
         IMAGE_LEVEL.name(),
         IMAGE_LEVEL.title()
     );
+    if let Some(info) = &handoff.info {
+        let dropped = platform.apply_boot_info(info);
+        kprintln!(
+            "Вход через UEFI (aid-boot): память из карты UEFI — {} участков{}",
+            platform.memory().len(),
+            if dropped > 0 {
+                ", лишние отброшены"
+            } else {
+                ""
+            }
+        );
+        kprintln!(
+            "@aid:handoff kind=uefi regions={} dropped={dropped}",
+            platform.memory().len()
+        );
+    }
     bootargs::parse(platform.bootargs);
     psci::set_conduit(platform.psci);
 
@@ -136,6 +166,12 @@ extern "C" fn aid_boot_main(dtb: usize, load_delta: usize, entry_el: u64) -> ! {
     unsafe {
         *STATE.get() = Some(BootState {
             dtb,
+            handoff: handoff.range(x0),
+            loader_seed: handoff
+                .info
+                .as_ref()
+                .map(|i| i.rng_seed())
+                .filter(|s| s.iter().any(|&b| b != 0)),
             base,
             entry_el,
             mode,
@@ -219,13 +255,24 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     // и данные загрузочного ЦП-ядра.
     console::enable_lock();
     percore::set_current(smp::boot_index(), arch::boot_stack());
+    percore::paint_own_stack();
     let state = boot_state();
     arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe));
     mm::finish_switch();
     // Старые ссылки в DTB были физическими — перечитать через линейное отображение.
     // SAFETY: DTB лежит в ОЗУ, а ОЗУ отображено линейно; содержимое не менялось.
     match unsafe { Fdt::from_raw(mm::phys_to_virt(state.dtb) as *const u8) } {
-        Ok(fdt) => state.platform = platform::discover(&fdt),
+        Ok(fdt) => {
+            let mut platform = platform::discover(&fdt);
+            // Путь UEFI: память, пакет и параметры — снова из BootInfo, а не из DT.
+            let info = state.handoff.and_then(|(start, size)| {
+                handoff::at(mm::phys_to_virt(start as usize), size as usize)
+            });
+            if let Some(info) = info {
+                platform.apply_boot_info(&info);
+            }
+            state.platform = platform;
+        }
         Err(e) => panic!("DTB по линейному адресу: {e}"),
     }
     summary::stage("mmu");
@@ -254,6 +301,22 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     let smp = smp::start_secondaries(state.mode, secondary_main);
     summary::stage("smp");
     summary::print_smp(&smp);
+    // Эрраты ЦП-ядер (aid_hwgraph::errata): на плате с Cortex-A520 видно, затронута ли
+    // ревизия, — обход выбирает себе каждое ЦП-ядро (arch::vectors).
+    let spec_unpriv = smp::table()
+        .cpus()
+        .iter()
+        .filter(|c| c.state.ok())
+        .filter(|c| {
+            bootargs::force_spec_unpriv()
+                || aid_hwgraph::errata(aid_hwgraph::Midr(c.regs.midr))
+                    .contains(aid_hwgraph::Errata::SPEC_UNPRIV_LOAD)
+        })
+        .count();
+    kprintln!(
+        "@aid:errata spec_unpriv_cores={spec_unpriv} forced={}",
+        u8::from(bootargs::force_spec_unpriv())
+    );
     selftest::run();
     summary::stage("selftests");
     user::run_init(state.platform.initrd, after_init)

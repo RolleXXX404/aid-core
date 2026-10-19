@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use aid_abi::{
     ABI_VERSION, ANY_CORE, Error, channel, exception, features, obj, process_state, rights, ring,
-    sys, thread_state, vm,
+    sys, thread_state, timer, vm,
 };
 use aid_sys::{
     Ring, call1, decimal, exit, failed_with, ipc, ipc_raw, new_handle, ok, start_info, syscall,
@@ -1565,6 +1565,27 @@ fn channel_cycle_test(t: &mut Checks, proc_h: u64) {
     ring_drop(proc_h, base, 16, rh, mo);
 }
 
+/// Фаззер (раздел 21.4): случайные вызовы без ожидания над своими объектами. Ядро не падает
+/// и отвечает только статусами из `Error`; что объекты не потерялись, сверяют счётчики в
+/// конце работы init.
+fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
+    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
+    let child_clock = new_handle(dup(clock, rights::READ | rights::TRANSFER));
+    let [st, proc_h, th, _] = spawn(pkg, "fuzz", &[child_log as u32, child_clock as u32], 0);
+    if st != 0 {
+        close(child_log);
+        close(child_clock);
+        t.check("фаззер запущен", false);
+        return;
+    }
+    t.check(
+        "фаззер отработал и вышел сам",
+        wait_dead(clock, &[th]) && thread_code(th) == 0,
+    );
+    close(th);
+    close(proc_h);
+}
+
 /// Не запущенный процесс (ADR 026): его CSpace держат ссылки на него, а не потоки, — ни он
 /// сам, ни его поток не кладутся ни в канал, ни в его же CSpace; концы каналов — можно.
 fn unstarted_nest_test(t: &mut Checks, proc_h: u64) {
@@ -1854,6 +1875,13 @@ fn events_test(t: &mut Checks, log: u64, clock: u64) {
         "таймер сработал не раньше срока",
         st == 0 && bits & 0b1 != 0 && now(clock) - t0 >= 4 * MS,
     );
+    t.check(
+        "TIMER_SET: период короче наименьшего — INVALID_ARGS",
+        failed_with(
+            syscall(sys::TIMER_SET, [tm, 2 * MS, timer::PERIOD_MIN_NS - 1, 0]),
+            Error::InvalidArgs,
+        ),
+    );
     // Периодический: три срабатывания, после снятия — тишина.
     syscall(sys::TIMER_SET, [tm, 2 * MS, 2 * MS, 0]);
     let mut fires = 0;
@@ -1906,6 +1934,7 @@ fn sqe(op: u64, flags: u16, user_data: u64, args: [u64; 6]) -> ring::Sqe {
     ring::Sqe {
         op: op as u16,
         flags,
+        deadline_us: 0,
         user_data,
         args,
     }
@@ -1994,22 +2023,29 @@ fn ring_sleep_test(
         ok(waited) && next_is(&mut r, 0x51, 0) && elapsed >= 2 * MS,
     );
 
-    // Ноль — сразу; MULTISHOT, флаги и LINK — INVALID_ARGS. Сбой звена с LINK отменяет
-    // следующую заявку — её завершение CANCELLED.
+    // Ноль — сразу; MULTISHOT и флаги — INVALID_ARGS.
     r.push(&sleep(0, 0, 0x53));
     r.push(&sleep(MS, ring::MULTISHOT, 0x54));
     r.push(&sqe(sys::CLOCK_SLEEP, 0, 0x55, [clock, MS, 1, 0, 0, 0]));
-    r.push(&sleep(MS, ring::LINK, 0x56));
-    r.push(&clock_sqe(clock, 0, 0x57));
-    let bad = r.enter(5, 5, 0);
+    let bad = r.enter(3, 3, 0);
     t.check(
         "сон в кольце: ноль и ошибки аргументов",
         ok(bad)
             && next_is(&mut r, 0x53, 0)
             && next_is(&mut r, 0x54, invalid)
-            && next_is(&mut r, 0x55, invalid)
-            && next_is(&mut r, 0x56, invalid)
-            && next_is(&mut r, 0x57, cancelled),
+            && next_is(&mut r, 0x55, invalid),
+    );
+    // Сон с LINK держит цепочку: соседнее звено подаётся только после срока — следующим
+    // входом.
+    let t0 = now(clock);
+    r.push(&sleep(2 * MS, ring::LINK, 0x56));
+    r.push(&clock_sqe(clock, 0, 0x57));
+    let held = r.enter(2, 1, 0);
+    let slept = next_is(&mut r, 0x56, 0) && now(clock).saturating_sub(t0) >= 2 * MS;
+    let rest = r.enter(1, 1, 0);
+    t.check(
+        "сон в кольце: звено с LINK держит цепочку до срока",
+        ok(held) && held[1] == 1 && slept && ok(rest) && rest[1] == 1 && next_is(&mut r, 0x57, 0),
     );
 
     // Отмена своим ЦП-ядром.
@@ -2076,6 +2112,182 @@ fn ring_drop(proc_h: u64, base: u64, entries: u32, rh: u64, mo: u64) {
         (ring::bytes(entries) as u64).next_multiple_of(vm::ALIGN),
     );
     close(mo);
+}
+
+/// Режим опроса (11.4, `RING_POLL`): заявки берёт простой ЦП-ядра — без подачи входом в
+/// кольцо; опрос без заявок засыпает с `NEED_WAKEUP`, и вход в кольцо его будит; в режиме
+/// опроса вход заявок не подаёт; ждущая заявка из опроса завершается сигналом; разбор
+/// кольца снимает режим (сверка `polls=0` в конце работы init). На одном ЦП-ядре опрашивает
+/// то же, где init: пока init ждёт, оно простаивает.
+fn ring_poll_test(t: &mut Checks, clock: u64, proc_h: u64, ctl_h: u64, online: u64) {
+    const MS: u64 = 1_000_000;
+    let base = vm::MAP_BASE + (9 << 30);
+    let Some((rh, mo, mut r)) = ring_at(proc_h, base, 16) else {
+        t.check("опрос: кольцо создано", false);
+        return;
+    };
+    let core = online.saturating_sub(1);
+    t.check(
+        "RING_POLL: без SchedControl, ЦП-ядро вне сети, долгий срок сна — отказ",
+        failed_with(r.poll(rh, core, 0), Error::WrongType)
+            && failed_with(r.poll(ctl_h, 1 << 20, 0), Error::InvalidArgs)
+            && failed_with(
+                r.poll(ctl_h, core, ring::POLL_IDLE_MAX_NS + 1),
+                Error::InvalidArgs,
+            ),
+    );
+    t.check("RING_POLL", ok(r.poll(ctl_h, core, 2 * MS)));
+    // Заявки только записаны в SQ: подаёт их опрос.
+    for i in 0..4 {
+        r.push(&clock_sqe(clock, 0, 0x90 + i));
+    }
+    r.kick();
+    let [st, _, _, _] = r.enter(0, 4, 500 * MS);
+    let mut done = 0;
+    while let Some(c) = r.pop() {
+        if (0x90..0x94).contains(&c.user_data) && c.status == 0 && c.values[0] != 0 {
+            done += 1;
+        }
+    }
+    t.check(
+        "опрос подал заявки без входа в кольцо",
+        st == 0 && done == 4,
+    );
+    // В режиме опроса вход заявок не подаёт: x1 = 0, а завершение всё равно приходит.
+    r.push(&clock_sqe(clock, 0, 0x95));
+    let [_, took, _, _] = r.enter(1, 1, 500 * MS);
+    t.check(
+        "в режиме опроса вход заявок не подаёт",
+        took == 0 && next_is(&mut r, 0x95, 0),
+    );
+    // Без заявок дольше срока опрос засыпает; вход в кольцо будит его.
+    sleep_ns(clock, 20 * MS);
+    let slept = r.need_wakeup();
+    r.push(&clock_sqe(clock, 0, 0x96));
+    r.kick();
+    r.enter(0, 1, 500 * MS);
+    t.check(
+        "уснувший опрос: NEED_WAKEUP, вход в кольцо будит",
+        slept && next_is(&mut r, 0x96, 0),
+    );
+    // Ждущая заявка из опроса: завершение приносит сигнал (биты могли прийти и раньше).
+    let nh = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    r.push(&sqe(sys::NOTIFY_WAIT, 0, 0x97, [nh, 0, 0, 0, 0, 0]));
+    r.kick();
+    syscall(sys::NOTIFY_SIGNAL, [nh, 0b100, 0, 0]);
+    r.enter(0, 1, 500 * MS);
+    t.check(
+        "ждущая заявка из опроса завершается сигналом",
+        r.pop()
+            .is_some_and(|c| c.user_data == 0x97 && c.status == 0 && c.values[0] == 0b100),
+    );
+    close(nh);
+    // Выход из режима: снова подаёт вход.
+    let off = r.poll(ctl_h, ANY_CORE, 0);
+    r.push(&clock_sqe(clock, 0, 0x98));
+    let [_, took, _, _] = r.enter(1, 1, 500 * MS);
+    t.check(
+        "RING_POLL с ANY_CORE: подаёт снова вход",
+        ok(off) && took == 1 && next_is(&mut r, 0x98, 0),
+    );
+    // Разобранное кольцо снимается с опроса само.
+    t.check(
+        "опрос снова, затем разбор кольца",
+        ok(r.poll(ctl_h, core, 0)),
+    );
+    ring_drop(proc_h, base, 16, rh, mo);
+}
+
+/// Срок ждущей заявки (11.4, `Sqe::deadline_us`): не завершившаяся за срок заявка кончается
+/// `TIMED_OUT` (многократная — последним завершением), завершённая раньше и отменённая срока
+/// не получают; заявке, которая не ждёт, срок не мешает. Долгие сроки снятых заявок не
+/// остаются в очередях таймеров — это сверяет `sleeps=0` в конце работы init.
+fn ring_deadline_test(t: &mut Checks, clock: u64, proc_h: u64) {
+    const MS: u64 = 1_000_000;
+    let base = vm::MAP_BASE + (8 << 30);
+    let Some((rh, mo, mut r)) = ring_at(proc_h, base, 16) else {
+        t.check("срок: кольцо создано", false);
+        return;
+    };
+    let timed = |op: u64, flags: u16, ud: u64, args: [u64; 6], us: u32| ring::Sqe {
+        deadline_us: us,
+        ..sqe(op, flags, ud, args)
+    };
+    let nh = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    let wait =
+        |ud: u64, flags: u16, us: u32| timed(sys::NOTIFY_WAIT, flags, ud, [nh, 0, 0, 0, 0, 0], us);
+    // Сигнала нет: TIMED_OUT, и не раньше срока (вход ждёт не дольше 0,5 с).
+    let t0 = now(clock);
+    r.push(&wait(0x81, 0, 2000));
+    r.enter(1, 1, 500 * MS);
+    let elapsed = now(clock) - t0;
+    t.check(
+        "срок: ждущая заявка кончилась TIMED_OUT не раньше срока",
+        next_is(&mut r, 0x81, Error::TimedOut.status()) && elapsed >= 2 * MS,
+    );
+    // Сигнал раньше срока: обычное завершение, срок снят.
+    r.push(&wait(0x82, 0, u32::MAX));
+    r.enter(1, 0, 0);
+    syscall(sys::NOTIFY_SIGNAL, [nh, 0b1, 0, 0]);
+    t.check(
+        "срок: заявка, завершённая раньше срока, его не получает",
+        r.pop()
+            .is_some_and(|c| c.user_data == 0x82 && c.status == 0)
+            && failed_with(r.enter(0, 1, 3 * MS), Error::TimedOut),
+    );
+    // Многократная: биты уже есть — сразу завершение с MORE, срок — последнее, TIMED_OUT без
+    // MORE. Сигнал — до подачи: срок не обгонит его, как бы ни стоял хост (TCG).
+    syscall(sys::NOTIFY_SIGNAL, [nh, 0b10, 0, 0]);
+    r.push(&wait(0x83, ring::MULTISHOT, 3000));
+    r.enter(1, 1, 500 * MS);
+    let more = r
+        .pop()
+        .is_some_and(|c| c.user_data == 0x83 && c.status == 0 && c.more());
+    r.enter(0, 1, 500 * MS);
+    let last = r.pop().is_some_and(|c| {
+        c.user_data == 0x83 && i64::from(c.status) == Error::TimedOut.status() && !c.more()
+    });
+    t.check(
+        "срок многократной заявки: последнее завершение TIMED_OUT",
+        more && last,
+    );
+    // Отмена снимает и срок.
+    r.push(&wait(0x84, 0, u32::MAX));
+    r.enter(1, 0, 0);
+    t.check(
+        "срок: отменённая заявка — CANCELLED",
+        ok(r.cancel(0x84)) && next_is(&mut r, 0x84, Error::Cancelled.status()),
+    );
+    // Сон дольше срока — TIMED_OUT, короче — обычное завершение; заявке без ожидания срок
+    // не мешает.
+    r.push(&timed(
+        sys::CLOCK_SLEEP,
+        0,
+        0x85,
+        [clock, 60_000 * MS, 0, 0, 0, 0],
+        2000,
+    ));
+    r.push(&timed(
+        sys::CLOCK_SLEEP,
+        0,
+        0x86,
+        [clock, 4 * MS, 0, 0, 0, 0],
+        u32::MAX,
+    ));
+    r.push(&timed(sys::CLOCK_READ, 0, 0x87, [clock, 0, 0, 0, 0, 0], 1));
+    r.enter(3, 3, 500 * MS);
+    let (mut slept, mut cut, mut read) = (false, false, false);
+    while let Some(c) = r.pop() {
+        match c.user_data {
+            0x85 => cut = i64::from(c.status) == Error::TimedOut.status(),
+            0x86 => slept = c.status == 0,
+            0x87 => read = c.status == 0 && c.values[0] != 0,
+            _ => {}
+        }
+    }
+    t.check("срок у сна и у заявки без ожидания", cut && slept && read);
+    close(nh);
+    ring_drop(proc_h, base, 16, rh, mo);
 }
 
 /// Зарегистрированные дескрипторы (11.4): копия capability в слоте кольца берётся в
@@ -2244,6 +2456,783 @@ fn ring_drain_test(t: &mut Checks, clock: u64, proc_h: u64) {
 /// Кольца (11.4): пакет операций за один вход, ошибки в завершениях, цепочки `LINK`,
 /// ожидание уведомления без потока (и общая очередь с потоками), чтение канала, защита
 /// CQ от переполнения, разбор кольца под ждущим потоком, замер.
+/// Сообщение IPC для операции кольца (`ring::MSG_BYTES`): метка, число слов и слова.
+fn msg_block(label: u32, words: &[u64]) -> [u64; 8] {
+    let mut b = [0u64; 8];
+    b[0] = aid_abi::ipc::MsgInfo::new(label, words.len() as u8).encode();
+    b[1..1 + words.len()].copy_from_slice(words);
+    b
+}
+
+/// Сообщение IPC в буфере `slot` группы (`size` байт с `base`): слово метки, слова, бэдж и
+/// право ответа (`ring::MSG_BUF_BYTES`).
+fn buf_msg(base: u64, size: u64, slot: u64) -> (u64, [u64; 7], u64, u64) {
+    let at = base + slot * size;
+    let word = |i: u64| peek(at + 8 * i, 0);
+    let mut w = [0u64; 7];
+    for (i, x) in w.iter_mut().enumerate() {
+        *x = word(ring::BUF_DATA / 8 + i as u64);
+    }
+    (word(0), w, word(1), word(2))
+}
+
+/// Клиент IPC в отдельном потоке: вызов `ep` (метка 7, слова 10 и 20); код 0 — ответ с меткой
+/// 8 и словом 30, 2 — `PEER_CLOSED`.
+extern "C" fn ring_ipc_client(ep: u64) -> ! {
+    let r = ipc(sys::IPC_CALL, ep, 7, 2, [10, 20, 0, 0, 0, 0, 0]);
+    exit(match r.status {
+        0 if r.label() == 8 && r.w[0] == 30 => 0,
+        s if s == Error::PeerClosed.status() => 2,
+        _ => 1,
+    })
+}
+
+/// Отправитель IPC в отдельном потоке: `send` в `ep` (метка 5, слово 55).
+extern "C" fn ring_ipc_sender(ep: u64) -> ! {
+    let r = ipc(sys::IPC_SEND, ep, 5, 1, [55, 0, 0, 0, 0, 0, 0]);
+    exit(if r.status == 0 { 0 } else { 1 })
+}
+
+/// IPC в кольце (11.4, ADR 031): вызов из кольца потоку-серверу и вызов потока к
+/// кольцу-серверу, кольцо — кольцу, отправка в очередь и общий порядок с потоками, отмена в
+/// очереди и после доставки, закрытая точка входа, разобранное кольцо-сервер и ушедший без
+/// ответа сервер, права ответа, буферы групп, `LINK` через ждущий ответа вызов, исключение
+/// потока, обработчик которого — кольцо.
+#[allow(clippy::too_many_arguments)]
+fn ring_ipc_test(
+    t: &mut Checks,
+    log: u64,
+    clock: u64,
+    proc_h: u64,
+    ctl_h: u64,
+    main_core: u64,
+    pkg: u64,
+) {
+    const BUF: u64 = 128;
+    let base = vm::MAP_BASE + (14 << 30);
+    let Some((rh, mo, mut r)) = ring_at(proc_h, base, 32) else {
+        t.check("IPC в кольце: кольцо создано", false);
+        return;
+    };
+    let bufs = vm::MAP_BASE + (15 << 30);
+    let bmo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    let set = ok(aspace_map(proc_h, bmo, bufs, 0, vm::ALIGN, rw))
+        && ok(r.buffers(0, bufs, BUF, 16))
+        && ok(r.buffers(1, bufs + 16 * BUF, ring::BUF_DATA, 1));
+    t.check("IPC в кольце: группы буферов", set);
+    let cancelled = Error::Cancelled.status();
+    let peer_closed = Error::PeerClosed.status();
+    let info = |label: u32, n: u8| aid_abi::ipc::MsgInfo::new(label, n).encode();
+    // Завершение с сообщением в буфере группы 0: метка, слова, бэдж, право; буфер — обратно.
+    let take_msg = |r: &mut Ring, ud: u64| -> Option<(u64, [u64; 7], u64, u64)> {
+        let c = r.pop()?;
+        if c.user_data != ud || c.status != 0 || c.flags & ring::BUFFER == 0 {
+            return None;
+        }
+        let m = buf_msg(bufs, BUF, c.values[1]);
+        r.buf_return(0, 1 << c.values[1]);
+        (m.0 == c.values[0]).then_some(m)
+    };
+
+    // Вызов из кольца потоку-серверу: ответ — в буфере группы, взятом при подаче.
+    let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let (echo, esc) = spawn_echo(proc_h, ctl_h, 6, ep, main_core);
+    let m = msg_block(41, &[1, 2, 3]);
+    r.push(&sqe(sys::IPC_CALL, 0, 1, [ep, m.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(1, 1, 0);
+    t.check(
+        "IPC_CALL из кольца: ответ потока-сервера — в буфере",
+        take_msg(&mut r, 1).is_some_and(|(i, w, _, _)| i == info(42, 7) && w == [2, 3, 4, 1, 1, 1, 0]),
+    );
+    // Ждущий ответа вызов держит цепочку: следующее звено — после ответа.
+    r.push(&sqe(sys::IPC_CALL, ring::LINK, 2, [ep, m.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&clock_sqe(clock, 0, 3));
+    let held = r.enter(2, 1, 0);
+    let reply = take_msg(&mut r, 2).is_some();
+    let rest = r.enter(1, 1, 0);
+    t.check(
+        "IPC_CALL из кольца с LINK: следующее звено — после ответа",
+        ok(held) && held[1] == 1 && reply && ok(rest) && next_is(&mut r, 3, 0),
+    );
+    // Сервер ушёл, не ответив: клиенту-заявке — PEER_CLOSED.
+    let die = msg_block(LABEL_DIE, &[]);
+    r.push(&sqe(sys::IPC_CALL, 0, 4, [ep, die.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(1, 1, 0);
+    t.check(
+        "IPC_CALL из кольца: сервер ушёл без ответа — PEER_CLOSED",
+        next_is(&mut r, 4, peer_closed) && wait_dead(clock, &[echo]) && thread_code(echo) == 7,
+    );
+    close(echo);
+    close(esc);
+
+    // Вызов потока к кольцу-серверу: сообщение и право ответа — в буфере; ответ из кольца
+    // приходит потоку в регистры.
+    let ep2 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let badged = new_handle(mint(ep2, rights::WRITE, 0x77, 0));
+    r.push(&sqe(sys::IPC_RECV, ring::MULTISHOT, 10, [ep2, 0, 0, 0, 0, 0]));
+    r.enter(1, 0, 0);
+    let top = STACKS[7].0.get() as u64 + WORKER_STACK as u64;
+    let client = new_handle(syscall(
+        sys::THREAD_CREATE,
+        [proc_h, ring_ipc_client as *const () as u64, top, badged],
+    ));
+    call1(sys::THREAD_START, client);
+    r.enter(0, 1, 0);
+    let got = r.pop();
+    let req = got.and_then(|c| {
+        (c.user_data == 10 && c.status == 0 && c.more()).then(|| {
+            let m = buf_msg(bufs, BUF, c.values[1]);
+            r.buf_return(0, 1 << c.values[1]);
+            m
+        })
+    });
+    let token = req.map_or(0, |(_, _, _, token)| token);
+    let answer = msg_block(8, &[30]);
+    r.push(&sqe(sys::IPC_REPLY, 0, 11, [token, answer.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(1, 1, 0);
+    t.check(
+        "IPC_CALL потока к кольцу-серверу: сообщение, бэдж, ответ из кольца",
+        req.is_some_and(|(i, w, badge, token)| {
+            i == info(7, 2) && w[..2] == [10, 20] && badge == 0x77 && token != 0
+        }) && next_is(&mut r, 11, 0)
+            && wait_dead(clock, &[client])
+            && thread_code(client) == 0,
+    );
+    close(client);
+    r.push(&sqe(sys::IPC_REPLY, 0, 12, [token, answer.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(sys::IPC_REPLY, 0, 13, [0xdead_0001, answer.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(2, 2, 0);
+    t.check(
+        "IPC_REPLY в кольце: использованное и чужое право — BAD_STATE",
+        next_is(&mut r, 12, Error::BadState.status()) && next_is(&mut r, 13, Error::BadState.status()),
+    );
+    r.cancel(10);
+    let stopped = next_is(&mut r, 10, cancelled);
+
+    // Кольцо — кольцу: получатель и клиент в одном кольце.
+    let ep3 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let q = msg_block(21, &[100]);
+    r.push(&sqe(sys::IPC_RECV, 0, 20, [ep3, 0, 0, 0, 0, 0]));
+    r.push(&sqe(sys::IPC_CALL, 0, 21, [ep3, q.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(2, 1, 0);
+    let req = take_msg(&mut r, 20);
+    let a = msg_block(22, &[200, 201]);
+    r.push(&sqe(
+        sys::IPC_REPLY,
+        0,
+        22,
+        [req.map_or(0, |m| m.3), a.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    r.enter(1, 2, 0);
+    t.check(
+        "IPC в кольце: кольцо — кольцу",
+        stopped
+            && req.is_some_and(|(i, w, _, token)| i == info(21, 1) && w[0] == 100 && token != 0)
+            // Ответ ложится в CQ, пока исполняется IPC_REPLY, — раньше его завершения.
+            && take_msg(&mut r, 21).is_some_and(|(i, w, _, _)| i == info(22, 2) && w[..2] == [200, 201])
+            && next_is(&mut r, 22, 0),
+    );
+    // Отмена вызова, сообщение которого уже принято: CANCELLED; ответ потом уходит в никуда, а
+    // буфер под ответ возвращается в группу (группу можно заменить — все буферы свободны).
+    r.push(&sqe(sys::IPC_RECV, 0, 23, [ep3, 0, 0, 0, 0, 0]));
+    r.push(&sqe(sys::IPC_CALL, 0, 24, [ep3, q.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(2, 1, 0);
+    let req = take_msg(&mut r, 23);
+    let c = r.cancel(24);
+    let undone = ok(c) && next_is(&mut r, 24, cancelled);
+    r.push(&sqe(
+        sys::IPC_REPLY,
+        0,
+        25,
+        [req.map_or(0, |m| m.3), a.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    r.enter(1, 1, 0);
+    t.check(
+        "IPC в кольце: отмена принятого вызова — ответ в никуда, буфер свободен",
+        req.is_some() && undone && next_is(&mut r, 25, 0) && r.pop().is_none()
+            && ok(r.buffers(0, bufs, BUF, 16)),
+    );
+
+    // Отправка из кольца в очередь: потоки и заявки — по порядку постановки; без получателя
+    // TRY_SEND — WOULD_BLOCK; отменённая в очереди заявка сообщения не оставляет.
+    let ep4 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let sender = new_handle(syscall(
+        sys::THREAD_CREATE,
+        [proc_h, ring_ipc_sender as *const () as u64, top, ep4],
+    ));
+    call1(sys::THREAD_START, sender);
+    wait_blocked(clock, sender);
+    let s6 = msg_block(6, &[66]);
+    let s9 = msg_block(9, &[99]);
+    r.push(&sqe(sys::IPC_SEND, 0, 30, [ep4, s6.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(sys::IPC_CALL, 0, 31, [ep4, s6.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(2, 0, 0);
+    let c = r.cancel(31);
+    let undone = ok(c) && next_is(&mut r, 31, cancelled);
+    r.push(&sqe(sys::IPC_SEND, 0, 32, [ep4, s9.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(1, 0, 0);
+    let first = ipc(sys::IPC_RECV, ep4, 0, 0, [0; 7]);
+    let second = ipc(sys::IPC_RECV, ep4, 0, 0, [0; 7]);
+    let third = ipc(sys::IPC_RECV, ep4, 0, 0, [0; 7]);
+    r.push(&sqe(sys::IPC_TRY_SEND, 0, 33, [ep4, s9.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(1, 1, 0);
+    t.check(
+        "IPC_SEND из кольца: общая очередь с потоками, отмена, TRY_SEND",
+        undone
+            && first.status == 0
+            && first.label() == 5
+            && first.w[0] == 55
+            && second.status == 0
+            && second.label() == 6
+            && second.w[0] == 66
+            && third.status == 0
+            && third.label() == 9
+            && next_is(&mut r, 30, 0)
+            && next_is(&mut r, 32, 0)
+            && next_is(&mut r, 33, Error::WouldBlock.status())
+            && wait_dead(clock, &[sender])
+            && thread_code(sender) == 0,
+    );
+    close(sender);
+
+    // Закрытая точка входа: получателю и отправителю-заявкам — PEER_CLOSED.
+    r.push(&sqe(sys::IPC_RECV, 0, 40, [ep3, 0, 0, 0, 0, 0]));
+    r.push(&sqe(sys::IPC_SEND, 0, 41, [ep4, s6.as_ptr() as u64, 0, 0, 0, 0]));
+    r.enter(2, 0, 0);
+    close(ep3);
+    close(ep4);
+    t.check(
+        "IPC в кольце: закрытая точка входа — PEER_CLOSED",
+        next_is(&mut r, 40, peer_closed) && next_is(&mut r, 41, peer_closed),
+    );
+
+    // Буферы под ответ: группы нет — BAD_STATE, мал буфер — BUFFER_TOO_SMALL, свободных нет
+    // — NO_RESOURCES.
+    r.push(&sqe(sys::IPC_CALL, 0, 50, [ep, m.as_ptr() as u64, 3, 0, 0, 0]));
+    r.push(&sqe(sys::IPC_CALL, 0, 51, [ep, m.as_ptr() as u64, 1, 0, 0, 0]));
+    r.enter(2, 2, 0);
+    let groups = next_is(&mut r, 50, Error::BadState.status())
+        && next_is(&mut r, 51, Error::BufferTooSmall.status());
+    r.buffers(2, bufs + 20 * BUF, BUF, 1);
+    let ep5 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    r.push(&sqe(sys::IPC_CALL, 0, 52, [ep5, m.as_ptr() as u64, 2, 0, 0, 0]));
+    r.push(&sqe(sys::IPC_CALL, 0, 53, [ep5, m.as_ptr() as u64, 2, 0, 0, 0]));
+    r.enter(2, 1, 0);
+    let exhausted = next_is(&mut r, 53, Error::NoResources.status());
+    r.cancel(52);
+    t.check(
+        "IPC_CALL из кольца: группа буфера под ответ",
+        groups && exhausted && next_is(&mut r, 52, cancelled),
+    );
+
+    // Кольцо-сервер разобрано с невыданным ответом: клиенту-потоку — PEER_CLOSED.
+    let base2 = vm::MAP_BASE + (16 << 30);
+    if let Some((rh2, mo2, mut r2)) = ring_at(proc_h, base2, 8) {
+        r2.buffers(0, bufs + 24 * BUF, BUF, 4);
+        r2.push(&sqe(sys::IPC_RECV, 0, 60, [ep5, 0, 0, 0, 0, 0]));
+        r2.enter(1, 0, 0);
+        let client = new_handle(syscall(
+            sys::THREAD_CREATE,
+            [proc_h, ring_ipc_client as *const () as u64, top, ep5],
+        ));
+        call1(sys::THREAD_START, client);
+        r2.enter(0, 1, 0);
+        let taken = r2.pop().is_some_and(|c| c.user_data == 60 && c.status == 0);
+        ring_drop(proc_h, base2, 8, rh2, mo2);
+        t.check(
+            "IPC: кольцо-сервер разобрано — клиенту PEER_CLOSED",
+            taken && wait_dead(clock, &[client]) && thread_code(client) == 2,
+        );
+        close(client);
+    } else {
+        t.check("IPC: второе кольцо создано", false);
+    }
+
+    // Исключение потока, обработчик которого — кольцо: сообщение об исключении — в буфер,
+    // решение (`TERMINATE`) — ответом из кольца.
+    let ctl = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let exc = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let handler = new_handle(mint(exc, rights::WRITE, 0xe1, 0));
+    r.push(&sqe(sys::IPC_RECV, 0, 70, [exc, 0, 0, 0, 0, 0]));
+    r.enter(1, 0, 0);
+    let (probe, pth) = spawn_probe(pkg, ctl, log);
+    let hello = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+    let set = ok(syscall(sys::EXCEPTION_SET, [probe, handler, 0, 0]));
+    ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+    r.enter(0, 1, 0);
+    let e = take_msg(&mut r, 70);
+    let verdict = msg_block(exception::TERMINATE, &[43]);
+    r.push(&sqe(
+        sys::IPC_REPLY,
+        0,
+        71,
+        [e.map_or(0, |m| m.3), verdict.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    r.enter(1, 1, 0);
+    t.check(
+        "исключение — кольцу-обработчику: сообщение в буфере, решение из кольца",
+        probe != 0
+            && hello.status == 0
+            && set
+            && e.is_some_and(|(i, w, badge, _)| {
+                let label = (i >> 32) as u32;
+                exception::is_exception(label)
+                    && exception::class(label) == EC_BRK64
+                    && w[0] & 0xffff == PROBE_BRK_IMM
+                    && badge == 0xe1
+            })
+            && next_is(&mut r, 71, 0)
+            && process_code(clock, probe, pth) == Some(43),
+    );
+    for h in [probe, pth, handler, exc, ctl] {
+        close(h);
+    }
+
+    for h in [ep5, badged, ep2, ep] {
+        close(h);
+    }
+    ring_drop(proc_h, base, 32, rh, mo);
+    aspace_unmap(proc_h, bufs, vm::ALIGN);
+    close(bmo);
+}
+
+/// Слово ожидания на адресе для проверок кольца.
+static RING_FUTEX: AtomicU32 = AtomicU32::new(0);
+
+/// Поток ждёт на `RING_FUTEX` (значение 0) и выходит с кодом 0, если его разбудили.
+extern "C" fn ring_futex_waiter(_: u64) -> ! {
+    let r = wait_addr(&RING_FUTEX, 0, 0);
+    exit(if ok(r) { 0 } else { 1 })
+}
+
+/// Ждущие вызовы в кольце (11.4): `WAIT_ADDR` (сверка, пробуждение, таймаут вызова, общая
+/// очередь с потоками, отмена, разбор кольца) и ждущее однократное `CHANNEL_READ`
+/// (сообщение с capability — в буфер программы, мал буфер, закрытый конец, отмена).
+fn ring_wait_test(t: &mut Checks, clock: u64, proc_h: u64) {
+    const MS: u64 = 1_000_000;
+    let base = vm::MAP_BASE + (13 << 30);
+    let Some((rh, mo, mut r)) = ring_at(proc_h, base, 16) else {
+        t.check("ждущие вызовы в кольце: кольцо создано", false);
+        return;
+    };
+    let cancelled = Error::Cancelled.status();
+    let at = addr_of(&RING_FUTEX);
+    let wait = |ud: u64, expected: u64, timeout: u64| {
+        sqe(sys::WAIT_ADDR, 0, ud, [at, expected, timeout, 0, 0, 0])
+    };
+    RING_FUTEX.store(0, Ordering::Release);
+
+    // Значение другое — WOULD_BLOCK сразу; ждущая заявка завершается от WAKE_ADDR.
+    r.push(&wait(1, 5, 0));
+    r.push(&wait(2, 0, 0));
+    r.enter(2, 1, 0);
+    let early = next_is(&mut r, 1, Error::WouldBlock.status()) && r.pop().is_none();
+    let woke = wake_addr(&RING_FUTEX, 4);
+    t.check(
+        "WAIT_ADDR в кольце: сверка и пробуждение",
+        early && ok(woke) && woke[1] == 1 && next_is(&mut r, 2, 0),
+    );
+    // Таймаут вызова (x2) — срок заявки: TIMED_OUT.
+    let t0 = now(clock);
+    r.push(&wait(3, 0, 2 * MS));
+    r.enter(1, 1, 0);
+    t.check(
+        "WAIT_ADDR в кольце: таймаут",
+        next_is(&mut r, 3, Error::TimedOut.status()) && now(clock).saturating_sub(t0) >= 2 * MS,
+    );
+    // Потоки и заявки — в одной очереди корзины: будится вставший раньше.
+    let top = STACKS[5].0.get() as u64 + WORKER_STACK as u64;
+    let mut order = true;
+    for thread_first in [true, false] {
+        let th = new_handle(syscall(
+            sys::THREAD_CREATE,
+            [proc_h, ring_futex_waiter as *const () as u64, top, 0],
+        ));
+        if thread_first {
+            call1(sys::THREAD_START, th);
+            wait_blocked(clock, th);
+        }
+        r.push(&wait(4, 0, 0));
+        r.enter(1, 0, 0);
+        if !thread_first {
+            call1(sys::THREAD_START, th);
+            wait_blocked(clock, th);
+        }
+        wake_addr(&RING_FUTEX, 1);
+        let first = if thread_first {
+            wait_dead(clock, &[th]) && thread_code(th) == 0 && r.pop().is_none()
+        } else {
+            next_is(&mut r, 4, 0)
+        };
+        wake_addr(&RING_FUTEX, 1);
+        let second = if thread_first {
+            next_is(&mut r, 4, 0)
+        } else {
+            wait_dead(clock, &[th]) && thread_code(th) == 0
+        };
+        order &= first && second;
+        close(th);
+    }
+    t.check("WAIT_ADDR: потоки и заявки — в одной очереди", order);
+    // Отменённая заявка не в счёт пробуждений.
+    r.push(&wait(5, 0, 0));
+    r.enter(1, 0, 0);
+    let c = r.cancel(5);
+    t.check(
+        "WAIT_ADDR в кольце: отмена",
+        ok(c) && c[1] == 1 && next_is(&mut r, 5, cancelled) && wake_addr(&RING_FUTEX, 1)[1] == 0,
+    );
+
+    // Ждущее однократное чтение: сообщение с capability — в буфер и CSpace программы.
+    let [_, ca, cb, _] = call1(sys::CHANNEL_CREATE, 0);
+    let mut buf = [0u8; 8];
+    let mut caps = [0u32; 2];
+    let read = |ud: u64, buf: &mut [u8], caps: &mut [u32]| {
+        sqe(
+            sys::CHANNEL_READ,
+            0,
+            ud,
+            [
+                cb,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                caps.as_mut_ptr() as u64,
+                caps.len() as u64,
+                channel::WAIT,
+            ],
+        )
+    };
+    r.push(&read(10, &mut buf, &mut caps));
+    r.enter(1, 0, 0);
+    let idle = r.pop().is_none();
+    let gift = new_handle(dup(clock, rights::READ | rights::TRANSFER));
+    ch_write(ca, b"once", &[gift as u32]);
+    let got = r.pop();
+    let given = u64::from(caps[0]);
+    t.check(
+        "CHANNEL_READ в кольце ждёт: данные и capability — от писателя",
+        idle && got.is_some_and(|c| c.user_data == 10 && c.status == 0 && c.values == [4, 1])
+            && &buf[..4] == b"once"
+            && ok(call1(sys::CLOCK_READ, given)),
+    );
+    close(given);
+    // Мал буфер — BUFFER_TOO_SMALL с размерами, сообщение остаётся в очереди.
+    let mut small = [0u8; 2];
+    r.push(&read(11, &mut small, &mut caps));
+    r.enter(1, 0, 0);
+    ch_write(ca, b"longer", &[]);
+    let too_small = r
+        .pop()
+        .is_some_and(|c| c.user_data == 11 && i64::from(c.status) == Error::BufferTooSmall.status() && c.values == [6, 0]);
+    let still = ch_read(cb, &mut buf, &mut caps, 0);
+    t.check(
+        "CHANNEL_READ в кольце: мал буфер — сообщение остаётся",
+        too_small && ok(still) && still[1] == 6 && &buf[..6] == b"longer",
+    );
+    // Отмена: сообщение, пришедшее после, ждёт следующего читателя; закрытый конец —
+    // PEER_CLOSED.
+    r.push(&read(12, &mut buf, &mut caps));
+    r.enter(1, 0, 0);
+    let c = r.cancel(12);
+    let undone = ok(c) && next_is(&mut r, 12, cancelled);
+    ch_write(ca, b"kept", &[]);
+    let kept = ch_read(cb, &mut buf, &mut caps, 0);
+    r.push(&read(13, &mut buf, &mut caps));
+    r.enter(1, 0, 0);
+    close(ca);
+    t.check(
+        "CHANNEL_READ в кольце: отмена и закрытый конец",
+        undone
+            && ok(kept)
+            && &buf[..4] == b"kept"
+            && next_is(&mut r, 13, Error::PeerClosed.status()),
+    );
+    close(cb);
+
+    // Кольцо разбирают, пока заявка ждёт на адресе: заявка снята — будить некого.
+    r.push(&wait(6, 0, 0));
+    r.enter(1, 0, 0);
+    ring_drop(proc_h, base, 16, rh, mo);
+    t.check(
+        "WAIT_ADDR: разобранное кольцо снимает заявку",
+        wake_addr(&RING_FUTEX, 1)[1] == 0,
+    );
+}
+
+/// Код потока для цепочки 11.4: x0 = 7 и `THREAD_EXIT` — машинные слова AArch64.
+const EXIT7: [u32; 4] = [
+    0xd280_00e0, // movz x0, #7
+    0xd280_0048, // movz x8, #2 (THREAD_EXIT)
+    0xd400_0001, // svc #0
+    0x1400_0000, // b .
+];
+
+/// Подать заявки `sqes` одним входом и забрать завершения (по порядку).
+fn chain(r: &mut Ring, sqes: &[ring::Sqe]) -> ([ring::Cqe; 20], usize) {
+    for s in sqes {
+        r.push(s);
+    }
+    let n = sqes.len() as u32;
+    r.enter(n, n, 0);
+    let mut out = [ring::Cqe::default(); 20];
+    let mut got = 0;
+    while got < out.len()
+        && let Some(c) = r.pop()
+    {
+        out[got] = c;
+        got += 1;
+    }
+    (out, got)
+}
+
+/// Статусы завершений `c[..n]` — ровно `want`.
+fn statuses(c: &[ring::Cqe], n: usize, want: &[i64]) -> bool {
+    n == want.len()
+        && c.iter()
+            .zip(want)
+            .all(|(c, &w)| i64::from(c.status) == w)
+}
+
+/// Цепочки колец (11.4, ADR 031): результат звена — дескриптор следующему (`ring::RESULT`);
+/// звенья с `UNDO` откатываются при сбое звена и когда подача кончилась посреди цепочки, а
+/// дошедшая до конца цепочка их фиксирует; ждущее звено держит цепочку. Пример из 11.4
+/// целиком: «создать процесс → отобразить код → создать поток → запустить» одной подачей;
+/// сбой посреди неё процесса не оставляет — повтор сверх таблицы процессов это показывает.
+fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
+    let base = vm::MAP_BASE + (10 << 30);
+    let Some((rh, mo, mut r)) = ring_at(proc_h, base, 32) else {
+        t.check("цепочки: кольцо создано", false);
+        return;
+    };
+    let res = ring::result;
+    let lu = ring::LINK | ring::UNDO;
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    let (cancelled, invalid) = (Error::Cancelled.status(), Error::InvalidArgs.status());
+    let bad_handle = Error::InvalidHandle.status();
+
+    // Результат звена — дескриптор следующему: объект памяти создан, опрошен и закрыт.
+    let (c, n) = chain(
+        &mut r,
+        &[
+            sqe(sys::MEMOBJ_CREATE, ring::LINK, 1, [vm::ALIGN, 0, 0, 0, 0, 0]),
+            sqe(sys::MEMOBJ_INFO, ring::LINK, 2, [res(0, 0), 0, 0, 0, 0, 0]),
+            sqe(sys::HANDLE_CLOSE, 0, 3, [res(0, 0), 0, 0, 0, 0, 0]),
+        ],
+    );
+    t.check(
+        "RESULT: дескриптор из звена — следующему",
+        statuses(&c, n, &[0, 0, 0])
+            && c[1].values[0] == vm::ALIGN
+            && failed_with(call1(sys::MEMOBJ_INFO, c[0].values[0]), Error::InvalidHandle),
+    );
+    let (c, n) = chain(
+        &mut r,
+        &[
+            sqe(sys::CLOCK_READ, ring::LINK, 4, [res(0, 0), 0, 0, 0, 0, 0]),
+            clock_sqe(clock, 0, 5),
+        ],
+    );
+    t.check(
+        "RESULT: звено, ещё не исполненное, и системный вызов — INVALID_HANDLE",
+        statuses(&c, n, &[bad_handle, cancelled])
+            && failed_with(call1(sys::CLOCK_READ, res(0, 0)), Error::InvalidHandle),
+    );
+
+    // Пример 11.4: процесс, код, поток, запуск — одной цепочкой с откатом.
+    let code = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let code_va = vm::MAP_BASE + (11 << 30);
+    let filled = ok(aspace_map(proc_h, code, code_va, 0, vm::ALIGN, rw)) && {
+        for (i, w) in EXIT7.iter().enumerate() {
+            // SAFETY: страница объекта кода отображена у init на запись.
+            unsafe { (code_va as *mut u32).add(i).write_volatile(*w) };
+        }
+        ok(aspace_unmap(proc_h, code_va, vm::ALIGN))
+    };
+    let name = "chained";
+    let build = |entry: u64| {
+        [
+            sqe(
+                sys::PROCESS_CREATE,
+                lu,
+                10,
+                [proc_h, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+            ),
+            sqe(
+                sys::ASPACE_MAP,
+                lu,
+                11,
+                [
+                    res(0, 0),
+                    code,
+                    vm::MAP_BASE,
+                    0,
+                    vm::ALIGN,
+                    vm::PROT_READ | vm::PROT_EXEC,
+                ],
+            ),
+            sqe(
+                sys::THREAD_CREATE,
+                lu,
+                12,
+                [res(0, 0), entry, vm::MAP_BASE + 4 * vm::ALIGN, 0, 0, 0],
+            ),
+            sqe(sys::THREAD_START, 0, 13, [res(2, 0), 0, 0, 0, 0, 0]),
+        ]
+    };
+    let (c, n) = chain(&mut r, &build(vm::MAP_BASE));
+    let (child, th) = (c[0].values[0], c[2].values[0]);
+    t.check(
+        "цепочка 11.4: процесс собран и запущен одной подачей",
+        filled && statuses(&c, n, &[0, 0, 0, 0]) && process_code(clock, child, th) == Some(7),
+    );
+    close(th);
+    close(child);
+    // Сбой звена (точка входа не выровнена) откатывает поток, отображение и процесс:
+    // процесса не остаётся — 12 повторов при 8 слотах процессов.
+    let mut rolled = true;
+    for _ in 0..12 {
+        let (c, n) = chain(&mut r, &build(vm::MAP_BASE + 1));
+        rolled &= statuses(&c, n, &[cancelled, cancelled, invalid, cancelled])
+            && c[0].values == [0, 0];
+    }
+    t.check("UNDO: сбой звена откатывает процесс (12 раз при 8 слотах)", rolled);
+
+    // Передача в собираемый процесс и закрытие откатываются: дескрипторы снова годны — с
+    // теми же номерами; дошедшая до конца цепочка их фиксирует.
+    let [_, e0, e1, _] = call1(sys::CHANNEL_CREATE, 0);
+    let keep = new_handle(dup(clock, rights::READ));
+    let give = |ud: u64, last: u64| {
+        [
+            sqe(
+                sys::PROCESS_CREATE,
+                lu,
+                ud,
+                [proc_h, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+            ),
+            sqe(sys::HANDLE_GIVE, lu, ud + 1, [res(0, 0), e0, 0, 0, 0, 0]),
+            sqe(sys::HANDLE_CLOSE, lu, ud + 2, [keep, 0, 0, 0, 0, 0]),
+            clock_sqe(last, 0, ud + 3),
+        ]
+    };
+    let (c, n) = chain(&mut r, &give(20, 0xdead));
+    let mut buf = [0u8; 4];
+    let back = ok(inspect(e0))
+        && ok(inspect(keep))
+        && ok(ch_write(e1, b"x", &[]))
+        && ok(ch_read(e0, &mut buf, &mut [], 0));
+    t.check(
+        "UNDO: передача и закрытие откачены, номера прежние",
+        statuses(&c, n, &[cancelled, cancelled, cancelled, bad_handle]) && back,
+    );
+    let (c, n) = chain(&mut r, &give(24, clock));
+    let moved = failed_with(inspect(e0), Error::InvalidHandle)
+        && failed_with(inspect(keep), Error::InvalidHandle);
+    // Процесс так и не запущен: последняя capability на него разбирает его вместе с CSpace.
+    close(c[0].values[0]);
+    t.check(
+        "UNDO: цепочка, дошедшая до конца, фиксирует передачу и закрытие",
+        statuses(&c, n, &[0, 0, 0, 0])
+            && moved
+            && failed_with(ch_write(e1, b"y", &[]), Error::PeerClosed),
+    );
+    close(e1);
+
+    // Отображение в себя: подача, кончившаяся посреди придержанной цепочки, его откатывает,
+    // остаток, поданный позже, — CANCELLED; дошедшая до конца цепочка — оставляет.
+    let page = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let va = vm::MAP_BASE + (12 << 30);
+    let map = sqe(sys::ASPACE_MAP, lu, 30, [proc_h, page, va, 0, vm::ALIGN, rw]);
+    r.push(&map);
+    r.push(&clock_sqe(clock, 0, 31));
+    let first = r.enter(1, 1, 0);
+    let undone = next_is(&mut r, 30, cancelled)
+        && failed_with(aspace_unmap(proc_h, va, vm::ALIGN), Error::NotFound);
+    let rest = r.enter(1, 1, 0);
+    t.check(
+        "UNDO: подача кончилась посреди цепочки — откат, остаток CANCELLED",
+        ok(first) && first[1] == 1 && undone && ok(rest) && next_is(&mut r, 31, cancelled),
+    );
+    let (c, n) = chain(&mut r, &[map, clock_sqe(clock, 0, 32)]);
+    t.check(
+        "UNDO: дошедшая до конца цепочка оставляет отображение",
+        statuses(&c, n, &[0, 0]) && ok(aspace_unmap(proc_h, va, vm::ALIGN)),
+    );
+    close(page);
+
+    // UNDO без LINK, у необратимой операции и ждущая операция в придержанной цепочке —
+    // INVALID_ARGS (и откат того, что успело).
+    let nh = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    let (c1, n1) = chain(
+        &mut r,
+        &[sqe(sys::MEMOBJ_CREATE, ring::UNDO, 40, [vm::ALIGN, 0, 0, 0, 0, 0])],
+    );
+    let (c2, n2) = chain(
+        &mut r,
+        &[
+            sqe(sys::NOTIFY_SIGNAL, lu, 41, [nh, 1, 0, 0, 0, 0]),
+            clock_sqe(clock, 0, 42),
+        ],
+    );
+    let (c3, n3) = chain(
+        &mut r,
+        &[
+            sqe(sys::MEMOBJ_CREATE, lu, 43, [vm::ALIGN, 0, 0, 0, 0, 0]),
+            sqe(sys::NOTIFY_WAIT, ring::LINK, 44, [nh, 0, 0, 0, 0, 0]),
+            clock_sqe(clock, 0, 45),
+        ],
+    );
+    t.check(
+        "UNDO: без LINK, необратимое и ожидание в цепочке — INVALID_ARGS",
+        statuses(&c1, n1, &[invalid])
+            && statuses(&c2, n2, &[invalid, cancelled])
+            && statuses(&c3, n3, &[cancelled, invalid, cancelled]),
+    );
+    // В придержанной цепочке звеньев не больше CHAIN_MAX: лишнее — NO_RESOURCES и откат;
+    // звенья без UNDO сохраняют свои завершения.
+    let mut long = [clock_sqe(clock, ring::LINK, 0); 18];
+    long[0] = sqe(sys::MEMOBJ_CREATE, lu, 50, [vm::ALIGN, 0, 0, 0, 0, 0]);
+    for (i, s) in long.iter_mut().enumerate().skip(1) {
+        *s = clock_sqe(clock, if i < 17 { ring::LINK } else { 0 }, 50 + i as u64);
+    }
+    let (c, n) = chain(&mut r, &long);
+    let mut want = [0i64; 18];
+    want[0] = cancelled;
+    want[16] = Error::NoResources.status();
+    want[17] = cancelled;
+    t.check(
+        "UNDO: звеньев больше CHAIN_MAX — NO_RESOURCES и откат",
+        statuses(&c, n, &want),
+    );
+
+    // Ждущее звено держит цепочку: следующее берётся после его завершения; сбой — отменяет
+    // остаток.
+    r.push(&sqe(sys::NOTIFY_WAIT, ring::LINK, 60, [nh, 0, 0, 0, 0, 0]));
+    r.push(&clock_sqe(clock, 0, 61));
+    let held = r.enter(2, 0, 0);
+    let idle = r.pop().is_none();
+    syscall(sys::NOTIFY_SIGNAL, [nh, 1, 0, 0]);
+    let woke = next_is(&mut r, 60, 0);
+    let rest = r.enter(1, 1, 0);
+    t.check(
+        "LINK: ждущее звено держит цепочку до завершения",
+        ok(held) && held[1] == 1 && idle && woke && ok(rest) && next_is(&mut r, 61, 0),
+    );
+    r.push(&sqe(sys::NOTIFY_WAIT, ring::LINK, 62, [nh, 0, 0, 0, 0, 0]));
+    r.push(&clock_sqe(clock, 0, 63));
+    r.enter(2, 0, 0);
+    let c = r.cancel(62);
+    let first = next_is(&mut r, 62, cancelled);
+    r.enter(1, 1, 0);
+    t.check(
+        "LINK: отменённое ждущее звено отменяет остаток",
+        ok(c) && first && next_is(&mut r, 63, cancelled),
+    );
+    close(nh);
+    close(code);
+    ring_drop(proc_h, base, 32, rh, mo);
+}
+
 fn ring_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64) {
     const ENTRIES: u32 = 64;
     const MS: u64 = 1_000_000;
@@ -2326,13 +3315,17 @@ fn ring_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64) {
             sqe(sys::RING_ENTER, 0, 5, [rh, 0, 0, 0, 0, 0]),
             Error::NotSupported,
         ),
-        (sqe(sys::IPC_CALL, 0, 6, [0; 6]), Error::NotSupported),
+        (
+            sqe(sys::RING_POLL, 0, 6, [rh, 0, 0, 0, 0, 0]),
+            Error::NotSupported,
+        ),
         (clock_sqe(clock, 0x8000, 7), Error::InvalidArgs),
     ];
     for (s, _) in &cases {
         r.push(s);
     }
-    // Ненулевой резерв заявки — тоже отказ: неизвестное не игнорируется (19.4).
+    // Старшие 32 бита слова 0 — срок (раскладка видна и программе); заявке без ожидания он
+    // не мешает. Неизвестное в заявке не игнорируется (19.4): это ловит флаг 0x8000 выше.
     r.push(&clock_sqe(clock, 0, 8));
     let slot = (32 + cases.len() as u32) & (ENTRIES - 1);
     // SAFETY: заявка в отображённом SQ; ядро прочитает её только при входе.
@@ -2342,7 +3335,7 @@ fn ring_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64) {
     for (s, e) in &cases {
         good &= next_is(&mut r, s.user_data, e.status());
     }
-    good &= next_is(&mut r, 8, Error::InvalidArgs.status());
+    good &= next_is(&mut r, 8, 0);
     t.check("ошибки операций — в завершениях", good);
 
     // Цепочка LINK: сбой звена отменяет остаток цепочки — и только его.
@@ -2427,12 +3420,17 @@ fn ring_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64) {
         "RING_ENTER: таймаут",
         failed_with(timed, Error::TimedOut) && timed[2] == 0 && now(clock) - t0 >= 2 * MS,
     );
-    // Ждущая операция не несёт LINK.
-    r.push(&sqe(sys::NOTIFY_WAIT, ring::LINK, 43, [nh, 0, 0, 0, 0, 0]));
+    // Многократная заявка не несёт LINK: она не кончается сама.
+    r.push(&sqe(
+        sys::NOTIFY_WAIT,
+        ring::LINK | ring::MULTISHOT,
+        43,
+        [nh, 0, 0, 0, 0, 0],
+    ));
     r.push(&clock_sqe(clock, 0, 44));
     r.enter(2, 2, 0);
     t.check(
-        "ждущая операция не несёт LINK",
+        "многократная заявка не несёт LINK",
         next_is(&mut r, 43, Error::InvalidArgs.status()) && next_is(&mut r, 44, cancelled),
     );
     // Закрытое уведомление завершает ждущую заявку.
@@ -2505,14 +3503,21 @@ fn ring_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64) {
     r.push(&read(50, 0, &mut buf, &mut caps));
     r.push(&read(51, 0, &mut buf, &mut caps));
     r.push(&read(52, channel::WAIT, &mut buf, &mut caps));
-    r.enter(3, 3, 0);
+    r.enter(3, 2, 0);
+    let now_ok = r
+        .pop()
+        .is_some_and(|c| c.user_data == 50 && c.status == 0 && c.values == [4, 0])
+        && &buf[..4] == b"ring"
+        && next_is(&mut r, 51, Error::WouldBlock.status())
+        && r.pop().is_none();
+    // Ждущее однократное чтение: сообщение кладёт в буфер программы сам писатель.
+    ch_write(ca, b"late", &[]);
     t.check(
-        "CHANNEL_READ в кольце",
-        r.pop()
-            .is_some_and(|c| c.user_data == 50 && c.status == 0 && c.values == [4, 0])
-            && &buf[..4] == b"ring"
-            && next_is(&mut r, 51, Error::WouldBlock.status())
-            && next_is(&mut r, 52, Error::NotSupported.status()),
+        "CHANNEL_READ в кольце: без ожидания и ждущее",
+        now_ok
+            && r.pop()
+                .is_some_and(|c| c.user_data == 52 && c.status == 0 && c.values == [4, 0])
+            && &buf[..4] == b"late",
     );
     close(ca);
     close(cb);
@@ -2947,6 +3952,13 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
         "DMA_ADDR без capability Dma",
         failed_with(syscall(sys::DMA_ADDR, [mo, mo, 0, 0]), Error::WrongType),
     );
+    // Устройство пишет в память: без WRITE на объект адреса DMA нет.
+    let ro = new_handle(dup(mo, rights::MAP | rights::READ));
+    t.check(
+        "DMA_ADDR без WRITE на объект",
+        failed_with(syscall(sys::DMA_ADDR, [dma, ro, 0, 0]), Error::AccessDenied),
+    );
+    close(ro);
     close(mo);
     let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
     write_parts(
@@ -3078,20 +4090,17 @@ fn console_service_test(
         "клиент видит PEER_CLOSED",
         failed_with(ch_write(first.client, b"x", &[]), Error::PeerClosed),
     );
-    for h in [
-        first.process,
-        first.thread,
-        first.control,
-        first.client,
-        first.memory,
-    ] {
+    for h in [first.process, first.thread, first.control, first.client] {
         close(h);
     }
-    // Перезапуск: устройство вернулось вместе с процессом драйвера.
+    // Перезапуск: устройство вернулось вместе с процессом драйвера. Память очередей
+    // прежнего драйвера освобождается только после того, как новый сбросил устройство:
+    // до сброса оно может писать по её физическим адресам (доверенный DMA, 12.5).
     let Some(second) = start_console(log, devs, dma, pkg, handler) else {
         t.check("драйвер перезапущен", false);
         return;
     };
+    close(first.memory);
     t.check("драйвер перезапущен", true);
     ch_write(second.client, CONSOLE_RESTARTED, &[]);
     // Консоль — оболочке; ввод (сценарий aidctl) пойдёт, когда она подключена.
@@ -3186,7 +4195,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::RINGS != 0
             && feats & features::RING_MULTISHOT != 0
             && feats & features::SLEEP != 0
-            && feats & features::RING_DRAIN != 0,
+            && feats & features::RING_DRAIN != 0
+            && feats & features::RING_FIXED != 0
+            && feats & features::RING_DEADLINE != 0
+            && feats & features::RING_POLL != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);
@@ -3391,12 +4403,18 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ring_sleep_test(&mut t, clock, proc_h, ctl_h, online, main_core);
     ring_drain_test(&mut t, clock, proc_h);
     ring_fixed_test(&mut t, clock, proc_h);
+    ring_deadline_test(&mut t, clock, proc_h);
+    ring_poll_test(&mut t, clock, proc_h, ctl_h, online);
+    ring_chain_test(&mut t, clock, proc_h);
+    ring_wait_test(&mut t, clock, proc_h);
+    ring_ipc_test(&mut t, log, clock, proc_h, ctl_h, main_core, pkg_h);
     channel_cycle_test(&mut t, proc_h);
     unstarted_nest_test(&mut t, proc_h);
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
     device_test(&mut t, log, devs_h, dma_h);
     console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
+    fuzz_test(&mut t, clock, log, pkg_h);
 
     let (mut p, mut f, mut u) = ([0u8; 20], [0u8; 20], [0u8; 20]);
     write_parts(

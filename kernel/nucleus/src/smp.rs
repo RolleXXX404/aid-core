@@ -432,6 +432,7 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
             continue;
         }
         let lo = mm::phys_to_virt(pa as usize);
+        percore::paint_stack(lo, lo + STACK_BYTES as usize);
         core.stack_lo.store(lo, Ordering::Relaxed);
         core.stack_hi
             .store(lo + STACK_BYTES as usize, Ordering::Relaxed);

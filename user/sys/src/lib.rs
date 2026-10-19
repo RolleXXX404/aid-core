@@ -156,7 +156,12 @@ pub fn write_parts(log: u64, parts: &[&str]) {
             }
         }
     }
-    write(log, core::str::from_utf8(&line[..len]).unwrap_or("?"));
+    let text = match core::str::from_utf8(&line[..len]) {
+        Ok(text) => text,
+        // Обрезано посреди символа — до последнего целого.
+        Err(e) => core::str::from_utf8(&line[..e.valid_up_to()]).unwrap_or("?"),
+    };
+    write(log, text);
 }
 
 /// Стартовое сообщение по адресу из x0 точки входа.
@@ -236,6 +241,28 @@ impl Ring {
 
     /// Войти в ядро: подать до `to_submit` заявок, ждать `min_complete` завершений
     /// (`timeout_ns` — 0 без таймаута). x1 ← подано, x2 ← завершений в CQ.
+    /// Режим опроса на ЦП-ядре `core` (`ANY_CORE` — выйти): `RING_POLL`.
+    pub fn poll(&self, ctl: u64, core: u64, idle_ns: u64) -> [u64; 4] {
+        syscall(sys::RING_POLL, [self.handle, ctl, core, idle_ns])
+    }
+
+    /// Опрашивающее ЦП-ядро уснуло — его надо разбудить входом в кольцо.
+    pub fn need_wakeup(&self) -> bool {
+        // Хвост SQ записан до чтения флага: пара с барьером ядра между флагом и хвостом.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.word(aid_abi::ring::SQ_FLAGS)
+            .load(core::sync::atomic::Ordering::Acquire)
+            & aid_abi::ring::NEED_WAKEUP
+            != 0
+    }
+
+    /// После подачи в режиме опроса: разбудить ЦП-ядро, если оно уснуло.
+    pub fn kick(&self) {
+        if self.need_wakeup() {
+            self.enter(0, 0, 0);
+        }
+    }
+
     pub fn enter(&self, to_submit: u32, min_complete: u32, timeout_ns: u64) -> [u64; 4] {
         syscall(
             sys::RING_ENTER,

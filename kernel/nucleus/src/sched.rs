@@ -317,6 +317,8 @@ fn enter(cs: &mut CoreSched, next: u32) -> *mut TrapFrame {
 /// Сделать `next` текущим: параметры контекста, таймер среза, адресное пространство, FP.
 /// При передаче места (`handoff`, `rearm` = false) таймер среза остаётся: сущность та же.
 fn switch_to(cs: &mut CoreSched, next: u32, now: u64, rearm: bool) -> *mut TrapFrame {
+    // Стек ядра исчерпан — паника здесь, а не тихая порча соседних кадров дальше.
+    percore::check_stack_end();
     if cs.current != Some(next) {
         percore::bump(&cs.stats.switches);
     }
@@ -480,8 +482,8 @@ fn kill_local(id: u32) {
     if with(|cs| retire(cs, id, KILLED, now)) {
         finish_thread(id, KILLED);
     }
-    if claimed {
-        wait::abandon(id);
+    if let Some(c) = claimed {
+        wait::abandon(c);
     }
 }
 
@@ -532,11 +534,12 @@ pub fn handoff(from: u32, to: u32, donor: Option<wait::Link>) -> bool {
 }
 
 /// Выбрать домашнее ЦП-ядро нового потока: наименее нагруженное в сети; при равенстве —
-/// ближайшее после текущего, чтобы потоки расходились по ЦП-ядрам.
+/// ближайшее после текущего, чтобы потоки расходились по ЦП-ядрам. ЦП-ядра, опрашивающие
+/// кольца, — только если других нет (11.4).
 fn place() -> usize {
     let me = percore::current_index().unwrap_or(0);
     let n = smp::table().count.clamp(1, smp::MAX_CORES);
-    let mut best: Option<(u32, usize)> = None;
+    let mut best: Option<(bool, u32, usize)> = None;
     for k in 1..=n {
         let i = (me + k) % n;
         let Some(core) = percore::get(i) else {
@@ -545,12 +548,12 @@ fn place() -> usize {
         if core.online.load(Ordering::Acquire) == 0 || percore::data_of(i).is_none() {
             continue;
         }
-        let load = core.load.load(Ordering::Relaxed);
-        if best.is_none_or(|(l, _)| load < l) {
-            best = Some((load, i));
+        let key = (crate::ring::polling(i), core.load.load(Ordering::Relaxed));
+        if best.is_none_or(|(p, l, _)| key < (p, l)) {
+            best = Some((key.0, key.1, i));
         }
     }
-    best.map_or(me, |(_, i)| i)
+    best.map_or(me, |(_, _, i)| i)
 }
 
 /// Запустить новый поток; `false` — он уже запущен или его процесс завершается.
@@ -758,12 +761,20 @@ pub fn next_frame() -> *mut TrapFrame {
 pub fn idle() -> ! {
     loop {
         arch::irq_disable();
+        percore::check_stack_end();
         // Обработчики прерываний в простое (снятие потоков) могли отложить работу.
         crate::user::deferred_work();
         if let Some(frame) = choose(false) {
             // SAFETY: кадр готового потока этого ЦП-ядра; адресное пространство и FP для
             // него настроил switch_to, стек ядра задан при запуске.
             unsafe { arch::resume(frame) }
+        }
+        // Режим опроса колец (11.4): пока опрос занят, WFI нет, но окно для прерываний
+        // открывается на каждом круге — таймеры и просьбы других ЦП-ядер не ждут.
+        if percore::current_index().is_some_and(crate::ring::poll) {
+            arch::irq_enable();
+            arch::irq_disable();
+            continue;
         }
         arch::wfi();
         if let Some(core) = percore::current() {

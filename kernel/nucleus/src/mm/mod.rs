@@ -180,6 +180,10 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
     if let Some((start, end)) = boot.platform.initrd {
         add(&mut reserved, range(start, end - start));
     }
+    // Блок BootInfo (путь UEFI): в нём копия DTB и параметры ядра.
+    if let Some((start, size)) = boot.handoff {
+        add(&mut reserved, range(start, size));
+    }
     if let Some(node) = fdt.find_node("/reserved-memory") {
         for child in node.children() {
             for (addr, size) in child.reg() {
@@ -195,7 +199,7 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
     }
 
     // KASLR: образ по случайному адресу в окне, кратном 2 МиБ.
-    let (seed, kaslr) = kaslr::seed(&fdt, boot.system);
+    let (seed, kaslr) = kaslr::seed(&fdt, boot.system, boot.loader_seed);
     let offset = match kaslr {
         KaslrSource::Off => 0,
         _ => layout::kaslr_offset(seed, (image_end - text) as u64) as usize,

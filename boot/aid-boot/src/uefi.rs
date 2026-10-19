@@ -1,0 +1,492 @@
+//! Минимальные привязки UEFI (спецификация 2.10) — только то, что нужно загрузчику, и
+//! безопасные обёртки над ними. Весь `unsafe` загрузчика — здесь: вызовы прошивки по
+//! указателям из её таблиц и переход в ядро.
+
+use core::ffi::c_void;
+use core::ptr;
+
+pub type Handle = *mut c_void;
+pub type Status = usize;
+
+pub const SUCCESS: Status = 0;
+const ERROR_BIT: usize = 1 << (usize::BITS - 1);
+pub const LOAD_ERROR: Status = ERROR_BIT | 1;
+pub const NOT_FOUND: Status = ERROR_BIT | 14;
+
+pub const PAGE: usize = 4096;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Guid(u32, u16, u16, [u8; 8]);
+
+pub const DTB_TABLE: Guid = Guid(
+    0xb1b6_21d5,
+    0xf19c,
+    0x41a5,
+    [0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0],
+);
+pub const ACPI_20_TABLE: Guid = Guid(
+    0x8868_e871,
+    0xe4f1,
+    0x11d3,
+    [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
+);
+const LOADED_IMAGE: Guid = Guid(
+    0x5b1b_31a1,
+    0x9562,
+    0x11d2,
+    [0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+);
+const SIMPLE_FS: Guid = Guid(
+    0x964e_5b22,
+    0x6459,
+    0x11d2,
+    [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+);
+const RNG: Guid = Guid(
+    0x3152_bca5,
+    0xeade,
+    0x433d,
+    [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
+);
+
+#[repr(C)]
+struct TableHeader {
+    signature: u64,
+    revision: u32,
+    header_size: u32,
+    crc32: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+pub struct SystemTable {
+    hdr: TableHeader,
+    firmware_vendor: *const u16,
+    firmware_revision: u32,
+    console_in_handle: Handle,
+    con_in: *mut c_void,
+    console_out_handle: Handle,
+    con_out: *mut TextOutput,
+    standard_error_handle: Handle,
+    std_err: *mut TextOutput,
+    runtime_services: *mut c_void,
+    boot_services: *mut BootServices,
+    number_of_table_entries: usize,
+    configuration_table: *const ConfigurationTable,
+}
+
+#[repr(C)]
+struct ConfigurationTable {
+    vendor_guid: Guid,
+    vendor_table: *mut c_void,
+}
+
+#[repr(C)]
+struct TextOutput {
+    reset: usize,
+    output_string: extern "efiapi" fn(*mut TextOutput, *const u16) -> Status,
+}
+
+/// Таблица Boot Services: неиспользуемые входы — `usize`, порядок — по спецификации.
+#[repr(C)]
+struct BootServices {
+    hdr: TableHeader,
+    raise_tpl: usize,
+    restore_tpl: usize,
+    allocate_pages: extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
+    free_pages: usize,
+    get_memory_map:
+        extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status,
+    allocate_pool: usize,
+    free_pool: usize,
+    create_event: usize,
+    set_timer: usize,
+    wait_for_event: usize,
+    signal_event: usize,
+    close_event: usize,
+    check_event: usize,
+    install_protocol_interface: usize,
+    reinstall_protocol_interface: usize,
+    uninstall_protocol_interface: usize,
+    handle_protocol: extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
+    reserved: usize,
+    register_protocol_notify: usize,
+    locate_handle: usize,
+    locate_device_path: usize,
+    install_configuration_table: usize,
+    load_image: usize,
+    start_image: usize,
+    exit: usize,
+    unload_image: usize,
+    exit_boot_services: extern "efiapi" fn(Handle, usize) -> Status,
+    get_next_monotonic_count: usize,
+    stall: usize,
+    set_watchdog_timer: extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
+    connect_controller: usize,
+    disconnect_controller: usize,
+    open_protocol: usize,
+    close_protocol: usize,
+    open_protocol_information: usize,
+    protocols_per_handle: usize,
+    locate_handle_buffer: usize,
+    locate_protocol: extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
+}
+
+#[repr(C)]
+struct LoadedImage {
+    revision: u32,
+    parent_handle: Handle,
+    system_table: *mut SystemTable,
+    device_handle: Handle,
+}
+
+#[repr(C)]
+struct SimpleFs {
+    revision: u64,
+    open_volume: extern "efiapi" fn(*mut SimpleFs, *mut *mut FileProtocol) -> Status,
+}
+
+#[repr(C)]
+struct FileProtocol {
+    revision: u64,
+    open: extern "efiapi" fn(
+        *mut FileProtocol,
+        *mut *mut FileProtocol,
+        *const u16,
+        u64,
+        u64,
+    ) -> Status,
+    close: extern "efiapi" fn(*mut FileProtocol) -> Status,
+    delete: usize,
+    read: extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut u8) -> Status,
+    write: usize,
+    get_position: extern "efiapi" fn(*mut FileProtocol, *mut u64) -> Status,
+    set_position: extern "efiapi" fn(*mut FileProtocol, u64) -> Status,
+}
+
+#[repr(C)]
+struct RngProtocol {
+    get_info: usize,
+    get_rng: extern "efiapi" fn(*mut RngProtocol, *const Guid, usize, *mut u8) -> Status,
+}
+
+fn check(status: Status) -> Result<(), Status> {
+    if status == SUCCESS {
+        Ok(())
+    } else {
+        Err(status)
+    }
+}
+
+/// Строка UCS-2 с нулём на конце (только ASCII; прочее — '?').
+fn ucs2<const N: usize>(text: &str) -> [u16; N] {
+    let mut out = [0u16; N];
+    for (o, c) in out.iter_mut().zip(text.chars().take(N - 1)) {
+        *o = if c.is_ascii() {
+            c as u16
+        } else {
+            u16::from(b'?')
+        };
+    }
+    out
+}
+
+/// Boot Services, пока они открыты.
+pub struct Efi {
+    image: Handle,
+    st: &'static SystemTable,
+    bs: &'static BootServices,
+}
+
+impl Efi {
+    /// # Safety
+    /// `st` — таблица, которую прошивка передала в `efi_main`; Boot Services ещё открыты.
+    pub unsafe fn new(image: Handle, st: *const SystemTable) -> Efi {
+        // SAFETY: контракт функции: таблица и Boot Services живут до ExitBootServices,
+        // а `Efi` к ним после него не обращается (`exit` забирает его по значению).
+        unsafe {
+            let st = &*st;
+            Efi {
+                image,
+                st,
+                bs: &*st.boot_services,
+            }
+        }
+    }
+
+    pub fn print(&self, text: &str) {
+        let con = self.st.con_out;
+        if con.is_null() {
+            return;
+        }
+        for line in text.split_inclusive('\n') {
+            let mut buf = ucs2::<160>(line.trim_end_matches('\n'));
+            let n = buf.iter().position(|&c| c == 0).unwrap_or(159);
+            if line.ends_with('\n') && n + 2 < buf.len() {
+                buf[n] = u16::from(b'\r');
+                buf[n + 1] = u16::from(b'\n');
+            }
+            // SAFETY: con_out — протокол консоли из таблицы прошивки, строка — с нулём.
+            let _ = unsafe { ((*con).output_string)(con, buf.as_ptr()) };
+        }
+    }
+
+    /// Сторож прошивки (5 минут) не перезагрузит машину посреди загрузки.
+    pub fn disable_watchdog(&self) {
+        let _ = (self.bs.set_watchdog_timer)(0, 0, 0, ptr::null());
+    }
+
+    /// Страницы памяти загрузчика (EfiLoaderData), выровненные на `align` (степень двойки,
+    /// не меньше страницы): физический адрес и срез.
+    pub fn allocate(&self, bytes: usize, align: usize) -> Result<(u64, &'static mut [u8]), Status> {
+        let extra = align.saturating_sub(PAGE);
+        let pages = bytes
+            .checked_add(extra)
+            .and_then(|b| b.checked_next_multiple_of(PAGE))
+            .ok_or(LOAD_ERROR)?
+            / PAGE;
+        let mut addr = 0u64;
+        // 0 — AllocateAnyPages, 2 — EfiLoaderData.
+        check((self.bs.allocate_pages)(0, 2, pages, &mut addr))?;
+        let aligned = addr.next_multiple_of(align as u64);
+        // SAFETY: прошивка выдала `pages` страниц с `addr`; выровненный кусок `bytes` в них
+        // помещается (запас `extra`); память наша, пока ядро её не возьмёт. Карта памяти
+        // UEFI тождественная: физический адрес и есть указатель.
+        let slice = unsafe { core::slice::from_raw_parts_mut(aligned as *mut u8, bytes) };
+        slice.fill(0);
+        Ok((aligned, slice))
+    }
+
+    /// Таблица прошивки по GUID: её адрес.
+    pub fn config_table(&self, guid: &Guid) -> Option<u64> {
+        // SAFETY: массив таблиц и его длина — из системной таблицы прошивки.
+        let tables = unsafe {
+            core::slice::from_raw_parts(
+                self.st.configuration_table,
+                self.st.number_of_table_entries,
+            )
+        };
+        tables
+            .iter()
+            .find(|t| t.vendor_guid == *guid)
+            .map(|t| t.vendor_table as u64)
+    }
+
+    /// DTB от прошивки (таблица конфигурации), проверенный по заголовку FDT.
+    pub fn dtb(&self) -> Option<&'static [u8]> {
+        let addr = self.config_table(&DTB_TABLE)?;
+        // SAFETY: таблица DTB от прошивки; заголовок FDT — 40 байт.
+        let head = unsafe { core::slice::from_raw_parts(addr as *const u8, 40) };
+        if head[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
+            return None;
+        }
+        let total = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if !(40..=16 << 20).contains(&total) {
+            return None;
+        }
+        // SAFETY: блоб занимает `total` байт (поле заголовка FDT, проверено выше); память
+        // прошивки, неизменна.
+        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, total) })
+    }
+
+    /// Случайные байты от `EFI_RNG_PROTOCOL`; `false` — протокола нет.
+    pub fn random(&self, out: &mut [u8]) -> bool {
+        let mut rng: *mut c_void = ptr::null_mut();
+        if (self.bs.locate_protocol)(&RNG, ptr::null_mut(), &mut rng) != SUCCESS || rng.is_null() {
+            return false;
+        }
+        let rng = rng.cast::<RngProtocol>();
+        // SAFETY: протокол найден прошивкой; буфер — наш, длина — его.
+        unsafe { ((*rng).get_rng)(rng, ptr::null(), out.len(), out.as_mut_ptr()) == SUCCESS }
+    }
+
+    /// Корень тома, с которого загружен загрузчик.
+    pub fn boot_volume(&self) -> Result<Dir, Status> {
+        let mut loaded: *mut c_void = ptr::null_mut();
+        check((self.bs.handle_protocol)(
+            self.image,
+            &LOADED_IMAGE,
+            &mut loaded,
+        ))?;
+        // SAFETY: протокол загруженного образа от прошивки: поле `device_handle` — устройство,
+        // с которого мы загружены.
+        let device = unsafe { (*loaded.cast::<LoadedImage>()).device_handle };
+        let mut fs: *mut c_void = ptr::null_mut();
+        check((self.bs.handle_protocol)(device, &SIMPLE_FS, &mut fs))?;
+        let fs = fs.cast::<SimpleFs>();
+        let mut root: *mut FileProtocol = ptr::null_mut();
+        // SAFETY: протокол файловой системы найден прошивкой.
+        check(unsafe { ((*fs).open_volume)(fs, &mut root) })?;
+        Ok(Dir(root))
+    }
+
+    /// Выйти из Boot Services: `on_map` получает карту памяти (байты, шаг записи) перед каждой
+    /// попыткой; после неё память выделять нельзя — только переписывать уже выделенное.
+    pub fn exit(
+        self,
+        map: &mut [u8],
+        mut on_map: impl FnMut(&mut [u8], usize),
+    ) -> Result<(), Status> {
+        let mut status = LOAD_ERROR;
+        for _ in 0..8 {
+            let mut size = map.len();
+            let (mut key, mut stride, mut version) = (0usize, 0usize, 0u32);
+            check((self.bs.get_memory_map)(
+                &mut size,
+                map.as_mut_ptr(),
+                &mut key,
+                &mut stride,
+                &mut version,
+            ))?;
+            let len = size.min(map.len());
+            on_map(&mut map[..len], stride);
+            status = (self.bs.exit_boot_services)(self.image, key);
+            if status == SUCCESS {
+                return Ok(());
+            }
+        }
+        Err(status)
+    }
+
+    /// Сколько байт нужно карте памяти сейчас.
+    pub fn memory_map_size(&self) -> usize {
+        let mut size = 0usize;
+        let (mut key, mut stride, mut version) = (0usize, 0usize, 0u32);
+        let _ = (self.bs.get_memory_map)(
+            &mut size,
+            ptr::null_mut(),
+            &mut key,
+            &mut stride,
+            &mut version,
+        );
+        size
+    }
+}
+
+/// Каталог (открытый файл-каталог UEFI).
+pub struct Dir(*mut FileProtocol);
+
+impl Dir {
+    /// Прочитать файл `path` (ASCII, разделитель `\`) в новые страницы с выравниванием
+    /// `align`; `room` — сколько байт выделить сверх файла (под .bss ядра). Ответ — адрес,
+    /// срез под весь выделенный участок и длина файла.
+    pub fn read(
+        &self,
+        efi: &Efi,
+        path: &str,
+        align: usize,
+        room: usize,
+    ) -> Result<(u64, &'static mut [u8], usize), Status> {
+        let name = ucs2::<128>(path);
+        let mut file: *mut FileProtocol = ptr::null_mut();
+        // SAFETY: каталог открыт прошивкой; режим 1 — только чтение.
+        check(unsafe { ((*self.0).open)(self.0, &mut file, name.as_ptr(), 1, 0) })?;
+        let result = (|| {
+            let mut len = 0u64;
+            // SAFETY: файл открыт выше; позиция u64::MAX — конец файла.
+            unsafe {
+                check(((*file).set_position)(file, u64::MAX))?;
+                check(((*file).get_position)(file, &mut len))?;
+                check(((*file).set_position)(file, 0))?;
+            }
+            let len = usize::try_from(len).map_err(|_| LOAD_ERROR)?;
+            let total = len.max(room);
+            let (addr, buf) = efi.allocate(total, align)?;
+            let mut done = 0;
+            while done < len {
+                let mut n = len - done;
+                // SAFETY: файл открыт; читаем в свой буфер, не дальше его конца.
+                check(unsafe { ((*file).read)(file, &mut n, buf[done..].as_mut_ptr()) })?;
+                if n == 0 {
+                    return Err(LOAD_ERROR);
+                }
+                done += n;
+            }
+            Ok((addr, buf, len))
+        })();
+        // SAFETY: файл открыт выше и больше не нужен.
+        let _ = unsafe { ((*file).close)(file) };
+        result
+    }
+}
+
+/// Очистить диапазон из кэшей данных до точки когерентности (clean + invalidate): ядро
+/// начнёт с выключенными кэшами и не должно потом увидеть устаревшие строки.
+pub fn flush_range(addr: u64, len: usize) {
+    let ctr: u64;
+    // SAFETY: чтение CTR_EL0 — без побочных эффектов.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    let line = 4u64 << ((ctr >> 16) & 0xf);
+    let mut p = addr & !(line - 1);
+    let end = addr.saturating_add(len as u64);
+    while p < end {
+        // SAFETY: адрес — в нашей памяти (тождественная карта UEFI); операция кэша не меняет
+        // её содержимого.
+        unsafe { core::arch::asm!("dc civac, {}", in(reg) p, options(nostack)) };
+        p += line;
+    }
+    // SAFETY: барьер.
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
+/// Остановиться: после выхода из Boot Services вернуться некуда.
+pub fn halt() -> ! {
+    loop {
+        // SAFETY: ожидание события, без побочных эффектов.
+        unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
+    }
+}
+
+/// Текущий уровень исключений (1 или 2).
+pub fn current_el() -> u32 {
+    let el: u64;
+    // SAFETY: чтение CurrentEL — без побочных эффектов.
+    unsafe { core::arch::asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack)) };
+    ((el >> 2) & 3) as u32
+}
+
+core::arch::global_asm!(
+    ".global aid_boot_enter",
+    "aid_boot_enter:",
+    // x0 — вход ядра, x1 — BootInfo. Выключить MMU и кэш данных на своём уровне (протокол
+    // arm64 Image: MMU выключен, образ очищен до точки когерентности).
+    "    mov x19, x0",
+    "    mov x20, x1",
+    "    mrs x2, CurrentEL",
+    "    cmp x2, #8",
+    "    b.ne 1f",
+    "    mrs x3, sctlr_el2",
+    "    bic x3, x3, #1",
+    "    bic x3, x3, #4",
+    "    msr sctlr_el2, x3",
+    "    b 2f",
+    "1:  mrs x3, sctlr_el1",
+    "    bic x3, x3, #1",
+    "    bic x3, x3, #4",
+    "    msr sctlr_el1, x3",
+    "2:  isb",
+    "    ic iallu",
+    "    dsb sy",
+    "    isb",
+    "    mov x0, x20",
+    "    mov x1, xzr",
+    "    mov x2, xzr",
+    "    mov x3, xzr",
+    "    br x19",
+);
+
+unsafe extern "C" {
+    fn aid_boot_enter(entry: u64, info: u64) -> !;
+}
+
+/// Перейти в ядро: `entry` — начало образа, в `x0` — BootInfo.
+///
+/// # Safety
+/// Boot Services закрыты; образ ядра, блок BootInfo и загрузочный пакет очищены из кэшей
+/// (`flush_range`); код загрузчика — в тождественной карте (UEFI), так что выключение MMU
+/// не меняет адресов исполняемых инструкций.
+pub unsafe fn enter(entry: u64, info: u64) -> ! {
+    // SAFETY: контракт функции.
+    unsafe { aid_boot_enter(entry, info) }
+}

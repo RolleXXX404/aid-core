@@ -1,6 +1,7 @@
 //! Сводка загрузки — что ядро узнало о железе (раздел 4). Печатает строки для
 //! человека и машинные строки `@aid:…`, которые разбирает aidctl.
 
+#![forbid(unsafe_code)]
 use core::fmt::{self, Write};
 
 use aid_hwgraph::{Feature, FeatureSet, IdRegs, IsaLevel, Midr, cache};

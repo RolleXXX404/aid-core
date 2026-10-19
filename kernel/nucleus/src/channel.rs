@@ -6,14 +6,15 @@
 //! доставляет сам писатель (кладёт данные в его буфер и capabilities в его CSpace), как в
 //! IPC: операция завершается сразу или ждёт объект.
 //!
-//! Конец читают и многократные заявки колец (11.4): сообщение кладётся в буфер группы
-//! кольца, завершение — в его CQ. Заявки ждут только на пустой очереди: доставка («насос»,
-//! `pump`) идёт, пока есть и сообщения, и заявки.
+//! Конец читают и заявки колец (11.4): многократная кладёт сообщение в буфер группы кольца,
+//! однократная — туда же, куда вызов (буфер и дескрипторы программы); завершение — в CQ.
+//! Заявки ждут только на пустой очереди: доставка («насос», `pump`) идёт, пока есть и
+//! сообщения, и заявки.
 //!
 //! Порядок блокировок: канал — внутренняя (под ней не трогаются CSpace, кольца и
 //! планировщик).
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use aid_abi::Error;
 use aid_abi::channel::{CAPS_MAX, DATA_MAX, QUEUE};
@@ -30,20 +31,24 @@ pub const MAX_CHANNELS: usize = 64;
 /// Ссылок, которые закрытие каналов может отложить разом (`cap::defer_release`): capabilities
 /// всех сообщений в очередях обоих направлений и привязки обоих концов к уведомлениям.
 pub const DEFERRABLE: usize = MAX_CHANNELS * (2 * QUEUE * CAPS_MAX + 2);
-/// Многократных заявок колец на одном конце не больше.
+/// Заявок колец, ждущих на одном конце, не больше.
 pub const RING_READERS: usize = 4;
 
-/// Многократная заявка кольца, читающая конец (буферы и их процесс — у кольца).
+/// Заявка кольца, читающая конец.
 #[derive(Clone, Copy)]
 struct RingRead {
     used: bool,
     origin: Origin,
+    /// Однократная: куда положить сообщение (буфер и дескрипторы, как у вызова) и в чью
+    /// память. `None` — многократная: в буферы группы кольца.
+    once: Option<(ReadArgs, u32)>,
 }
 
 impl RingRead {
     const EMPTY: RingRead = RingRead {
         used: false,
         origin: Origin::NONE,
+        once: None,
     };
 }
 
@@ -88,14 +93,73 @@ struct Ends {
     rings: [[RingRead; RING_READERS]; 2],
     /// Уведомление и биты каждого конца: «есть что прочесть» и «другой конец закрыт».
     bind: [Binding; 2],
+    /// Хранилище очередей; `None` — канал разобран.
+    store: Option<StoreBox>,
+}
+
+impl Ends {
+    /// Очередь, которую прочтёт конец `end`; канал разобран — `None`.
+    fn dir(&mut self, end: usize) -> Option<&mut Dir> {
+        self.store.as_mut().map(|s| &mut s.get().dirs[end])
+    }
+
+    fn dir_ref(&self, end: usize) -> Option<&Dir> {
+        self.store.as_ref().map(|s| &s.get_ref().dirs[end])
+    }
+
+    /// Сообщений в очереди конца `end`.
+    fn queued(&self, end: usize) -> usize {
+        self.dir_ref(end).map_or(0, |d| d.count)
+    }
+}
+
+/// Хранилище канала — блок кадров ядра в линейном отображении. Существует, пока блок
+/// выделен: создаёт его `alloc`, забирает перед освобождением `free`; живёт в `Ends` под
+/// блокировкой канала, так что `&mut Store` — только через `&mut Ends`.
+struct StoreBox {
+    pa: u64,
+    order: usize,
+}
+
+impl StoreBox {
+    /// Новое пустое хранилище; кадров нет — `None`.
+    fn alloc() -> Option<StoreBox> {
+        let order = frames::order_for(core::mem::size_of::<Store>());
+        let pa = frames::alloc(order, frames::get().kernel_pool).ok()?;
+        // SAFETY: блок только что выдан, отображён линейно (RW) и не меньше Store; нули —
+        // валидное пустое хранилище (`Cap::NULL` — тоже нули).
+        unsafe {
+            core::ptr::write_bytes(
+                mm::phys_to_virt(pa as usize) as *mut u8,
+                0,
+                core::mem::size_of::<Store>(),
+            )
+        };
+        Some(StoreBox { pa, order })
+    }
+
+    fn get(&mut self) -> &mut Store {
+        // SAFETY: блок выделен (`alloc`) и не освобождён (`free` забирает `self`); `&mut self`
+        // — единственный путь к нему: `StoreBox` не копируется и живёт под блокировкой канала.
+        unsafe { &mut *(mm::phys_to_virt(self.pa as usize) as *mut Store) }
+    }
+
+    fn get_ref(&self) -> &Store {
+        // SAFETY: как в `get`; `&self` исключает одновременный `&mut`.
+        unsafe { &*(mm::phys_to_virt(self.pa as usize) as *const Store) }
+    }
+
+    fn free(self) {
+        let _ = frames::free(self.pa, self.order, frames::get().kernel_pool);
+    }
 }
 
 pub struct Channel {
     state: AtomicU32,
     refs: [AtomicU32; 2],
-    /// Физический адрес хранилища и порядок его блока.
-    store: AtomicU64,
-    order: AtomicU32,
+    /// Концов, доделавших закрытие: второй освобождает хранилище и слот (до этого первый
+    /// ещё мог будить своих читателей в этом канале).
+    finished: AtomicU32,
     q: SpinLock<Ends>,
 }
 
@@ -104,13 +168,13 @@ impl Channel {
         Channel {
             state: AtomicU32::new(FREE),
             refs: [AtomicU32::new(0), AtomicU32::new(0)],
-            store: AtomicU64::new(0),
-            order: AtomicU32::new(0),
+            finished: AtomicU32::new(0),
             q: SpinLock::new(Ends {
                 closed: [false; 2],
                 readers: [WaitList::new(), WaitList::new()],
                 rings: [[RingRead::EMPTY; RING_READERS]; 2],
                 bind: [None; 2],
+                store: None,
             }),
         }
     }
@@ -144,17 +208,6 @@ fn chan(id: u32) -> Result<&'static Channel, Error> {
         .ok_or(Error::PeerClosed)
 }
 
-/// Хранилище канала (под его блокировкой).
-///
-/// # Safety
-/// Вызывающий держит блокировку канала `c`, и канал жив.
-unsafe fn store(c: &Channel) -> &'static mut Store {
-    let pa = c.store.load(Ordering::Relaxed);
-    // SAFETY: блок выделен create и заполнен нулями (валидное пустое хранилище);
-    // единственность ссылки обеспечивает блокировка канала (контракт).
-    unsafe { &mut *(mm::phys_to_virt(pa as usize) as *mut Store) }
-}
-
 /// Новый канал: номера концов (каждый — с одной ссылкой на свою capability).
 pub fn create() -> Result<(u32, u32), Error> {
     let (i, c) = TABLE
@@ -166,27 +219,18 @@ pub fn create() -> Result<(u32, u32), Error> {
                 .is_ok()
         })
         .ok_or(Error::NoResources)?;
-    let order = frames::order_for(core::mem::size_of::<Store>());
-    let Ok(pa) = frames::alloc(order, frames::get().kernel_pool) else {
+    let Some(store) = StoreBox::alloc() else {
         c.state.store(FREE, Ordering::Release);
         return Err(Error::NoMemory);
     };
-    // SAFETY: блок только что выдан, отображён линейно (RW) и не меньше Store.
-    unsafe {
-        core::ptr::write_bytes(
-            mm::phys_to_virt(pa as usize) as *mut u8,
-            0,
-            core::mem::size_of::<Store>(),
-        )
-    };
-    c.store.store(pa, Ordering::Relaxed);
-    c.order.store(order as u32, Ordering::Relaxed);
+    c.finished.store(0, Ordering::Relaxed);
     {
         let mut q = c.q.lock();
         q.closed = [false; 2];
         q.readers = [WaitList::new(), WaitList::new()];
         q.rings = [[RingRead::EMPTY; RING_READERS]; 2];
         q.bind = [None; 2];
+        q.store = Some(store);
     }
     c.refs[0].store(1, Ordering::Relaxed);
     c.refs[1].store(1, Ordering::Release);
@@ -212,7 +256,7 @@ pub fn release(id: u32) {
         return;
     }
     let peer = 1 - end;
-    let (both, peer_bind) = {
+    let peer_bind = {
         let mut q = c.q.lock();
         q.closed[end] = true;
         if let Some((n, _)) = q.bind[end].take() {
@@ -222,57 +266,55 @@ pub fn release(id: u32) {
                 id: n,
             });
         }
-        // SAFETY: блокировка канала у нас.
-        let d = unsafe { &mut store(c).dirs[end] };
-        while d.count > 0 {
-            let m = d.msgs[d.head];
-            // Здесь вызывающий держит CSpace и таблицу объектов — отпустим позже.
-            for cap in &m.caps[..m.ncaps as usize] {
-                cap::defer_release(cap.obj);
+        if let Some(d) = q.dir(end) {
+            while d.count > 0 {
+                let m = d.msgs[d.head];
+                // Здесь вызывающий держит CSpace и таблицу объектов — отпустим позже.
+                for cap in &m.caps[..m.ncaps as usize] {
+                    cap::defer_release(cap.obj);
+                }
+                d.head = (d.head + 1) % QUEUE;
+                d.count -= 1;
             }
-            d.head = (d.head + 1) % QUEUE;
-            d.count -= 1;
+            d.ring_used = 0;
+            d.holds = 0;
         }
-        d.ring_used = 0;
-        d.holds = 0;
-        (q.closed[peer], q.bind[peer])
+        q.bind[peer]
     };
     if let Some((n, bits)) = peer_bind {
         let _ = crate::notify::signal(n, bits);
     }
     // Читателям другого конца, которым больше нечего ждать, — PEER_CLOSED.
     loop {
-        let t = {
+        let r = {
             let mut q = c.q.lock();
-            // SAFETY: блокировка канала у нас.
-            if unsafe { store(c).dirs[peer].count } != 0 {
+            if q.queued(peer) != 0 {
                 None
             } else {
-                q.readers[peer].take_first(|t| wait::claim(t, wait::CHANNEL))
+                q.readers[peer].take_claim(|t| wait::claim(t, wait::CHANNEL))
             }
         };
-        let Some(t) = t else {
+        let Some(mut r) = r else {
             break;
         };
-        wait::set_result(t, Error::PeerClosed.status(), &[]);
-        wait::finish(t);
+        r.set_result(Error::PeerClosed.status(), &[]);
+        wait::finish(r);
     }
     // Читатели самого закрытого конца ждали через дескриптор, которого больше нет.
     loop {
-        let t = c.q.lock().readers[end].take_first(|t| wait::claim(t, wait::CHANNEL));
-        let Some(t) = t else {
+        let r = c.q.lock().readers[end].take_claim(|t| wait::claim(t, wait::CHANNEL));
+        let Some(mut r) = r else {
             break;
         };
-        wait::set_result(t, Error::PeerClosed.status(), &[]);
-        wait::finish(t);
+        r.set_result(Error::PeerClosed.status(), &[]);
+        wait::finish(r);
     }
     // Заявки колец: на закрытом конце — все, на другом — если читать им больше нечего
     // (заявки ждут только на пустой очереди; доставку, идущую сейчас, доделает `pump`).
     let mut ended = [RingRead::EMPTY; 2 * RING_READERS];
     {
         let mut q = c.q.lock();
-        // SAFETY: блокировка канала у нас.
-        let peer_empty = unsafe { store(c).dirs[peer].count } == 0;
+        let peer_empty = q.queued(peer) == 0;
         let (mine, theirs) = ended.split_at_mut(RING_READERS);
         for (out, r) in mine.iter_mut().zip(q.rings[end].iter_mut()) {
             *out = core::mem::replace(r, RingRead::EMPTY);
@@ -286,13 +328,12 @@ pub fn release(id: u32) {
     for r in ended.iter().filter(|r| r.used) {
         ring::end(r.origin, Error::PeerClosed);
     }
-    if both {
-        let pa = c.store.swap(0, Ordering::AcqRel);
-        let _ = frames::free(
-            pa,
-            c.order.load(Ordering::Relaxed) as usize,
-            frames::get().kernel_pool,
-        );
+    // Второй из закрывшихся концов, доделав своё, освобождает хранилище и слот.
+    if c.finished.fetch_add(1, Ordering::AcqRel) == 1 {
+        let store = c.q.lock().store.take();
+        if let Some(store) = store {
+            store.free();
+        }
         c.state.store(FREE, Ordering::Release);
     }
 }
@@ -439,7 +480,7 @@ fn give_caps(pid: u32, caps: &[Cap], handles: u64) -> Result<(), Error> {
 /// Что делать писателю после постановки сообщения (уже без блокировок).
 pub struct Pushed {
     /// Забранный ждущий читатель другого конца — ему сообщение доставит `complete_for`.
-    pub reader: Option<u32>,
+    pub reader: Option<wait::Claimed>,
     /// Привязка другого конца к уведомлению — выставить биты.
     pub bind: Binding,
     /// Другой конец читают заявки колец — запустить `pump`.
@@ -455,12 +496,13 @@ pub fn push_msg(id: u32, data: &[u8], caps: &[Cap]) -> Result<Pushed, Error> {
     if q.closed[peer] {
         return Err(Error::PeerClosed);
     }
-    // SAFETY: блокировка канала у нас.
-    let st = unsafe { store(c) };
-    if !push(&mut st.dirs[peer], data, caps, false) {
+    let Some(dir) = q.dir(peer) else {
+        return Err(Error::PeerClosed);
+    };
+    if !push(dir, data, caps, false) {
         return Err(Error::WouldBlock);
     }
-    let reader = q.readers[peer].take_first(|t| wait::claim(t, wait::CHANNEL));
+    let reader = q.readers[peer].take_claim(|t| wait::claim(t, wait::CHANNEL));
     let pump = reader.is_none() && q.rings[peer].iter().any(|r| r.used);
     Ok(Pushed {
         reader,
@@ -493,15 +535,12 @@ pub fn nested(id: u32, mut f: impl FnMut(ObjRef)) {
     };
     let end = (id & 1) as usize;
     let q = c.q.lock();
-    if c.state.load(Ordering::Acquire) != LIVE
-        || q.closed[end]
-        || c.store.load(Ordering::Relaxed) == 0
-    {
+    if c.state.load(Ordering::Acquire) != LIVE || q.closed[end] {
         return;
     }
-    // SAFETY: блокировка канала у нас. Хранилище освобождают, только когда закрыты оба
-    // конца, а `closed` меняется под этой блокировкой: пока конец открыт, оно живо.
-    let d = unsafe { &store(c).dirs[end] };
+    let Some(d) = q.dir_ref(end) else {
+        return;
+    };
     if d.holds == 0 {
         return;
     }
@@ -515,9 +554,9 @@ pub fn nested(id: u32, mut f: impl FnMut(ObjRef)) {
     }
 }
 
-/// Многократная заявка кольца `o` встаёт читать конец `id`; накопленные сообщения — сразу
-/// ей.
-pub fn arm_ring(id: u32, o: Origin) -> Result<(), Error> {
+/// Заявка кольца `o` встаёт читать конец `id` — многократная или однократная (`once`:
+/// буфер программы и её процесс); накопленные сообщения — сразу ей.
+pub fn arm_ring(id: u32, o: Origin, once: Option<(ReadArgs, u32)>) -> Result<(), Error> {
     let c = chan(id)?;
     let end = (id & 1) as usize;
     {
@@ -529,15 +568,16 @@ pub fn arm_ring(id: u32, o: Origin) -> Result<(), Error> {
         *slot = RingRead {
             used: true,
             origin: o,
+            once,
         };
     }
     pump(id);
     Ok(())
 }
 
-/// Отдать сообщения конца `id` многократным заявкам колец — по одному, пока есть и
-/// сообщения, и заявки. Конец закрыт или сообщений больше не будет — заявкам
-/// `PEER_CLOSED`. Звать без блокировок (доставка трогает память и CSpace читателя).
+/// Отдать сообщения конца `id` заявкам колец — по одному, пока есть и сообщения, и заявки.
+/// Конец закрыт или сообщений больше не будет — заявкам `PEER_CLOSED`. Звать без
+/// блокировок (доставка трогает память и CSpace читателя).
 pub fn pump(id: u32) {
     let Ok(c) = chan(id) else {
         return;
@@ -559,9 +599,7 @@ pub fn pump(id: u32) {
                     None => homeless = rr,
                 }
             }
-            // SAFETY: блокировка канала у нас.
-            let dir = unsafe { &mut store(c).dirs[end] };
-            if q.closed[end] || (dir.count == 0 && q.closed[1 - end]) {
+            if q.closed[end] || (q.queued(end) == 0 && q.closed[1 - end]) {
                 // Сообщений этому концу больше не будет.
                 for (out, r) in closed.iter_mut().zip(q.rings[end].iter_mut()) {
                     *out = core::mem::replace(r, RingRead::EMPTY);
@@ -569,6 +607,9 @@ pub fn pump(id: u32) {
                 break None;
             }
             let Some(i) = q.rings[end].iter().position(|r| r.used) else {
+                break None;
+            };
+            let Some(dir) = q.dir(end) else {
                 break None;
             };
             if nesting.is_none() && head_nests(dir) {
@@ -590,11 +631,27 @@ pub fn pump(id: u32) {
         let Some(rr) = next else {
             return;
         };
-        if deliver_buffer(c, end, rr, &msg) == Outcome::Rearm {
+        let outcome = match rr.once {
+            None => deliver_buffer(c, end, rr, &msg),
+            Some((args, pid)) => deliver_once(c, end, rr.origin, args, pid, &msg),
+        };
+        if outcome == Outcome::Rearm {
             back = Some(rr);
         }
         drop(nesting);
     }
+}
+
+/// Доставить сообщение `m` однократной заявке `o` — как вызову: данные в буфер, capabilities
+/// в CSpace процесса `pid`, размеры — в завершении; не вышло — сообщение возвращается в
+/// голову очереди, а завершение несёт ошибку и нужные размеры.
+fn deliver_once(c: &Channel, end: usize, o: Origin, a: ReadArgs, pid: u32, m: &Msg) -> Outcome {
+    if !ring::begin(o) {
+        requeue(c, end, m);
+        return Outcome::Gone;
+    }
+    let (status, v) = deliver_or_requeue(c, end, pid, a, m);
+    ring::deliver(o, status as i32, 0, v)
 }
 
 /// Доставить сообщение `m` многократной заявке `rr` — в буфер её группы — и положить
@@ -677,25 +734,25 @@ pub fn bind(id: u32, to: Binding) -> Result<(Binding, bool), Error> {
     let end = (id & 1) as usize;
     let mut q = c.q.lock();
     let old = core::mem::replace(&mut q.bind[end], to);
-    // SAFETY: блокировка канала у нас.
-    let pending = unsafe { store(c).dirs[end].count } > 0 || q.closed[1 - end];
+    let pending = q.queued(end) > 0 || q.closed[1 - end];
     Ok((old, pending))
 }
 
-/// Ждущий читатель `tid` на конце `end_id` забран: вынуть сообщение и доставить ему.
-pub fn complete_for(end_id: u32, tid: u32) {
+/// Ждущий читатель `r` конца `end_id` забран: вынуть сообщение и доставить ему.
+pub fn complete_for(end_id: u32, mut r: wait::Claimed) {
     let Ok(c) = chan(end_id) else {
-        wait::set_result(tid, Error::PeerClosed.status(), &[]);
-        wait::finish(tid);
+        r.set_result(Error::PeerClosed.status(), &[]);
+        wait::finish(r);
         return;
     };
     let end = (end_id & 1) as usize;
     let mut m = Msg::empty();
     let mut nesting = None;
     let got = loop {
-        let q = c.q.lock();
-        // SAFETY: блокировка канала у нас.
-        let d = unsafe { &mut store(c).dirs[end] };
+        let mut q = c.q.lock();
+        let Some(d) = q.dir(end) else {
+            break false;
+        };
         if nesting.is_none() && head_nests(d) {
             drop(q);
             nesting = Some(nest::LOCK.lock());
@@ -706,25 +763,23 @@ pub fn complete_for(end_id: u32, tid: u32) {
     if !got {
         drop(nesting);
         // Сообщение перехватил другой читатель — пусть этот попробует снова.
-        wait::set_result(tid, Error::WouldBlock.status(), &[]);
-        wait::finish(tid);
+        r.set_result(Error::WouldBlock.status(), &[]);
+        wait::finish(r);
         return;
     }
-    let pid = thread::get(tid).map_or(0, |t| t.process.load(Ordering::Relaxed));
-    // SAFETY: читатель забран — его кадр наш; аргументы — его регистры при вызове.
-    let a = unsafe {
-        let f = thread::frame_mut(tid);
-        ReadArgs {
-            buf: f.x[1],
-            buf_len: f.x[2],
-            caps: f.x[3],
-            caps_len: f.x[4],
-        }
+    let pid = thread::get(r.tid()).map_or(0, |t| t.process.load(Ordering::Relaxed));
+    // Аргументы — регистры читателя при вызове.
+    let f = r.frame();
+    let a = ReadArgs {
+        buf: f.x[1],
+        buf_len: f.x[2],
+        caps: f.x[3],
+        caps_len: f.x[4],
     };
     let (status, v) = deliver_or_requeue(c, end, pid, a, &m);
     drop(nesting);
-    wait::set_result(tid, status, &v);
-    wait::finish(tid);
+    r.set_result(status, &v);
+    wait::finish(r);
 }
 
 /// Доставить вынутое сообщение; не вышло — вернуть его в голову очереди. Статус и
@@ -741,14 +796,12 @@ fn deliver_or_requeue(c: &Channel, end: usize, pid: u32, a: ReadArgs, m: &Msg) -
 
 /// Вернуть недоставленное сообщение в голову очереди.
 fn requeue(c: &Channel, end: usize, m: &Msg) {
-    let q = c.q.lock();
+    let mut q = c.q.lock();
     // Конец закрыли, пока сообщение доставлялось: его очередь разобрана, и положенное в
     // неё не забрал бы никто.
-    let back = !q.closed[end] && {
-        // SAFETY: блокировка канала у нас; конец открыт — хранилище живо (см. `nested`).
-        let d = unsafe { &mut store(c).dirs[end] };
-        push(d, &m.data[..m.len], &m.caps[..m.ncaps], true)
-    };
+    let back = !q.closed[end]
+        && q.dir(end)
+            .is_some_and(|d| push(d, &m.data[..m.len], &m.caps[..m.ncaps], true));
     if !back {
         // Закрыт или места не стало (не бывает: только что вынули) — ссылки не теряем молча.
         for cap in &m.caps[..m.ncaps] {
@@ -771,15 +824,15 @@ pub fn read(
     let mut nesting = None;
     loop {
         let mut q = c.q.lock();
-        // SAFETY: блокировка канала у нас.
-        let d = unsafe { &mut store(c).dirs[end] };
-        if nesting.is_none() && head_nests(d) {
-            drop(q);
-            nesting = Some(nest::LOCK.lock());
-            continue;
-        }
-        if pop(d, &mut m) {
-            break;
+        if let Some(d) = q.dir(end) {
+            if nesting.is_none() && head_nests(d) {
+                drop(q);
+                nesting = Some(nest::LOCK.lock());
+                continue;
+            }
+            if pop(d, &mut m) {
+                break;
+            }
         }
         if q.closed[1 - end] {
             return Err(Error::PeerClosed);
@@ -796,12 +849,7 @@ pub fn read(
     }
     let (status, v) = deliver_or_requeue(c, end, pid, a, &m);
     drop(nesting);
-    // SAFETY: me — текущий поток этого ЦП-ядра, он в ядре.
-    let f = unsafe { thread::frame_mut(me) };
-    f.x[0] = status as u64;
-    f.x[1] = v[0];
-    f.x[2] = v[1];
-    Ok(crate::ipc::Flow::Written)
+    Ok(crate::ipc::Flow::done(status, v, 2))
 }
 
 /// Чтение без ожидания (операция кольца): статус и значения — как x0–x2.
@@ -811,16 +859,16 @@ pub fn try_read(id: u32, pid: u32, a: ReadArgs) -> Result<(i64, [u64; 2]), Error
     let mut m = Msg::empty();
     let mut nesting = None;
     loop {
-        let q = c.q.lock();
-        // SAFETY: блокировка канала у нас.
-        let d = unsafe { &mut store(c).dirs[end] };
-        if nesting.is_none() && head_nests(d) {
-            drop(q);
-            nesting = Some(nest::LOCK.lock());
-            continue;
-        }
-        if pop(d, &mut m) {
-            break;
+        let mut q = c.q.lock();
+        if let Some(d) = q.dir(end) {
+            if nesting.is_none() && head_nests(d) {
+                drop(q);
+                nesting = Some(nest::LOCK.lock());
+                continue;
+            }
+            if pop(d, &mut m) {
+                break;
+            }
         }
         return Err(if q.closed[1 - end] {
             Error::PeerClosed

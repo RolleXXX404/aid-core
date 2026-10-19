@@ -10,6 +10,11 @@
 // Затем вход переходит на стек ЦП-ядра (его вершина лежит в TCB сразу за кадром) и
 // зовёт aid_user_exception(frame, kind) — она возвращает кадр потока, в который
 // вернуться. kind = номер вектора (0..15) | (EL таблицы << 8).
+//
+// Варианты с суффиксом _su — для ЦП-ядер с эрратой спекулятивной непривилегированной
+// загрузки (Cortex-A520 #2966298, Cortex-A510 #3117295): перед возвратом в EL0 —
+// локальный TLBI и DSB. Самомодификации кода нет (ADR 018): таблицу и точку возврата
+// ЦП-ядро выбирает себе по MIDR (arch::vectors, arch::resume).
 
 .macro aid_ventry idx, tag, common
     .balign 0x80
@@ -19,7 +24,7 @@
     b       \common
 .endm
 
-.macro aid_vtable name, el, tag
+.macro aid_vtable name, el, tag, sfx
     .balign 0x800
     .global \name
 \name:
@@ -31,14 +36,14 @@
     aid_ventry 5, \tag, aid_exc_common_\el
     aid_ventry 6, \tag, aid_exc_common_\el
     aid_ventry 7, \tag, aid_exc_common_\el
-    aid_ventry 8, \tag, aid_user_common_\el     // нижний EL, AArch64: регистры — в TCB
-    aid_ventry 9, \tag, aid_user_common_\el
-    aid_ventry 10, \tag, aid_user_common_\el
-    aid_ventry 11, \tag, aid_user_common_\el
-    aid_ventry 12, \tag, aid_user_common_\el    // нижний EL, AArch32 (недостижимо)
-    aid_ventry 13, \tag, aid_user_common_\el
-    aid_ventry 14, \tag, aid_user_common_\el
-    aid_ventry 15, \tag, aid_user_common_\el
+    aid_ventry 8, \tag, aid_user_common_\el\()\sfx    // нижний EL, AArch64: регистры — в TCB
+    aid_ventry 9, \tag, aid_user_common_\el\()\sfx
+    aid_ventry 10, \tag, aid_user_common_\el\()\sfx
+    aid_ventry 11, \tag, aid_user_common_\el\()\sfx
+    aid_ventry 12, \tag, aid_user_common_\el\()\sfx   // нижний EL, AArch32 (недостижимо)
+    aid_ventry 13, \tag, aid_user_common_\el\()\sfx
+    aid_ventry 14, \tag, aid_user_common_\el\()\sfx
+    aid_ventry 15, \tag, aid_user_common_\el\()\sfx
 .endm
 
 // x0, x1 уже сохранены входом вектора; sp — начало кадра.
@@ -70,8 +75,10 @@
     str     x1, [sp, #{TF_FAR}]
 .endm
 
-// sp — начало кадра; после ERET sp указывает на его конец.
-.macro aid_restore_eret el
+// sp — начало кадра; после ERET sp указывает на его конец. spec = 1 — обход эрраты
+// спекулятивной непривилегированной загрузки: после последнего обращения к памяти и до
+// возврата в EL0 — TLBI любого адреса и DSB NSH.
+.macro aid_restore_eret el, spec=0
     ldr     x1, [sp, #{TF_ELR}]
     msr     elr_\el, x1
     ldr     x1, [sp, #{TF_SPSR}]
@@ -95,6 +102,10 @@
     ldp     x28, x29, [sp, #224]
     ldr     x30, [sp, #240]
     add     sp, sp, #{TF_SIZE}
+    .if \spec
+    tlbi    vale1, xzr
+    dsb     nsh
+    .endif
     eret
     // Против спекуляции за ERET (раздел 6.3): сюда исполнение не доходит.
     dsb     nsh
@@ -116,8 +127,8 @@ aid_exc_common_\el:
     aid_restore_eret \el
 .endm
 
-.macro aid_user_common el
-aid_user_common_\el:
+.macro aid_user_common el, sfx, spec
+aid_user_common_\el\()\sfx:
     aid_save_regs \el
     // Цепочка кадров ядра начинается здесь: в стек пользователя бэктрейс не идёт.
     stp     xzr, xzr, [sp, #{TF_FPREC}]
@@ -129,16 +140,20 @@ aid_user_common_\el:
     bl      aid_user_exception
 // extern "C" fn aid_resume_<el>(frame: *mut TrapFrame) -> !
 // Вернуться в EL0 в поток с кадром frame (кадр лежит в его TCB).
-.global aid_resume_\el
-aid_resume_\el:
+.global aid_resume_\el\()\sfx
+aid_resume_\el\()\sfx:
     mov     sp, x0
-    aid_restore_eret \el
+    aid_restore_eret \el, \spec
 .endm
 
 .section .text.vectors, "ax"
-aid_vtable aid_vectors_el1, el1, 1
-aid_vtable aid_vectors_el2, el2, 2
+aid_vtable aid_vectors_el1, el1, 1,
+aid_vtable aid_vectors_el2, el2, 2,
+aid_vtable aid_vectors_el1_su, el1, 1, _su
+aid_vtable aid_vectors_el2_su, el2, 2, _su
 aid_exc_common el1
 aid_exc_common el2
-aid_user_common el1
-aid_user_common el2
+aid_user_common el1, , 0
+aid_user_common el2, , 0
+aid_user_common el1, _su, 1
+aid_user_common el2, _su, 1

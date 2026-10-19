@@ -21,5 +21,6 @@ aid-sync = { path = "../sync" }
 aid-elf = { path = "../elf" }
 aid-abi = { path = "../../abi" }
 aid-bootpkg = { path = "../bootpkg" }
+aid-bootinfo = { path = "../bootinfo" }
 aid-cap = { path = "../cap" }
 aid-sched = { path = "../sched" }

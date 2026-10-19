@@ -1,0 +1,17 @@
+[package]
+name = "aid-fuzz"
+description = "AID: случайные системные вызовы без ожидания над своими объектами — ядро не падает и не теряет объекты"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-fuzz"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }

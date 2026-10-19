@@ -60,6 +60,24 @@ impl IsaLevel {
         }
     }
 
+    /// Обходы эррат при сборке (`-C …`, 4.6): код уровня A0 исполняется и на Cortex-A53, а
+    /// там #835769 (умножение с накоплением после обращения к памяти — компилятор вставляет
+    /// NOP) и #843419 (ADRP в последних словах страницы — компоновщик правит код). Выше A0
+    /// ЦП-ядер A53 нет (ARMv8.0). Обход #835769 в LLVM — функция цели, которой нет в списке
+    /// rustc: она передаётся в LLVM как есть, с предупреждением (его гасит `KNOWN_WARNING`).
+    pub const fn errata_codegen(self) -> &'static [&'static str] {
+        match self {
+            IsaLevel::A0 => &[
+                "target-feature=+fix-cortex-a53-835769",
+                "link-arg=--fix-cortex-a53-843419",
+            ],
+            _ => &[],
+        }
+    }
+
+    /// Ожидаемое предупреждение rustc о функции-обходе из `errata_codegen`.
+    pub const KNOWN_WARNING: &'static str = "`fix-cortex-a53-835769`";
+
     /// Максимальный уровень, который поддерживают все ЦП-ядра.
     pub fn best(system: FeatureSet) -> Self {
         let mut best = IsaLevel::A0;

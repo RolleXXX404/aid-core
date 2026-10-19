@@ -26,7 +26,7 @@ impl Expected {
             .any(|n| matches!(*n, "undef" | "rodata" | "nx"))
         {
             Expected::Exception
-        } else if names.contains(&"panic") {
+        } else if names.iter().any(|n| matches!(*n, "panic" | "stackend")) {
             Expected::Panic
         } else {
             Expected::Clean
@@ -41,6 +41,74 @@ pub struct RunOptions {
     pub selftest: Option<String>,
     pub halt: bool,
     pub echo: bool,
+    /// Загрузка через EDK2 и aid-boot (раздел 5.1).
+    pub uefi: bool,
+}
+
+/// Каталог ESP для настоящей платы (раздел 5.1): загрузчик по пути съёмного носителя,
+/// ядро, пакет и параметры в `\AID`. Скопировать его содержимое на раздел FAT32.
+pub fn esp(root: &Path, level: IsaLevel, release: bool, out: Option<&str>, append: &str) -> Report {
+    let mut r = Report::new("esp");
+    let Some(built) = kbuild::build(root, level, release, &mut r) else {
+        return r;
+    };
+    let Some(loader) = kbuild::build_loader(root, release, &mut r) else {
+        return r;
+    };
+    let dir = out.map_or_else(
+        || root.join("target").join("aidctl").join("esp-board"),
+        std::path::PathBuf::from,
+    );
+    match qemu::prepare_esp(&dir, &loader, &built.image, &built.package, append) {
+        Ok(()) => r.ok(
+            "ESP",
+            format!(
+                "{} — EFI/BOOT/BOOTAA64.EFI, AID/AID.IMG (образ {}), AID/BOOT.PKG, AID/CMDLINE.TXT",
+                dir.display(),
+                level.name()
+            ),
+        ),
+        Err(e) => {
+            r.error("AID-RUN-0004", format!("ESP {}: {e}", dir.display()));
+        }
+    }
+    r
+}
+
+/// Путь UEFI для машины: прошивка, загрузчик, ESP в `esp`. Не вышло — находка в `r`;
+/// `Ok(false)` — прошивки нет (пропуск, а не ошибка, если `optional`).
+pub fn setup_uefi(
+    root: &Path,
+    machine: &mut Machine,
+    built: (&Path, &Path),
+    release: bool,
+    esp: &Path,
+    optional: bool,
+    r: &mut Report,
+) -> bool {
+    let Some(firmware) = qemu::uefi_firmware() else {
+        let message = "нет прошивки EDK2 для QEMU (qemu-efi-aarch64)";
+        if optional {
+            r.warn("AID-ENV-0009", message);
+        } else {
+            r.error("AID-ENV-0009", message);
+        }
+        return false;
+    };
+    let Some(loader) = kbuild::build_loader(root, release, r) else {
+        return false;
+    };
+    if let Err(e) = qemu::prepare_esp(esp, &loader, built.0, built.1, &machine.append) {
+        r.error("AID-RUN-0004", format!("ESP {}: {e}", esp.display()));
+        return false;
+    }
+    machine.uefi = Some(qemu::Uefi {
+        firmware,
+        esp: esp.to_path_buf(),
+    });
+    // EDK2 под TCG загружается медленно.
+    machine.timeout = machine.timeout.max(std::time::Duration::from_secs(240));
+    true
 }
 
 /// Лучший уровень ISA для модели ЦП QEMU.
@@ -83,6 +151,13 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     machine.append = bootargs(opts.selftest.as_deref(), opts.halt, &machine.append);
     machine.initrd = Some(built.package.clone());
     machine.console = console_files(root);
+    if opts.uefi {
+        let esp = root.join("target").join("aidctl").join("esp");
+        let paths = (built.image.as_path(), built.package.as_path());
+        if !setup_uefi(root, &mut machine, paths, opts.release, &esp, false, &mut r) {
+            return r;
+        }
+    }
     let outcome = qemu::run(&machine, &built.image, &[], opts.echo);
     if outcome.event("init").is_some() {
         check_console(root, &machine.console, &mut r);
@@ -213,6 +288,7 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
             ),
         );
     }
+    check_init_and_stack(out, r);
     let tail: Vec<String> = out.lines.iter().rev().take(6).rev().cloned().collect();
     match out.event("done").and_then(|e| e.get("status")) {
         Some("ok") if expected != Expected::Clean => {
@@ -238,6 +314,44 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
         }
     }
     data
+}
+
+/// Код выхода init — число проваленных проверок; глубина стеков ядра (`@aid:stack`) — запас
+/// до переполнения: у стеков ЦП-ядер нет защитной страницы, и переполнение молча портит
+/// соседнюю память.
+fn check_init_and_stack(out: &Outcome, r: &mut Report) {
+    if let Some(code) = out.event("init").and_then(|e| e.get("exit"))
+        && code != "0"
+    {
+        let failed: Vec<String> = out
+            .lines
+            .iter()
+            .filter(|l| l.contains("ПРОВАЛ:"))
+            .take(8)
+            .cloned()
+            .collect();
+        r.error("AID-RUN-0005", format!("init: код выхода {code}"))
+            .details = failed;
+    }
+    let Some(stack) = out.event("stack") else {
+        return;
+    };
+    let num = |key: &str| stack.get(key).and_then(|v| v.parse::<u64>().ok());
+    let (Some(peak), Some(size)) = (num("peak"), num("size")) else {
+        return;
+    };
+    let core = stack.get("core").unwrap_or("?");
+    let detail = format!(
+        "{peak} из {size} байт ({}%), ЦП-ядро {core}",
+        peak * 100 / size.max(1)
+    );
+    if peak >= size {
+        r.error("AID-RUN-0006", format!("стек ядра переполнен: {detail}"));
+    } else if peak * 4 > size * 3 {
+        r.warn("AID-RUN-0006", format!("стек ядра: запас меньше четверти — {detail}"));
+    } else {
+        r.ok("стек ядра", detail);
+    }
 }
 
 /// «режим K, EL1, ЦП-ядер 4/4, кластеров 1, уровень A0».

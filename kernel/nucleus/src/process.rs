@@ -3,6 +3,7 @@
 //! код этого потока (или код принудительного завершения). Процессы создаёт ядро: init
 //! и программы загрузочного пакета (`PROCESS_SPAWN`); при завершении адресное
 //! пространство разбирается, кадры возвращаются, ASID вычищается из TLB.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -23,6 +24,10 @@ const ALIVE: u32 = 1;
 const EXITING: u32 = 2;
 /// Завершён; слот освободится с последней ссылкой.
 const DEAD: u32 = 3;
+/// Разбирается: capabilities закрываются, адресное пространство снимается. Снаружи —
+/// `EXITING`: `DEAD` значит, что разбор кончен и капабилити процесса уже закрыты (иначе
+/// наблюдатель увидел бы «мёртвый» процесс с ещё открытым концом канала).
+const TEARDOWN: u32 = 4;
 
 pub struct Process {
     state: AtomicU32,
@@ -145,7 +150,7 @@ pub fn info(pid: u32) -> (u64, i64, u32) {
     let p = proc(pid);
     let state = match p.state.load(Ordering::Acquire) {
         ALIVE => aid_abi::process_state::ALIVE,
-        EXITING => aid_abi::process_state::EXITING,
+        EXITING | TEARDOWN => aid_abi::process_state::EXITING,
         _ => aid_abi::process_state::DEAD,
     };
     (state, p.exit_code(), p.threads.load(Ordering::Relaxed))
@@ -350,7 +355,7 @@ pub fn kill(pid: u32, code: i64) {
 /// пространство и сообщить о завершении.
 fn teardown(pid: u32) {
     let p = proc(pid);
-    p.state.store(DEAD, Ordering::SeqCst);
+    p.state.store(TEARDOWN, Ordering::SeqCst);
     let closed = p.cspace.lock().clear(&mut *OBJECTS.lock());
     let code = p.exit_code();
     crate::excmsg::forget_process(pid);
@@ -358,6 +363,8 @@ fn teardown(pid: u32) {
     wait_aspace_users(p);
     crate::vm::release_process(pid);
     let leaked = free_aspace(pid);
+    // Разбор кончен: снаружи процесс мёртв, его capabilities закрыты.
+    p.state.store(DEAD, Ordering::Release);
     crate::user::on_process_exit(pid, code, closed, leaked);
     release(pid);
 }
@@ -423,7 +430,7 @@ pub fn destroy_tree(root: u64) -> u64 {
 /// пространство, освободить слот.
 pub fn discard(pid: u32) {
     let p = proc(pid);
-    p.state.store(DEAD, Ordering::SeqCst);
+    p.state.store(TEARDOWN, Ordering::SeqCst);
     p.cspace.lock().clear(&mut *OBJECTS.lock());
     wait_aspace_users(p);
     crate::vm::release_process(pid);

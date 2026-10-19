@@ -153,6 +153,8 @@ unsafe extern "C" {
     pub fn aid_secondary_entry();
     fn aid_resume_el1(frame: *mut TrapFrame) -> !;
     fn aid_resume_el2(frame: *mut TrapFrame) -> !;
+    fn aid_resume_el1_su(frame: *mut TrapFrame) -> !;
+    fn aid_resume_el2_su(frame: *mut TrapFrame) -> !;
     fn aid_fp_save(state: *mut crate::thread::FpState);
     fn aid_fp_restore(state: *const crate::thread::FpState);
     fn aid_relocate(delta: usize) -> usize;
@@ -169,6 +171,8 @@ unsafe extern "C" {
     ) -> !;
     static aid_vectors_el1: u8;
     static aid_vectors_el2: u8;
+    static aid_vectors_el1_su: u8;
+    static aid_vectors_el2_su: u8;
     static __rodata_start: u8;
     static __data_start: u8;
     static __image_end: u8;
@@ -332,13 +336,26 @@ pub fn image_sections() -> [(usize, usize); 3] {
     [(base, rodata), (rodata, data), (data, end)]
 }
 
-/// Таблица векторов текущего режима: EL2 (режим H) или EL1 (режимы K и E).
+/// Таблица векторов текущего режима для этого ЦП-ядра: EL2 (режим H) или EL1 (режимы K и
+/// E), с обходом эрраты спекулятивной непривилегированной загрузки, если она у него есть.
 pub fn vectors(el2: bool) -> usize {
-    if el2 {
-        (&raw const aid_vectors_el2) as usize
-    } else {
-        (&raw const aid_vectors_el1) as usize
+    match (el2, spec_unpriv_load()) {
+        (true, false) => (&raw const aid_vectors_el2) as usize,
+        (false, false) => (&raw const aid_vectors_el1) as usize,
+        (true, true) => (&raw const aid_vectors_el2_su) as usize,
+        (false, true) => (&raw const aid_vectors_el1_su) as usize,
     }
+}
+
+/// У этого ЦП-ядра эррата спекулятивной непривилегированной загрузки: таблица векторов и
+/// возврат в EL0 — варианты `_su` (vectors.S).
+pub fn spec_unpriv_load() -> bool {
+    let midr: u64;
+    // SAFETY: чтение MIDR_EL1 — без побочных эффектов.
+    unsafe { asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags)) };
+    crate::bootargs::force_spec_unpriv()
+        || aid_hwgraph::errata(aid_hwgraph::Midr(midr))
+            .contains(aid_hwgraph::Errata::SPEC_UNPRIV_LOAD)
 }
 
 /// Применить релокации заново со смещением `delta`; `false` — чужой тип релокации.
@@ -373,6 +390,42 @@ pub unsafe fn mmu_on(r: &MmuRegs, cont: usize, sp: usize, arg: usize) -> ! {
 pub fn set_vbar(addr: usize) {
     // SAFETY: адрес — таблица векторов ядра, выровненная на 2 КиБ.
     unsafe { asm!("msr vbar_el1, {}", "isb", in(reg) addr, options(nostack, preserves_flags)) };
+}
+
+/// Взвести физический таймер текущего EL на значение счётчика `deadline` (в режиме H имена
+/// CNTP_* — таймер EL2).
+pub fn timer_arm(deadline: u64) {
+    // SAFETY: регистры таймера текущего EL; в режиме K доступ разрешён EL1PCEN.
+    unsafe {
+        asm!(
+            "msr cntp_cval_el0, {d}",
+            "msr cntp_ctl_el0, {on}",
+            "isb",
+            d = in(reg) deadline,
+            on = in(reg) 1u64,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Выключить таймер (линия прерывания снимается).
+pub fn timer_disarm() {
+    // SAFETY: как в timer_arm.
+    unsafe {
+        asm!(
+            "msr cntp_ctl_el0, xzr",
+            "isb",
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Взведён ли таймер.
+pub fn timer_armed() -> bool {
+    let ctl: u64;
+    // SAFETY: чтение CNTP_CTL_EL0.
+    unsafe { asm!("mrs {}, cntp_ctl_el0", out(reg) ctl, options(nomem, nostack, preserves_flags)) };
+    ctl & 1 != 0
 }
 
 /// Сделать недействительными строки D-кэша до PoC (DC IVAC) — для памяти,
@@ -435,10 +488,11 @@ pub fn set_user_ttbr0(ttbr0: u64) {
 pub unsafe fn resume(frame: *mut TrapFrame) -> ! {
     // SAFETY: условия — в контракте; asm не возвращается.
     unsafe {
-        if current_el() == 2 {
-            aid_resume_el2(frame)
-        } else {
-            aid_resume_el1(frame)
+        match (current_el() == 2, spec_unpriv_load()) {
+            (true, false) => aid_resume_el2(frame),
+            (false, false) => aid_resume_el1(frame),
+            (true, true) => aid_resume_el2_su(frame),
+            (false, true) => aid_resume_el1_su(frame),
         }
     }
 }

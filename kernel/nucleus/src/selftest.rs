@@ -143,6 +143,12 @@ pub fn run() {
         kprintln!("Самопроверка panic: ожидается паника с бэктрейсом");
         selftest_panic();
     }
+    if tests & bootargs::SELFTEST_STACKEND != 0 {
+        kprintln!("Самопроверка stackend: метка конца стека стёрта — ожидается паника");
+        crate::percore::clobber_stack_end();
+        crate::percore::check_stack_end();
+        kprintln!("@aid:selftest name=stackend result=fail");
+    }
 }
 
 #[inline(never)]

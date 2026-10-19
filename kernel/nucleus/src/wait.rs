@@ -16,6 +16,7 @@ use core::sync::atomic::Ordering;
 
 use aid_time::TimerId;
 
+use crate::arch::TrapFrame;
 use crate::{sched, thread, timer};
 
 pub const NONE: u32 = 0;
@@ -105,68 +106,151 @@ fn swap_kind(t: &thread::Tcb, want: impl Fn(u32) -> bool, to: u32) -> Option<u32
     }
 }
 
-/// Забрать поток, ждущий вида `kind`; успех — со ссылкой на поток.
-pub fn claim(id: u32, kind: u32) -> bool {
-    let Some(t) = thread::get(id) else {
-        return false;
-    };
-    let won = swap_kind(t, |k| k == kind, CLAIMED).is_some();
-    if won {
-        thread::retain(id);
+/// Поток, забранный из ожидания со ссылкой на него (`claim`, `claim_link`, `claim_any`):
+/// кадром владеет держатель токена. Отдать — `finish` (готов и в очередь своего ЦП-ядра),
+/// `ready` (готов; в очередь ставит держатель, затем `Readied::release`), `rewait` (новый
+/// вид ожидания), `abandon` (поток снимают). Токен не копируется: у кадра один владелец.
+/// Брошенный токен (поток навсегда остался бы забранным) ловит отладочная сборка.
+#[must_use = "забранный поток надо отдать: finish, ready, rewait или abandon"]
+pub struct Claimed(u32);
+
+impl Claimed {
+    pub fn tid(&self) -> u32 {
+        self.0
     }
-    won
+
+    /// Токен отдан функцией этого модуля.
+    fn spend(self) -> u32 {
+        let id = self.0;
+        core::mem::forget(self);
+        id
+    }
+
+    /// Кадр забранного потока.
+    #[inline(always)]
+    pub fn frame(&mut self) -> &mut TrapFrame {
+        // SAFETY: поток забран этим токеном (победа в CAS вида ожидания) — кадром владеет
+        // держатель, токен не копируется, а поток не исполняется, пока его не отдадут.
+        unsafe { thread::frame_mut(self.0) }
+    }
+
+    /// Записать результат вызова: x0 и, если есть, x1…
+    pub fn set_result(&mut self, status: i64, values: &[u64]) {
+        write_result(self.frame(), status, values);
+    }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        debug_assert!(false, "забранный поток {} брошен", self.0);
+    }
+}
+
+/// Результат вызова в кадр: x0 и, если есть, x1…
+pub fn write_result(f: &mut TrapFrame, status: i64, values: &[u64]) {
+    f.x[0] = status as u64;
+    for (r, v) in f.x[1..].iter_mut().zip(values) {
+        *r = *v;
+    }
+}
+
+/// Забранный поток уже готов к исполнению: кадр больше не трогать. В очередь его ставит
+/// держатель (`sched::wake`, `sched::handoff`), затем отпускает ссылку (`release`).
+#[must_use = "ссылку на поток надо отпустить: release"]
+pub struct Readied(u32);
+
+impl Readied {
+    pub fn tid(&self) -> u32 {
+        self.0
+    }
+
+    pub fn release(self) {
+        let id = self.0;
+        core::mem::forget(self);
+        thread::release(id);
+    }
+}
+
+impl Drop for Readied {
+    fn drop(&mut self) {
+        debug_assert!(false, "ссылка на поток {} не отпущена", self.0);
+    }
+}
+
+/// Поток своего ЦП-ядра, забранный без ссылки (`claim_local`, `claim_link_local`): снять
+/// его может только это же ЦП-ядро, так что слот не уйдёт. Отдать — `ready_local`.
+#[must_use = "забранный поток надо отдать: ready_local"]
+pub struct LocalClaim(u32);
+
+impl LocalClaim {
+    #[inline(always)]
+    pub fn frame(&mut self) -> &mut TrapFrame {
+        // SAFETY: как у `Claimed::frame`; слот потока не уйдёт — снять поток может только
+        // его домашнее ЦП-ядро, а вызывающий на нём в ядре.
+        unsafe { thread::frame_mut(self.0) }
+    }
+}
+
+impl Drop for LocalClaim {
+    fn drop(&mut self) {
+        debug_assert!(false, "забранный поток {} брошен", self.0);
+    }
+}
+
+/// Забрать поток, ждущий вида `kind`.
+pub fn claim(id: u32, kind: u32) -> Option<Claimed> {
+    let t = thread::get(id)?;
+    swap_kind(t, |k| k == kind, CLAIMED)?;
+    thread::retain(id);
+    Some(Claimed(id))
 }
 
 /// Забрать поток, только если он всё в том же ожидании `link` вида `kind`.
-pub fn claim_link(link: Link, kind: u32) -> bool {
+pub fn claim_link(link: Link, kind: u32) -> Option<Claimed> {
     if link.is_none() {
-        return false;
+        return None;
     }
-    let Some(t) = thread::get(link.tid()) else {
-        return false;
-    };
+    let t = thread::get(link.tid())?;
     let seq = u64::from(link.seq()) << 32;
-    let won = t
-        .block
+    t.block
         .compare_exchange(
             seq | u64::from(kind),
             seq | u64::from(CLAIMED),
             Ordering::AcqRel,
             Ordering::Relaxed,
         )
-        .is_ok();
-    if won {
-        thread::retain(link.tid());
-    }
-    won
+        .ok()?;
+    thread::retain(link.tid());
+    Some(Claimed(link.tid()))
 }
 
 /// Забрать поток, ждущий вида `kind`, не беря ссылку на него: только поток, чьё
 /// домашнее ЦП-ядро — это, пока вызывающий в ядре на нём. Снять такой поток может лишь
 /// само это ЦП-ядро (просьбы разбираются вне вызова), так что слот потока не уйдёт.
-/// Отпускать (`thread::release`) нечего.
 #[inline(always)]
-pub fn claim_local(id: u32, kind: u32) -> bool {
-    thread::get(id).is_some_and(|t| swap_kind(t, |k| k == kind, CLAIMED).is_some())
+pub fn claim_local(id: u32, kind: u32) -> Option<LocalClaim> {
+    let t = thread::get(id)?;
+    swap_kind(t, |k| k == kind, CLAIMED)?;
+    Some(LocalClaim(id))
 }
 
 /// Как `claim_link`, без ссылки на поток (условия — как у `claim_local`).
 #[inline(always)]
-pub fn claim_link_local(link: Link, kind: u32) -> bool {
+pub fn claim_link_local(link: Link, kind: u32) -> Option<LocalClaim> {
     if link.is_none() {
-        return false;
+        return None;
     }
     let seq = u64::from(link.seq()) << 32;
-    thread::get(link.tid()).is_some_and(|t| {
-        t.block
-            .compare_exchange(
-                seq | u64::from(kind),
-                seq | u64::from(CLAIMED),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-    })
+    let t = thread::get(link.tid())?;
+    t.block
+        .compare_exchange(
+            seq | u64::from(kind),
+            seq | u64::from(CLAIMED),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .ok()?;
+    Some(LocalClaim(link.tid()))
 }
 
 /// Ожидание `link` вида `kind` всё ещё идёт или его как раз завершают (без захвата —
@@ -180,16 +264,17 @@ pub fn is_waiting(link: Link, kind: u32) -> bool {
 }
 
 /// Забрать поток при любом виде ожидания (снятие потока); вид — если забрали.
-pub fn claim_any(id: u32) -> Option<u32> {
+pub fn claim_any(id: u32) -> Option<(Claimed, u32)> {
     let t = thread::get(id)?;
     let kind = swap_kind(t, |k| k != NONE && k != CLAIMED, CLAIMED)?;
     thread::retain(id);
-    Some(kind)
+    Some((Claimed(id), kind))
 }
 
 /// Сменить вид ожидания забранного потока (вызов дождался получателя — теперь ждёт
 /// ответа; номер ожидания тот же) и отпустить его.
-pub fn rewait(id: u32, kind: u32) {
+pub fn rewait(c: Claimed, kind: u32) {
+    let id = c.spend();
     if let Some(t) = thread::get(id) {
         let v = t.block.load(Ordering::Relaxed);
         t.block
@@ -199,17 +284,29 @@ pub fn rewait(id: u32, kind: u32) {
 }
 
 /// Забранный поток снова готов (результат уже в его кадре) — на его ЦП-ядро.
-pub fn finish(id: u32) {
-    if ready(id) {
-        sched::wake(id);
+pub fn finish(c: Claimed) {
+    match ready(c) {
+        Ok(r) => {
+            sched::wake(r.tid());
+            r.release();
+        }
+        Err(c) => abandon(c),
     }
-    thread::release(id);
 }
 
-/// Забранный поток готов, но в очередь его ставит вызывающий (быстрый путь IPC);
-/// ссылку отпускает тоже он. `false` — поток тем временем снят.
+/// Забранный поток готов, но в очередь его ставит вызывающий (быстрый путь IPC) и он же
+/// отпускает ссылку. Поток тем временем снят — токен возвращается.
 #[inline(always)]
-pub fn ready(id: u32) -> bool {
+pub fn ready(c: Claimed) -> Result<Readied, Claimed> {
+    if mark_ready(c.0) {
+        Ok(Readied(c.spend()))
+    } else {
+        Err(c)
+    }
+}
+
+#[inline(always)]
+fn mark_ready(id: u32) -> bool {
     if let Some(t) = thread::get(id) {
         let v = t.block.load(Ordering::Relaxed);
         t.block.store(v & !KIND, Ordering::Release);
@@ -219,23 +316,33 @@ pub fn ready(id: u32) -> bool {
 
 /// Как `ready`, но поток забран своим домашним ЦП-ядром — этим (`claim_local`,
 /// `claim_link_local`): снять его может только оно же, поток не может оказаться снятым.
+/// Ответ — номер потока для постановки в очередь.
 #[inline(always)]
-pub fn ready_local(id: u32) {
+pub fn ready_local(c: LocalClaim) -> u32 {
+    let id = c.0;
+    core::mem::forget(c);
     if let Some(t) = thread::get(id) {
         let v = t.block.load(Ordering::Relaxed);
         t.block.store(v & !KIND, Ordering::Release);
         thread::set_runnable_local(id);
     }
+    id
 }
 
 /// Отпустить забранный поток, ничего с ним не делая (его снимают).
-pub fn abandon(id: u32) {
-    thread::release(id);
+pub fn abandon(c: Claimed) {
+    thread::release(c.spend());
+}
+
+/// Отменить ожидание, подготовленное текущим потоком `me` (`prepare`), — оно не
+/// состоялось (срок не взвести). `false` — поток тем временем снят.
+pub fn cancel(me: u32) -> bool {
+    mark_ready(me)
 }
 
 /// Таймаут ожидания `seq` текущего потока `me` — на этом (его домашнем) ЦП-ядре.
 /// `false` — квота таймеров ЦП-ядра исчерпана: ждать без срока нельзя, вызывающий
-/// отменяет ожидание (`ready`). Таймер снимается, когда поток вернётся в очередь.
+/// отменяет ожидание (`cancel`). Таймер снимается, когда поток вернётся в очередь.
 pub fn arm_timeout(me: u32, seq: u32, timeout_ns: u64, on_timeout: timer::Callback) -> bool {
     let arg = (u64::from(seq) << 32) | u64::from(me);
     let Some(id) = timer::add_class(
@@ -272,16 +379,6 @@ pub fn cancel_timeout(id: u32) {
         if tm != 0 {
             timer::cancel(TimerId(tm));
         }
-    }
-}
-
-/// Записать результат вызова в кадр забранного потока: x0 и, если есть, x1…
-pub fn set_result(id: u32, status: i64, values: &[u64]) {
-    // SAFETY: поток забран вызывающим (claim) — кадром владеет он.
-    let f = unsafe { thread::frame_mut(id) };
-    f.x[0] = status as u64;
-    for (r, v) in f.x[1..].iter_mut().zip(values) {
-        *r = *v;
     }
 }
 
@@ -349,8 +446,31 @@ impl WaitList {
         self.head = id + 1;
     }
 
-    /// Убрать первый поток, для которого `take` вернул `true` (например, удачный
-    /// `claim`).
+    /// Забрать первый поток, для которого `claim` вернёт токен (`wait::claim` и пр.), и
+    /// убрать его из очереди.
+    pub fn take_claim<C>(&mut self, mut claim: impl FnMut(u32) -> Option<C>) -> Option<C> {
+        let mut prev = 0u32;
+        let mut cur = self.head;
+        while let Some(id) = cur.checked_sub(1) {
+            let next = next_of(id);
+            if let Some(token) = claim(id) {
+                match prev.checked_sub(1) {
+                    Some(p) => set_next(p, next),
+                    None => self.head = next,
+                }
+                if self.tail == id + 1 {
+                    self.tail = prev;
+                }
+                set_next(id, 0);
+                return Some(token);
+            }
+            prev = cur;
+            cur = next;
+        }
+        None
+    }
+
+    /// Убрать первый поток, для которого `take` вернул `true`.
     pub fn take_first(&mut self, mut take: impl FnMut(u32) -> bool) -> Option<u32> {
         let mut prev = 0u32;
         let mut cur = self.head;
@@ -369,6 +489,18 @@ impl WaitList {
             }
             prev = cur;
             cur = next;
+        }
+        None
+    }
+
+    /// Первый поток, для которого `pred` — истина (из очереди не убирается).
+    pub fn find(&self, mut pred: impl FnMut(u32) -> bool) -> Option<u32> {
+        let mut cur = self.head;
+        while let Some(id) = cur.checked_sub(1) {
+            if pred(id) {
+                return Some(id);
+            }
+            cur = next_of(id);
         }
         None
     }

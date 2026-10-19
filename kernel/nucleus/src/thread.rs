@@ -106,9 +106,12 @@ pub struct Tcb {
     pub blocked_on: AtomicU32,
     /// Связь в очереди ждущих объекта (номер + 1); защищена блокировкой объекта.
     pub wait_next: AtomicU32,
-    /// Ключ ожидания: бэдж отправителя в очереди точки входа, адрес у `WAIT_ADDR`, номер
-    /// в очереди уведомления, число ожидаемых завершений кольца.
+    /// Ключ ожидания: бэдж отправителя в очереди точки входа, адрес у `WAIT_ADDR`, число
+    /// ожидаемых завершений кольца.
     pub wait_key: AtomicU64,
+    /// Номер в очереди объекта, где ждут и потоки, и заявки колец (уведомление, адрес,
+    /// отправители точки входа): по нему ждущие обслуживаются в порядке постановки.
+    pub wait_ticket: AtomicU32,
     /// Таймаут ожидания: номер таймера в очереди домашнего ЦП-ядра (0 — нет).
     pub wait_timer: AtomicU32,
     /// Ожидание клиента, ждущего ответа этого потока (одноразовое право ответа), —
@@ -122,7 +125,7 @@ pub struct Tcb {
     /// Поток приостановлен исключением и ждёт решения обработчика; сообщение об
     /// исключении — в `exc_msg` (регистры потока не трогаются: они нужны для продолжения).
     pub in_exception: AtomicBool,
-    exc_msg: UnsafeCell<[u64; 8]>,
+    exc_msg: [AtomicU64; 8],
 }
 
 /// «Нет потока» в полях с номером потока (`exc_ep` и других).
@@ -162,13 +165,14 @@ impl Tcb {
             blocked_on: AtomicU32::new(0),
             wait_next: AtomicU32::new(0),
             wait_key: AtomicU64::new(0),
+            wait_ticket: AtomicU32::new(0),
             wait_timer: AtomicU32::new(0),
             reply_to: AtomicU64::new(u64::MAX),
             donor: AtomicU64::new(u64::MAX),
             exc_ep: AtomicU32::new(NONE),
             exc_badge: AtomicU64::new(0),
             in_exception: AtomicBool::new(false),
-            exc_msg: UnsafeCell::new([0; 8]),
+            exc_msg: [const { AtomicU64::new(0) }; 8],
         }
     }
 
@@ -237,12 +241,32 @@ pub fn live() -> u32 {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// Занять свободный слот: поток `New` в процессе `process` с `refs` ссылками. Кадр
-/// нулевой, сущность планирования — с весом и срезом по умолчанию.
-pub fn alloc(process: u32, refs: u32) -> Option<u32> {
-    let start = CURSOR.fetch_add(1, Ordering::Relaxed);
+/// Начальные регистры потока EL0: вход, стек (SP_EL0) и аргумент (x0).
+#[derive(Clone, Copy, Debug)]
+pub struct Start {
+    pub entry: u64,
+    pub sp: u64,
+    pub arg: u64,
+}
+
+impl Start {
+    fn frame(self) -> TrapFrame {
+        let mut f = TrapFrame::ZERO;
+        f.elr = self.entry;
+        f.sp_el0 = self.sp;
+        f.x[0] = self.arg;
+        // SPSR = 0: EL0t, прерывания разрешены.
+        f
+    }
+}
+
+/// Занять свободный слот: поток `New` в процессе `process` с `refs` ссылками и начальными
+/// регистрами `start` (прочие — нули). Сущность планирования — с весом и срезом по
+/// умолчанию.
+pub fn alloc(process: u32, refs: u32, start: Start) -> Option<u32> {
+    let from = CURSOR.fetch_add(1, Ordering::Relaxed);
     for k in 0..MAX_THREADS {
-        let id = ((start + k) % MAX_THREADS) as u32;
+        let id = ((from + k) % MAX_THREADS) as u32;
         let t = get(id)?;
         if t.state
             .compare_exchange(
@@ -255,7 +279,7 @@ pub fn alloc(process: u32, refs: u32) -> Option<u32> {
         {
             // SAFETY: слот только что из свободного стал нашим — других ссылок на поля нет.
             unsafe {
-                *t.frame.get() = TrapFrame::ZERO;
+                *t.frame.get() = start.frame();
                 *t.kstack.get() = 0;
                 *t.fp.get() = FpState::ZERO;
                 *t.ent.get() = Entity::new(WEIGHT_DEFAULT, SLICE_DEFAULT_NS);
@@ -400,9 +424,9 @@ pub fn frame_ptr(id: u32) -> *mut TrapFrame {
 /// Кадр потока для записи.
 ///
 /// # Safety
-/// Вызывающий владеет кадром: поток `New`, и вызывающий — его создатель; или поток
-/// забран из ожидания вызывающим (`wait::claim`); или это текущий поток этого ЦП-ядра,
-/// и он в ядре. Других ссылок на кадр нет.
+/// Вызывающий владеет кадром: поток забран из ожидания вызывающим — только для токенов
+/// `wait`. Кадр текущего потока пишет диспетчер вызова (`user::syscall`) через указатель,
+/// полученный при входе. Других ссылок на кадр нет.
 #[inline(always)]
 pub unsafe fn frame_mut(id: u32) -> &'static mut TrapFrame {
     // SAFETY: условия — в контракте.
@@ -447,12 +471,17 @@ pub fn live_of(process: u32) -> impl Iterator<Item = u32> {
     })
 }
 
-/// Сообщение об исключении потока: метка (x8) и слова x1–x7.
-///
-/// # Safety
-/// Вызывающий владеет потоком: это текущий поток в ядре (запись) или поток, забранный
-/// из ожидания (`wait::claim`, чтение).
-pub unsafe fn exc_msg(id: u32) -> &'static mut [u64; 8] {
-    // SAFETY: условия — в контракте.
-    unsafe { &mut *tcb(id).exc_msg.get() }
+/// Положить сообщение об исключении потока: слова x1–x7 и метку (x8). Кладёт сам поток
+/// перед отправкой обработчику; забравший его из очереди отправителей видит записанное:
+/// порядок дают публикация ожидания (`wait::prepare`, Release) и его захват (CAS).
+pub fn set_exc_msg(id: u32, msg: [u64; 8]) {
+    for (slot, w) in tcb(id).exc_msg.iter().zip(msg) {
+        slot.store(w, Ordering::Relaxed);
+    }
+}
+
+/// Сообщение об исключении потока (см. `set_exc_msg`).
+pub fn exc_msg(id: u32) -> [u64; 8] {
+    let t = tcb(id);
+    core::array::from_fn(|i| t.exc_msg[i].load(Ordering::Relaxed))
 }

@@ -7,13 +7,13 @@
 //! обработчика: `RESUME` — продолжить (можно с другим адресом и стеком), `TERMINATE` —
 //! завершить процесс с кодом. Без обработчика, а также если обработчик исчез, не
 //! ответив, процесс завершается.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::Ordering;
 
 use aid_abi::exception::{LABEL, RESUME};
 use aid_abi::ipc::MsgInfo;
 
-use crate::arch::TrapFrame;
 use crate::ipc::{self, Msg};
 use crate::{mm, process, sched, thread, wait};
 
@@ -76,25 +76,27 @@ fn handler_of(tid: u32, pid: u32) -> Option<(u32, u64)> {
     }
 }
 
+/// Регистры исключения потока для сообщения обработчику (их снимает вход в ядро).
+#[derive(Clone, Copy, Debug)]
+pub struct Regs {
+    pub esr: u64,
+    pub elr: u64,
+    pub far: u64,
+    pub sp: u64,
+}
+
 /// Исключение текущего потока: отдать обработчику. `false` — обработчика нет (или его
 /// точка входа уже закрыта): решать вызывающему.
-pub fn deliver(tid: u32, pid: u32, frame: *mut TrapFrame, ec: u64) -> bool {
+pub fn deliver(tid: u32, pid: u32, regs: Regs, ec: u64) -> bool {
     let Some((ep, badge)) = handler_of(tid, pid) else {
         return false;
     };
-    // SAFETY: кадр текущего потока этого ЦП-ядра; поток в ядре.
-    let (esr, elr, far, sp) = unsafe {
-        let f = &*frame;
-        (f.esr, f.elr, f.far, f.sp_el0)
-    };
     let info = MsgInfo::new(LABEL | ec as u32, 5);
-    let words = [esr, elr, far, sp, u64::from(pid), 0, 0];
-    {
-        // SAFETY: tid — текущий поток этого ЦП-ядра, он в ядре.
-        let m = unsafe { thread::exc_msg(tid) };
-        m[..7].copy_from_slice(&words);
-        m[7] = info.encode();
-    }
+    let words = [regs.esr, regs.elr, regs.far, regs.sp, u64::from(pid), 0, 0];
+    let mut stored = [0u64; 8];
+    stored[..7].copy_from_slice(&words);
+    stored[7] = info.encode();
+    thread::set_exc_msg(tid, stored);
     if let Some(t) = thread::get(tid) {
         t.in_exception.store(true, Ordering::Release);
     }
@@ -111,12 +113,8 @@ pub fn deliver(tid: u32, pid: u32, frame: *mut TrapFrame, ec: u64) -> bool {
 }
 
 /// Сообщение об исключении забранного потока (для очереди отправителей).
-///
-/// # Safety
-/// Поток забран вызывающим (`wait::claim`).
-pub unsafe fn stored_msg(tid: u32) -> Msg {
-    // SAFETY: условия — в контракте.
-    let m = unsafe { thread::exc_msg(tid) };
+pub fn stored_msg(c: &wait::Claimed) -> Msg {
+    let m = thread::exc_msg(c.tid());
     let mut words = [0u64; 7];
     words.copy_from_slice(&m[..7]);
     Msg {
@@ -125,10 +123,10 @@ pub unsafe fn stored_msg(tid: u32) -> Msg {
     }
 }
 
-/// Ответ обработчика забранному потоку `tid` (ещё в ожидании): применить решение.
-pub fn on_reply(tid: u32, msg: &Msg) {
-    let Some(t) = thread::get(tid) else {
-        wait::abandon(tid);
+/// Ответ обработчика забранному потоку (ещё в ожидании): применить решение.
+pub fn on_reply(mut c: wait::Claimed, msg: &Msg) {
+    let Some(t) = thread::get(c.tid()) else {
+        wait::abandon(c);
         return;
     };
     t.in_exception.store(false, Ordering::Release);
@@ -139,36 +137,38 @@ pub fn on_reply(tid: u32, msg: &Msg) {
         let pc_ok = pc == 0 || (pc.is_multiple_of(4) && pc < top);
         let sp_ok = sp == 0 || (sp.is_multiple_of(16) && sp <= top);
         if pc_ok && sp_ok {
-            // SAFETY: поток забран (claim) — его кадром владеем мы.
-            let f = unsafe { thread::frame_mut(tid) };
+            let f = c.frame();
             if pc != 0 {
                 f.elr = pc;
             }
             if sp != 0 {
                 f.sp_el0 = sp;
             }
-            wait::finish(tid);
+            wait::finish(c);
             return;
         }
-        terminate(tid, pid, UNHANDLED);
+        terminate(c, pid, UNHANDLED);
         return;
     }
-    terminate(tid, pid, msg.words[0] as i64);
+    terminate(c, pid, msg.words[0] as i64);
 }
 
-/// Обработчик исчез, не ответив: процесс потока завершается.
-pub fn abandoned(tid: u32) {
-    let pid = thread::get(tid).map_or(0, |t| {
+/// Обработчик исчез, не ответив: процесс забранного потока завершается.
+pub fn abandoned(c: wait::Claimed) {
+    let pid = thread::get(c.tid()).map_or(0, |t| {
         t.in_exception.store(false, Ordering::Release);
         t.process.load(Ordering::Relaxed)
     });
-    terminate(tid, pid, UNHANDLED);
+    terminate(c, pid, UNHANDLED);
 }
 
 /// Завершить процесс забранного потока: сам поток снимается вместе с остальными.
-fn terminate(tid: u32, pid: u32, code: i64) {
-    wait::ready(tid);
-    thread::release(tid);
+fn terminate(c: wait::Claimed, pid: u32, code: i64) {
+    let tid = c.tid();
+    match wait::ready(c) {
+        Ok(r) => r.release(),
+        Err(c) => wait::abandon(c),
+    }
     process::kill(pid, code);
     // Процесс мог уже завершаться — тогда kill его потоков не трогает: снять и этот.
     sched::kill(tid);

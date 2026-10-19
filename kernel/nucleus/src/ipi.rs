@@ -7,6 +7,7 @@
 //! ЦП-ядра: повторная просьба до разбора сливается с первой, поэтому набор не
 //! переполняется и отправителю не нужно ждать — даже если оба ЦП-ядра шлют друг другу
 //! с замаскированными IRQ.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,6 +38,8 @@ struct Pending {
     update: [AtomicU64; WORDS],
     sweep: [AtomicU64; TIMER_WORDS],
     ring_sweep: [AtomicU64; RING_WORDS],
+    poll: [AtomicU64; RING_WORDS],
+    stack_mark: [AtomicU64; 1],
 }
 
 impl Pending {
@@ -47,6 +50,8 @@ impl Pending {
             update: [const { AtomicU64::new(0) }; WORDS],
             sweep: [const { AtomicU64::new(0) }; TIMER_WORDS],
             ring_sweep: [const { AtomicU64::new(0) }; RING_WORDS],
+            poll: [const { AtomicU64::new(0) }; RING_WORDS],
+            stack_mark: [const { AtomicU64::new(0) }; 1],
         }
     }
 }
@@ -68,6 +73,11 @@ pub enum Work {
     /// Заявки-сроки кольца отменены или кольцо разобрано: убрать их записи из очереди
     /// таймеров этого ЦП-ядра (номер — кольца).
     RingSweep,
+    /// Кольцо в режиме опроса разбудили или привязали к этому ЦП-ядру: выйти из простоя и
+    /// опросить (номер — кольца; разбор ничего не делает, опрашивает цикл простоя).
+    Poll,
+    /// Замерить глубину своего стека ядра (`percore::stack_peaks`; номер — 0).
+    StackMark,
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static PONGS: AtomicU64 = AtomicU64::new(0);
@@ -128,6 +138,8 @@ pub fn post(to: usize, work: Work, id: u32) {
         Work::Update => &p.update,
         Work::Sweep => &p.sweep,
         Work::RingSweep => &p.ring_sweep,
+        Work::Poll => &p.poll,
+        Work::StackMark => &p.stack_mark,
     };
     let Some(word) = set.get(id as usize / 64) else {
         return;
@@ -185,6 +197,8 @@ fn on_doorbell(_intid: u32) {
     drain(&p.update, sched::update_local);
     drain(&p.sweep, ktimer::sweep);
     drain(&p.ring_sweep, ring::sweep_timers);
+    drain(&p.poll, |_| {});
+    drain(&p.stack_mark, percore::measure_stack);
 }
 
 pub fn pongs() -> u64 {

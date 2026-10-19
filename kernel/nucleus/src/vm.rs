@@ -222,6 +222,9 @@ struct Region {
     prot: u64,
     /// Права, которые позволяет capability объекта.
     max_prot: u64,
+    /// Номер отображения (`map`): отличает регион от снятого и отображённого заново на том
+    /// же месте — откат цепочки кольца снимает только свой (`unmap_exact`).
+    version: u32,
 }
 
 impl Region {
@@ -233,6 +236,7 @@ impl Region {
         offset: 0,
         prot: 0,
         max_prot: 0,
+        version: 0,
     };
 
     fn contains(&self, va: u64) -> bool {
@@ -242,6 +246,9 @@ impl Region {
 
 static REGIONS: [SpinLock<[Region; MAX_REGIONS]>; MAX_PROCESSES] =
     [const { SpinLock::new([Region::EMPTY; MAX_REGIONS]) }; MAX_PROCESSES];
+
+/// Номер следующего отображения (`Region::version`).
+static NEXT_VERSION: AtomicU32 = AtomicU32::new(0);
 
 fn regions(pid: u32) -> Result<&'static SpinLock<[Region; MAX_REGIONS]>, Error> {
     REGIONS.get(pid as usize).ok_or(Error::BadState)
@@ -298,7 +305,7 @@ fn install(pid: u32, mapper: &Mapper, r: &Region, va: u64) -> Result<(), Error> 
     Ok(())
 }
 
-/// Отобразить объект в процесс `pid`.
+/// Отобразить объект в процесс `pid`; в ответе — номер отображения (для `unmap_exact`).
 #[allow(clippy::too_many_arguments)]
 pub fn map(
     pid: u32,
@@ -308,7 +315,7 @@ pub fn map(
     len: u64,
     flags: u64,
     max_prot: u64,
-) -> Result<(), Error> {
+) -> Result<u32, Error> {
     let prot = flags & !abi::POPULATE;
     check_prot(prot, max_prot)?;
     let aligned = |v: u64| v.is_multiple_of(abi::ALIGN);
@@ -332,6 +339,7 @@ pub fn map(
     }
     let i = rs.iter().position(|r| !r.used).ok_or(Error::NoResources)?;
     retain(obj_id);
+    let version = NEXT_VERSION.fetch_add(1, Ordering::Relaxed);
     rs[i] = Region {
         used: true,
         start: va,
@@ -340,6 +348,7 @@ pub fn map(
         offset,
         prot,
         max_prot,
+        version,
     };
     if flags & abi::POPULATE != 0 {
         let (r, mapper, g) = (rs[i], process::mapper(pid), granule());
@@ -357,16 +366,28 @@ pub fn map(
             page_va += g;
         }
     }
-    Ok(())
+    Ok(version)
 }
 
 /// Снять регион `[va, va + len)` целиком.
 pub fn unmap(pid: u32, va: u64, len: u64) -> Result<(), Error> {
+    unmap_where(pid, va, len, None)
+}
+
+/// Снять регион `[va, va + len)`, только если это отображение `version` (откат: регион
+/// могли снять и отобразить заново — чужой не трогать).
+pub fn unmap_exact(pid: u32, va: u64, len: u64, version: u32) -> Result<(), Error> {
+    unmap_where(pid, va, len, Some(version))
+}
+
+fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), Error> {
     let obj_id = {
         let mut rs = regions(pid)?.lock();
         let r = rs
             .iter_mut()
-            .find(|r| r.used && r.start == va && r.len == len)
+            .find(|r| {
+                r.used && r.start == va && r.len == len && version.is_none_or(|v| r.version == v)
+            })
             .ok_or(Error::NotFound)?;
         process::mapper(pid)
             .unmap(&mut store(), va, len)

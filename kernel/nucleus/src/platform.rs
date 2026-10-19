@@ -1,10 +1,11 @@
 //! Описание платформы из DT (этап S6): память, GIC, таймер, консоль, PSCI.
 
+#![forbid(unsafe_code)]
 use aid_fdt::Fdt;
 
 use crate::arch::psci::Conduit;
 
-pub const MAX_MEM: usize = 8;
+pub const MAX_MEM: usize = 32;
 
 /// Контроллер прерываний.
 #[derive(Clone, Copy)]
@@ -71,6 +72,42 @@ impl Platform {
 
     pub fn memory_total(&self) -> u64 {
         self.memory().iter().map(|(_, size)| size).sum()
+    }
+
+    /// Путь UEFI (раздел 5.3): память — из карты UEFI, а не из DT; загрузочный пакет и
+    /// параметры — из BootInfo. Смежные свободные участки сливаются; сколько не уместилось —
+    /// в ответе.
+    pub fn apply_boot_info(&mut self, info: &aid_bootinfo::BootInfo<'static>) -> usize {
+        let mut mem = [(0, 0); MAX_MEM];
+        let mut n = 0;
+        let mut dropped = 0;
+        let usable = info
+            .regions()
+            .filter(|r| r.kind == aid_bootinfo::MemKind::Usable && r.size != 0);
+        for r in usable {
+            if n > 0 {
+                let (base, size): &mut (u64, u64) = &mut mem[n - 1];
+                if base.checked_add(*size) == Some(r.base) {
+                    *size = size.saturating_add(r.size);
+                    continue;
+                }
+            }
+            if n == MAX_MEM {
+                dropped += 1;
+                continue;
+            }
+            mem[n] = (r.base, r.size);
+            n += 1;
+        }
+        self.mem = mem;
+        self.mem_count = n;
+        if let Some(bundle) = info.bundle() {
+            self.initrd = Some(bundle);
+        }
+        if !info.cmdline().is_empty() {
+            self.bootargs = info.cmdline();
+        }
+        dropped
     }
 }
 

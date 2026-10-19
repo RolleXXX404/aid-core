@@ -1,6 +1,6 @@
 //! Запуск ядра в QEMU `virt`: параметры, таймаут, захват консоли, события `@aid:`.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -53,6 +53,49 @@ pub struct Machine {
     pub initrd: Option<PathBuf>,
     /// virtio-console: файл ввода и файл вывода (оболочка AID, драйвер в EL0).
     pub console: Option<(PathBuf, PathBuf)>,
+    /// Путь UEFI (раздел 5.1): прошивка EDK2 и каталог ESP с `aid-boot` — вместо `-kernel`.
+    pub uefi: Option<Uefi>,
+}
+
+/// Загрузка через UEFI: прошивка EDK2 и каталог, который QEMU отдаёт ей как диск FAT.
+#[derive(Clone, Debug)]
+pub struct Uefi {
+    pub firmware: PathBuf,
+    pub esp: PathBuf,
+}
+
+/// Прошивка EDK2 для `virt` (пакеты Debian/Ubuntu и Fedora).
+pub fn uefi_firmware() -> Option<PathBuf> {
+    [
+        "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+        "/usr/share/AAVMF/AAVMF_CODE.fd",
+        "/usr/share/edk2/aarch64/QEMU_EFI.fd",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+}
+
+/// Разложить ESP: загрузчик по пути съёмного носителя, ядро, пакет и параметры в `\AID`.
+pub fn prepare_esp(
+    esp: &Path,
+    loader: &Path,
+    image: &Path,
+    package: &Path,
+    cmdline: &str,
+) -> std::io::Result<()> {
+    if esp.exists() {
+        std::fs::remove_dir_all(esp)?;
+    }
+    let boot = esp.join("EFI").join("BOOT");
+    let aid = esp.join("AID");
+    std::fs::create_dir_all(&boot)?;
+    std::fs::create_dir_all(&aid)?;
+    std::fs::copy(loader, boot.join("BOOTAA64.EFI"))?;
+    std::fs::copy(image, aid.join("AID.IMG"))?;
+    std::fs::copy(package, aid.join("BOOT.PKG"))?;
+    std::fs::write(aid.join("CMDLINE.TXT"), cmdline)?;
+    Ok(())
 }
 
 impl Default for Machine {
@@ -69,6 +112,7 @@ impl Default for Machine {
             serial: None,
             initrd: None,
             console: None,
+            uefi: None,
         }
     }
 }
@@ -78,6 +122,10 @@ impl Machine {
         let mut machine = format!("virt,gic-version={}", self.gic);
         if self.el2 {
             machine.push_str(",virtualization=on");
+        }
+        if self.uefi.is_some() {
+            // Прошивка отдаёт DT (как плата в режиме Device Tree), а не таблицы ACPI.
+            machine.push_str(",acpi=off");
         }
         let smp = if self.clusters > 1 && self.smp.is_multiple_of(self.clusters) {
             format!(
@@ -113,14 +161,31 @@ impl Machine {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        args.push("-kernel".into());
-        args.push(image.display().to_string());
-        if let Some(pkg) = &self.initrd {
+        if let Some(uefi) = &self.uefi {
+            // Ядро, пакет и параметры — на ESP; их грузит aid-boot.
+            args.push("-bios".into());
+            args.push(uefi.firmware.display().to_string());
+            args.push("-drive".into());
+            args.push(format!(
+                "if=virtio,format=raw,file=fat:rw:{}",
+                uefi.esp.display()
+            ));
+        } else {
+            args.push("-kernel".into());
+            args.push(image.display().to_string());
+        }
+        if let Some(pkg) = self.initrd.as_ref().filter(|_| self.uefi.is_none()) {
             // Загрузочный пакет: QEMU кладёт его в ОЗУ и пишет границы в /chosen.
             args.push("-initrd".into());
             args.push(pkg.display().to_string());
         }
         if let Some((input, output)) = &self.console {
+            // Путь UEFI: ввод — FIFO, сценарий в него пишет `feed_console` (см. там).
+            let input = if self.uefi.is_some() {
+                console_fifo(input)
+            } else {
+                input.clone()
+            };
             // virtio 1.x поверх MMIO; консоль — файлы ввода и вывода.
             for a in [
                 "-global",
@@ -139,7 +204,7 @@ impl Machine {
                 args.push(a.to_string());
             }
         }
-        if !self.append.is_empty() {
+        if !self.append.is_empty() && self.uefi.is_none() {
             args.push("-append".into());
             args.push(self.append.clone());
         }
@@ -241,8 +306,47 @@ impl Outcome {
 }
 
 /// Запустить QEMU, вывести консоль (если `echo`) и дождаться выключения или таймаута.
+/// FIFO ввода консоли для пути UEFI.
+fn console_fifo(input: &Path) -> PathBuf {
+    input.with_extension("fifo")
+}
+
+/// Ввод консоли для пути UEFI. EDK2 сам берёт virtio-console в свои консоли и съел бы
+/// сценарий до ядра, поэтому ввод — FIFO, а сценарий пишется в него, только когда в выводе
+/// консоли появится строка ядра (`AID:`). Открытие FIFO на запись ждёт, пока QEMU откроет
+/// его на чтение (и наоборот).
+fn feed_console(input: &Path, output: &Path, deadline: Instant) -> std::io::Result<()> {
+    let fifo = console_fifo(input);
+    let _ = std::fs::remove_file(&fifo);
+    let made = Command::new("mkfifo").arg(&fifo).status()?;
+    if !made.success() {
+        return Err(std::io::Error::other("mkfifo не удался"));
+    }
+    let script = std::fs::read(input)?;
+    let output = output.to_path_buf();
+    std::thread::spawn(move || {
+        let Ok(mut fifo) = std::fs::OpenOptions::new().write(true).open(&fifo) else {
+            return;
+        };
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&output).is_ok_and(|s| s.contains("AID:")) {
+                let _ = fifo.write_all(&script);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    Ok(())
+}
+
 pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outcome {
     let mut out = Outcome::default();
+    if let (Some(_), Some((input, output))) = (&machine.uefi, &machine.console)
+        && let Err(e) = feed_console(input, output, Instant::now() + machine.timeout)
+    {
+        out.spawn_error = Some(format!("FIFO консоли: {e}"));
+        return out;
+    }
     let mut cmd = Command::new(binary());
     cmd.args(machine.args(image))
         .args(extra)

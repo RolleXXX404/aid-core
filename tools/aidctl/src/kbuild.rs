@@ -12,6 +12,52 @@ use crate::report::Report;
 use crate::util;
 
 pub const TARGET: &str = "aarch64-unknown-none-softfloat";
+/// Цель загрузчика UEFI (`aid-boot`, раздел 5.1): rustc сам выпускает PE/COFF.
+pub const UEFI_TARGET: &str = "aarch64-unknown-uefi";
+
+/// Собрать загрузчик UEFI; путь к `aid-boot.efi`.
+pub fn build_loader(root: &Path, release: bool, r: &mut Report) -> Option<PathBuf> {
+    let mut cmd = Command::new(util::cargo());
+    cmd.current_dir(root)
+        .args([
+            "build",
+            "-p",
+            "aid-boot",
+            "--target",
+            UEFI_TARGET,
+            "-j",
+            &util::jobs().to_string(),
+        ])
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    if release {
+        cmd.arg("--release");
+    }
+    let Some(out) = util::capture(&mut cmd) else {
+        r.error(
+            "AID-ENV-0001",
+            format!("не удалось запустить {}", util::cargo()),
+        );
+        return None;
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let code = if stderr.contains("target may not be installed") {
+            "AID-ENV-0010"
+        } else {
+            "AID-BLD-0006"
+        };
+        r.error(code, "загрузчик aid-boot не собрался").details = util::error_lines(&stderr, 12);
+        return None;
+    }
+    let profile = if release { "release" } else { "debug" };
+    Some(
+        root.join("target")
+            .join(UEFI_TARGET)
+            .join(profile)
+            .join("aid-boot.efi"),
+    )
+}
 
 /// Собранный образ.
 pub struct Built {
@@ -60,7 +106,7 @@ pub fn artifact_stem(level: IsaLevel, release: bool) -> String {
 }
 
 /// Программы загрузочного пакета: пакет cargo и имя записи в пакете.
-pub const PROGRAMS: [(&str, &str); 7] = [
+pub const PROGRAMS: [(&str, &str); 8] = [
     ("aid-init", "init"),
     ("aid-echo", "echo"),
     ("aid-probe", "probe"),
@@ -68,7 +114,18 @@ pub const PROGRAMS: [(&str, &str); 7] = [
     ("aid-chan", "chan"),
     ("aid-vcon", "vcon"),
     ("aid-shell", "shell"),
+    ("aid-fuzz", "fuzz"),
 ];
+
+/// `--config`, дописывающий флаги `-C` к rustflags цели из .cargo/config.toml (массивы
+/// конфигов cargo склеивает); `None` — дописывать нечего.
+fn rustflags_config(codegen: &[&str]) -> Option<String> {
+    if codegen.is_empty() {
+        return None;
+    }
+    let flags: Vec<String> = codegen.iter().map(|f| format!("\"-C\", \"{f}\"")).collect();
+    Some(format!("target.{TARGET}.rustflags=[{}]", flags.join(", ")))
+}
 
 /// Собрать программы пространства пользователя (без флагов уровня ISA) и уложить их в
 /// загрузочный пакет `target/aid/boot[-release].pkg`; путь и размер.
@@ -84,6 +141,10 @@ pub fn build_package(root: &Path, release: bool, r: &mut Report) -> Option<(Path
         .arg(&target_dir)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    // Программы — код уровня A0 для любого ЦП-ядра, в том числе Cortex-A53.
+    if let Some(flags) = rustflags_config(IsaLevel::A0.errata_codegen()) {
+        cmd.arg("--config").arg(flags);
+    }
     if release {
         cmd.arg("--release");
     }
@@ -177,11 +238,13 @@ pub fn build(root: &Path, level: IsaLevel, release: bool, r: &mut Report) -> Opt
         cmd.arg("--release");
     }
     let features = level.target_features();
+    let mut codegen = level.errata_codegen().to_vec();
+    let feature_flag = format!("target-feature={features}");
     if !features.is_empty() {
-        // Дописывается к rustflags из .cargo/config.toml (массивы конфигов cargo склеивает).
-        cmd.arg("--config").arg(format!(
-            "target.{TARGET}.rustflags=[\"-C\", \"target-feature={features}\"]"
-        ));
+        codegen.push(&feature_flag);
+    }
+    if let Some(flags) = rustflags_config(&codegen) {
+        cmd.arg("--config").arg(flags);
     }
     let started = Instant::now();
     let Some(out) = util::capture(&mut cmd) else {
@@ -202,7 +265,11 @@ pub fn build(root: &Path, level: IsaLevel, release: bool, r: &mut Report) -> Opt
     }
     let warnings: Vec<String> = stderr
         .lines()
-        .filter(|l| l.starts_with("warning:") && !l.contains("generated"))
+        .filter(|l| {
+            l.starts_with("warning:")
+                && !l.contains("generated")
+                && !l.contains(IsaLevel::KNOWN_WARNING)
+        })
         .map(str::to_string)
         .collect();
     if !warnings.is_empty() {

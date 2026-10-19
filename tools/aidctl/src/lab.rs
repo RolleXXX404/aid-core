@@ -187,14 +187,17 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
         );
     }
     if let (Some(ring32), Some(fixed32)) = (get("ring32"), get("fixed32")) {
-        let saved = 100.0 - fixed32 as f64 * 100.0 / ring32.max(1) as f64;
+        let delta = fixed32 as f64 * 100.0 / ring32.max(1) as f64 - 100.0;
+        // Знак — по факту: на вечных объектах (часах) обычный поиск не удерживает объект, и
+        // слот кольца выигрывать перестаёт.
+        let sign = if delta < 0.0 { "−" } else { "+" };
         r.ok(
             "зарегистрированный дескриптор",
             format!(
-                "операция в пакете из 32 — {}{}; против обычного дескриптора — −{:.1} %",
+                "операция в пакете из 32 — {}{}; против обычного дескриптора — {sign}{:.1} %",
                 instructions(fixed32 / 32),
                 versus(&base, "fixed32", fixed32 / 32, 32),
-                saved
+                delta.abs()
             )
             .replace('.', ","),
         );

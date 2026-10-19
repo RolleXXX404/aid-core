@@ -6,6 +6,7 @@
 //! сразу, на чужом — просьбой подмести её очередь (`ipi::Work::Sweep`), так что частые
 //! перевзводы не копят записей. Поколение растёт с каждым взводом: запись с чужим
 //! поколением, сработавшая до уборки, ничего не сигналит.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -115,6 +116,9 @@ fn drop_entry(id: u32, entry: u64) {
 /// Взвести: через `after_ns`, с периодом `period_ns` (0 — однократно), на этом ЦП-ядре;
 /// `after_ns` = 0 — снять. `NO_RESOURCES` — квота таймеров ЦП-ядра исчерпана.
 pub fn set(id: u32, after_ns: u64, period_ns: u64, slack_ns: u64) -> Result<(), Error> {
+    if period_ns != 0 && period_ns < aid_abi::timer::PERIOD_MIN_NS {
+        return Err(Error::InvalidArgs);
+    }
     let t = get(id).ok_or(Error::BadState)?;
     let me = percore::current_index().ok_or(Error::Internal)?;
     let mut entry = t.entry.lock();

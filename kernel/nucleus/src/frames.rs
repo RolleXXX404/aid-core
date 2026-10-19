@@ -11,7 +11,7 @@ use aid_mm::{Buddy, FrameMeta, FreeError, PoolError, Pools, RangeSet};
 
 use crate::lock::SpinLock;
 use crate::mm;
-use crate::racy::RacyCell;
+use crate::racy::InitCell;
 
 /// Параметры аллокатора; после запуска не меняются.
 pub struct Frames {
@@ -35,13 +35,11 @@ struct State {
     pools: Pools,
 }
 
-static FRAMES: RacyCell<Option<Frames>> = RacyCell::new(None);
+static FRAMES: InitCell<Frames> = InitCell::new();
 static STATE: SpinLock<Option<State>> = SpinLock::new(None);
 
 pub fn get() -> &'static Frames {
-    // SAFETY: FRAMES пишется один раз в init (до запуска вторичных ЦП-ядер), дальше
-    // только читается.
-    match unsafe { (*FRAMES.get()).as_ref() } {
+    match FRAMES.get() {
         Some(f) => f,
         None => panic!("аллокатор кадров ещё не запущен"),
     }
@@ -90,16 +88,16 @@ pub fn init() {
         .create("ядро", Some(root), bytes)
         .unwrap_or_else(|e| panic!("пул: {e:?}"));
     *STATE.lock() = Some(State { buddy, pools });
-    // SAFETY: единственная запись; работает одно ЦП-ядро.
-    unsafe {
-        *FRAMES.get() = Some(Frames {
-            kernel_pool,
-            shift,
-            max_order,
-            managed,
-            meta_bytes,
-        })
+    let frames = Frames {
+        kernel_pool,
+        shift,
+        max_order,
+        managed,
+        meta_bytes,
     };
+    if FRAMES.set(frames).is_err() {
+        panic!("аллокатор кадров запущен дважды");
+    }
 }
 
 /// Выделить 2^order кадров со списанием с пула; физический адрес начала.

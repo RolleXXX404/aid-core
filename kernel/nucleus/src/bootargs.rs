@@ -1,7 +1,10 @@
 //! Параметры ядра из `/chosen/bootargs`:
 //! `aid.selftest=brk,frames,irq,timers,smp,panic,undef,rodata,nx|none` (по умолчанию
 //! `brk,frames,irq,timers,smp`), `aid.halt=1`,
-//! `aid.kaslr=0`, `aid.granule=4k|16k`. Чужие параметры (например, для Linux) пропускаются.
+//! `aid.kaslr=0`, `aid.granule=4k|16k`, `aid.errata=spec-unpriv` (обход эрраты
+//! спекулятивной непривилегированной загрузки на всех ЦП-ядрах — проверить его в QEMU, где
+//! нет затронутых моделей). Чужие параметры (например, для Linux) пропускаются.
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -18,6 +21,8 @@ pub const SELFTEST_FRAMES: u32 = 1 << 5;
 pub const SELFTEST_IRQ: u32 = 1 << 6;
 pub const SELFTEST_TIMERS: u32 = 1 << 7;
 pub const SELFTEST_SMP: u32 = 1 << 8;
+/// Метка конца стека ЦП-ядра стёрта — проверка планировщика обязана паниковать.
+pub const SELFTEST_STACKEND: u32 = 1 << 9;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -26,10 +31,12 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_FRAMES
     | SELFTEST_IRQ
     | SELFTEST_TIMERS
-    | SELFTEST_SMP;
+    | SELFTEST_SMP
+    | SELFTEST_STACKEND;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 =
     SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP;
+const ERRATA_SPEC_UNPRIV: u32 = 1 << 27;
 const GRANULE_4K: u32 = 1 << 28;
 const GRANULE_16K: u32 = 1 << 29;
 const KASLR_OFF: u32 = 1 << 30;
@@ -55,6 +62,7 @@ pub fn parse(args: &str) {
                         "irq" => SELFTEST_IRQ,
                         "timers" => SELFTEST_TIMERS,
                         "smp" => SELFTEST_SMP,
+                        "stackend" => SELFTEST_STACKEND,
                         "none" | "" => 0,
                         other => {
                             kprintln!("Предупреждение: неизвестная самопроверка «{other}»");
@@ -67,6 +75,16 @@ pub fn parse(args: &str) {
             "aid.halt" => flags &= !HALT,
             "aid.kaslr" if value == "0" => flags |= KASLR_OFF,
             "aid.kaslr" => flags &= !KASLR_OFF,
+            "aid.errata" => {
+                flags &= !ERRATA_SPEC_UNPRIV;
+                for name in value.split(',') {
+                    match name {
+                        "spec-unpriv" => flags |= ERRATA_SPEC_UNPRIV,
+                        "none" | "" => {}
+                        other => kprintln!("Предупреждение: неизвестная эррата «{other}»"),
+                    }
+                }
+            }
             "aid.granule" => {
                 flags &= !(GRANULE_4K | GRANULE_16K);
                 match value {
@@ -83,6 +101,12 @@ pub fn parse(args: &str) {
 
 pub fn selftests() -> u32 {
     FLAGS.load(Ordering::Relaxed) & SELFTEST_MASK
+}
+
+/// `aid.errata=spec-unpriv`: обход эрраты спекулятивной непривилегированной загрузки на всех
+/// ЦП-ядрах, а не только на затронутых.
+pub fn force_spec_unpriv() -> bool {
+    FLAGS.load(Ordering::Relaxed) & ERRATA_SPEC_UNPRIV != 0
 }
 
 /// `aid.halt=1`: после загрузки не выключать машину (для отладки в gdb).
