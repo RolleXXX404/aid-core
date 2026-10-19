@@ -123,7 +123,8 @@ impl Mapper {
         Some((pa, pte::attrs_of(d)))
     }
 
-    /// Сменить атрибуты отображённого диапазона, не дробя блоки.
+    /// Сменить атрибуты отображённого диапазона, не дробя блоки. Всё или ничего: сначала
+    /// проверяется весь диапазон, потом пишутся записи — отказ таблиц не трогает.
     pub fn protect<S: TableStore>(
         &self,
         store: &mut S,
@@ -134,16 +135,64 @@ impl Mapper {
         let mut off = 0;
         while off < size {
             let v = va.wrapping_add(off);
-            let (table, idx, level, d) = self.leaf_entry(store, v).ok_or(MapError::NotMapped)?;
+            let (_, _, level, _) = self.leaf_entry(store, v).ok_or(MapError::NotMapped)?;
             let bs = self.granule.level_size(level);
             if v & (bs - 1) != 0 || size - off < bs {
                 return Err(MapError::WouldSplit);
             }
-            let pa = pte::output_address(d, self.granule);
-            store.write(table, idx, pte::leaf(pa, attrs, level == 3));
             off += bs;
         }
+        off = 0;
+        while off < size {
+            // Проверено выше, а таблицы с тех пор никто не менял (`&mut store`).
+            let Some((table, idx, level, d)) = self.leaf_entry(store, va.wrapping_add(off)) else {
+                return Err(MapError::NotMapped);
+            };
+            let pa = pte::output_address(d, self.granule);
+            store.write(table, idx, pte::leaf(pa, attrs, level == 3));
+            off += self.granule.level_size(level);
+        }
         Ok(())
+    }
+
+    /// Сменить атрибуты страниц `[va, va + size)` региона программы: неотображённые
+    /// пропускаются (ленивые регионы), блок в диапазоне — `WouldSplit`. Всё или ничего, как
+    /// `protect`. `each(pa)` зовётся для каждой страницы до смены её записи (синхронизация
+    /// кэша команд — до того, как страница станет исполняемой). Возвращает число
+    /// изменённых страниц; TLB сбрасывает вызывающий.
+    pub fn protect_pages<S: TableStore>(
+        &self,
+        store: &mut S,
+        va: u64,
+        size: u64,
+        attrs: Attrs,
+        mut each: impl FnMut(u64),
+    ) -> Result<usize, MapError> {
+        let g = self.granule.size();
+        if !va.is_multiple_of(g) || !size.is_multiple_of(g) {
+            return Err(MapError::Misaligned);
+        }
+        let mut off = 0;
+        while off < size {
+            if let Some((_, _, level, _)) = self.leaf_entry(store, va.wrapping_add(off))
+                && level != 3
+            {
+                return Err(MapError::WouldSplit);
+            }
+            off += g;
+        }
+        let mut changed = 0;
+        off = 0;
+        while off < size {
+            if let Some((table, idx, _, d)) = self.leaf_entry(store, va.wrapping_add(off)) {
+                let pa = pte::output_address(d, self.granule);
+                each(pa);
+                store.write(table, idx, pte::leaf(pa, attrs, true));
+                changed += 1;
+            }
+            off += g;
+        }
+        Ok(changed)
     }
 }
 
@@ -349,6 +398,72 @@ pub(crate) mod tests {
         assert_eq!(
             m.unmap(&mut s, 0x4000_0000, 4096),
             Err(MapError::WouldSplit)
+        );
+    }
+
+    #[test]
+    fn protect_changes_all_or_nothing() {
+        let g = Granule::K4;
+        let mut s = VecStore::new(g);
+        let m = Mapper::new(&mut s, g, 48).unwrap();
+        // Две страницы, за ними — блок 2 МиБ.
+        m.map(&mut s, 0x3fff_e000, 0x8000_0000, 0x2000, Attrs::DATA)
+            .unwrap();
+        m.map(&mut s, 0x4000_0000, 0x4000_0000, 2 << 20, Attrs::DATA)
+            .unwrap();
+        assert_eq!(
+            m.protect(&mut s, 0x3fff_e000, 0x3000, Attrs::RODATA),
+            Err(MapError::WouldSplit),
+            "третья страница задевает блок частично"
+        );
+        for va in [0x3fff_e000, 0x3fff_f000, 0x4000_0000] {
+            assert_eq!(
+                m.translate(&s, va).unwrap().1,
+                Attrs::DATA,
+                "не тронуто: {va:#x}"
+            );
+        }
+        m.protect(&mut s, 0x3fff_e000, 0x2000 + (2 << 20), Attrs::RODATA)
+            .unwrap();
+        assert_eq!(m.translate(&s, 0x4010_0000).unwrap().1, Attrs::RODATA);
+        assert_eq!(m.translate(&s, 0x3fff_f000).unwrap().1, Attrs::RODATA);
+    }
+
+    #[test]
+    fn protect_pages_skips_holes_and_refuses_blocks() {
+        let g = Granule::K4;
+        let mut s = VecStore::new(g);
+        let m = Mapper::new(&mut s, g, 48).unwrap();
+        // Страница, дыра (ленивый регион), блок 2 МиБ.
+        m.map(&mut s, 0x3fff_e000, 0x8000_0000, 0x1000, Attrs::USER_DATA)
+            .unwrap();
+        m.map(&mut s, 0x4000_0000, 0x4000_0000, 2 << 20, Attrs::DATA)
+            .unwrap();
+        let mut seen = Vec::new();
+        assert_eq!(
+            m.protect_pages(&mut s, 0x3fff_e000, 0x3000, Attrs::USER_RODATA, |pa| {
+                seen.push(pa)
+            }),
+            Err(MapError::WouldSplit)
+        );
+        assert!(seen.is_empty(), "до отказа ни одна страница не тронута");
+        assert_eq!(m.translate(&s, 0x3fff_e000).unwrap().1, Attrs::USER_DATA);
+        assert_eq!(
+            m.protect_pages(&mut s, 0x3fff_e000, 0x2000, Attrs::USER_RODATA, |pa| {
+                seen.push(pa)
+            }),
+            Ok(1),
+            "дыра пропущена"
+        );
+        assert_eq!(seen, [0x8000_0000]);
+        assert_eq!(m.translate(&s, 0x3fff_e000).unwrap().1, Attrs::USER_RODATA);
+        assert!(
+            m.translate(&s, 0x3fff_f000).is_none(),
+            "дыра так и осталась"
+        );
+        assert_eq!(
+            m.protect_pages(&mut s, 0x3fff_e800, 0x1000, Attrs::USER_DATA, |_| {}),
+            Err(MapError::Misaligned)
         );
     }
 

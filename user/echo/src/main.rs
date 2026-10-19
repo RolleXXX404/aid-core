@@ -3,17 +3,44 @@
 //! процесс не получает — окружающей власти нет (раздел 10).
 //!
 //! Отвечает меткой + 1, словами + 1 и бэджем клиента в последнем слове. Метка
-//! `0xffff_0001` — ответить и завершиться; `0xffff_0002` — завершиться без ответа.
+//! `0xffff_0001` — ответить и завершиться; `0xffff_0002` — завершиться без ответа. Метки
+//! capabilities (ADR 036) — для проверки их переноса init'ом.
 #![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
 
-use aid_abi::{Error, obj, sys};
-use aid_sys::{exit, ipc, start_info, write};
+use aid_abi::{Error, obj, rights, sys};
+use aid_sys::{IpcRet, exit, ipc, ipc_caps, ok, start_info, syscall, write};
 
 const LABEL_STOP: u32 = 0xffff_0001;
 const LABEL_DIE: u32 = 0xffff_0002;
+/// Вернуть пришедшие capabilities ответом: x1 — сколько пришло, x2 — их типы (биты
+/// `1 << obj`), за ними — они сами.
+const LABEL_CAPS: u32 = 0xffff_0003;
+/// Оставить пришедшие capabilities себе; ответ — как у `LABEL_CAPS`, но без них.
+const LABEL_KEEP: u32 = 0xffff_0004;
+/// Занять свою CSpace копиями журнала до отказа; x1 ответа — сколько копий вышло.
+const LABEL_FILL: u32 = 0xffff_0005;
+
+/// Пришедшие capabilities: сколько и каких типов (биты `1 << obj`). Уведомлению с номером
+/// `i` среди них — сигнал `1 << i`: так видно, что объект в руках сервера тот самый.
+fn touch(r: &IpcRet) -> (usize, u64) {
+    let at = usize::from(r.words()).min(r.w.len());
+    let n = usize::from(r.caps()).min(r.w.len() - at);
+    let mut kinds = 0;
+    for (i, &h) in r.w[at..at + n].iter().enumerate() {
+        let k = syscall(sys::HANDLE_INSPECT, [h, 0, 0, 0]);
+        if !ok(k) {
+            continue;
+        }
+        kinds |= 1 << k[1];
+        if k[1] == u64::from(obj::NOTIFICATION) {
+            syscall(sys::NOTIFY_SIGNAL, [h, 1 << i, 0, 0]);
+        }
+    }
+    (n, kinds)
+}
 
 /// Точка входа: ядро передаёт в x0 адрес стартового сообщения.
 ///
@@ -45,6 +72,34 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 exit(0)
             }
             LABEL_DIE => exit(7),
+            label @ (LABEL_CAPS | LABEL_KEEP) => {
+                let (n, kinds) = touch(&r);
+                let back = if label == LABEL_CAPS {
+                    n.min(usize::from(aid_abi::ipc::CAPS_MAX))
+                } else {
+                    0
+                };
+                let at = usize::from(r.words());
+                let mut w = [n as u64, kinds, 0, 0, 0, 0, 0];
+                w[2..2 + back].copy_from_slice(&r.w[at..at + back]);
+                r = ipc_caps(sys::IPC_REPLY_RECV, ep, label + 1, 2, back as u8, w);
+            }
+            LABEL_FILL => {
+                let mut n = 0;
+                while ok(syscall(
+                    sys::HANDLE_DUP,
+                    [log, u64::from(rights::SAME), 0, 0],
+                )) {
+                    n += 1;
+                }
+                r = ipc(
+                    sys::IPC_REPLY_RECV,
+                    ep,
+                    LABEL_FILL + 1,
+                    1,
+                    [n, 0, 0, 0, 0, 0, 0],
+                );
+            }
             label => {
                 let mut w = r.w;
                 for x in &mut w[..6] {

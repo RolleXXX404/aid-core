@@ -318,7 +318,9 @@ pub fn retain(id: u32) {
     tcb(id).refs.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Отпустить ссылку; с последней слот освобождается.
+/// Отпустить ссылку; с последней слот освобождается. Привязка контекста планирования
+/// снимается при любом окончательном освобождении — и у потока, так и не запущенного
+/// (иначе `SchedCtx::bound` указывал бы на слот, который займёт другой поток).
 pub fn release(id: u32) {
     let t = tcb(id);
     if t.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -326,6 +328,8 @@ pub fn release(id: u32) {
             panic!("последняя ссылка на живой поток {id}");
         }
         let pid = t.process.load(Ordering::Relaxed);
+        // До освобождения слота: свободный слот может сразу занять другой поток.
+        crate::schedctx::unbind_thread(id);
         t.state.store(State::Free as u32, Ordering::Release);
         LIVE.fetch_sub(1, Ordering::Relaxed);
         crate::process::release(pid);

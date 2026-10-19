@@ -1,5 +1,5 @@
-//! Самопроверки при загрузке (`aid.selftest=…`): векторы исключений, путь паники
-//! и соблюдение W^X таблицами страниц (`rodata`, `nx`).
+//! Самопроверки при загрузке (`aid.selftest=…`): векторы исключений, путь паники,
+//! соблюдение W^X таблицами страниц (`rodata`, `nx`) и SMMU (`smmu`).
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -7,9 +7,11 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use aid_time::TimerId;
 
 use crate::console::Quoted;
+use crate::frames::Block;
 use crate::ipi::{self, Message};
+use crate::mmio::Window;
 use crate::smp::MAX_CORES;
-use crate::{arch, bootargs, frames, irq, kprintln, mm, percore, timer};
+use crate::{arch, bootargs, dev, frames, irq, kprintln, mm, percore, smmu, timer};
 
 /// Метка BRK, которую диспетчер исключений считает самопроверкой.
 pub const BRK_IMM: u16 = 0xa1d0;
@@ -123,6 +125,30 @@ pub fn run() {
             }
         }
     }
+    if tests & bootargs::SELFTEST_SMMU != 0 {
+        match smmu_check() {
+            Ok(r) => {
+                kprintln!(
+                    "Самопроверка smmu: edu (StreamID {}) прочитал и записал память через домен (ASID {}), отказы трансляции — {} (неотображённый IOVA и снятое отображение)",
+                    r.sid,
+                    r.asid,
+                    r.faults
+                );
+                kprintln!(
+                    "@aid:selftest name=smmu result=ok sid={} asid={} faults={} tables={} overflows={}",
+                    r.sid,
+                    r.asid,
+                    r.faults,
+                    r.tables,
+                    smmu::overflows()
+                );
+            }
+            Err(why) => {
+                kprintln!("Самопроверка smmu: ОШИБКА — {why}");
+                kprintln!("@aid:selftest name=smmu result=fail reason={}", Quoted(why));
+            }
+        }
+    }
     if tests & bootargs::SELFTEST_RODATA != 0 {
         kprintln!("Самопроверка rodata: запись в .rodata — ожидается отказ доступа (W^X)");
         let target = (&raw const RO_PROBE) as usize;
@@ -149,6 +175,166 @@ pub fn run() {
         crate::percore::check_stack_end();
         kprintln!("@aid:selftest name=stackend result=fail");
     }
+}
+
+/// Итог самопроверки SMMU.
+struct SmmuReport {
+    sid: u32,
+    asid: u16,
+    faults: usize,
+    tables: usize,
+}
+
+/// Регистры и константы устройства edu из QEMU (`-device edu`, docs/specs/edu.rst).
+const EDU_VENDOR: u16 = 0x1234;
+const EDU_DEVICE: u16 = 0x11e8;
+const EDU_LIVENESS: usize = 0x04;
+const EDU_DMA_SRC: usize = 0x80;
+const EDU_DMA_DST: usize = 0x88;
+const EDU_DMA_CNT: usize = 0x90;
+const EDU_DMA_CMD: usize = 0x98;
+const EDU_DMA_RUN: u64 = 1;
+const EDU_DMA_TO_RAM: u64 = 1 << 1;
+/// Буфер edu (4 КиБ) — в его собственных адресах DMA.
+const EDU_BUF: u64 = 0x4_0000;
+
+/// DMA edu: `len` байт из `src` в `dst`; `to_ram` — из буфера edu в память, иначе — из
+/// памяти в буфер. edu исполняет его через 100 мс виртуального времени.
+fn edu_dma(regs: &Window, src: u64, dst: u64, len: u64, to_ram: bool) -> bool {
+    regs.write64(EDU_DMA_SRC, src);
+    regs.write64(EDU_DMA_DST, dst);
+    regs.write64(EDU_DMA_CNT, len);
+    regs.write64(
+        EDU_DMA_CMD,
+        EDU_DMA_RUN | if to_ram { EDU_DMA_TO_RAM } else { 0 },
+    );
+    let deadline = timer::now_ns() + 3_000_000_000;
+    while regs.read64(EDU_DMA_CMD) & EDU_DMA_RUN != 0 {
+        if timer::now_ns() > deadline {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Новые отказы потока `sid` по странице `iova` с отметки `before` (очередь событий могло
+/// разобрать и прерывание — сводка общая).
+fn new_faults(before: u64, sid: u32, iova: u64, page: u64) -> usize {
+    smmu::drain();
+    let (n, last_sid, last) = smmu::faults();
+    if last_sid == sid && last & !(page - 1) == iova {
+        (n - before) as usize
+    } else {
+        0
+    }
+}
+
+/// SMMU (12.5): устройство edu на PCIe делает DMA через домен. Чтение памяти и запись в
+/// неё по отображённому IOVA доходят; по неотображённому и после снятия отображения —
+/// отказ трансляции в очереди событий, а память не тронута.
+fn smmu_check() -> Result<SmmuReport, &'static str> {
+    // Ниже 2^28: маска DMA у edu.
+    const IOVA: u64 = 0x10_0000;
+    const IOVA_BAD: u64 = 0x20_0000;
+    const PATTERN: u64 = 0xa1d0_5eed_0000_0000;
+    let me = smmu::phandle().ok_or("SMMU не запущена")?;
+    // До init: шиной ещё никто не распоряжается — окно BAR0 назначает сама самопроверка,
+    // а после неё функция снова выключена (BAR назначит сервис шины).
+    let host = dev::host(0).ok_or("нет моста PCIe")?;
+    let f = host
+        .ecam
+        .find(EDU_VENDOR, EDU_DEVICE)
+        .ok_or("нет устройства edu (QEMU -device edu)")?;
+    let (owner, sid) = host
+        .host
+        .stream(f.rid())
+        .ok_or("edu мимо SMMU (нет iommu-map)")?;
+    if owner != me {
+        return Err("edu за другой SMMU");
+    }
+    let (bar, size) = host.ecam.assign_bar0(f).ok_or("BAR0 edu не назначен")?;
+    let regs = Window::map(bar, size.min(1 << 20)).ok_or("BAR0 edu не отобразился")?;
+    let off = |on: bool| host.ecam.enable(f, on);
+    off(true);
+    regs.write32(EDU_LIVENESS, 0x5a5a_1234);
+    if regs.read32(EDU_LIVENESS) != !0x5a5a_1234 {
+        off(false);
+        return Err("edu не отвечает");
+    }
+    let Some(mut page) = Block::alloc(0) else {
+        off(false);
+        return Err("нет кадра");
+    };
+    let Ok(mut d) = smmu::Domain::new() else {
+        off(false);
+        return Err("домен SMMU не создан");
+    };
+    let len = d.page();
+    // Слова 0..8 — источник, 32..40 (байт 256) — приёмник.
+    let check = |page: &mut Block, d: &mut smmu::Domain| -> Result<usize, &'static str> {
+        smmu::attach(sid, d).map_err(|_| "поток не привязан к домену")?;
+        d.map(IOVA, page.pa(), len, true)
+            .map_err(|_| "IOVA не отображён")?;
+        smmu::drain();
+        let before = smmu::faults().0;
+        for i in 0..8 {
+            page.write(i, PATTERN | i as u64);
+        }
+        if !edu_dma(&regs, IOVA, EDU_BUF, 64, false) {
+            return Err("DMA из памяти не завершился");
+        }
+        for i in 0..8 {
+            page.write(i, 0);
+        }
+        if !edu_dma(&regs, EDU_BUF, IOVA + 256, 64, true) {
+            return Err("DMA в память не завершился");
+        }
+        if (0..8).any(|i| page.read(32 + i) != PATTERN | i as u64) {
+            return Err("данные не прошли через домен");
+        }
+        smmu::drain();
+        if smmu::faults().0 != before {
+            return Err("отказы трансляции на отображённом IOVA");
+        }
+        // Неотображённый IOVA: отказ и ни байта в память.
+        if !edu_dma(&regs, EDU_BUF, IOVA_BAD, 64, true) {
+            return Err("DMA на неотображённый IOVA не завершился");
+        }
+        let mut faults = new_faults(before, sid, IOVA_BAD, len);
+        if faults == 0 {
+            return Err("нет отказа трансляции на неотображённом IOVA");
+        }
+        let before = smmu::faults().0;
+        // Снятое отображение: TLB домена сброшен — устройство страницу больше не видит.
+        d.unmap(IOVA, len).map_err(|_| "отображение не снято")?;
+        for i in 32..40 {
+            page.write(i, 0);
+        }
+        if !edu_dma(&regs, EDU_BUF, IOVA + 256, 64, true) {
+            return Err("DMA после снятия не завершился");
+        }
+        let after = new_faults(before, sid, IOVA, len);
+        if after == 0 || (32..40).any(|i| page.read(i) != 0) {
+            return Err("снятое отображение осталось доступным устройству");
+        }
+        faults += after;
+        Ok(faults)
+    };
+    let result = check(&mut page, &mut d);
+    off(false);
+    let _ = smmu::detach(sid, &mut d);
+    let (asid, tables) = (d.asid(), d.tables);
+    if d.destroy().is_err() {
+        return Err("домен не разобран");
+    }
+    drop(page);
+    result.map(|faults| SmmuReport {
+        sid,
+        asid,
+        faults,
+        tables,
+    })
 }
 
 #[inline(never)]
@@ -205,6 +391,12 @@ fn frames_check() -> Result<(), &'static str> {
 static FIRED_AT: AtomicU64 = AtomicU64::new(0);
 static ORDER: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static ORDER_LEN: AtomicUsize = AtomicUsize::new(0);
+/// Значение счётчика при каждом срабатывании (для разбора отказа самопроверки).
+static ORDER_AT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Номер прерывания таймера своего ЦП-ядра, в котором сработал таймер: объединение
+/// допуском — одинаковые номера (посторонние прерывания — сторож `wait_irq`, если хост
+/// остановил ЦП-ядро дольше срока, — на это не влияют).
+static ORDER_IRQ: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static PERIODIC: AtomicU32 = AtomicU32::new(0);
 
 fn mark_fired(_: TimerId, _: u64) {
@@ -215,6 +407,12 @@ fn record(tag: u32) {
     let i = ORDER_LEN.fetch_add(1, Ordering::Relaxed);
     if let Some(slot) = ORDER.get(i) {
         slot.store(tag, Ordering::Relaxed);
+    }
+    if let Some(at) = ORDER_AT.get(i) {
+        at.store(arch::counter(), Ordering::Relaxed);
+    }
+    if let Some(n) = ORDER_IRQ.get(i) {
+        n.store(timer::irqs_here(), Ordering::Relaxed);
     }
 }
 
@@ -272,7 +470,7 @@ fn irq_check() -> Result<u64, &'static str> {
 fn timers_check() -> Result<(u64, u64), &'static str> {
     ORDER_LEN.store(0, Ordering::Relaxed);
     PERIODIC.store(0, Ordering::Relaxed);
-    let irqs0 = timer::irqs();
+    let all0 = timer::irqs();
     // Сроки — от одного снимка счётчика: пауза хоста между вызовами (TCG на загруженной
     // машине) не должна разводить пару, которую обязан объединить допуск.
     let c = timer::clock();
@@ -289,19 +487,32 @@ fn timers_check() -> Result<(u64, u64), &'static str> {
     if !wait_irq(2000, || ORDER_LEN.load(Ordering::Relaxed) >= 3) {
         return Err("не все таймеры сработали за 2 с");
     }
-    let irqs = timer::irqs() - irqs0;
     let order: [u32; 3] = core::array::from_fn(|i| ORDER[i].load(Ordering::Relaxed));
     if order != [1, 2, 3] {
         return Err("нарушен порядок срабатывания");
     }
-    if !(1..=2).contains(&irqs) {
+    // Прерываний, в которых сработали таймеры теста: первые два — одним (допуск).
+    let n: [u64; 3] = core::array::from_fn(|i| ORDER_IRQ[i].load(Ordering::Relaxed));
+    let irqs = if n[2] == n[1] { 1 } else { 2 };
+    if n[0] != n[1] {
+        let us = |i: usize| c.ns(ORDER_AT[i].load(Ordering::Relaxed).saturating_sub(base)) / 1000;
+        kprintln!(
+            "Самопроверка timers: прерывания {}, {}, {} (всех ЦП-ядер за время — {}), срабатывания через {}, {}, {} мкс",
+            n[0],
+            n[1],
+            n[2],
+            timer::irqs() - all0,
+            us(0),
+            us(1),
+            us(2)
+        );
         return Err("допуск не объединил срабатывания");
     }
     if timer::pending() != 0 || timer::armed() {
         return Err("очередь пуста, а аппаратный таймер взведён");
     }
     // Без тика: 10 мс с разрешёнными IRQ — ни одного прерывания таймера.
-    let idle0 = timer::irqs();
+    let idle0 = timer::irqs_here();
     let freq = arch::counter_freq().max(1);
     let until = arch::counter() + freq / 100;
     arch::irq_enable();
@@ -309,7 +520,7 @@ fn timers_check() -> Result<(u64, u64), &'static str> {
         core::hint::spin_loop();
     }
     arch::irq_disable();
-    let idle = timer::irqs() - idle0;
+    let idle = timer::irqs_here() - idle0;
     if idle != 0 {
         return Err("прерывания таймера без таймеров — это тик");
     }

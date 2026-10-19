@@ -20,11 +20,11 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use aid_abi::{
     ABI_VERSION, ANY_CORE, Error, channel, exception, features, obj, process_state, rights, ring,
-    sys, thread_state, timer, vm,
+    spawn_fault, sys, thread_state, timer, vm,
 };
 use aid_sys::{
-    Ring, call1, decimal, exit, failed_with, ipc, ipc_raw, new_handle, ok, start_info, syscall,
-    syscall8, write, write_parts,
+    IpcRet, Ring, call1, decimal, exit, failed_with, ipc, ipc_caps, ipc_raw, new_handle, ok,
+    start_info, syscall, syscall8, write, write_parts,
 };
 
 fn dup(h: u64, mask: u32) -> [u64; 4] {
@@ -579,6 +579,72 @@ fn schedctx_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, ctl_h: u64, 
     }
 }
 
+/// Жизнь привязки контекста: поток, так и не запущенный, отпускает контекст последней
+/// ссылкой; номер потока, доставшийся новому потоку, старой привязки не несёт, а новая
+/// привязка к нему учитывает время; `PROCESS_SPAWN`, отказавший после привязки, контекст
+/// тоже отпускает.
+fn schedctx_lifecycle_test(t: &mut Checks, clock: u64, proc_h: u64, pkg: u64) {
+    let top = STACKS[3].0.get() as u64 + WORKER_STACK as u64;
+    let create = || {
+        syscall(
+            sys::THREAD_CREATE,
+            [proc_h, spinner as *const () as u64, top, 0],
+        )
+    };
+    let bind = |sc: u64, th: u64| syscall(sys::SCHEDCTX_BIND, [sc, th, 0, 0]);
+    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+    let first = create();
+    let (t1, tid1) = (new_handle(first), first[2]);
+    let bound = ok(bind(sc, t1));
+    close(t1);
+    let t2 = new_handle(create());
+    t.check(
+        "SchedCtx: незапущенный поток, закрытый с привязкой, отпускает контекст",
+        bound && ok(bind(sc, t2)),
+    );
+    close(t2);
+    // Слот потока переиспользуется: новый поток с тем же номером без привязки, привязка к
+    // нему — с учётом времени ЦП.
+    let mut same = 0;
+    for _ in 0..512 {
+        let r = create();
+        if !ok(r) {
+            break;
+        }
+        if r[2] == tid1 {
+            same = r[1];
+            break;
+        }
+        close(r[1]);
+    }
+    let rebound = same != 0 && ok(bind(sc, same));
+    STOP.store(0, Ordering::Release);
+    if rebound {
+        call1(sys::THREAD_START, same);
+        sleep_ns(clock, 20_000_000);
+    }
+    STOP.store(1, Ordering::Release);
+    let charged = rebound && wait_dead(clock, &[same]) && call1(sys::SCHEDCTX_INFO, sc)[1] > 0;
+    t.check(
+        "SchedCtx: номер потока занят заново — привязка с нуля, время учтено",
+        charged,
+    );
+    if same != 0 {
+        close(same);
+    }
+    // Отказ PROCESS_SPAWN после привязки (нет права TRANSFER) отпускает контекст.
+    let weak = new_handle(dup(clock, rights::READ));
+    let refused = failed_with(spawn(pkg, "echo", &[weak as u32], sc), Error::AccessDenied);
+    let t3 = new_handle(create());
+    t.check(
+        "SchedCtx: PROCESS_SPAWN, отказавший после привязки, отпускает контекст",
+        refused && ok(bind(sc, t3)),
+    );
+    for h in [t3, weak, sc] {
+        close(h);
+    }
+}
+
 /// Метки эхо-сервера: остановиться (ответив) и умереть, не ответив.
 const LABEL_STOP: u32 = 0xffff_0001;
 const LABEL_DIE: u32 = 0xffff_0002;
@@ -712,8 +778,8 @@ fn ipc_test(
         ipc_raw((8 << 16) | sys::IPC_CALL, ep, [0; 7]).status == Error::InvalidArgs.status(),
     );
     t.check(
-        "capabilities в сообщении — пока нет",
-        ipc_raw((1 << 20) | sys::IPC_CALL, ep, [0; 7]).status == Error::NotSupported.status(),
+        "capability с номером 0 — INVALID_HANDLE",
+        ipc_raw((1 << 20) | sys::IPC_CALL, ep, [0; 7]).status == Error::InvalidHandle.status(),
     );
     t.check(
         "метка у обычного вызова",
@@ -963,6 +1029,12 @@ fn free_slots(clock: u64) -> usize {
 
 /// Запустить программу пакета, переместив в неё `caps`; `sc` — контекст главного потока.
 fn spawn(pkg: u64, name: &str, caps: &[u32], sc: u64) -> [u64; 4] {
+    spawn_failing(pkg, name, caps, sc, 0)
+}
+
+/// `spawn` с отказом на шаге `fault` (`spawn_fault`; 0 — без отказа): отладочное ядро
+/// откажет там по заказу, release-ядро на заказ ответит `NOT_SUPPORTED`.
+fn spawn_failing(pkg: u64, name: &str, caps: &[u32], sc: u64, fault: u64) -> [u64; 4] {
     syscall8(
         sys::PROCESS_SPAWN,
         [
@@ -972,16 +1044,113 @@ fn spawn(pkg: u64, name: &str, caps: &[u32], sc: u64) -> [u64; 4] {
             caps.as_ptr() as u64,
             caps.len() as u64,
             sc,
-            0,
+            fault,
             0,
         ],
     )
 }
 
-/// Процесс echo на ЦП-ядре `core`: точка входа для приёма и журнал — ему, ничего больше.
+/// `PROCESS_SPAWN` целиком или никак (19.3): отказ на любом шаге — и после сборки потомка,
+/// на записи стартового сообщения и на запуске — оставляет родителю всё как было:
+/// свободных слотов столько же, перемещаемые дескрипторы годны под прежними номерами,
+/// конец канала у родителя не закрыт, контекст свободен, процессов не прибавилось.
+fn spawn_rollback_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
+    let [_, e0, e1, _] = call1(sys::CHANNEL_CREATE, 0);
+    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
+    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+    let caps = [child_log as u32, e1 as u32];
+    let top = STACKS[3].0.get() as u64 + WORKER_STACK as u64;
+    let free = free_slots(clock);
+    let intact = || {
+        let mut buf = [0u8; 4];
+        let th = new_handle(syscall(
+            sys::THREAD_CREATE,
+            [proc_h, spinner as *const () as u64, top, 0],
+        ));
+        let sc_free = ok(syscall(sys::SCHEDCTX_BIND, [sc, th, 0, 0]));
+        close(th);
+        sc_free
+            && free_slots(clock) == free
+            && ok(inspect(child_log))
+            && ok(inspect(e1))
+            && ok(ch_write(e0, b"r", &[]))
+            && ok(ch_read(e1, &mut buf, &mut [], 0))
+            && buf[0] == b'r'
+    };
+    // Проверка отвергла последний дескриптор — не перемещён ни один.
+    let weak = new_handle(dup(clock, rights::READ));
+    let checked = failed_with(
+        spawn(pkg, "chan", &[child_log as u32, e1 as u32, weak as u32], sc),
+        Error::AccessDenied,
+    );
+    close(weak);
+    t.check(
+        "PROCESS_SPAWN: отказ проверки — всё у родителя",
+        checked && intact(),
+    );
+    // Перемещаемое уходит только с успехом: родителю нужны два свободных слота.
+    let mut held = [0u64; 256];
+    let fill = free.saturating_sub(1).min(held.len());
+    for h in held.iter_mut().take(fill) {
+        *h = new_handle(dup(clock, rights::READ));
+    }
+    let crowded = failed_with(spawn(pkg, "chan", &caps, sc), Error::NoResources);
+    for &h in &held[..fill] {
+        close(h);
+    }
+    t.check(
+        "PROCESS_SPAWN: один свободный слот — NO_RESOURCES, всё у родителя",
+        crowded && intact(),
+    );
+    // Отказ после сборки — заказанный (отладочное ядро): 12 раз при 8 слотах процессов.
+    let (mut release, mut kept) = (false, true);
+    for _ in 0..6 {
+        for fault in [spawn_fault::START_INFO, spawn_fault::START] {
+            let r = spawn_failing(pkg, "chan", &caps, sc, fault);
+            if failed_with(r, Error::NotSupported) {
+                release = true;
+                continue;
+            }
+            kept &= failed_with(r, Error::Internal) && intact();
+        }
+    }
+    if release {
+        t.check(
+            "PROCESS_SPAWN: release-ядро отвергает заказанный отказ",
+            intact(),
+        );
+    } else {
+        t.check(
+            "PROCESS_SPAWN: отказ после сборки откатывает всё (12 раз при 8 слотах процессов)",
+            kept,
+        );
+    }
+    // После отказов тот же набор запускается; закрытый конец у родителя — потомку
+    // PEER_CLOSED (код chan 92): конец канала дошёл до него.
+    let r = spawn(pkg, "chan", &caps, sc);
+    let moved = ok(r)
+        && failed_with(inspect(child_log), Error::InvalidHandle)
+        && failed_with(inspect(e1), Error::InvalidHandle);
+    close(e0);
+    t.check(
+        "PROCESS_SPAWN после отказов: перемещено, потомок получил конец канала",
+        moved && process_code(clock, r[1], r[2]) == Some(92),
+    );
+    if ok(r) {
+        close(r[1]);
+        close(r[2]);
+    }
+    close(sc);
+}
+
+/// Процесс echo на ЦП-ядре `core`: точка входа для приёма и журнал — ему, ничего больше
+/// (копировать журнал он может: так он занимает свою CSpace, `LABEL_FILL`).
 fn spawn_echo_process(pkg: u64, ctl_h: u64, ep: u64, log: u64, core: u64) -> (u64, u64, u64) {
     let srv_ep = new_handle(dup(ep, rights::READ | rights::TRANSFER));
-    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
+    let child_log = new_handle(dup(
+        log,
+        rights::WRITE | rights::TRANSFER | rights::DUPLICATE,
+    ));
     let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
     configure(ctl_h, sc, 1024, 3_000_000, 0, 0, core);
     let r = spawn(pkg, "echo", &[srv_ep as u32, child_log as u32], sc);
@@ -992,6 +1161,241 @@ fn spawn_echo_process(pkg: u64, ctl_h: u64, ep: u64, log: u64, core: u64) -> (u6
         return (0, 0, 0);
     }
     (r[1], r[2], sc)
+}
+
+/// Метки echo для capabilities (ADR 036): вернуть пришедшие ответом, оставить себе, занять
+/// свою CSpace до отказа.
+const LABEL_CAPS: u32 = 0xffff_0003;
+const LABEL_KEEP: u32 = 0xffff_0004;
+const LABEL_FILL: u32 = 0xffff_0005;
+
+/// Статус `IPC_SEND` потока `cap_sender` (`u64::MAX` — ещё не вернулся).
+static CAP_SEND: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Отправитель с capability: `IPC_SEND` в точку входа (младшие 32 бита `arg`) — метка 3,
+/// слово 7 и capability (старшие 32 бита); статус — в `CAP_SEND`.
+extern "C" fn cap_sender(arg: u64) -> ! {
+    let r = ipc_caps(
+        sys::IPC_SEND,
+        arg & 0xffff_ffff,
+        3,
+        1,
+        1,
+        [7, arg >> 32, 0, 0, 0, 0, 0],
+    );
+    CAP_SEND.store(r.status as u64, Ordering::Release);
+    exit(0)
+}
+
+/// Вызов к echo, пока он жив. Сервер уходит, только если вызов не удался (или по
+/// `LABEL_STOP`), — тогда следующий вызов ждал бы вечно, и его нет.
+fn echo_call(
+    up: &mut bool,
+    ep: u64,
+    label: u32,
+    words: u8,
+    caps: u8,
+    w: [u64; 7],
+) -> Option<IpcRet> {
+    if !*up {
+        return None;
+    }
+    let r = ipc_caps(sys::IPC_CALL, ep, label, words, caps, w);
+    *up = r.status == 0;
+    Some(r)
+}
+
+/// Поток `cap_sender` со стеком `slot`, запущенный; `true` — дождались, что он ждёт
+/// получателя.
+fn start_cap_sender(clock: u64, proc_h: u64, slot: usize, ep: u64, cap: u64) -> (u64, bool) {
+    CAP_SEND.store(u64::MAX, Ordering::Release);
+    let top = STACKS[slot].0.get() as u64 + WORKER_STACK as u64;
+    let th = new_handle(syscall(
+        sys::THREAD_CREATE,
+        [
+            proc_h,
+            cap_sender as *const () as u64,
+            top,
+            ep | (cap << 32),
+        ],
+    ));
+    call1(sys::THREAD_START, th);
+    (th, th != 0 && wait_blocked(clock, th))
+}
+
+/// Перенос capabilities через IPC (ADR 036): к серверу в другом процессе и обратно в ответе,
+/// оставленные сервером, ошибки посылки, посылка без получателя, точка входа, закрытая под
+/// ждущим отправителем, capability, закрытая до доставки, перенос внутри процесса,
+/// получатель без места.
+#[allow(clippy::too_many_arguments)]
+fn ipc_caps_test(
+    t: &mut Checks,
+    log: u64,
+    clock: u64,
+    proc_h: u64,
+    ctl_h: u64,
+    pkg: u64,
+    main_core: u64,
+) {
+    let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let client = new_handle(mint(ep, rights::WRITE, 0xca9, 0));
+    let (p, th, sc) = spawn_echo_process(pkg, ctl_h, ep, log, main_core);
+    let mut up = p != 0;
+    // Копия уведомления для ожидания остаётся, копия с SIGNAL уезжает к серверу вместе с
+    // копией часов.
+    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    let sig_rights = rights::SIGNAL | rights::TRANSFER;
+    let sig = new_handle(dup(n, sig_rights));
+    let clk = new_handle(dup(clock, rights::READ | rights::TRANSFER));
+    let r = echo_call(&mut up, client, LABEL_CAPS, 1, 2, [5, sig, clk, 0, 0, 0, 0]);
+    let kinds = (1u64 << obj::NOTIFICATION) | (1u64 << obj::CLOCK);
+    let seen = r.is_some_and(|r| r.label() == LABEL_CAPS + 1 && r.w[0] == 2 && r.w[1] == kinds);
+    // Сервер сигналит до ответа: биты уже стоят, ожидание не ждёт.
+    let bits = if seen {
+        call1(sys::NOTIFY_WAIT, n)[1]
+    } else {
+        0
+    };
+    t.check(
+        "IPC: capabilities у сервера в другом процессе — те самые объекты",
+        seen && bits == 1,
+    );
+    t.check(
+        "IPC: у отправителя перемещённые пропали",
+        failed_with(inspect(sig), Error::InvalidHandle)
+            && failed_with(inspect(clk), Error::InvalidHandle),
+    );
+    let (sig2, clk2) = r.map_or((0, 0), |r| (r.w[2], r.w[3]));
+    let (i1, i2) = (inspect(sig2), inspect(clk2));
+    t.check(
+        "IPC: ответ вернул capabilities на новых номерах с прежними правами",
+        r.is_some_and(|r| r.caps() == 2)
+            && ok(i1)
+            && i1[1] == u64::from(obj::NOTIFICATION)
+            && i1[2] == u64::from(sig_rights)
+            && ok(i2)
+            && i2[1] == u64::from(obj::CLOCK),
+    );
+    // Сервер оставляет capability себе: у клиента она пропала, объект жив в руках сервера.
+    let sig3 = new_handle(dup(n, sig_rights));
+    let r = echo_call(&mut up, client, LABEL_KEEP, 0, 1, [sig3, 0, 0, 0, 0, 0, 0]);
+    let kept = r.is_some_and(|r| r.label() == LABEL_KEEP + 1 && r.w[0] == 1 && r.caps() == 0);
+    let bits = if kept {
+        call1(sys::NOTIFY_WAIT, n)[1]
+    } else {
+        0
+    };
+    t.check(
+        "IPC: сервер оставил capability себе",
+        kept && bits == 1 && failed_with(inspect(sig3), Error::InvalidHandle),
+    );
+
+    // Отказы посылки: capabilities остаются на месте. Посылку, которую ядро зря пропустит,
+    // echo отразит как обычную.
+    let probe = new_handle(dup(n, sig_rights));
+    let weak = new_handle(dup(n, rights::SIGNAL));
+    let mut send = |words: u8, caps: u8, w: [u64; 7]| {
+        let r = ipc_caps(sys::IPC_CALL, client, 1, words, caps, w);
+        up &= r.status != Error::PeerClosed.status();
+        r.status
+    };
+    t.check(
+        "IPC: capabilities больше CAPS_MAX — INVALID_ARGS",
+        send(0, 5, [probe, 0, 0, 0, 0, 0, 0]) == Error::InvalidArgs.status(),
+    );
+    t.check(
+        "IPC: слов и capabilities больше семи — INVALID_ARGS",
+        send(6, 2, [0, 0, 0, 0, 0, 0, probe]) == Error::InvalidArgs.status(),
+    );
+    t.check(
+        "IPC: capability без TRANSFER — ACCESS_DENIED",
+        send(0, 1, [weak, 0, 0, 0, 0, 0, 0]) == Error::AccessDenied.status() && ok(inspect(weak)),
+    );
+    t.check(
+        "IPC: один номер дважды — INVALID_ARGS",
+        send(0, 2, [probe, probe, 0, 0, 0, 0, 0]) == Error::InvalidArgs.status(),
+    );
+    t.check(
+        "IPC: неверный номер capability — INVALID_HANDLE",
+        send(0, 1, [1 << 40, 0, 0, 0, 0, 0, 0]) == Error::InvalidHandle.status()
+            && send(0, 1, [0; 7]) == Error::InvalidHandle.status(),
+    );
+    t.check("IPC: после отказов capability на месте", ok(inspect(probe)));
+
+    // Без получателя: TRY_SEND — WOULD_BLOCK, capability у отправителя.
+    let ep2 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    t.check(
+        "IPC_TRY_SEND без получателя: capability у отправителя",
+        ipc_caps(sys::IPC_TRY_SEND, ep2, 1, 0, 1, [probe, 0, 0, 0, 0, 0, 0]).status
+            == Error::WouldBlock.status()
+            && ok(inspect(probe)),
+    );
+    // Ждущий отправитель: до доставки capability его; точку входа закрыли — PEER_CLOSED, и
+    // capability на месте.
+    let (s1, waits) = start_cap_sender(clock, proc_h, 8, ep2, probe);
+    let visible = ok(inspect(probe));
+    close(ep2);
+    let closed = wait_dead(clock, &[s1])
+        && CAP_SEND.load(Ordering::Acquire) == Error::PeerClosed.status() as u64;
+    t.check(
+        "IPC: точку входа закрыли под ждущим отправителем — PEER_CLOSED, capability у него",
+        waits && visible && closed && ok(inspect(probe)),
+    );
+    close(s1);
+    // Capability закрыли, пока посылка ждала: сообщение доходит без неё.
+    let ep3 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let doomed = new_handle(dup(n, sig_rights));
+    let (s2, waits) = start_cap_sender(clock, proc_h, 8, ep3, doomed);
+    close(doomed);
+    let m = waits.then(|| ipc(sys::IPC_RECV, ep3, 0, 0, [0; 7]));
+    t.check(
+        "IPC: capability закрыта до доставки — сообщение без неё",
+        m.is_some_and(|m| {
+            m.status == 0 && m.label() == 3 && m.words() == 1 && m.w[..2] == [7, 0] && m.caps() == 0
+        }) && wait_dead(clock, &[s2])
+            && CAP_SEND.load(Ordering::Acquire) == 0,
+    );
+    close(s2);
+    // Внутри процесса: номер новый, прежний недействителен, объект тот же, а слот прежнего
+    // свободен (скрытый до исхода доставки не остаётся).
+    let (s3, waits) = start_cap_sender(clock, proc_h, 8, ep3, probe);
+    let before = free_slots(clock);
+    let m = waits.then(|| ipc(sys::IPC_RECV, ep3, 0, 0, [0; 7]));
+    let got = m.map_or(0, |m| m.w[1]);
+    let moved = m.is_some_and(|m| m.status == 0 && m.caps() == 1 && got != probe)
+        && failed_with(inspect(probe), Error::InvalidHandle);
+    let same = moved
+        && ok(syscall(sys::NOTIFY_SIGNAL, [got, 8, 0, 0]))
+        && call1(sys::NOTIFY_WAIT, n)[1] == 8;
+    t.check(
+        "IPC: перенос внутри процесса — новый номер, тот же объект, слот прежнего свободен",
+        same && free_slots(clock) == before
+            && wait_dead(clock, &[s3])
+            && CAP_SEND.load(Ordering::Acquire) == 0,
+    );
+    close(s3);
+
+    // У получателя нет места: сообщение уходит без capabilities, они у отправителя (объект
+    // памяти: лишняя ссылка на него осталась бы в счётчике объектов ядра).
+    let spare = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let fill = echo_call(&mut up, client, LABEL_FILL, 0, 0, [0; 7]);
+    let r = echo_call(&mut up, client, LABEL_CAPS, 0, 1, [spare, 0, 0, 0, 0, 0, 0]);
+    t.check(
+        "IPC: у получателя нет места — сообщение без capabilities, они у отправителя",
+        fill.is_some_and(|f| f.w[0] > 0)
+            && r.is_some_and(|r| r.w[0] == 0 && r.caps() == 0)
+            && inspect(spare)[1] == u64::from(obj::MEMOBJ),
+    );
+    if up {
+        ipc(sys::IPC_CALL, ep, LABEL_STOP, 0, [0; 7]);
+    }
+    t.check(
+        "echo после capabilities завершился с кодом 0",
+        up && wait_dead(clock, &[th]) && thread_code(th) == 0,
+    );
+    for h in [p, th, sc, got, spare, weak, sig2, clk2, ep3, n, client, ep] {
+        close(h);
+    }
 }
 
 /// Процессы из загрузочного пакета (8.2): межпроцессный ping-pong со сменой ASID на
@@ -2458,9 +2862,20 @@ fn ring_drain_test(t: &mut Checks, clock: u64, proc_h: u64) {
 /// CQ от переполнения, разбор кольца под ждущим потоком, замер.
 /// Сообщение IPC для операции кольца (`ring::MSG_BYTES`): метка, число слов и слова.
 fn msg_block(label: u32, words: &[u64]) -> [u64; 8] {
+    msg_caps(label, words, &[])
+}
+
+/// Сообщение IPC с capabilities для операции кольца: их номера — сразу за словами данных.
+fn msg_caps(label: u32, words: &[u64], caps: &[u64]) -> [u64; 8] {
     let mut b = [0u64; 8];
-    b[0] = aid_abi::ipc::MsgInfo::new(label, words.len() as u8).encode();
+    b[0] = aid_abi::ipc::MsgInfo {
+        label,
+        words: words.len() as u8,
+        caps: caps.len() as u8,
+    }
+    .encode();
     b[1..1 + words.len()].copy_from_slice(words);
+    b[1 + words.len()..1 + words.len() + caps.len()].copy_from_slice(caps);
     b
 }
 
@@ -2539,14 +2954,25 @@ fn ring_ipc_test(
     let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
     let (echo, esc) = spawn_echo(proc_h, ctl_h, 6, ep, main_core);
     let m = msg_block(41, &[1, 2, 3]);
-    r.push(&sqe(sys::IPC_CALL, 0, 1, [ep, m.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        1,
+        [ep, m.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(1, 1, 0);
     t.check(
         "IPC_CALL из кольца: ответ потока-сервера — в буфере",
-        take_msg(&mut r, 1).is_some_and(|(i, w, _, _)| i == info(42, 7) && w == [2, 3, 4, 1, 1, 1, 0]),
+        take_msg(&mut r, 1)
+            .is_some_and(|(i, w, _, _)| i == info(42, 7) && w == [2, 3, 4, 1, 1, 1, 0]),
     );
     // Ждущий ответа вызов держит цепочку: следующее звено — после ответа.
-    r.push(&sqe(sys::IPC_CALL, ring::LINK, 2, [ep, m.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        ring::LINK,
+        2,
+        [ep, m.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.push(&clock_sqe(clock, 0, 3));
     let held = r.enter(2, 1, 0);
     let reply = take_msg(&mut r, 2).is_some();
@@ -2557,7 +2983,12 @@ fn ring_ipc_test(
     );
     // Сервер ушёл, не ответив: клиенту-заявке — PEER_CLOSED.
     let die = msg_block(LABEL_DIE, &[]);
-    r.push(&sqe(sys::IPC_CALL, 0, 4, [ep, die.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        4,
+        [ep, die.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(1, 1, 0);
     t.check(
         "IPC_CALL из кольца: сервер ушёл без ответа — PEER_CLOSED",
@@ -2570,7 +3001,12 @@ fn ring_ipc_test(
     // приходит потоку в регистры.
     let ep2 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
     let badged = new_handle(mint(ep2, rights::WRITE, 0x77, 0));
-    r.push(&sqe(sys::IPC_RECV, ring::MULTISHOT, 10, [ep2, 0, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_RECV,
+        ring::MULTISHOT,
+        10,
+        [ep2, 0, 0, 0, 0, 0],
+    ));
     r.enter(1, 0, 0);
     let top = STACKS[7].0.get() as u64 + WORKER_STACK as u64;
     let client = new_handle(syscall(
@@ -2589,7 +3025,12 @@ fn ring_ipc_test(
     });
     let token = req.map_or(0, |(_, _, _, token)| token);
     let answer = msg_block(8, &[30]);
-    r.push(&sqe(sys::IPC_REPLY, 0, 11, [token, answer.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_REPLY,
+        0,
+        11,
+        [token, answer.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(1, 1, 0);
     t.check(
         "IPC_CALL потока к кольцу-серверу: сообщение, бэдж, ответ из кольца",
@@ -2600,12 +3041,23 @@ fn ring_ipc_test(
             && thread_code(client) == 0,
     );
     close(client);
-    r.push(&sqe(sys::IPC_REPLY, 0, 12, [token, answer.as_ptr() as u64, 0, 0, 0, 0]));
-    r.push(&sqe(sys::IPC_REPLY, 0, 13, [0xdead_0001, answer.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_REPLY,
+        0,
+        12,
+        [token, answer.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    r.push(&sqe(
+        sys::IPC_REPLY,
+        0,
+        13,
+        [0xdead_0001, answer.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(2, 2, 0);
     t.check(
         "IPC_REPLY в кольце: использованное и чужое право — BAD_STATE",
-        next_is(&mut r, 12, Error::BadState.status()) && next_is(&mut r, 13, Error::BadState.status()),
+        next_is(&mut r, 12, Error::BadState.status())
+            && next_is(&mut r, 13, Error::BadState.status()),
     );
     r.cancel(10);
     let stopped = next_is(&mut r, 10, cancelled);
@@ -2614,7 +3066,12 @@ fn ring_ipc_test(
     let ep3 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
     let q = msg_block(21, &[100]);
     r.push(&sqe(sys::IPC_RECV, 0, 20, [ep3, 0, 0, 0, 0, 0]));
-    r.push(&sqe(sys::IPC_CALL, 0, 21, [ep3, q.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        21,
+        [ep3, q.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(2, 1, 0);
     let req = take_msg(&mut r, 20);
     let a = msg_block(22, &[200, 201]);
@@ -2636,7 +3093,12 @@ fn ring_ipc_test(
     // Отмена вызова, сообщение которого уже принято: CANCELLED; ответ потом уходит в никуда, а
     // буфер под ответ возвращается в группу (группу можно заменить — все буферы свободны).
     r.push(&sqe(sys::IPC_RECV, 0, 23, [ep3, 0, 0, 0, 0, 0]));
-    r.push(&sqe(sys::IPC_CALL, 0, 24, [ep3, q.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        24,
+        [ep3, q.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(2, 1, 0);
     let req = take_msg(&mut r, 23);
     let c = r.cancel(24);
@@ -2650,7 +3112,10 @@ fn ring_ipc_test(
     r.enter(1, 1, 0);
     t.check(
         "IPC в кольце: отмена принятого вызова — ответ в никуда, буфер свободен",
-        req.is_some() && undone && next_is(&mut r, 25, 0) && r.pop().is_none()
+        req.is_some()
+            && undone
+            && next_is(&mut r, 25, 0)
+            && r.pop().is_none()
             && ok(r.buffers(0, bufs, BUF, 16)),
     );
 
@@ -2665,17 +3130,37 @@ fn ring_ipc_test(
     wait_blocked(clock, sender);
     let s6 = msg_block(6, &[66]);
     let s9 = msg_block(9, &[99]);
-    r.push(&sqe(sys::IPC_SEND, 0, 30, [ep4, s6.as_ptr() as u64, 0, 0, 0, 0]));
-    r.push(&sqe(sys::IPC_CALL, 0, 31, [ep4, s6.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_SEND,
+        0,
+        30,
+        [ep4, s6.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        31,
+        [ep4, s6.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(2, 0, 0);
     let c = r.cancel(31);
     let undone = ok(c) && next_is(&mut r, 31, cancelled);
-    r.push(&sqe(sys::IPC_SEND, 0, 32, [ep4, s9.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_SEND,
+        0,
+        32,
+        [ep4, s9.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(1, 0, 0);
     let first = ipc(sys::IPC_RECV, ep4, 0, 0, [0; 7]);
     let second = ipc(sys::IPC_RECV, ep4, 0, 0, [0; 7]);
     let third = ipc(sys::IPC_RECV, ep4, 0, 0, [0; 7]);
-    r.push(&sqe(sys::IPC_TRY_SEND, 0, 33, [ep4, s9.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_TRY_SEND,
+        0,
+        33,
+        [ep4, s9.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(1, 1, 0);
     t.check(
         "IPC_SEND из кольца: общая очередь с потоками, отмена, TRY_SEND",
@@ -2698,7 +3183,12 @@ fn ring_ipc_test(
 
     // Закрытая точка входа: получателю и отправителю-заявкам — PEER_CLOSED.
     r.push(&sqe(sys::IPC_RECV, 0, 40, [ep3, 0, 0, 0, 0, 0]));
-    r.push(&sqe(sys::IPC_SEND, 0, 41, [ep4, s6.as_ptr() as u64, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_SEND,
+        0,
+        41,
+        [ep4, s6.as_ptr() as u64, 0, 0, 0, 0],
+    ));
     r.enter(2, 0, 0);
     close(ep3);
     close(ep4);
@@ -2709,15 +3199,35 @@ fn ring_ipc_test(
 
     // Буферы под ответ: группы нет — BAD_STATE, мал буфер — BUFFER_TOO_SMALL, свободных нет
     // — NO_RESOURCES.
-    r.push(&sqe(sys::IPC_CALL, 0, 50, [ep, m.as_ptr() as u64, 3, 0, 0, 0]));
-    r.push(&sqe(sys::IPC_CALL, 0, 51, [ep, m.as_ptr() as u64, 1, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        50,
+        [ep, m.as_ptr() as u64, 3, 0, 0, 0],
+    ));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        51,
+        [ep, m.as_ptr() as u64, 1, 0, 0, 0],
+    ));
     r.enter(2, 2, 0);
     let groups = next_is(&mut r, 50, Error::BadState.status())
         && next_is(&mut r, 51, Error::BufferTooSmall.status());
     r.buffers(2, bufs + 20 * BUF, BUF, 1);
     let ep5 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
-    r.push(&sqe(sys::IPC_CALL, 0, 52, [ep5, m.as_ptr() as u64, 2, 0, 0, 0]));
-    r.push(&sqe(sys::IPC_CALL, 0, 53, [ep5, m.as_ptr() as u64, 2, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        52,
+        [ep5, m.as_ptr() as u64, 2, 0, 0, 0],
+    ));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        53,
+        [ep5, m.as_ptr() as u64, 2, 0, 0, 0],
+    ));
     r.enter(2, 1, 0);
     let exhausted = next_is(&mut r, 53, Error::NoResources.status());
     r.cancel(52);
@@ -2747,6 +3257,112 @@ fn ring_ipc_test(
         close(client);
     } else {
         t.check("IPC: второе кольцо создано", false);
+    }
+
+    // Capabilities в кольце (ADR 036): вызов из кольца со своей capability — кольцу же
+    // (IPC_RECV), ответ из кольца возвращает её. Процесс один: номера новые, объект тот же.
+    let ep6 = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    let sig_rights = rights::SIGNAL | rights::TRANSFER;
+    let sig = new_handle(dup(n, sig_rights));
+    let with_caps =
+        |label: u32, words: u8, caps: u8| aid_abi::ipc::MsgInfo { label, words, caps }.encode();
+    let qc = msg_caps(61, &[5], &[sig]);
+    r.push(&sqe(sys::IPC_RECV, 0, 80, [ep6, 0, 0, 0, 0, 0]));
+    r.push(&sqe(
+        sys::IPC_CALL,
+        0,
+        81,
+        [ep6, qc.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    r.enter(2, 1, 0);
+    let req = take_msg(&mut r, 80);
+    let got = req.map_or(0, |(_, w, _, _)| w[1]);
+    let there = req.is_some_and(|(i, w, _, _)| i == with_caps(61, 1, 1) && w[0] == 5)
+        && failed_with(inspect(sig), Error::InvalidHandle)
+        && inspect(got)[1] == u64::from(obj::NOTIFICATION);
+    let ac = msg_caps(62, &[], &[got]);
+    r.push(&sqe(
+        sys::IPC_REPLY,
+        0,
+        82,
+        [req.map_or(0, |m| m.3), ac.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    // Ответ, который ядро не примет, оставит вызов ждать: ждать его не дольше секунды и
+    // снять, чтобы его завершение не легло в чужую проверку.
+    r.enter(1, 2, 1_000_000_000);
+    let back = take_msg(&mut r, 81);
+    let replied = next_is(&mut r, 82, 0);
+    if back.is_none() {
+        r.cancel(81);
+        while r.pop().is_some() {}
+    }
+    let home = back.map_or(0, |(_, w, _, _)| w[0]);
+    let returned = back.is_some_and(|(i, _, _, _)| i == with_caps(62, 0, 1))
+        && replied
+        && failed_with(inspect(got), Error::InvalidHandle)
+        && ok(syscall(sys::NOTIFY_SIGNAL, [home, 4, 0, 0]));
+    t.check(
+        "IPC в кольце: capability туда и обратно — номера новые, объект тот же",
+        there && returned && call1(sys::NOTIFY_WAIT, n)[1] == 4,
+    );
+    // Отправка из кольца в очередь: до доставки capability у процесса-отправителя, затем —
+    // у получателя-потока.
+    let sig4 = new_handle(dup(n, sig_rights));
+    let qs = msg_caps(64, &[7], &[sig4]);
+    r.push(&sqe(
+        sys::IPC_SEND,
+        0,
+        83,
+        [ep6, qs.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    r.enter(1, 0, 0);
+    let early = r.pop();
+    let waiting = early.is_none() && ok(inspect(sig4));
+    let m = waiting.then(|| ipc(sys::IPC_RECV, ep6, 0, 0, [0; 7]));
+    let sent = waiting && next_is(&mut r, 83, 0);
+    let taken = m.map_or(0, |m| m.w[1]);
+    t.check(
+        "IPC_SEND из кольца в очередь: capability у отправителя до доставки, затем у получателя",
+        m.is_some_and(|m| m.status == 0 && m.label() == 64 && m.caps() == 1 && m.w[0] == 7)
+            && sent
+            && failed_with(inspect(sig4), Error::InvalidHandle)
+            && inspect(taken)[1] == u64::from(obj::NOTIFICATION),
+    );
+    let weak = new_handle(dup(n, rights::SIGNAL));
+    let bad = msg_caps(63, &[], &[weak]);
+    r.push(&sqe(
+        sys::IPC_TRY_SEND,
+        0,
+        84,
+        [ep6, bad.as_ptr() as u64, 0, 0, 0, 0],
+    ));
+    r.enter(1, 1, 0);
+    let denied = next_is(&mut r, 84, Error::AccessDenied.status());
+    t.check(
+        "IPC в кольце: capability без TRANSFER — ACCESS_DENIED",
+        denied && ok(inspect(weak)),
+    );
+    // Буфер группы получателя не отображён: запись сообщения срывается после переноса —
+    // копия у получателя убирается, отправителю capability снова видна, получатель кончается
+    // ошибкой, а посылка — WOULD_BLOCK (других получателей нет).
+    let hole = vm::MAP_BASE + (17 << 30);
+    let grp = ok(r.buffers(3, hole, BUF, 1));
+    r.push(&sqe(sys::IPC_RECV, 0, 85, [ep6, 3, 0, 0, 0, 0]));
+    r.enter(1, 0, 0);
+    let mo2 = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let before = free_slots(clock);
+    let st = ipc_caps(sys::IPC_TRY_SEND, ep6, 1, 0, 1, [mo2, 0, 0, 0, 0, 0, 0]).status;
+    let failed = r.pop().is_some_and(|c| c.user_data == 85 && c.status < 0);
+    t.check(
+        "IPC в кольце: запись в буфер сорвалась — capability у отправителя, копии нет",
+        grp && failed
+            && st == Error::WouldBlock.status()
+            && inspect(mo2)[1] == u64::from(obj::MEMOBJ)
+            && free_slots(clock) == before,
+    );
+    for h in [mo2, weak, taken, home, n, ep6] {
+        close(h);
     }
 
     // Исключение потока, обработчик которого — кольцо: сообщение об исключении — в буфер,
@@ -2795,6 +3411,155 @@ fn ring_ipc_test(
     ring_drop(proc_h, base, 32, rh, mo);
     aspace_unmap(proc_h, bufs, vm::ALIGN);
     close(bmo);
+}
+
+/// Метки и режимы программы ringcheck: настройка, «приём поставлен», «узор положен», итог;
+/// проверки на своём кольце и два процесса общего кольца.
+const RC_SETUP: u32 = 1;
+const RC_ARMED: u32 = 2;
+const RC_READY: u32 = 3;
+const RC_REPORT: u32 = 4;
+const RC_CHECK: u32 = 1;
+const RC_SHARED_A: u32 = 2;
+const RC_SHARED_B: u32 = 3;
+/// Заявок в кольце ringcheck и где у неё кольцо и буферы.
+const RC_ENTRIES: u32 = 16;
+const RC_RING_VA: u64 = vm::MAP_BASE;
+const RC_BUFS_VA: u64 = vm::MAP_BASE + (1 << 30);
+
+/// Программа ringcheck: журнал, точка входа к init и часы (копировать — для слота кольца).
+fn spawn_ringcheck(pkg: u64, log: u64, ctl: u64, clock: u64) -> (u64, u64) {
+    let caps = [
+        new_handle(dup(log, rights::WRITE | rights::TRANSFER)),
+        new_handle(dup(ctl, rights::WRITE | rights::TRANSFER)),
+        new_handle(dup(
+            clock,
+            rights::READ | rights::DUPLICATE | rights::TRANSFER,
+        )),
+    ];
+    let r = spawn(pkg, "ringcheck", &caps.map(|h| h as u32), 0);
+    if ok(r) {
+        return (r[1], r[2]);
+    }
+    for h in caps {
+        close(h);
+    }
+    (0, 0)
+}
+
+/// Принять `SETUP` от ringcheck `child` и ответить режимом `mode`: объект кольца `ring_mo`
+/// и буферы `bufs_mo` — в его память, capability кольца `ring_h` и, если не 0, `extra` — в
+/// ответе. `false` — не вышло (тогда программа завершится сама, итога не будет).
+fn ringcheck_setup(
+    ctl: u64,
+    child: u64,
+    mode: u32,
+    ring_mo: u64,
+    bufs_mo: u64,
+    ring_h: u64,
+    extra: u64,
+) -> bool {
+    let req = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+    let size = (ring::bytes(RC_ENTRIES) as u64).next_multiple_of(vm::ALIGN);
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    let mapped = req.status == 0
+        && req.label() == RC_SETUP
+        && ok(aspace_map(child, ring_mo, RC_RING_VA, 0, size, rw))
+        && ok(aspace_map(child, bufs_mo, RC_BUFS_VA, 0, vm::ALIGN, rw));
+    let caps = if extra != 0 { 2 } else { 1 };
+    let w = [
+        RC_RING_VA,
+        u64::from(RC_ENTRIES),
+        RC_BUFS_VA,
+        ring_h,
+        extra,
+        0,
+        0,
+    ];
+    let label = if mapped { mode } else { 0 };
+    ipc_caps(sys::IPC_REPLY, 0, label, 3, caps, w).status == 0 && mapped
+}
+
+/// Итог ringcheck (`REPORT`: пройдено, провалено), с ответом на него.
+fn ringcheck_report(ctl: u64) -> Option<(u64, u64)> {
+    let r = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+    ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+    (r.status == 0 && r.label() == RC_REPORT).then_some((r.w[0], r.w[1]))
+}
+
+/// Программа проверки колец (11.4) в отдельном процессе: сценарии на своём кольце, кольцо
+/// которой init создал и отдал capability в сообщении. Затем общее кольцо двух процессов:
+/// первый ставит группу буферов в своей памяти, слот `FIXED` и ждущий приём и завершается;
+/// второй — обычно в его же слоте процесса (слотов 8) — получает то же кольцо и свою память
+/// на месте буферов первого. Сообщение на точку входа приёму первого лечь некуда, слот
+/// первого второму недоступен (`process::Ident`, ADR 036).
+fn ringcheck_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
+    let ctl = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let size = (ring::bytes(RC_ENTRIES) as u64).next_multiple_of(vm::ALIGN);
+    let (child, th) = spawn_ringcheck(pkg, log, ctl, clock);
+    let mo = new_handle(call1(sys::MEMOBJ_CREATE, size));
+    let bufs = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let rh = new_handle(syscall(sys::RING_CREATE, [mo, u64::from(RC_ENTRIES), 0, 0]));
+    let set = child != 0 && ringcheck_setup(ctl, child, RC_CHECK, mo, bufs, rh, 0);
+    let report = if set { ringcheck_report(ctl) } else { None };
+    t.check(
+        "ringcheck: кольца из отдельного процесса — все проверки",
+        report.is_some_and(|(passed, failed)| passed >= 9 && failed == 0)
+            && process_code(clock, child, th) == Some(0),
+    );
+    for h in [child, th, rh, mo, bufs] {
+        close(h);
+    }
+
+    // Общее кольцо: init держит свою копию capability, пока процессы меняются.
+    let mo2 = new_handle(call1(sys::MEMOBJ_CREATE, size));
+    let rh2 = new_handle(syscall(
+        sys::RING_CREATE,
+        [mo2, u64::from(RC_ENTRIES), 0, 0],
+    ));
+    let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let (a, ath) = spawn_ringcheck(pkg, log, ctl, clock);
+    let bufs_a = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let ring_a = new_handle(dup(rh2, rights::SAME));
+    let recv_a = new_handle(dup(ep, rights::READ | rights::TRANSFER));
+    let set_a = a != 0 && ringcheck_setup(ctl, a, RC_SHARED_A, mo2, bufs_a, ring_a, recv_a);
+    let armed = set_a && {
+        let m = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+        ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+        m.status == 0 && m.label() == RC_ARMED && m.w[0] == 1
+    };
+    let a_done = process_code(clock, a, ath) == Some(0);
+    // Последние ссылки на первый процесс: его слот свободен.
+    for h in [a, ath, ring_a, recv_a, bufs_a] {
+        close(h);
+    }
+    let (b, bth) = spawn_ringcheck(pkg, log, ctl, clock);
+    let bufs_b = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let ring_b = new_handle(dup(rh2, rights::SAME));
+    let set_b = b != 0 && ringcheck_setup(ctl, b, RC_SHARED_B, mo2, bufs_b, ring_b, 0);
+    let ready = set_b && {
+        let m = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+        m.status == 0 && m.label() == RC_READY
+    };
+    // Ждёт только приём первого процесса: сообщение ему лечь некуда, других получателей нет.
+    let cap = new_handle(dup(clock, rights::READ | rights::TRANSFER));
+    let sent = ipc_caps(sys::IPC_TRY_SEND, ep, 7, 1, 1, [9, cap, 0, 0, 0, 0, 0]).status;
+    if ready {
+        ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+    }
+    let report = if ready { ringcheck_report(ctl) } else { None };
+    t.check(
+        "ringcheck: общее кольцо после смерти процесса — ни памяти, ни слота новому",
+        armed
+            && a_done
+            && sent == Error::WouldBlock.status()
+            && ok(inspect(cap))
+            && report.is_some_and(|(passed, failed)| passed == 3 && failed == 0)
+            && process_code(clock, b, bth) == Some(0),
+    );
+    for h in [b, bth, ring_b, bufs_b, cap, ep, rh2, mo2, ctl] {
+        close(h);
+    }
 }
 
 /// Слово ожидания на адресе для проверок кольца.
@@ -2922,9 +3687,11 @@ fn ring_wait_test(t: &mut Checks, clock: u64, proc_h: u64) {
     r.push(&read(11, &mut small, &mut caps));
     r.enter(1, 0, 0);
     ch_write(ca, b"longer", &[]);
-    let too_small = r
-        .pop()
-        .is_some_and(|c| c.user_data == 11 && i64::from(c.status) == Error::BufferTooSmall.status() && c.values == [6, 0]);
+    let too_small = r.pop().is_some_and(|c| {
+        c.user_data == 11
+            && i64::from(c.status) == Error::BufferTooSmall.status()
+            && c.values == [6, 0]
+    });
     let still = ch_read(cb, &mut buf, &mut caps, 0);
     t.check(
         "CHANNEL_READ в кольце: мал буфер — сообщение остаётся",
@@ -2988,10 +3755,7 @@ fn chain(r: &mut Ring, sqes: &[ring::Sqe]) -> ([ring::Cqe; 20], usize) {
 
 /// Статусы завершений `c[..n]` — ровно `want`.
 fn statuses(c: &[ring::Cqe], n: usize, want: &[i64]) -> bool {
-    n == want.len()
-        && c.iter()
-            .zip(want)
-            .all(|(c, &w)| i64::from(c.status) == w)
+    n == want.len() && c.iter().zip(want).all(|(c, &w)| i64::from(c.status) == w)
 }
 
 /// Цепочки колец (11.4, ADR 031): результат звена — дескриптор следующему (`ring::RESULT`);
@@ -3015,7 +3779,12 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     let (c, n) = chain(
         &mut r,
         &[
-            sqe(sys::MEMOBJ_CREATE, ring::LINK, 1, [vm::ALIGN, 0, 0, 0, 0, 0]),
+            sqe(
+                sys::MEMOBJ_CREATE,
+                ring::LINK,
+                1,
+                [vm::ALIGN, 0, 0, 0, 0, 0],
+            ),
             sqe(sys::MEMOBJ_INFO, ring::LINK, 2, [res(0, 0), 0, 0, 0, 0, 0]),
             sqe(sys::HANDLE_CLOSE, 0, 3, [res(0, 0), 0, 0, 0, 0, 0]),
         ],
@@ -3024,7 +3793,10 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
         "RESULT: дескриптор из звена — следующему",
         statuses(&c, n, &[0, 0, 0])
             && c[1].values[0] == vm::ALIGN
-            && failed_with(call1(sys::MEMOBJ_INFO, c[0].values[0]), Error::InvalidHandle),
+            && failed_with(
+                call1(sys::MEMOBJ_INFO, c[0].values[0]),
+                Error::InvalidHandle,
+            ),
     );
     let (c, n) = chain(
         &mut r,
@@ -3093,10 +3865,13 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     let mut rolled = true;
     for _ in 0..12 {
         let (c, n) = chain(&mut r, &build(vm::MAP_BASE + 1));
-        rolled &= statuses(&c, n, &[cancelled, cancelled, invalid, cancelled])
-            && c[0].values == [0, 0];
+        rolled &=
+            statuses(&c, n, &[cancelled, cancelled, invalid, cancelled]) && c[0].values == [0, 0];
     }
-    t.check("UNDO: сбой звена откатывает процесс (12 раз при 8 слотах)", rolled);
+    t.check(
+        "UNDO: сбой звена откатывает процесс (12 раз при 8 слотах)",
+        rolled,
+    );
 
     // Передача в собираемый процесс и закрытие откатываются: дескрипторы снова годны — с
     // теми же номерами; дошедшая до конца цепочка их фиксирует.
@@ -3142,7 +3917,12 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     // остаток, поданный позже, — CANCELLED; дошедшая до конца цепочка — оставляет.
     let page = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
     let va = vm::MAP_BASE + (12 << 30);
-    let map = sqe(sys::ASPACE_MAP, lu, 30, [proc_h, page, va, 0, vm::ALIGN, rw]);
+    let map = sqe(
+        sys::ASPACE_MAP,
+        lu,
+        30,
+        [proc_h, page, va, 0, vm::ALIGN, rw],
+    );
     r.push(&map);
     r.push(&clock_sqe(clock, 0, 31));
     let first = r.enter(1, 1, 0);
@@ -3160,12 +3940,88 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     );
     close(page);
 
+    // Откат закрывает ровно созданное звеном: копия, выведенная из его результата звеном
+    // без UNDO, — отдельная capability, переживает откат, и объект живёт по ней.
+    let free = free_slots(clock);
+    let (c, n) = chain(
+        &mut r,
+        &[
+            sqe(sys::MEMOBJ_CREATE, lu, 33, [vm::ALIGN, 0, 0, 0, 0, 0]),
+            sqe(
+                sys::HANDLE_DUP,
+                ring::LINK,
+                34,
+                [
+                    res(0, 0),
+                    u64::from(rights::READ | rights::INSPECT),
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            ),
+            clock_sqe(0xdead, 0, 35),
+        ],
+    );
+    let derived = c[1].values[0];
+    let survived = statuses(&c, n, &[cancelled, 0, bad_handle])
+        && free_slots(clock) + 1 == free
+        && call1(sys::MEMOBJ_INFO, derived)[1] == vm::ALIGN;
+    close(derived);
+    t.check(
+        "UNDO: копия, выведенная из откаченного звена, остаётся",
+        survived && free_slots(clock) == free,
+    );
+    // Откат снимает только своё отображение: регион, снятый и заново отображённый на тот же
+    // адрес звеньями без UNDO, для отката чужой (версия региона) и остаётся.
+    let (pa, pb) = (
+        new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN)),
+        new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN)),
+    );
+    let va2 = vm::MAP_BASE + (13 << 30);
+    let (c, n) = chain(
+        &mut r,
+        &[
+            sqe(sys::ASPACE_MAP, lu, 36, [proc_h, pa, va2, 0, vm::ALIGN, rw]),
+            sqe(
+                sys::ASPACE_UNMAP,
+                ring::LINK,
+                37,
+                [proc_h, va2, vm::ALIGN, 0, 0, 0],
+            ),
+            sqe(
+                sys::ASPACE_MAP,
+                ring::LINK,
+                38,
+                [proc_h, pb, va2, 0, vm::ALIGN, rw],
+            ),
+            clock_sqe(0xdead, 0, 39),
+        ],
+    );
+    // Регион на месте — проверка без обращения к памяти (иначе сбой страницы уронил бы init).
+    let kept = statuses(&c, n, &[cancelled, 0, 0, bad_handle])
+        && ok(aspace_protect(proc_h, va2, vm::ALIGN, rw));
+    if kept {
+        poke(va2, 0, 0x5eed);
+    }
+    t.check(
+        "UNDO: откат отображения не снимает новый регион на том же адресе",
+        kept && committed(pb) > 0 && committed(pa) == 0 && ok(aspace_unmap(proc_h, va2, vm::ALIGN)),
+    );
+    close(pa);
+    close(pb);
+
     // UNDO без LINK, у необратимой операции и ждущая операция в придержанной цепочке —
     // INVALID_ARGS (и откат того, что успело).
     let nh = new_handle(call1(sys::NOTIFY_CREATE, 0));
     let (c1, n1) = chain(
         &mut r,
-        &[sqe(sys::MEMOBJ_CREATE, ring::UNDO, 40, [vm::ALIGN, 0, 0, 0, 0, 0])],
+        &[sqe(
+            sys::MEMOBJ_CREATE,
+            ring::UNDO,
+            40,
+            [vm::ALIGN, 0, 0, 0, 0, 0],
+        )],
     );
     let (c2, n2) = chain(
         &mut r,
@@ -3902,19 +4758,328 @@ fn mmio_read(m: u64, off: u64) -> u64 {
     syscall(sys::MMIO_READ, [m, off, 4, 0])[1]
 }
 
+fn mmio_put(m: u64, off: u64, width: u64, value: u64) -> [u64; 4] {
+    syscall(sys::MMIO_WRITE, [m, off, width, value])
+}
+
+/// Идентификаторы PCI устройства edu из QEMU (`-device edu`): производитель | устройство << 16.
+const EDU_IDS: u64 = 0x11e8_1234;
+/// Буфер edu (4 КиБ) — в его собственных адресах DMA.
+const EDU_BUF: u64 = 0x4_0000;
+
+/// DMA устройства edu через его регистры: `len` байт из `src` в `dst`; `to_ram` — из буфера
+/// edu в память, иначе — из памяти в буфер; `irq` — по готовности поднять прерывание
+/// (0x100). edu исполняет DMA через 100 мс; ждать до 3 с.
+fn edu_dma(clock: u64, m: u64, src: u64, dst: u64, len: u64, to_ram: bool, irq: bool) -> bool {
+    mmio_put(m, 0x80, 8, src);
+    mmio_put(m, 0x88, 8, dst);
+    mmio_put(m, 0x90, 8, len);
+    let cmd = 1 | if to_ram { 2 } else { 0 } | if irq { 4 } else { 0 };
+    mmio_put(m, 0x98, 8, cmd);
+    let t0 = now(clock);
+    while syscall(sys::MMIO_READ, [m, 0x98, 8, 0])[1] & 1 != 0 {
+        if now(clock).saturating_sub(t0) > 3_000_000_000 {
+            return false;
+        }
+        call1(sys::THREAD_YIELD, 0);
+    }
+    true
+}
+
+/// Сервис шины PCI (12.6, ADR 035): init берёт мост PCIe и отдаёт его pcid. Тот назначает
+/// функциям BAR и регистрирует их (`PCI_ATTACH`) — они появляются в списке устройств. Дальше
+/// конфигурацию зарегистрированной функции сервис не пишет, а биты «память» и «DMA» не
+/// ставит никому. Нет моста — пропуск.
+fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, pkg: u64) {
+    let host = (0..64)
+        .map_while(|i| {
+            let r = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
+            ok(r).then_some((i, r[1]))
+        })
+        .find(|&(_, kind)| kind == aid_abi::device::PCI_HOST)
+        .map(|(i, _)| i);
+    let Some(hi) = host else {
+        write(log, "шина PCI: моста нет — пропуск");
+        return;
+    };
+    let [st, mmio, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, hi, 0, 0]);
+    t.check("мост PCIe взят", st == 0);
+    if st != 0 {
+        return;
+    }
+    // Копия — для проверок фильтра (с правом записи: отказ обязан прийти от фильтра, а не от
+    // прав); сервису уходит сама capability.
+    let keep = new_handle(dup(mmio, rights::READ | rights::WRITE | rights::MANAGE));
+    close(irq);
+    let [_, a, b, _] = call1(sys::CHANNEL_CREATE, 0);
+    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
+    let r = spawn(pkg, "pcid", &[child_log as u32, mmio as u32, b as u32], 0);
+    if !ok(r) {
+        for h in [child_log, mmio, b] {
+            close(h);
+        }
+    }
+    let mut funcs = [(0u32, 0u32, 0u32); 16];
+    let (mut n, mut ended) = (0, false);
+    while ok(r) {
+        let mut buf = [0u8; 12];
+        let [st, len, _, _] = ch_read(a, &mut buf, &mut [], channel::WAIT);
+        if st != 0 || len != 12 {
+            break;
+        }
+        let word = |i: usize| u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+        if word(0) == u32::MAX {
+            ended = word(4) as usize == n;
+            break;
+        }
+        if n < funcs.len() {
+            funcs[n] = (word(0), word(4), word(8));
+            n += 1;
+        }
+    }
+    let exited = ok(r) && process_code(clock, r[1], r[2]) == Some(0);
+    t.check(
+        "pcid обошёл шину, отчитался и вышел (код 0)",
+        ended && exited,
+    );
+    let listed = funcs[..n].iter().all(|&(i, _, ids)| {
+        let w = ipc_raw(sys::DEVICE_INFO, devs, [u64::from(i), 0, 0, 0, 0, 0, 0]);
+        w.status == 0 && w.w[0] == aid_abi::device::PCI && w.w[3] >> 32 == u64::from(ids)
+    });
+    t.check("зарегистрированные функции — в списке устройств", listed);
+    // Мост к хосту (00.0) не регистрируется, но память и DMA ему всё равно не включить.
+    t.check(
+        "биты «память» и «DMA» сервис шины не ставит",
+        failed_with(
+            syscall(sys::MMIO_WRITE, [keep, 0x04, 4, 0x6]),
+            Error::AccessDenied,
+        ),
+    );
+    if let Some(&(_, rid, _)) = funcs[..n].iter().find(|f| u64::from(f.2) == EDU_IDS) {
+        let [_, bus0, _, _] = syscall(sys::PCI_HOST_INFO, [keep, aid_abi::pci::BUSES, 0, 0]);
+        let off = ((u64::from(rid >> 8) - bus0) << 20) | (u64::from(rid & 0xff) << 12);
+        t.check(
+            "конфигурация зарегистрированной функции: чтение — да, запись — нет",
+            syscall(sys::MMIO_READ, [keep, off, 4, 0])[1] == EDU_IDS
+                && failed_with(
+                    syscall(sys::MMIO_WRITE, [keep, off + 0x10, 4, 0]),
+                    Error::AccessDenied,
+                ),
+        );
+        t.check(
+            "повторная регистрация функции — ALREADY_EXISTS",
+            failed_with(
+                syscall(sys::PCI_ATTACH, [keep, u64::from(rid), 0, 0]),
+                Error::AlreadyExists,
+            ),
+        );
+    }
+    close(keep);
+    close(a);
+    let mut buf = [0u8; 20];
+    write_parts(
+        log,
+        &[
+            "шина PCI: pcid зарегистрировал функций — ",
+            decimal(n as u64, &mut buf),
+        ],
+    );
+}
+
+/// Биты уведомления в проверке доменов DMA: отказ домена, прерывание устройства, сторож.
+const FAULT_BIT: u64 = 1 << 0;
+const IRQ_BIT: u64 = 1 << 1;
+const WATCHDOG_BIT: u64 = 1 << 63;
+
+/// Ждать бит `want` уведомления `n` не дольше 2 с (сторож — таймер `tm` с битом
+/// `WATCHDOG_BIT`); пришедшие биты — в ответе.
+fn wait_bits(n: u64, tm: u64, want: u64) -> u64 {
+    syscall(sys::TIMER_SET, [tm, 2_000_000_000, 0, 0]);
+    let mut got = 0;
+    while got & (want | WATCHDOG_BIT) == 0 {
+        let r = call1(sys::NOTIFY_WAIT, n);
+        if !ok(r) {
+            break;
+        }
+        got |= r[1];
+    }
+    syscall(sys::TIMER_SET, [tm, 0, 0, 0]);
+    got
+}
+
+/// Домены DMA за SMMU (12.5): функция PCIe edu берётся вместе с доменом, и её DMA видит
+/// только отображённое в домен. Чтение и запись по отображённому IOVA доходят;
+/// неотображённый IOVA и снятое отображение — отказы трансляции в домене (и в привязанное
+/// уведомление), память не тронута; прерывание edu приходит через MSI и ITS (окно звонка в
+/// домене); устройство свободно, только когда разобран и домен. Нет edu за SMMU — пропуск.
+fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64) {
+    // Ниже 2^28: маска DMA у edu.
+    const IOVA: u64 = 0x10_0000;
+    const IOVA_BAD: u64 = 0x20_0000;
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    // Вид — в x1, идентификаторы PCI — в старших битах x4: нужен ответ целиком.
+    let edu = (0..64)
+        .map_while(|i| {
+            let r = ipc_raw(sys::DEVICE_INFO, devs, [i, 0, 0, 0, 0, 0, 0]);
+            (r.status == 0).then_some((i, r.w))
+        })
+        .find(|(_, w)| w[0] == aid_abi::device::PCI && w[3] >> 32 == EDU_IDS)
+        .map(|(i, _)| i);
+    let Some(i) = edu else {
+        write(log, "домены DMA: нет edu за SMMU — пропуск");
+        return;
+    };
+    let [st, m, irq, dom] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
+    let claimed = st == 0 && dom != 0;
+    t.check("edu взят вместе с доменом DMA", claimed);
+    if !claimed {
+        if st == 0 {
+            close(m);
+            close(irq);
+        }
+        return;
+    }
+    let [_, bar0, size0, _] = syscall(sys::MMIO_REGION, [m, 0, 0, 0]);
+    let [_, _, size1, _] = syscall(sys::MMIO_REGION, [m, 1, 0, 0]);
+    t.check(
+        "MMIO_REGION: у edu BAR0 на 1 МиБ, BAR1 нет",
+        bar0 != 0 && size0 == 1 << 20 && size1 == 0,
+    );
+    let mo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let va = vm::MAP_BASE + (14 << 30);
+    let mapped = ok(aspace_map(proc_h, mo, va, 0, vm::ALIGN, rw));
+    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    let tm = new_handle(syscall(sys::TIMER_CREATE, [n, WATCHDOG_BIT, 0, 0]));
+    let fault_bound = ok(syscall(sys::DMA_BIND, [dom, n, FAULT_BIT, 0]));
+    mmio_put(m, 0x04, 4, 0x1234_5678);
+    let alive = mmio_read(m, 0x04) == u64::from(!0x1234_5678u32);
+    let map = |obj: u64, iova: u64, prot: u64| {
+        syscall8(sys::DMA_MAP, [dom, obj, iova, 0, vm::ALIGN, prot, 0, 0])
+    };
+    let info = || syscall(sys::DMA_INFO, [dom, 0, 0, 0]);
+    let pattern = |i: usize| 0xd0a1_0000_0000_0000u64 | i as u64;
+    let mut through = mapped && alive && ok(map(mo, IOVA, rw));
+    if through {
+        for i in 0..8 {
+            poke(va, i, pattern(i));
+        }
+        through &= edu_dma(clock, m, IOVA, EDU_BUF, 64, false, false);
+        for i in 0..8 {
+            poke(va, i, 0);
+        }
+        through &= edu_dma(clock, m, EDU_BUF, IOVA + 256, 64, true, false)
+            && (0..8).all(|i| peek(va, 32 + i) == pattern(i));
+    }
+    let [_, faults0, _, maps1] = info();
+    t.check(
+        "DMA через домен: устройство прочитало и записало память",
+        through && faults0 == 0 && maps1 == 1,
+    );
+    let bad = through && edu_dma(clock, m, EDU_BUF, IOVA_BAD, 64, true, false);
+    // Уведомление — из прерывания очереди событий SMMU (DMA_INFO ещё не звали).
+    let woke = bad && wait_bits(n, tm, FAULT_BIT) & FAULT_BIT != 0;
+    let [_, faults1, last1, _] = info();
+    t.check(
+        "неотображённый IOVA — отказ трансляции в домене",
+        bad && faults1 > faults0 && last1 & !0xfff == IOVA_BAD,
+    );
+    t.check(
+        "отказ домена приходит в привязанное уведомление (DMA_BIND)",
+        fault_bound && woke,
+    );
+    // MSI через ITS: устройство за SMMU пишет звонок через окно в своём домене.
+    let msi = through && ok(syscall(sys::IRQ_BIND, [irq, n, IRQ_BIT, 0]));
+    mmio_put(m, 0x60, 4, 1);
+    let raised = msi && wait_bits(n, tm, IRQ_BIT) & IRQ_BIT != 0;
+    let status = mmio_read(m, 0x24);
+    mmio_put(m, 0x64, 4, status);
+    t.check(
+        "MSI через ITS: прерывание edu — в уведомление, IRQ_ACK у MSI пуст",
+        raised && status & 1 != 0 && ok(call1(sys::IRQ_ACK, irq)),
+    );
+    let done = msi && edu_dma(clock, m, IOVA, EDU_BUF, 64, false, true);
+    let raised = done && wait_bits(n, tm, IRQ_BIT) & IRQ_BIT != 0;
+    let status = mmio_read(m, 0x24);
+    mmio_put(m, 0x64, 4, status);
+    t.check("MSI по готовности DMA", raised && status & 0x100 != 0);
+    let unmapped = through && ok(syscall(sys::DMA_UNMAP, [dom, IOVA, vm::ALIGN, 0]));
+    if unmapped {
+        for i in 32..40 {
+            poke(va, i, 0);
+        }
+    }
+    let after = unmapped && edu_dma(clock, m, EDU_BUF, IOVA + 256, 64, true, false);
+    let [_, faults2, last2, maps2] = info();
+    t.check(
+        "снятое отображение устройству не видно",
+        after
+            && faults2 > faults1
+            && last2 & !0xfff == IOVA
+            && maps2 == 0
+            && (32..40).all(|i| peek(va, i) == 0),
+    );
+    // Ошибки: выравнивание, права объекта (запись устройством — только с WRITE),
+    // пересечение, границы IOVA, снятие неотображённого.
+    let ro = new_handle(dup(mo, rights::MAP | rights::READ));
+    t.check(
+        "DMA_MAP: выравнивание, права объекта, пересечение, границы, окно MSI",
+        failed_with(map(mo, IOVA + 0x1000, rw), Error::InvalidArgs)
+            && failed_with(map(ro, IOVA, rw), Error::AccessDenied)
+            && ok(map(ro, IOVA, vm::PROT_READ))
+            && failed_with(map(mo, IOVA, rw), Error::AlreadyExists)
+            && failed_with(map(mo, 1 << aid_abi::dma::IOVA_BITS, rw), Error::OutOfRange)
+            && failed_with(map(mo, aid_abi::dma::MSI_IOVA, rw), Error::AlreadyExists)
+            && failed_with(
+                syscall(sys::DMA_UNMAP, [dom, IOVA_BAD, vm::ALIGN, 0]),
+                Error::NotFound,
+            ),
+    );
+    close(ro);
+    if mapped {
+        aspace_unmap(proc_h, va, vm::ALIGN);
+    }
+    // Объект отображён в домен (только чтение) — держит его домен, а не дескриптор.
+    close(mo);
+    close(m);
+    close(irq);
+    close(tm);
+    close(n);
+    let busy = failed_with(syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]), Error::Busy);
+    close(dom);
+    let [st, m2, irq2, dom2] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
+    let again = st == 0 && dom2 != 0;
+    if st == 0 {
+        for h in [dom2, m2, irq2] {
+            close(h);
+        }
+    }
+    t.check(
+        "устройство свободно, только когда разобран и домен",
+        busy && again,
+    );
+    write(
+        log,
+        "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI через ITS и снятие проверены",
+    );
+}
+
 /// Устройства для драйверов EL0 (12): обойти список, взять каждое устройство и прочитать
 /// его регистры; DMA-адрес страницы объекта памяти.
 fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
     t.check("capability на устройства и DMA", devs != 0 && dma != 0);
     let (mut seen, mut virtio, mut consoles, mut modern) = (0u64, 0u64, 0u64, 0u64);
-    for i in 0..32 {
+    for i in 0..64 {
         let [st, kind, _, _] = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
         if st != 0 {
             break;
         }
+        // Функции PCIe (с доменом DMA) проверяет `dma_domain_test`.
+        if kind != aid_abi::device::VIRTIO_MMIO {
+            continue;
+        }
         seen += 1;
         let [st, m, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
-        if st != 0 || kind != aid_abi::device::VIRTIO_MMIO {
+        if st != 0 {
             continue;
         }
         if mmio_read(m, 0x00) == VIRTIO_MAGIC {
@@ -4198,7 +5363,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::RING_DRAIN != 0
             && feats & features::RING_FIXED != 0
             && feats & features::RING_DEADLINE != 0
-            && feats & features::RING_POLL != 0,
+            && feats & features::RING_POLL != 0
+            && feats & features::IPC_CAPS != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);
@@ -4382,6 +5548,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let ctl_h = u64::from(info.find(obj::SCHED_CONTROL).unwrap_or(0));
     t.check("capability SchedControl", ctl_h != 0);
     schedctx_test(&mut t, log, clock, proc_h, ctl_h, online);
+    let pkg_h = u64::from(info.find(obj::BOOT_PACKAGE).unwrap_or(0));
+    schedctx_lifecycle_test(&mut t, clock, proc_h, pkg_h);
     let self_h = u64::from(info.find(obj::THREAD).unwrap_or(0));
     t.check("capability на главный поток", self_h != 0);
     // Домашнее ЦП-ядро — в x4 ответа THREAD_INFO.
@@ -4389,9 +5557,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ipc_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
     abandon_test(&mut t, clock, proc_h);
     sync_test(&mut t, log, clock, proc_h, online);
-    let pkg_h = u64::from(info.find(obj::BOOT_PACKAGE).unwrap_or(0));
     t.check("capability на загрузочный пакет", pkg_h != 0);
     spawn_test(&mut t, log, clock, ctl_h, pkg_h, online, main_core);
+    ipc_caps_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, main_core);
+    spawn_rollback_test(&mut t, log, clock, proc_h, pkg_h);
     exception_test(&mut t, log, clock, pkg_h);
     vm_test(&mut t, log, clock, proc_h, pkg_h);
     launch_test(&mut t, log, clock, proc_h, pkg_h);
@@ -4408,11 +5577,14 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ring_chain_test(&mut t, clock, proc_h);
     ring_wait_test(&mut t, clock, proc_h);
     ring_ipc_test(&mut t, log, clock, proc_h, ctl_h, main_core, pkg_h);
+    ringcheck_test(&mut t, log, clock, pkg_h);
     channel_cycle_test(&mut t, proc_h);
     unstarted_nest_test(&mut t, proc_h);
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
     device_test(&mut t, log, devs_h, dma_h);
+    pci_bus_test(&mut t, log, clock, devs_h, pkg_h);
+    dma_domain_test(&mut t, log, clock, proc_h, devs_h);
     console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
     fuzz_test(&mut t, clock, log, pkg_h);
 

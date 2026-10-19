@@ -1,0 +1,333 @@
+//! GICv3 ITS (раздел 12.2, ADR 034): MSI устройств превращаются в LPI.
+//!
+//! Устройство пишет номер события в `GITS_TRANSLATER`; ITS по DeviceID (у PCIe — из RID
+//! через `msi-map`) находит таблицу трансляции устройства (ITT), по ней — LPI и коллекцию,
+//! по коллекции — редистрибьютор. Таблицы ITS (устройства, коллекции), очередь команд и
+//! таблицы LPI (настройки — общая, ожидающие — у редистрибьютора) лежат в кадрах ядра
+//! (`frames::Block`) и читаются ITS когерентно (иначе — отказ при запуске).
+//!
+//! Ограничения: LPI включены только у загрузочного ЦП-ядра — все MSI идут в коллекцию 0, к
+//! нему; LPI — первые 64 номера; у устройства одно событие (вектор MSI 0).
+#![forbid(unsafe_code)]
+
+use aid_abi::Error;
+
+use super::{LPI_BASE, enable_lpis, lpi_idbits};
+use crate::frames::Block;
+use crate::lock::SpinLock;
+use crate::mmio::Window;
+use crate::{arch, kprintln, timer};
+
+const GITS_CTLR: usize = 0x0000;
+const GITS_TYPER: usize = 0x0008;
+const GITS_CBASER: usize = 0x0080;
+const GITS_CWRITER: usize = 0x0088;
+const GITS_CREADR: usize = 0x0090;
+const GITS_BASER: usize = 0x0100;
+/// Кадр управления и кадр трансляции — по 64 КиБ.
+const ITS_SIZE: u64 = 0x2_0000;
+/// Регистр, в который устройство пишет номер события: во втором кадре ITS.
+const TRANSLATER: u64 = 0x1_0040;
+
+const CTLR_ENABLED: u32 = 1 << 0;
+const CTLR_QUIESCENT: u32 = 1 << 31;
+const CREADR_STALLED: u64 = 1 << 0;
+/// Смещение в очереди команд (`GITS_CWRITER`/`CREADR`), биты [19:5].
+const QUEUE_OFFSET: u64 = 0xf_ffe0;
+const CMDQ_BYTES: usize = 4096;
+
+const BASER_VALID: u64 = 1 << 63;
+const BASER_TYPE: u32 = 56;
+const BASER_TYPE_DEVICE: u64 = 1;
+const BASER_TYPE_COLLECTION: u64 = 4;
+const BASER_ESIZE: u32 = 48;
+/// Write-Back с выделением (RaWaWb) и внутренняя разделяемость — и у таблиц, и у очереди.
+const WB_IS: u64 = (0b111 << 59) | (0b01 << 10);
+const SHAREABILITY: u64 = 0b11 << 10;
+const BASER_PAGE_64K: u64 = 0b10 << 8;
+const BASER_PAGE_SIZE: u64 = 0b11 << 8;
+const TABLE_PAGE: usize = 64 << 10;
+/// Адрес в `GITS_BASER` (страницы 64 КиБ) — биты [47:16]; в CBASER — [51:12].
+const BASER_ADDR: u64 = 0x0000_ffff_ffff_0000;
+const CBASER_ADDR: u64 = 0x000f_ffff_ffff_f000;
+/// Адрес ITT в команде MAPD — биты [51:8].
+const ITT_ADDR: u64 = 0x000f_ffff_ffff_ff00;
+
+const CMD_SYNC: u64 = 0x05;
+const CMD_MAPD: u64 = 0x08;
+const CMD_MAPC: u64 = 0x09;
+const CMD_MAPTI: u64 = 0x0a;
+const CMD_INV: u64 = 0x0c;
+const CMD_DISCARD: u64 = 0x0f;
+const CMD_VALID: u64 = 1 << 63;
+
+/// Бит номера прерывания минус 1 в таблице настроек LPI: номера до 2^14, то есть LPI
+/// 8192..16383.
+const IDBITS: u32 = 13;
+const PROP_BYTES: usize = (1 << (IDBITS + 1)) - LPI_BASE as usize;
+/// Таблица ожидающих: бит на номер (2 КиБ), но выровнена на 64 КиБ — берётся блок 64 КиБ.
+const PEND_BYTES: usize = 64 << 10;
+/// Из LPI выдаются первые 64.
+const LPIS: u32 = 64;
+/// Байт настройки LPI: приоритет (как у прерываний драйверов) и бит разрешения.
+const LPI_ON: u8 = 0xa0 | 1;
+/// DeviceID — не больше 2^16 (таблица устройств — 512 КиБ при записи в 8 байт).
+const DEVBITS_MAX: u32 = 16;
+/// Коллекций в памяти (если ITS не держит их сам, GITS_TYPER.HCC = 0).
+const COLLECTIONS: usize = 64;
+const WAIT_NS: u64 = 100_000_000;
+
+struct State {
+    regs: Window,
+    base: u64,
+    cmdq: Block,
+    cwriter: usize,
+    /// Таблицы ITS (устройства, коллекции) — живут, пока ITS включён.
+    _tables: [Option<Block>; 2],
+    /// Таблица настроек LPI и таблица ожидающих загрузочного редистрибьютора.
+    prop: Block,
+    _pend: Block,
+    /// Адрес загрузочного редистрибьютора для MAPC и SYNC (поле RDbase, уже сдвинутое).
+    rdbase: u64,
+    itt_entry: usize,
+    dev_bits: u32,
+    /// Занятые LPI (бит i — LPI 8192 + i).
+    lpis: u64,
+}
+
+static ITS: SpinLock<Option<State>> = SpinLock::new(None);
+
+/// Сведения о запущенном ITS.
+#[derive(Clone, Copy, Debug)]
+pub struct Info {
+    pub base: u64,
+    pub dev_bits: u32,
+    pub itt_entry: usize,
+}
+
+fn wait(mut cond: impl FnMut() -> bool) -> bool {
+    let deadline = timer::now_ns().saturating_add(WAIT_NS);
+    loop {
+        if cond() {
+            return true;
+        }
+        if timer::now_ns() > deadline {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Запустить ITS по адресу `base` (из DT): LPI на загрузочном ЦП-ядре, таблицы, очередь
+/// команд, коллекция 0 — на него. `Ok(None)` — ITS нет.
+pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    let idbits = lpi_idbits().ok_or("GIC без LPI")?;
+    if idbits < IDBITS {
+        return Err("у GIC мало бит номера для LPI");
+    }
+    let regs = Window::map(base, ITS_SIZE).ok_or("окно ITS не отобразилось")?;
+    if regs.read32(GITS_CTLR) & CTLR_ENABLED != 0 {
+        regs.write32(GITS_CTLR, 0);
+    }
+    if !wait(|| regs.read32(GITS_CTLR) & CTLR_QUIESCENT != 0) {
+        return Err("ITS не успокоился");
+    }
+    let typer = regs.read64(GITS_TYPER);
+    if typer & 1 == 0 {
+        return Err("ITS без физических LPI");
+    }
+    let itt_entry = ((typer >> 4) & 0xf) as usize + 1;
+    let dev_bits = (((typer >> 13) & 0x1f) as u32 + 1).min(DEVBITS_MAX);
+    let pta = typer & (1 << 19) != 0;
+    let hcc = (typer >> 24) & 0xff;
+
+    let prop = Block::for_bytes(PROP_BYTES).ok_or("нет памяти под таблицы LPI")?;
+    let pend = Block::for_bytes(PEND_BYTES).ok_or("нет памяти под таблицы LPI")?;
+    let (procnum, rd_pa) = enable_lpis(prop.pa(), pend.pa(), IDBITS)?;
+    let rdbase = if pta { rd_pa & !0xffff } else { procnum << 16 };
+
+    let mut tables = [None, None];
+    for n in 0..8 {
+        let off = GITS_BASER + 8 * n;
+        let b = regs.read64(off);
+        let ty = (b >> BASER_TYPE) & 0b111;
+        let esize = ((b >> BASER_ESIZE) & 0x1f) as usize + 1;
+        let (entries, slot) = match ty {
+            BASER_TYPE_DEVICE => (1usize << dev_bits, 0),
+            BASER_TYPE_COLLECTION if hcc == 0 => (COLLECTIONS, 1),
+            _ => continue,
+        };
+        let bytes = (entries * esize).next_multiple_of(TABLE_PAGE);
+        let t = Block::for_bytes(bytes).ok_or("нет памяти под таблицы ITS")?;
+        let pages = (bytes / TABLE_PAGE) as u64;
+        regs.write64(
+            off,
+            BASER_VALID
+                | WB_IS
+                | (ty << BASER_TYPE)
+                | ((esize as u64 - 1) << BASER_ESIZE)
+                | (t.pa() & BASER_ADDR)
+                | BASER_PAGE_64K
+                | (pages - 1),
+        );
+        let back = regs.read64(off);
+        if back & BASER_PAGE_SIZE != BASER_PAGE_64K {
+            return Err("ITS не принял страницы таблиц по 64 КиБ");
+        }
+        if back & SHAREABILITY == 0 {
+            return Err("ITS читает таблицы некогерентно — пока не поддерживается");
+        }
+        tables[slot] = Some(t);
+    }
+    let cmdq = Block::for_bytes(CMDQ_BYTES).ok_or("нет памяти под очередь ITS")?;
+    // Размер — в страницах по 4 КиБ минус 1.
+    regs.write64(
+        GITS_CBASER,
+        BASER_VALID | WB_IS | (cmdq.pa() & CBASER_ADDR) | (CMDQ_BYTES / 4096 - 1) as u64,
+    );
+    regs.write64(GITS_CWRITER, 0);
+    arch::dma_wmb();
+    regs.write32(GITS_CTLR, CTLR_ENABLED);
+    let mut s = State {
+        regs,
+        base,
+        cmdq,
+        cwriter: 0,
+        _tables: tables,
+        prop,
+        _pend: pend,
+        rdbase,
+        itt_entry,
+        dev_bits,
+        lpis: 0,
+    };
+    s.submit([CMD_MAPC, 0, CMD_VALID | rdbase, 0])?;
+    s.submit([CMD_SYNC, 0, rdbase, 0])?;
+    s.wait_idle()?;
+    *ITS.lock() = Some(s);
+    Ok(Some(Info {
+        base,
+        dev_bits,
+        itt_entry,
+    }))
+}
+
+impl State {
+    /// Подать команду (32 байта).
+    fn submit(&mut self, cmd: [u64; 4]) -> Result<(), &'static str> {
+        let next = (self.cwriter + 32) % CMDQ_BYTES;
+        let regs = self.regs;
+        if !wait(|| regs.read64(GITS_CREADR) & QUEUE_OFFSET != next as u64) {
+            return Err("очередь команд ITS не освобождается");
+        }
+        let w = self.cwriter / 8;
+        for (i, &v) in cmd.iter().enumerate() {
+            self.cmdq.write(w + i, v);
+        }
+        arch::dma_wmb();
+        self.cwriter = next;
+        regs.write64(GITS_CWRITER, next as u64);
+        Ok(())
+    }
+
+    /// Дождаться исполнения всего поданного.
+    fn wait_idle(&self) -> Result<(), &'static str> {
+        let (regs, target) = (self.regs, self.cwriter as u64);
+        let done = wait(|| {
+            let r = regs.read64(GITS_CREADR);
+            r & QUEUE_OFFSET == target || r & CREADR_STALLED != 0
+        });
+        if regs.read64(GITS_CREADR) & CREADR_STALLED != 0 {
+            kprintln!("ITS: команда отвергнута — очередь встала");
+            return Err("ITS отверг команду");
+        }
+        if done {
+            Ok(())
+        } else {
+            Err("ITS не исполнил команды")
+        }
+    }
+
+    /// Байт настройки LPI с номером `i` (от 8192).
+    fn set_lpi(&mut self, i: u32, v: u8) {
+        let (w, shift) = (i as usize / 8, (i % 8) * 8);
+        let old = self.prop.read(w) & !(0xff << shift);
+        self.prop.write(w, old | (u64::from(v) << shift));
+        arch::dma_wmb();
+    }
+
+    fn run(&mut self, cmds: &[[u64; 4]]) -> Result<(), Error> {
+        for &c in cmds {
+            self.submit(c).map_err(|_| Error::Internal)?;
+        }
+        self.wait_idle().map_err(|_| Error::Internal)
+    }
+}
+
+/// Адрес звонка ITS для устройств (`GITS_TRANSLATER`); `None` — ITS не запущен.
+pub fn doorbell() -> Option<u64> {
+    ITS.lock().as_ref().map(|s| s.base + TRANSLATER)
+}
+
+/// Вектор MSI: событие 0 устройства → свой LPI (коллекция 0). Таблица трансляции
+/// устройства живёт с вектором.
+pub struct Vector {
+    pub lpi: u32,
+    device: u32,
+    itt: Block,
+}
+
+/// Завести вектор для устройства `device` (DeviceID).
+pub fn map_vector(device: u32) -> Result<Vector, Error> {
+    let mut g = ITS.lock();
+    let s = g.as_mut().ok_or(Error::NotSupported)?;
+    if device >> s.dev_bits != 0 {
+        return Err(Error::OutOfRange);
+    }
+    let i = (!s.lpis).trailing_zeros();
+    if i >= LPIS {
+        return Err(Error::NoResources);
+    }
+    // Событий — два (поле Size: бит номера события минус 1 = 0).
+    let itt = Block::for_bytes(s.itt_entry * 2).ok_or(Error::NoMemory)?;
+    s.lpis |= 1 << i;
+    s.set_lpi(i, LPI_ON);
+    let (dev, lpi) = (u64::from(device) << 32, LPI_BASE + i);
+    let r = s.run(&[
+        [CMD_MAPD | dev, 0, CMD_VALID | (itt.pa() & ITT_ADDR), 0],
+        [CMD_MAPTI | dev, u64::from(lpi) << 32, 0, 0],
+        [CMD_INV | dev, 0, 0, 0],
+        [CMD_SYNC, 0, s.rdbase, 0],
+    ]);
+    if let Err(e) = r {
+        let _ = s.run(&[[CMD_MAPD | dev, 0, 0, 0], [CMD_SYNC, 0, s.rdbase, 0]]);
+        s.set_lpi(i, 0);
+        s.lpis &= !(1 << i);
+        return Err(e);
+    }
+    Ok(Vector { lpi, device, itt })
+}
+
+/// Снять вектор: событие и устройство забыты ITS, LPI выключен и свободен. Не вышло (ITS
+/// не исполнил команды) — таблицу трансляции не отдавать.
+pub fn unmap_vector(v: Vector) {
+    let mut g = ITS.lock();
+    let Some(s) = g.as_mut() else {
+        return;
+    };
+    let dev = u64::from(v.device) << 32;
+    let i = v.lpi - LPI_BASE;
+    let r = s.run(&[
+        [CMD_DISCARD | dev, 0, 0, 0],
+        [CMD_MAPD | dev, 0, 0, 0],
+        [CMD_SYNC, 0, s.rdbase, 0],
+    ]);
+    s.set_lpi(i, 0);
+    s.lpis &= !(1 << i);
+    if r.is_err() {
+        core::mem::forget(v.itt);
+    }
+}

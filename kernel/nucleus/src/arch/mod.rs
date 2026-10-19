@@ -679,6 +679,20 @@ pub fn dsb_ishst() {
     unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
 }
 
+/// Записи в память, которую читает устройство (очереди и таблицы SMMU), видны ему раньше
+/// последующей записи в его регистр (DMB OSHST, как `dma_wmb` в Linux).
+pub fn dma_wmb() {
+    // SAFETY: только барьер.
+    unsafe { asm!("dmb oshst", options(nostack, preserves_flags)) };
+}
+
+/// Чтения памяти, которую пишет устройство, — не раньше чтения его регистра-указателя
+/// (DMB OSHLD).
+pub fn dma_rmb() {
+    // SAFETY: только барьер.
+    unsafe { asm!("dmb oshld", options(nostack, preserves_flags)) };
+}
+
 /// Новые записи таблиц страниц видны обходу таблиц (DSB ISHST; ISB).
 pub fn mapping_barrier() {
     // SAFETY: только барьеры.

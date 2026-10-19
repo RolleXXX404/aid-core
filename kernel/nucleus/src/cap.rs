@@ -100,6 +100,7 @@ pub fn retain_object(obj: ObjRef) {
         ObjKind::Mmio => dev::retain_mmio(obj.id),
         ObjKind::Interrupt => dev::retain_irq(obj.id),
         ObjKind::Ring => ring::retain(obj.id),
+        ObjKind::DmaDomain => crate::dma::retain(obj.id),
         _ => {}
     }
 }
@@ -121,6 +122,7 @@ fn release_object(obj: ObjRef) {
         ObjKind::Mmio => dev::release_mmio(obj.id),
         ObjKind::Interrupt => dev::release_irq(obj.id),
         ObjKind::Ring => ring::release(obj.id),
+        ObjKind::DmaDomain => crate::dma::release(obj.id),
         _ => {}
     }
 }

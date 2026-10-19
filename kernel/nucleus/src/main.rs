@@ -13,6 +13,7 @@ mod cap;
 mod channel;
 mod console;
 mod dev;
+mod dma;
 mod excmsg;
 mod frames;
 mod handoff;
@@ -26,6 +27,7 @@ mod mmio;
 mod nest;
 mod notify;
 mod panic;
+mod pcie;
 mod percore;
 mod platform;
 mod process;
@@ -35,6 +37,7 @@ mod sched;
 mod schedctx;
 mod selftest;
 mod sleep;
+mod smmu;
 mod smp;
 mod summary;
 mod thread;
@@ -261,7 +264,7 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     mm::finish_switch();
     // Старые ссылки в DTB были физическими — перечитать через линейное отображение.
     // SAFETY: DTB лежит в ОЗУ, а ОЗУ отображено линейно; содержимое не менялось.
-    match unsafe { Fdt::from_raw(mm::phys_to_virt(state.dtb) as *const u8) } {
+    let io = match unsafe { Fdt::from_raw(mm::phys_to_virt(state.dtb) as *const u8) } {
         Ok(fdt) => {
             let mut platform = platform::discover(&fdt);
             // Путь UEFI: память, пакет и параметры — снова из BootInfo, а не из DT.
@@ -272,9 +275,10 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
                 platform.apply_boot_info(&info);
             }
             state.platform = platform;
+            platform::discover_io(&fdt)
         }
         Err(e) => panic!("DTB по линейному адресу: {e}"),
-    }
+    };
     summary::stage("mmu");
     summary::print_mm(state);
     frames::init();
@@ -290,8 +294,59 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     if let Err(e) = ipi::init() {
         panic!("почтовые ящики: {e}");
     }
-    let devices = dev::init(&state.platform);
-    kprintln!("Устройства для драйверов EL0: {devices} (virtio-mmio)");
+    // ITS — до устройств: MSI функций PCI идут через него (ADR 034).
+    match irq::its::init(state.platform.gic.and_then(|g| g.its)) {
+        Ok(Some(i)) => {
+            kprintln!(
+                "ITS {:#x}: DeviceID до 2^{}, запись ITT {} байт; LPI — на загрузочном ЦП-ядре",
+                i.base,
+                i.dev_bits,
+                i.itt_entry
+            );
+            kprintln!(
+                "@aid:its base={:#x} dev_bits={} itt_entry={}",
+                i.base,
+                i.dev_bits,
+                i.itt_entry
+            );
+        }
+        Ok(None) => {}
+        Err(e) => kprintln!("ITS: не запущен — {e}; MSI нет"),
+    }
+    // SMMU — до устройств: StreamID функций PCI — только у запущенной SMMU.
+    match smmu::init(&io) {
+        Ok(Some(i)) => {
+            kprintln!(
+                "SMMUv3 {:#x}: StreamID до 2^{}, таблица потоков {}, гранула доменов {}, OAS {} бит{}; DMA без домена блокируется",
+                i.base,
+                i.sid_bits,
+                if i.two_level {
+                    "двухуровневая"
+                } else {
+                    "линейная"
+                },
+                i.granule.name(),
+                i.oas_bits,
+                if i.stage2 {
+                    ", есть этап 2"
+                } else {
+                    ""
+                }
+            );
+            kprintln!(
+                "@aid:smmu base={:#x} sid_bits={} two_level={} granule={} oas={}",
+                i.base,
+                i.sid_bits,
+                u8::from(i.two_level),
+                i.granule.name(),
+                i.oas_bits
+            );
+        }
+        Ok(None) => {}
+        Err(e) => kprintln!("SMMUv3: не запущена — {e}; DMA через неё запрещён"),
+    }
+    let devices = dev::init(&state.platform, &io);
+    kprintln!("Устройства для драйверов EL0: {devices} (virtio-mmio и мосты PCIe)");
     kprintln!("@aid:devices count={devices}");
     if let Some(core) = percore::current() {
         core.online.store(1, core::sync::atomic::Ordering::Release);

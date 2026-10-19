@@ -98,6 +98,7 @@ pub enum ObjKind {
     Interrupt = obj::INTERRUPT,
     Dma = obj::DMA,
     Ring = obj::RING,
+    DmaDomain = obj::DMA_DOMAIN,
 }
 
 impl ObjKind {
@@ -215,17 +216,15 @@ pub struct Granted {
     pub badge: u64,
 }
 
-/// Дескриптор в пространстве пользователя. Ноль никогда не действителен: слот 0 не
-/// выдаётся.
+/// Дескриптор в пространстве пользователя (10.1): младшие `k` бит — индекс слота, старшие
+/// `32 − k` — его поколение; `k` — сколько бит нужно индексу таблицы
+/// (`CSpace::INDEX_BITS`): у CSpace ядра на 256 слотов поколение занимает 24 бита. Ноль
+/// никогда не действителен: слот 0 не выдаётся.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Handle(pub u32);
 
 impl Handle {
     pub const INVALID: Handle = Handle(0);
-
-    const fn new(index: usize, generation: u8) -> Handle {
-        Handle(((index as u32) << 8) | generation as u32)
-    }
 
     /// Дескриптор из регистра: старшие 32 бита должны быть нулями.
     pub const fn from_raw(v: u64) -> Option<Handle> {
@@ -240,12 +239,14 @@ impl Handle {
         self.0 as u64
     }
 
-    pub const fn index(self) -> usize {
-        (self.0 >> 8) as usize
+    /// Индекс слота при `bits` битах индекса — как есть, до маскирования (`IndexGuard`).
+    pub const fn slot_index(self, bits: u32) -> usize {
+        (self.0 & ((1 << bits) - 1)) as usize
     }
 
-    pub const fn generation(self) -> u8 {
-        self.0 as u8
+    /// Поколение слота при `bits` битах индекса.
+    pub const fn generation(self, bits: u32) -> u32 {
+        self.0 >> bits
     }
 }
 
@@ -371,14 +372,12 @@ impl<const N: usize> Revokers<N> {
     }
 }
 
-/// Слот скрыт (`CSpace::hide`): capability на месте, но ни один дескриптор её не находит.
-const HIDDEN: u16 = 1 << 8;
-
 #[derive(Clone, Copy)]
 struct Slot {
-    /// Поколение (младшие 8 бит) и признак `HIDDEN` — одно слово: скрытый слот не совпадает
-    /// ни с одним дескриптором, и проверка дескриптора остаётся одним сравнением.
-    tag: u16,
+    /// Поколение (`CSpace::GENERATION`) и бит над ним — признак скрытия (`CSpace::HIDDEN`):
+    /// одно слово, скрытый слот не совпадает ни с одним дескриптором, и проверка
+    /// дескриптора остаётся одним сравнением.
+    tag: u32,
     cap: Cap,
 }
 
@@ -388,7 +387,7 @@ pub struct CSpace<const N: usize, G: IndexGuard = Arith> {
     slots: [Slot; N],
     used: usize,
     /// С какого слота (считая от 1) начинать поиск свободного: слоты занимаются по
-    /// кругу, чтобы 8-битное поколение одного слота переполнялось как можно реже.
+    /// кругу, чтобы поколение одного слота переполнялось как можно реже.
     /// Начальное состояние таблицы — сплошь нули: статическая CSpace ложится в .bss.
     cursor: usize,
     guard: PhantomData<fn() -> G>,
@@ -401,6 +400,14 @@ impl<const N: usize, G: IndexGuard> Default for CSpace<N, G> {
 }
 
 impl<const N: usize, G: IndexGuard> CSpace<N, G> {
+    /// Бит индекса в дескрипторе — сколько нужно номеру последнего слота; поколению —
+    /// остальные.
+    pub const INDEX_BITS: u32 = usize::BITS - (N - 1).leading_zeros();
+    /// Слот скрыт (`hide`): capability на месте, но ни один дескриптор её не находит.
+    const HIDDEN: u32 = 1 << (32 - Self::INDEX_BITS);
+    /// Поколение слота идёт по кругу в пределах этих бит.
+    const GENERATION: u32 = Self::HIDDEN - 1;
+
     pub const fn new() -> Self {
         assert!(N >= 2 && N <= 1 << 24);
         CSpace {
@@ -425,34 +432,39 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
     /// Слот по дескриптору; индекс маскируется до обращения к таблице.
     #[inline(always)]
     fn index(&self, h: Handle) -> Result<usize, CapError> {
-        let i = G::clamp(h.index(), N);
+        let i = G::clamp(h.slot_index(Self::INDEX_BITS), N);
         let slot = &self.slots[i];
-        if i == 0 || slot.cap.is_null() || slot.tag != u16::from(h.generation()) {
+        if i == 0 || slot.cap.is_null() || slot.tag != h.generation(Self::INDEX_BITS) {
             return Err(CapError::InvalidHandle);
         }
         Ok(i)
     }
 
-    /// Освободить слот: поколение растёт, старые копии номера протухают; признак скрытия
-    /// снимается.
+    /// Освободить слот: поколение растёт (по кругу), старые копии номера протухают;
+    /// признак скрытия снимается.
     fn take_slot(&mut self, i: usize) -> Cap {
         let slot = &mut self.slots[i];
         let cap = core::mem::replace(&mut slot.cap, Cap::NULL);
-        slot.tag = u16::from((slot.tag as u8).wrapping_add(1));
+        slot.tag = (slot.tag & Self::GENERATION).wrapping_add(1) & Self::GENERATION;
         self.used -= 1;
         cap
     }
 
     /// Слот скрытой capability дескриптора `h` (`hide`): тот самый слот, всё ещё скрытый.
     fn hidden_slot(&self, h: Handle) -> Option<usize> {
-        let i = G::clamp(h.index(), N);
+        let i = G::clamp(h.slot_index(Self::INDEX_BITS), N);
         let slot = &self.slots[i];
-        (i != 0 && !slot.cap.is_null() && slot.tag == u16::from(h.generation()) | HIDDEN)
+        (i != 0 && !slot.cap.is_null() && slot.tag == h.generation(Self::INDEX_BITS) | Self::HIDDEN)
             .then_some(i)
     }
 
-    /// Положить capability; ссылку на объект вызывающий уже учёл.
-    pub fn insert(&mut self, cap: Cap) -> Result<Handle, CapError> {
+    /// Дескриптор слота `i` с поколением из `tag` (признак скрытия в номер не входит).
+    const fn handle(i: usize, tag: u32) -> Handle {
+        Handle(((tag & Self::GENERATION) << Self::INDEX_BITS) | i as u32)
+    }
+
+    /// Занять свободный слот; ссылку на объект вызывающий уже учёл.
+    fn place(&mut self, cap: Cap) -> Result<usize, CapError> {
         if cap.is_null() {
             return Err(CapError::InvalidHandle);
         }
@@ -464,8 +476,23 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
         self.slots[i].cap = cap;
         self.used += 1;
         self.cursor = i % (N - 1);
+        Ok(i)
+    }
+
+    /// Положить capability; ссылку на объект вызывающий уже учёл.
+    pub fn insert(&mut self, cap: Cap) -> Result<Handle, CapError> {
+        let i = self.place(cap)?;
         // Свободный слот не скрыт: `take_slot` снимает признак.
-        Ok(Handle::new(i, self.slots[i].tag as u8))
+        Ok(Self::handle(i, self.slots[i].tag))
+    }
+
+    /// Положить capability сразу скрытой, как после `hide`: слот занят, дескриптор её не
+    /// находит до `unhide` (или `drop_hidden`); ссылку на объект вызывающий уже учёл. Так
+    /// ядро держит место под дескриптор, который откроет только успех всего вызова.
+    pub fn insert_hidden(&mut self, cap: Cap) -> Result<Handle, CapError> {
+        let i = self.place(cap)?;
+        self.slots[i].tag |= Self::HIDDEN;
+        Ok(Self::handle(i, self.slots[i].tag))
     }
 
     /// Забрать capability из слота как есть — без проверки прав и отзыва и без учёта
@@ -652,8 +679,14 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
         if !slot.cap.rights.contains(need) {
             return Err(CapError::AccessDenied);
         }
-        slot.tag |= HIDDEN;
+        slot.tag |= Self::HIDDEN;
         Ok(slot.cap)
+    }
+
+    /// Скрытая capability дескриптора `h` — копия (слот её держит по-прежнему); `None` —
+    /// слота уже нет или он не скрыт.
+    pub fn hidden(&self, h: Handle) -> Option<Cap> {
+        self.hidden_slot(h).map(|i| self.slots[i].cap)
     }
 
     /// Вернуть скрытую capability: дескриптор `h` снова действителен. `false` — слота уже
@@ -662,7 +695,7 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
         let Some(i) = self.hidden_slot(h) else {
             return false;
         };
-        self.slots[i].tag &= !HIDDEN;
+        self.slots[i].tag &= !Self::HIDDEN;
         true
     }
 
@@ -797,7 +830,11 @@ mod tests {
         );
         assert_eq!(cs.lookup_fast(h, ObjKind::Log, Rights::READ), None, "права");
         assert_eq!(
-            cs.lookup_fast(Handle(h.0 ^ 1), ObjKind::Log, Rights::WRITE),
+            cs.lookup_fast(
+                Handle(h.0 ^ (1 << CSpace::<16>::INDEX_BITS)),
+                ObjKind::Log,
+                Rights::WRITE
+            ),
             None,
             "поколение"
         );
@@ -839,7 +876,7 @@ mod tests {
                 "{kind:?} {need:?}"
             );
         }
-        let stale = Handle(h.0 ^ 1);
+        let stale = Handle(h.0 ^ (1 << CSpace::<16>::INDEX_BITS));
         assert_eq!(
             cs.lookup_simple(stale, ObjKind::Log, Rights::WRITE),
             Err(CapError::InvalidHandle)
@@ -923,15 +960,64 @@ mod tests {
             Err(CapError::Full),
             "слот 0 не выдаётся"
         );
-        let reused = Handle::new(a.index(), a.generation().wrapping_add(1));
+        let k = CSpace::<4>::INDEX_BITS;
+        let reused = CSpace::<4>::handle(a.slot_index(k), a.generation(k) + 1);
         assert!(cs.get(reused).is_ok(), "по кругу дошли до слота a");
         assert_ne!(reused, a, "слот переиспользован, поколение другое");
         assert_eq!(cs.get(a), Err(CapError::InvalidHandle));
+        assert_eq!(cs.insert(Cap::NULL), Err(CapError::InvalidHandle));
+        // Индекс за таблицей (её размер — не степень двойки) маскируется в пустой слот 0.
+        let mut five = CSpace::<5>::new();
+        o.grant(&mut five, LOG, Rights::ALL);
+        assert_eq!(CSpace::<5>::INDEX_BITS, 3);
         assert_eq!(
-            cs.get(Handle::new((1 << 24) - 1, 0)),
+            five.get(CSpace::<5>::handle(7, 0)),
             Err(CapError::InvalidHandle)
         );
-        assert_eq!(cs.insert(Cap::NULL), Err(CapError::InvalidHandle));
+    }
+
+    #[test]
+    fn generation_takes_bits_left_by_index() {
+        assert_eq!(CSpace::<2>::INDEX_BITS, 1);
+        assert_eq!(CSpace::<4>::INDEX_BITS, 2);
+        assert_eq!(
+            CSpace::<256>::INDEX_BITS,
+            8,
+            "у CSpace ядра поколение — 24 бита"
+        );
+        assert_eq!(CSpace::<257>::INDEX_BITS, 9);
+        assert_eq!(CSpace::<{ 1 << 24 }>::INDEX_BITS, 24);
+        // 8-битное поколение возвращало старый номер на 256-м занятии слота; теперь — нет.
+        let (mut cs, mut o) = (CSpace::<2>::new(), Objs::default());
+        let first = o.grant(&mut cs, LOG, Rights::ALL);
+        let mut h = first;
+        for _ in 0..300 {
+            cs.close(h, &mut o).unwrap();
+            h = o.grant(&mut cs, LOG, Rights::ALL);
+            assert_ne!(h, first, "протухший номер не ожил");
+        }
+        assert_eq!(cs.get(first), Err(CapError::InvalidHandle));
+        assert_eq!(
+            (h.slot_index(1), h.generation(1)),
+            (1, 300),
+            "тот же слот, поколение 300"
+        );
+    }
+
+    #[test]
+    fn generation_wraps_within_its_bits() {
+        type K = CSpace<256>;
+        let (mut cs, mut o) = (K::new(), Objs::default());
+        let h = o.grant(&mut cs, LOG, Rights::ALL);
+        let i = h.slot_index(K::INDEX_BITS);
+        // Последнее поколение слота: следующее — снова 0, а признак скрытия не задет.
+        cs.slots[i].tag = K::GENERATION;
+        let last = K::handle(i, K::GENERATION);
+        assert_eq!(last.0 >> K::INDEX_BITS, (1 << 24) - 1, "24 бита поколения");
+        cs.hide(last, Rights::NONE, &mut o).unwrap();
+        assert!(cs.drop_hidden(last, &mut o));
+        assert_eq!(cs.slots[i].tag, 0, "по кругу, без признака скрытия");
+        assert_eq!(o.log_refs(), 0);
     }
 
     #[test]
@@ -940,7 +1026,12 @@ mod tests {
         let a = o.grant(&mut cs, LOG, Rights::ALL);
         cs.close(a, &mut o).unwrap();
         let b = o.grant(&mut cs, LOG, Rights::ALL);
-        assert_ne!(a.index(), b.index(), "свободные слоты занимаются по кругу");
+        let k = CSpace::<4>::INDEX_BITS;
+        assert_ne!(
+            a.slot_index(k),
+            b.slot_index(k),
+            "свободные слоты занимаются по кругу"
+        );
     }
 
     #[test]
@@ -1126,7 +1217,17 @@ mod tests {
             Err(CapError::AccessDenied)
         );
         assert_eq!(cs.hide(h, Rights::TRANSFER, &mut o).unwrap().obj, LOG);
-        assert_eq!(cs.get(h), Err(CapError::InvalidHandle), "дескриптор не находит");
+        assert_eq!(
+            cs.get(h),
+            Err(CapError::InvalidHandle),
+            "дескриптор не находит"
+        );
+        assert_eq!(
+            cs.hidden(h).map(|c| c.obj),
+            Some(LOG),
+            "скрытую видит только ядро"
+        );
+        assert!(cs.hidden(k).is_none(), "нескрытая — не скрытая");
         assert_eq!(
             cs.hide(h, Rights::NONE, &mut o),
             Err(CapError::InvalidHandle),
@@ -1134,21 +1235,54 @@ mod tests {
         );
         // Скрытый слот не достаётся вставке: в CSpace на 3 слота ещё одна capability, и всё.
         let third = o.grant(&mut cs, CLOCK, Rights::READ);
-        assert_eq!(cs.insert(Cap::new(CLOCK, Rights::READ)), Err(CapError::Full));
+        assert_eq!(
+            cs.insert(Cap::new(CLOCK, Rights::READ)),
+            Err(CapError::Full)
+        );
         assert_eq!(cs.count(), 3);
         assert!(cs.unhide(h));
         assert!(!cs.unhide(h), "уже не скрыт");
-        assert_eq!(cs.get(h).unwrap().obj, LOG, "прежний дескриптор снова годен");
+        assert_eq!(
+            cs.get(h).unwrap().obj,
+            LOG,
+            "прежний дескриптор снова годен"
+        );
         assert_eq!(o.log_refs(), 1);
         cs.hide(h, Rights::NONE, &mut o).unwrap();
         assert!(cs.drop_hidden(h, &mut o));
         assert!(!cs.drop_hidden(h, &mut o));
         assert_eq!((cs.count(), o.log_refs()), (2, 0), "ссылка отпущена");
         let reused = cs.insert(Cap::new(LOG, Rights::READ)).unwrap();
-        assert_eq!(reused.index(), h.index());
+        let k = CSpace::<4>::INDEX_BITS;
+        assert_eq!(reused.slot_index(k), h.slot_index(k));
         assert_ne!(reused, h, "поколение выросло: старый номер протух");
         assert!(!cs.unhide(h));
         let _ = (k, third);
+    }
+
+    #[test]
+    fn inserted_hidden_waits_for_decision() {
+        let (mut cs, mut o) = (CSpace::<3>::new(), Objs::default());
+        let h = cs.insert_hidden(Cap::new(LOG, Rights::ALL)).unwrap();
+        o.retain(LOG);
+        assert_eq!(
+            cs.get(h),
+            Err(CapError::InvalidHandle),
+            "до решения не находится"
+        );
+        assert_eq!(cs.count(), 1, "слот уже занят");
+        let g = cs.insert_hidden(Cap::new(CLOCK, Rights::READ)).unwrap();
+        o.retain(CLOCK);
+        assert_eq!(
+            cs.insert(Cap::new(LOG, Rights::READ)),
+            Err(CapError::Full),
+            "скрытые держат места"
+        );
+        assert!(cs.unhide(h));
+        assert_eq!(cs.get(h).unwrap().obj, LOG, "открыт под выданным номером");
+        assert!(cs.drop_hidden(g, &mut o));
+        assert_eq!(o.refs[ObjKind::Clock.code() as usize], 0, "ссылка отпущена");
+        assert_eq!((cs.count(), o.log_refs()), (1, 1));
     }
 
     #[test]
@@ -1158,7 +1292,10 @@ mod tests {
         cs.hide(h, Rights::NONE, &mut o).unwrap();
         assert_eq!(cs.clear(&mut o), 1);
         assert_eq!((cs.count(), o.log_refs()), (0, 0));
-        assert!(!cs.unhide(h) && !cs.drop_hidden(h, &mut o), "слота больше нет");
+        assert!(
+            !cs.unhide(h) && !cs.drop_hidden(h, &mut o),
+            "слота больше нет"
+        );
     }
 
     #[test]

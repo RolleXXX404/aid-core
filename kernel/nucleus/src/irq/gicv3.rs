@@ -25,7 +25,17 @@ const CTLR_GRP1: u32 = 1 << 1;
 const GICR_CTLR: usize = 0x0000;
 const GICR_TYPER: usize = 0x0008;
 const GICR_WAKER: usize = 0x0014;
+const GICR_PROPBASER: usize = 0x0070;
+const GICR_PENDBASER: usize = 0x0078;
 const GICR_CTLR_RWP: u32 = 1 << 3;
+const GICR_CTLR_ENABLE_LPIS: u32 = 1 << 0;
+/// GICD_TYPER: LPI поддерживаются; IDbits — бит номера прерывания минус 1.
+const TYPER_LPIS: u32 = 1 << 17;
+const TYPER_PLPIS: u64 = 1 << 0;
+/// Таблицы LPI: Write-Back с выделением (RaWaWb), внутренняя разделяемость.
+const LPI_TABLE_WB_IS: u64 = (0b111 << 7) | (0b01 << 10);
+const LPI_SHAREABILITY: u64 = 0b11 << 10;
+const PENDBASER_PTZ: u64 = 1 << 62;
 const WAKER_SLEEP: u32 = 1 << 1;
 const WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
 const TYPER_VLPIS: u64 = 1 << 1;
@@ -44,6 +54,8 @@ const SPIN: u32 = 1_000_000;
 pub struct GicV3 {
     dist: Mmio,
     redist: Mmio,
+    /// Физический адрес окна редистрибьюторов (ITS с GITS_TYPER.PTA адресует их так).
+    redist_pa: u64,
     redist_size: usize,
     stride: usize,
     /// Смещение редистрибьютора каждого ЦП-ядра в окне + 1 (0 — ещё не найден).
@@ -65,6 +77,7 @@ impl GicV3 {
     pub fn new(
         dist: Mmio,
         redist: Mmio,
+        redist_pa: u64,
         redist_size: usize,
         stride: usize,
     ) -> Result<GicV3, &'static str> {
@@ -72,6 +85,7 @@ impl GicV3 {
         let gic = GicV3 {
             dist,
             redist,
+            redist_pa,
             redist_size,
             stride,
             rds: [const { AtomicUsize::new(0) }; MAX_CORES],
@@ -150,6 +164,54 @@ impl GicV3 {
         icc::set_ctlr(icc::ctlr() | (1 << 1));
         icc::set_igrpen1(1);
         Ok(())
+    }
+
+    /// Бит номера прерывания минус 1, если GIC поддерживает LPI (GICD_TYPER).
+    pub fn lpi_idbits(&self) -> Option<u32> {
+        let typer = self.dist.read32(GICD_TYPER);
+        (typer & TYPER_LPIS != 0).then_some((typer >> 19) & 0x1f)
+    }
+
+    /// Включить LPI на редистрибьюторе текущего ЦП-ядра: таблица настроек LPI `prop` (общая,
+    /// `idbits` — бит номера минус 1) и своя таблица ожидающих `pend` (обнулена, выровнена на
+    /// 64 КиБ). Ответ — адрес редистрибьютора для команд ITS: номер процессора
+    /// (GICR_TYPER.Processor_Number) и физический адрес кадра.
+    pub fn enable_lpis(
+        &self,
+        prop: u64,
+        pend: u64,
+        idbits: u32,
+    ) -> Result<(u64, u64), &'static str> {
+        let index = percore::current_index().ok_or("GICv3: номер ЦП-ядра не задан")?;
+        let off = self
+            .rds
+            .get(index)
+            .map(|r| r.load(Ordering::Acquire))
+            .and_then(|o| o.checked_sub(1))
+            .ok_or("GICv3: редистрибьютор не найден")?;
+        let rd = self.redist.offset(off);
+        let typer = rd.read64(GICR_TYPER);
+        if typer & TYPER_PLPIS == 0 {
+            return Err("редистрибьютор без физических LPI");
+        }
+        if rd.read32(GICR_CTLR) & GICR_CTLR_ENABLE_LPIS != 0 {
+            return Err("LPI уже включены (прошивкой): таблицы не сменить");
+        }
+        rd.write64(GICR_PROPBASER, prop | LPI_TABLE_WB_IS | u64::from(idbits));
+        // Таблицы — когерентные (разделяемость принята): обслуживание кэша не нужно.
+        if rd.read64(GICR_PROPBASER) & LPI_SHAREABILITY == 0 {
+            return Err("GIC читает таблицы LPI некогерентно — пока не поддерживается");
+        }
+        rd.write64(GICR_PENDBASER, pend | LPI_TABLE_WB_IS | PENDBASER_PTZ);
+        arch::dsb_ishst();
+        rd.write32(GICR_CTLR, rd.read32(GICR_CTLR) | GICR_CTLR_ENABLE_LPIS);
+        wait_clear(rd, GICR_CTLR, GICR_CTLR_RWP, "GICR: RWP не сбросился")?;
+        Ok(((typer >> 8) & 0xffff, self.redist_pa + off as u64))
+    }
+
+    /// Завершить LPI: у них нет активного состояния — только сброс приоритета (EOIR).
+    pub fn eoi_lpi(&self, raw: u32) {
+        icc::set_eoir1(u64::from(raw));
     }
 
     /// Редистрибьютор текущего ЦП-ядра.

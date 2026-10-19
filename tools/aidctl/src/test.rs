@@ -136,6 +136,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             timeout: Duration::from_secs(90),
             initrd: Some(package.clone()),
             console: run::console_files(root),
+            smmu: case.smmu,
             ..Machine::default()
         };
         if case.uefi {

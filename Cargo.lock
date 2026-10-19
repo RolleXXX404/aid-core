@@ -104,7 +104,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-pcid"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+]
+
+[[package]]
 name = "aid-probe"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+]
+
+[[package]]
+name = "aid-ringcheck"
 version = "0.1.0"
 dependencies = [
  "aid-abi",

@@ -60,3 +60,51 @@ impl Mmio {
         unsafe { ((self.base + off) as *mut u64).write_volatile(v) }
     }
 }
+
+/// Окно регистров с границей: отображается целиком на всё время жизни ядра, а смещение за
+/// окном — ошибка ядра (паника), а не обращение к чужим регистрам. Драйверам ядра без
+/// `unsafe` (SMMU, ECAM).
+#[derive(Clone, Copy)]
+pub struct Window {
+    mmio: Mmio,
+    size: usize,
+}
+
+impl Window {
+    /// Отобразить `[pa, pa + size)` как Device-nGnRE.
+    pub fn map(pa: u64, size: u64) -> Option<Window> {
+        let va = crate::mm::ioremap(pa, size)?;
+        // SAFETY: `ioremap` отобразил окно целиком и навсегда; смещения проверяет `at`.
+        let mmio = unsafe { Mmio::new(va) };
+        Some(Window {
+            mmio,
+            size: usize::try_from(size).ok()?,
+        })
+    }
+
+    fn at(&self, off: usize, width: usize) -> Mmio {
+        match off.checked_add(width) {
+            Some(end) if end <= self.size && off.is_multiple_of(width) => self.mmio,
+            _ => panic!(
+                "регистр {off:#x} (по {width} байт) вне окна {:#x}",
+                self.size
+            ),
+        }
+    }
+
+    pub fn read32(&self, off: usize) -> u32 {
+        self.at(off, 4).read32(off)
+    }
+
+    pub fn write32(&self, off: usize, v: u32) {
+        self.at(off, 4).write32(off, v)
+    }
+
+    pub fn read64(&self, off: usize) -> u64 {
+        self.at(off, 8).read64(off)
+    }
+
+    pub fn write64(&self, off: usize, v: u64) {
+        self.at(off, 8).write64(off, v)
+    }
+}

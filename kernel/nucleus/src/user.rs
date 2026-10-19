@@ -6,7 +6,8 @@ use core::sync::atomic::Ordering;
 
 use aid_abi::ipc::MsgInfo;
 use aid_abi::{
-    ABI_VERSION, DEBUG_WRITE_MAX, Error, SPAWN_CAPS_MAX, StartInfo, features, sys, thread_state,
+    ABI_VERSION, DEBUG_WRITE_MAX, Error, SPAWN_CAPS_MAX, StartInfo, features, spawn_fault, sys,
+    thread_state,
 };
 use aid_bootpkg::{Kind, Package};
 use aid_cap::{Cap, CapError, Granted, Handle, ObjKind, ObjRef, Objects, Rights};
@@ -89,6 +90,8 @@ const TIMER_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MANAGE);
 const RING_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::READ).union(Rights::WRITE);
 /// Права capability нового потока и процесса init на себя.
 const THREAD_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MANAGE).union(Rights::TERMINATE);
+/// Права capability домена DMA: отображать объекты памяти, привязывать уведомление.
+const DMA_DOMAIN_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MAP).union(Rights::MANAGE);
 
 /// init: номер процесса и что делать после его завершения.
 struct Init {
@@ -553,12 +556,13 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         percore::total(|c| &c.ipc_slow)
     );
     kprintln!(
-        "@aid:objs channels={} timers={} rings={} sleeps={} polls={}",
+        "@aid:objs channels={} timers={} rings={} sleeps={} polls={} dma_domains={}",
         crate::channel::live(),
         crate::ktimer::live(),
         crate::ring::live(),
         crate::ring::sleep_timers(),
-        crate::ring::polled()
+        crate::ring::polled(),
+        crate::dma::live()
     );
     kprintln!(
         "@aid:devices claimed={} irqs={}",
@@ -642,7 +646,11 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
                 | features::RING_DEADLINE
                 | features::RING_POLL
                 | features::RING_WAITING
-                | features::RING_CHAIN,
+                | features::RING_CHAIN
+                | features::DMA_DOMAIN
+                | features::MSI
+                | features::PCI_BUS
+                | features::IPC_CAPS,
             mm::state().granule.size(),
             0,
         ]),
@@ -687,11 +695,17 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|c| crate::ktimer::set(c.obj.id, a[1], a[2], a[3]))
             .map(|_| [0; 4]),
         sys::DEVICE_INFO => lookup(pid, a[0], ObjKind::Devices, Rights::INSPECT).and_then(|_| {
-            let d = u32::try_from(a[1])
+            let e = u32::try_from(a[1])
                 .ok()
                 .and_then(crate::dev::info)
                 .ok_or(Error::NotFound)?;
-            Ok([d.kind, d.base, d.size, u64::from(d.intid)])
+            let ids = e.pci.map_or(0, |p| p.ids);
+            Ok([
+                e.dev.kind,
+                e.dev.base,
+                e.dev.size,
+                u64::from(e.dev.intid) | (u64::from(ids) << 32),
+            ])
         }),
         sys::DEVICE_CLAIM => device_claim(pid, a[0], a[1]),
         sys::MMIO_READ => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
@@ -709,6 +723,25 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|_| lookup(pid, a[1], ObjKind::MemObj, DMA_RIGHTS))
             .and_then(|c| crate::vm::dma_addr(c.obj.id, a[2]))
             .map(|pa| [pa, 0, 0, 0]),
+        sys::DMA_MAP => dma_map(pid, a),
+        sys::DMA_UNMAP => lookup(pid, a[0], ObjKind::DmaDomain, Rights::MAP)
+            .and_then(|c| crate::dma::unmap(c.obj.id, a[1], a[2]))
+            .map(|_| [0; 4]),
+        sys::DMA_INFO => lookup(pid, a[0], ObjKind::DmaDomain, Rights::INSPECT)
+            .and_then(|c| crate::dma::info(c.obj.id))
+            .map(|(faults, last, maps)| [faults, last, maps, 0]),
+        sys::DMA_BIND => dma_bind(pid, a[0], a[1], a[2]),
+        sys::PCI_HOST_INFO => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
+            .and_then(|c| crate::dev::pci_host_info(c.obj.id, a[1]))
+            .map(|(x, y)| [x, y, 0, 0]),
+        sys::PCI_ATTACH => {
+            let host = lookup(pid, a[0], ObjKind::Mmio, Rights::MANAGE)?;
+            let rid = u32::try_from(a[1]).map_err(|_| Error::OutOfRange)?;
+            crate::dev::pci_attach(host.obj.id, rid).map(|i| [u64::from(i), 0, 0, 0])
+        }
+        sys::MMIO_REGION => lookup(pid, a[0], ObjKind::Mmio, Rights::INSPECT)
+            .and_then(|c| crate::dev::region(c.obj.id, a[1]))
+            .map(|(base, size)| [base, size, 0, 0]),
         sys::PROCESS_CREATE => process_create(pid, a),
         sys::HANDLE_GIVE => handle_give(pid, a[0], a[1], false).map(|(v, _)| v),
         sys::BOOTPKG_READ => bootpkg_read(pid, a),
@@ -885,10 +918,10 @@ pub fn ring_op(
                 Err(e) => return Op::fail(e),
             };
             if nr == sys::IPC_TRY_SEND {
-                return done(ipc::ring_try_send(ep.obj.id, ep.badge, &msg).map(|()| [0; 4]));
+                return done(ipc::ring_try_send(ep.obj.id, ep.badge, pid, &msg).map(|()| [0; 4]));
             }
-            let reply = call.then_some((a[2], pid));
-            match crate::ring::arm_send(origin, ep.obj.id, ep.badge, &msg, reply) {
+            let reply = call.then_some(a[2]);
+            match crate::ring::arm_send(origin, pid, ep.obj.id, ep.badge, &msg, reply) {
                 Ok(()) => Op::Wait(0),
                 Err(e) => Op::fail(e),
             }
@@ -912,7 +945,7 @@ pub fn ring_op(
             if a[2..6].iter().any(|&x| x != 0) {
                 return Op::fail(Error::InvalidArgs);
             }
-            done(ring_msg(pid, a[1]).and_then(|m| ipc::ring_reply(a[0], &m).map(|()| [0; 4])))
+            done(ring_msg(pid, a[1]).and_then(|m| ipc::ring_reply(a[0], pid, &m).map(|()| [0; 4])))
         }
         // Ответить (x2 — право, 0 — без ответа; x3 — сообщение) и ждать следующее: x0 —
         // точка входа, x1 — группа. Ответ без клиента — не ошибка, как у вызова.
@@ -925,7 +958,7 @@ pub fn ring_op(
                 Err(e) => return Op::fail(e),
             };
             if a[2] != 0 {
-                match ring_msg(pid, a[3]).and_then(|m| ipc::ring_reply(a[2], &m)) {
+                match ring_msg(pid, a[3]).and_then(|m| ipc::ring_reply(a[2], pid, &m)) {
                     Ok(()) | Err(Error::BadState) => {}
                     Err(e) => return Op::fail(e),
                 }
@@ -955,8 +988,9 @@ pub fn ring_op(
 }
 
 /// Сообщение IPC операции кольца из памяти программы (`ring::MSG_BYTES`, копия при подаче):
-/// слово 0 — метка и число слов, как старшие биты x8 у вызова (биты номера вызова — нули),
-/// затем слова.
+/// слово 0 — метка, число слов и capabilities, как старшие биты x8 у вызова (биты номера
+/// вызова — нули), затем слова данных и номера capabilities. Capabilities проверяются сразу
+/// (`ipc::check`), забирает их доставка.
 fn ring_msg(pid: u32, va: u64) -> Result<ipc::Msg, Error> {
     let mut head = [0u8; 8];
     read_user(pid, va, &mut head)?;
@@ -964,19 +998,20 @@ fn ring_msg(pid: u32, va: u64) -> Result<ipc::Msg, Error> {
     let info = MsgInfo::decode(head)
         .filter(|_| head & 0xffff == 0)
         .ok_or(Error::InvalidArgs)?;
-    if info.caps != 0 {
-        // Передача capabilities через IPC — вместе с буфером IPC в UCB, как у вызова.
-        return Err(Error::NotSupported);
+    let mut words = [0u64; 7];
+    let n = usize::from(info.words) + usize::from(info.caps);
+    if n > words.len() {
+        return Err(Error::InvalidArgs);
     }
-    let n = usize::from(info.words);
     let mut raw = [0u8; 56];
     let words_at = va.checked_add(8).ok_or(Error::OutOfRange)?;
     read_user(pid, words_at, &mut raw[..8 * n])?;
-    let mut words = [0u64; 7];
     for (w, b) in words.iter_mut().zip(raw.as_chunks::<8>().0).take(n) {
         *w = u64::from_le_bytes(*b);
     }
-    Ok(ipc::Msg { info, words })
+    let msg = ipc::Msg { info, words };
+    ipc::check(pid, &msg)?;
+    Ok(msg)
 }
 
 /// Операция может встать ждать в кольце (в придержанной цепочке такие нельзя).
@@ -1014,7 +1049,12 @@ pub enum Undo {
     /// `HANDLE_GIVE` в не запущенный процесс `to` (удержан до исхода): у отправителя
     /// capability скрыта, у приёмника — копия `copy`. Откат забирает копию и возвращает
     /// скрытую, фиксация освобождает скрытую.
-    Given { from: u32, h: u32, to: u32, copy: u32 },
+    Given {
+        from: u32,
+        h: u32,
+        to: u32,
+        copy: u32,
+    },
 }
 
 /// Звено с `UNDO`: та же операция, что `call`, и действие для отката. Откатываются только
@@ -1160,13 +1200,13 @@ fn waiting_call(nr: u64) -> bool {
 fn waiting(tid: u32, pid: u32, nr: u64, x8: u64, a: [u64; 8]) -> Result<Flow, Error> {
     let msg = || -> Result<ipc::Msg, Error> {
         let info = MsgInfo::decode(x8).ok_or(Error::InvalidArgs)?;
-        if info.caps != 0 {
-            // Передача capabilities через IPC — вместе с буфером IPC в UCB.
-            return Err(Error::NotSupported);
-        }
         let mut words = [0u64; 7];
         words.copy_from_slice(&a[1..8]);
-        Ok(ipc::Msg { info, words })
+        let m = ipc::Msg { info, words };
+        // Capabilities сообщения проверяются при посылке (у ответа — до траты права
+        // ответа); забирает их доставка.
+        ipc::check(pid, &m)?;
+        Ok(m)
     };
     let ipc_call = matches!(
         nr,
@@ -1559,8 +1599,15 @@ fn schedctx_bind(pid: u32, sc_h: u64, th: u64) -> Result<[u64; 4], Error> {
 
 /// Новый процесс из программы загрузочного пакета (раздел 8.2): своё адресное
 /// пространство и ASID, перемещённые родителем capabilities в стартовом сообщении —
-/// и ничего больше.
+/// и ничего больше. Целиком или никак (19.3): до запуска потомка ничего не публикуется, и
+/// любой отказ возвращает родителю всё на прежних номерах.
 fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let fault = match a[6] {
+        0 => 0,
+        _ if !cfg!(debug_assertions) => return Err(Error::NotSupported),
+        f @ (spawn_fault::START_INFO | spawn_fault::START) => f,
+        _ => return Err(Error::InvalidArgs),
+    };
     lookup(pid, a[0], ObjKind::BootPackage, Rights::READ)?;
     let len = usize::try_from(a[2])
         .ok()
@@ -1617,8 +1664,9 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         process::discard(child);
         return Err(Error::NoResources);
     };
-    // Отказ: последняя ссылка на поток уйдёт вместе с ним, а с ней — последняя ссылка
-    // на процесс; его разберёт `process::reap` (не здесь: иначе разбор был бы двойным).
+    // Отказ до сборки: последняя ссылка на поток уйдёт вместе с ним (и привязка контекста
+    // с ней), а с ней — последняя ссылка на процесс; его разберёт `process::reap` (не здесь:
+    // иначе разбор был бы двойным).
     let abort = |e: Error| {
         thread::release(tid);
         Err(e)
@@ -1628,59 +1676,49 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     {
         return abort(Error::Busy);
     }
-    // Перемещение capabilities: проверка и перенос — под одной блокировкой CSpace
-    // родителя; CSpace потомка ещё никому не видна (порядок: родитель, потомок).
     let mut info = StartInfo::default();
-    let result = {
+    let staged = {
         let mut pcs = cspace(pid).lock();
         let mut ccs = cspace(child).lock();
         let mut objs = OBJECTS.lock();
-        let mut check = Ok(());
-        for (i, &h) in handles.iter().enumerate() {
-            match pcs.resolve(h, &mut *objs) {
-                Ok(cap) if !cap.rights.contains(Rights::TRANSFER) => {
-                    check = Err(Error::AccessDenied)
-                }
-                Ok(_) if handles[..i].contains(&h) => check = Err(Error::InvalidArgs),
-                Ok(_) => {}
-                Err(e) => check = Err(cap::to_abi(e)),
-            }
-        }
-        if check.is_ok() && pcs.capacity() - pcs.count() + n < 2 {
-            check = Err(Error::NoResources);
-        }
-        check.and_then(|()| {
-            for &h in handles {
-                let ch =
-                    aid_cap::transfer(&mut *pcs, h, &mut *ccs, &mut *objs).map_err(cap::to_abi)?;
-                let kind = ccs.get(ch).map_err(cap::to_abi)?.obj.kind;
-                info.push(kind.code(), ch.0);
-            }
-            let proc_obj = ObjRef {
-                kind: ObjKind::Process,
-                id: child,
-            };
-            let ph = pcs
-                .insert(Cap::new(proc_obj, THREAD_RIGHTS))
-                .map_err(cap::to_abi)?;
-            objs.retain(proc_obj);
-            let th_obj = ObjRef {
-                kind: ObjKind::Thread,
-                id: tid,
-            };
-            let th = pcs
-                .insert(Cap::new(th_obj, THREAD_RIGHTS))
-                .map_err(cap::to_abi)?;
-            Ok([ph.raw(), th.raw(), 0, 0])
-        })
+        stage_spawn(
+            &mut pcs, &mut ccs, &mut objs, handles, child, tid, &mut info,
+        )
     };
-    let handles_out = match result {
+    let (ph, th) = match staged {
         Ok(v) => v,
         Err(e) => return abort(e),
     };
-    if copy_in(&process::mapper(child), info_va, &info.to_bytes()).is_err() || !sched::start(tid) {
-        // Capabilities процесса уже у родителя: потомок просто не начнёт работу.
-        kprintln!("процесс {child}: стартовое сообщение или запуск не удались");
+    // Дальше отказ откатывает собранное: ссылку на поток держит скрытый дескриптор.
+    let wrote = fault != spawn_fault::START_INFO
+        && copy_in(&process::mapper(child), info_va, &info.to_bytes()).is_ok();
+    let started = wrote && fault != spawn_fault::START && sched::start(tid);
+    {
+        let mut pcs = cspace(pid).lock();
+        let mut objs = OBJECTS.lock();
+        if started {
+            // Потомок работает: дескрипторы — родителю, перемещённое уходит от него насовсем.
+            pcs.unhide(ph);
+            pcs.unhide(th);
+            for &h in handles {
+                pcs.drop_hidden(h, &mut *objs);
+            }
+        } else {
+            // Родителю — всё на прежних номерах; копии в CSpace потомка разберёт
+            // `process::reap` вместе с ним (последняя ссылка уходит с дескрипторами).
+            for &h in handles {
+                pcs.unhide(h);
+            }
+            pcs.drop_hidden(th, &mut *objs);
+            pcs.drop_hidden(ph, &mut *objs);
+        }
+    }
+    if !started {
+        if fault == 0 {
+            kprintln!("процесс {child}: стартовое сообщение или запуск не удались — откат");
+        } else {
+            kprintln!("процесс {child}: заказанный отказ {fault} — откат");
+        }
         return Err(Error::Internal);
     }
     kprintln!(
@@ -1688,7 +1726,85 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         elf.data.len()
     );
     kprintln!("@aid:proc-spawn pid={child} name={name} caps={n} pages={pages} thread={tid}");
-    Ok(handles_out)
+    Ok([ph.raw(), th.raw(), 0, 0])
+}
+
+/// Сборка `PROCESS_SPAWN` без публикации (19.3) под блокировками CSpace родителя, CSpace
+/// потомка (её ещё никто не видит) и таблицы объектов. Перемещаемые capabilities родитель
+/// скрывает (слоты держатся, дескрипторы их не находят), потомок получает копии — каждой
+/// своя ссылка; дескрипторы процесса и потока ложатся родителю тоже скрытыми — ссылку на
+/// поток переносит его дескриптор. Решает запуск: успех открывает дескрипторы и снимает
+/// скрытое, отказ — наоборот. Отказ здесь возвращает всё, кроме ссылки на поток (её
+/// отпускает вызывающий) и копий у потомка (их разберут с ним).
+fn stage_spawn(
+    pcs: &mut cap::KCSpace,
+    ccs: &mut cap::KCSpace,
+    objs: &mut cap::KernelObjects,
+    handles: &[Handle],
+    child: u32,
+    tid: u32,
+    info: &mut StartInfo,
+) -> Result<(Handle, Handle), Error> {
+    for (i, &h) in handles.iter().enumerate() {
+        let cap = pcs.resolve(h, objs).map_err(cap::to_abi)?;
+        if !cap.rights.contains(Rights::TRANSFER) {
+            return Err(Error::AccessDenied);
+        }
+        if handles[..i].contains(&h) {
+            return Err(Error::InvalidArgs);
+        }
+    }
+    // Перемещаемое уходит от родителя только с успехом: места под два дескриптора — свои.
+    if pcs.capacity() - pcs.count() < 2 {
+        return Err(Error::NoResources);
+    }
+    let proc_obj = ObjRef {
+        kind: ObjKind::Process,
+        id: child,
+    };
+    let th_obj = ObjRef {
+        kind: ObjKind::Thread,
+        id: tid,
+    };
+    let mut hidden = 0;
+    let mut staged = Ok(());
+    for &h in handles {
+        let cap = match pcs.hide(h, Rights::TRANSFER, objs) {
+            Ok(cap) => cap,
+            Err(e) => {
+                staged = Err(cap::to_abi(e));
+                break;
+            }
+        };
+        hidden += 1;
+        match ccs.insert(cap) {
+            Ok(ch) => {
+                objs.retain(cap.obj);
+                info.push(cap.obj.kind.code(), ch.0);
+            }
+            Err(e) => {
+                staged = Err(cap::to_abi(e));
+                break;
+            }
+        }
+    }
+    let ph = staged.and_then(|()| {
+        pcs.insert_hidden(Cap::new(proc_obj, THREAD_RIGHTS))
+            .map_err(cap::to_abi)
+    });
+    if let Ok(ph) = ph {
+        objs.retain(proc_obj);
+        match pcs.insert_hidden(Cap::new(th_obj, THREAD_RIGHTS)) {
+            Ok(th) => return Ok((ph, th)),
+            Err(_) => {
+                pcs.drop_hidden(ph, objs);
+            }
+        }
+    }
+    for &h in &handles[..hidden] {
+        pcs.unhide(h);
+    }
+    Err(ph.err().unwrap_or(Error::NoResources))
 }
 
 /// Обработчик исключений потока или процесса (`ep` = 0 — снять).
@@ -2143,11 +2259,15 @@ fn ring_create(pid: u32, mo: u64, entries: u64) -> Result<[u64; 4], Error> {
     grant_new(pid, ObjKind::Ring, Some(id), RING_RIGHTS)
 }
 
-/// Взять устройство: capability на его регистры и на его прерывание.
+/// Взять устройство: capability на его регистры, на его прерывание и — у устройства за
+/// SMMU — на его домен DMA.
 fn device_claim(pid: u32, devs: u64, index: u64) -> Result<[u64; 4], Error> {
     lookup(pid, devs, ObjKind::Devices, Rights::MANAGE)?;
     let i = u32::try_from(index).map_err(|_| Error::NotFound)?;
-    crate::dev::claim(i)?;
+    let domain = crate::dev::claim(i)?.map(|id| ObjRef {
+        kind: ObjKind::DmaDomain,
+        id,
+    });
     let mmio = ObjRef {
         kind: ObjKind::Mmio,
         id: i,
@@ -2158,10 +2278,13 @@ fn device_claim(pid: u32, devs: u64, index: u64) -> Result<[u64; 4], Error> {
     };
     let mut cs = cspace(pid).lock();
     let mut objs = OBJECTS.lock();
-    if cs.capacity() - cs.count() < 2 {
+    if cs.capacity() - cs.count() < 2 + usize::from(domain.is_some()) {
         drop(cs);
         objs.release(mmio);
         objs.release(irq);
+        if let Some(d) = domain {
+            objs.release(d);
+        }
         return Err(Error::NoResources);
     }
     let rights = ROOT_RIGHTS
@@ -2171,7 +2294,67 @@ fn device_claim(pid: u32, devs: u64, index: u64) -> Result<[u64; 4], Error> {
     // Место проверено: вставки не откажут.
     let hm = cs.insert(Cap::new(mmio, rights)).map_err(cap::to_abi)?;
     let hi = cs.insert(Cap::new(irq, rights)).map_err(cap::to_abi)?;
-    Ok([hm.raw(), hi.raw(), 0, 0])
+    let hd = match domain {
+        Some(d) => cs
+            .insert(Cap::new(d, DMA_DOMAIN_RIGHTS))
+            .map_err(cap::to_abi)?
+            .raw(),
+        None => 0,
+    };
+    Ok([hm.raw(), hi.raw(), hd, 0])
+}
+
+/// Отказы домена DMA — в уведомление (привязка держит ссылку на него); 0 — снять.
+fn dma_bind(pid: u32, dom_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], Error> {
+    let dom = lookup(pid, dom_h, ObjKind::DmaDomain, Rights::MANAGE)?;
+    let target = match notif_h {
+        0 => None,
+        h => {
+            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?
+                .obj
+                .id;
+            notify::retain(n);
+            Some((n, bits))
+        }
+    };
+    match crate::dma::bind(dom.obj.id, target) {
+        Ok(old) => {
+            if let Some(o) = old {
+                notify::release(o);
+            }
+            Ok([0; 4])
+        }
+        Err(e) => {
+            if let Some((n, _)) = target {
+                notify::release(n);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Отобразить объект памяти в домен DMA: права устройства не шире прав capability объекта.
+fn dma_map(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let domain = lookup(pid, a[0], ObjKind::DmaDomain, Rights::MAP)?;
+    let prot = a[5];
+    let (read, write) = (aid_abi::vm::PROT_READ, aid_abi::vm::PROT_WRITE);
+    if prot & !(read | write) != 0 || prot & read == 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let mut need = Rights::MAP.union(Rights::READ);
+    if prot & write != 0 {
+        need = need.union(Rights::WRITE);
+    }
+    let mo = lookup(pid, a[1], ObjKind::MemObj, need)?;
+    crate::dma::map(
+        domain.obj.id,
+        mo.obj.id,
+        a[2],
+        a[3],
+        a[4],
+        prot & write != 0,
+    )?;
+    Ok([0; 4])
 }
 
 /// Привязать прерывание устройства к уведомлению (привязка держит ссылку на него).

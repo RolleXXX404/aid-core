@@ -55,6 +55,9 @@ pub struct Machine {
     pub console: Option<(PathBuf, PathBuf)>,
     /// Путь UEFI (раздел 5.1): прошивка EDK2 и каталог ESP с `aid-boot` — вместо `-kernel`.
     pub uefi: Option<Uefi>,
+    /// SMMUv3 (`iommu=smmuv3`, переводит только PCIe) и устройство `edu` на PCIe — для
+    /// самопроверки `smmu` (раздел 12.5).
+    pub smmu: bool,
 }
 
 /// Загрузка через UEFI: прошивка EDK2 и каталог, который QEMU отдаёт ей как диск FAT.
@@ -113,6 +116,7 @@ impl Default for Machine {
             initrd: None,
             console: None,
             uefi: None,
+            smmu: false,
         }
     }
 }
@@ -126,6 +130,9 @@ impl Machine {
         if self.uefi.is_some() {
             // Прошивка отдаёт DT (как плата в режиме Device Tree), а не таблицы ACPI.
             machine.push_str(",acpi=off");
+        }
+        if self.smmu {
+            machine.push_str(",iommu=smmuv3");
         }
         let smp = if self.clusters > 1 && self.smp.is_multiple_of(self.clusters) {
             format!(
@@ -203,6 +210,11 @@ impl Machine {
             ] {
                 args.push(a.to_string());
             }
+        }
+        if self.smmu {
+            // PCI-устройство с DMA за SMMU: самопроверка `smmu` гоняет через него домен.
+            args.push("-device".into());
+            args.push("edu".into());
         }
         if !self.append.is_empty() && self.uefi.is_none() {
             args.push("-append".into());
@@ -464,5 +476,12 @@ mod tests {
         assert!(args.contains("-machine virt,gic-version=3,virtualization=on"));
         assert!(args.contains("-smp 8,sockets=1,clusters=2,cores=4,threads=1"));
         assert!(args.ends_with("-kernel /x/aid.img -append aid.selftest=brk"));
+        let smmu = Machine {
+            smmu: true,
+            ..Machine::default()
+        }
+        .args(Path::new("/x/aid.img"))
+        .join(" ");
+        assert!(smmu.contains(",iommu=smmuv3") && smmu.contains("-device edu"));
     }
 }

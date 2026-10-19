@@ -20,6 +20,8 @@ pub struct Case {
     pub crash_symbol: Option<&'static str>,
     /// Через EDK2 и aid-boot (раздел 5.1); нет прошивки — кейс пропускается.
     pub uefi: bool,
+    /// SMMUv3 и устройство edu на PCIe (`Machine::smmu`).
+    pub smmu: bool,
 }
 
 type Expect = (&'static str, &'static str, &'static str);
@@ -36,6 +38,8 @@ const TIMERS: Expect = ("selftest", "name", "timers");
 /// Без тика: за 10 мс простоя — ни одного прерывания таймера.
 const TICKLESS: Expect = ("selftest", "idle_irqs", "0");
 const SMP_TEST: Expect = ("selftest", "name", "smp");
+/// DMA устройства edu через домен SMMU и отказы трансляции.
+const SMMU_TEST: Expect = ("selftest", "name", "smmu");
 const NO_DROPS: Expect = ("selftest", "dropped", "0");
 /// init отработал в EL0 и вышел с кодом 0.
 const INIT_OK: Expect = ("init", "exit", "0");
@@ -59,6 +63,8 @@ const RINGS_CLEAN: Expect = ("objs", "rings", "0");
 const SLEEPS_CLEAN: Expect = ("objs", "sleeps", "0");
 /// Режим опроса колец снят вместе с кольцами: ни одно ЦП-ядро ничего не опрашивает.
 const POLLS_CLEAN: Expect = ("objs", "polls", "0");
+/// Домены DMA разобраны вместе с последними capabilities на них.
+const DMA_CLEAN: Expect = ("objs", "dma_domains", "0");
 /// Устройства, взятые драйверами, возвращены вместе с последними capabilities.
 const DEVICES_CLEAN: Expect = ("devices", "claimed", "0");
 /// Таймер ядра: физический EL1 (режимы K, E) или EL2 (режим H).
@@ -79,6 +85,7 @@ const BASE: Case = Case {
     expect: &[],
     crash_symbol: None,
     uefi: false,
+    smmu: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -368,6 +375,31 @@ pub const CASES: &[Case] = &[
             RINGS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    // SMMUv3 (12.5): edu на PCIe делает DMA через домен ядра; init — как обычно, а DMA
+    // устройств без домена заблокирован.
+    Case {
+        name: "smmu-edu",
+        smp: 2,
+        selftest: "brk,frames,irq,timers,smp,smmu",
+        smmu: true,
+        expect: &[
+            SMMU_TEST,
+            ("smmu", "two_level", "1"),
+            MMU_ON,
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            DMA_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,

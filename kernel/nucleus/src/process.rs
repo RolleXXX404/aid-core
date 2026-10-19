@@ -55,6 +55,54 @@ pub struct Process {
     pub exc_badge: AtomicU64,
     /// Порядок блокировок: эта, затем `cap::OBJECTS`.
     pub cspace: SpinLock<KCSpace>,
+    /// Поколение слота: растёт со смертью процесса — в начале разбора, до очистки CSpace и
+    /// задолго до того, как слот достанется другому. Кто запомнил процесс надолго, держит
+    /// его `Ident` и сверяет поколение.
+    generation: AtomicU32,
+}
+
+/// Процесс, запомненный надолго (группа буферов и слоты кольца, опрос, заявка-читатель,
+/// сообщение в очереди точки входа): номер и поколение слота. Номер может уйти другому
+/// процессу — тогда поколение уже другое.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ident {
+    pub pid: u32,
+    generation: u32,
+}
+
+impl Ident {
+    pub const NONE: Ident = Ident {
+        pid: u32::MAX,
+        generation: 0,
+    };
+
+    /// Процесс в слоте `pid` сейчас. Звать для живого процесса (свой вызов, поток которого
+    /// забран): у разбираемого поколение уже сменилось.
+    pub fn of(pid: u32) -> Ident {
+        Ident {
+            pid,
+            generation: get(pid).map_or(0, |p| p.generation.load(Ordering::Acquire)),
+        }
+    }
+
+    /// Номер всё ещё у этого процесса. Ответ держится под блокировкой его CSpace (разбор
+    /// меняет поколение до очистки, новый процесс кладёт capabilities после) и с
+    /// закреплённым адресным пространством (`pin_aspace`).
+    pub fn current(self) -> bool {
+        get(self.pid).is_some_and(|p| p.generation.load(Ordering::Acquire) == self.generation)
+    }
+
+    /// `pin_aspace`, если номер всё ещё у этого процесса.
+    pub fn pin_aspace(self) -> bool {
+        if get(self.pid).is_none() || !pin_aspace(self.pid) {
+            return false;
+        }
+        if self.current() {
+            return true;
+        }
+        unpin_aspace(self.pid);
+        false
+    }
 }
 
 impl Process {
@@ -73,6 +121,7 @@ impl Process {
             exc_ep: AtomicU32::new(0),
             exc_badge: AtomicU64::new(0),
             cspace: SpinLock::new(KCSpace::new()),
+            generation: AtomicU32::new(0),
         }
     }
 
@@ -356,6 +405,7 @@ pub fn kill(pid: u32, code: i64) {
 fn teardown(pid: u32) {
     let p = proc(pid);
     p.state.store(TEARDOWN, Ordering::SeqCst);
+    p.generation.fetch_add(1, Ordering::Release);
     let closed = p.cspace.lock().clear(&mut *OBJECTS.lock());
     let code = p.exit_code();
     crate::excmsg::forget_process(pid);
@@ -431,6 +481,7 @@ pub fn destroy_tree(root: u64) -> u64 {
 pub fn discard(pid: u32) {
     let p = proc(pid);
     p.state.store(TEARDOWN, Ordering::SeqCst);
+    p.generation.fetch_add(1, Ordering::Release);
     p.cspace.lock().clear(&mut *OBJECTS.lock());
     wait_aspace_users(p);
     crate::vm::release_process(pid);

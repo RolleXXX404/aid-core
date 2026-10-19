@@ -340,7 +340,14 @@ pub fn ioremap(pa: u64, size: u64) -> Option<usize> {
     let g = mm.granule.size();
     let start = align_down(pa, g);
     let end = checked_align_up(pa.checked_add(size)?, g)?;
-    let va = mm.mmio_next;
+    // Крупное окно (окно памяти моста PCIe, ECAM) — блоками уровня 2: VA совпадает с PA по
+    // модулю блока, иначе каждая страница — своя запись.
+    let block = mm.granule.level_size(2);
+    let va = if end - start >= block {
+        checked_align_up(mm.mmio_next, block)?.checked_add(start % block)?
+    } else {
+        mm.mmio_next
+    };
     if va.checked_add(end - start)? > MMIO_BASE + MMIO_SIZE {
         return None;
     }

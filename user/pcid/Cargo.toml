@@ -1,0 +1,17 @@
+[package]
+name = "aid-pcid"
+description = "AID: сервис шины PCI — BAR функций и их регистрация в ядре (раздел 12.6, ADR 035)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-pcid"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }

@@ -149,3 +149,69 @@ pub fn pool_used(pool: u16) -> u64 {
 pub fn check() -> Result<(), &'static str> {
     with_state(|s| s.buddy.check())
 }
+
+/// Блок кадров ядра во владении: 2^order смежных кадров из пула ядра (выровнен на свой
+/// размер — так устроен buddy), обнулённый при выдаче, возвращается в пул вместе со
+/// значением. Доступ — 64-битными словами через линейное отображение, с проверкой границ;
+/// обращения `volatile`: блок читает и пишет устройство (очереди и таблицы SMMU), и
+/// порядок с ним задают барьеры `arch::dma_wmb`/`dma_rmb`.
+pub struct Block {
+    pa: u64,
+    order: usize,
+}
+
+impl Block {
+    pub fn alloc(order: usize) -> Option<Block> {
+        let pa = alloc(order, get().kernel_pool).ok()?;
+        let b = Block { pa, order };
+        for i in 0..b.words() {
+            b.put(i, 0);
+        }
+        Some(b)
+    }
+
+    /// Блок, вмещающий `bytes`.
+    pub fn for_bytes(bytes: usize) -> Option<Block> {
+        Block::alloc(order_for(bytes))
+    }
+
+    pub const fn pa(&self) -> u64 {
+        self.pa
+    }
+
+    pub fn bytes(&self) -> usize {
+        (1usize << self.order) << get().shift
+    }
+
+    pub fn words(&self) -> usize {
+        self.bytes() / 8
+    }
+
+    fn word(&self, i: usize) -> *mut u64 {
+        if i >= self.words() {
+            panic!("слово {i} вне блока из {} слов", self.words());
+        }
+        (mm::phys_to_virt(self.pa as usize) + i * 8) as *mut u64
+    }
+
+    pub fn read(&self, i: usize) -> u64 {
+        // SAFETY: блок наш (выдан пулу ядра и ещё не возвращён), отображён линейно (RW);
+        // индекс проверен в `word`.
+        unsafe { self.word(i).read_volatile() }
+    }
+
+    pub fn write(&mut self, i: usize, v: u64) {
+        self.put(i, v);
+    }
+
+    fn put(&self, i: usize, v: u64) {
+        // SAFETY: как в `read`.
+        unsafe { self.word(i).write_volatile(v) }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        let _ = free(self.pa, self.order, get().kernel_pool);
+    }
+}

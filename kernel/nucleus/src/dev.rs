@@ -1,168 +1,479 @@
-//! Устройства для драйверов EL0 (раздел 12, веха M3.3).
+//! Устройства для драйверов EL0 (раздел 12, веха M3.3, ADR 033–035).
 //!
-//! Список устройств — из DT. Корневую capability `Devices` получает init, а с ней — право
-//! брать устройства (`DEVICE_CLAIM`). Взятое устройство даёт две capability:
-//! - `Mmio` — доступ ровно к его регистрам (`MMIO_READ`/`MMIO_WRITE`, Device-nGnRE). У
-//!   virtio-mmio окна устройств по 0x200 байт делят страницу, и отображение страницы
-//!   открыло бы драйверу чужие регистры — поэтому пока доступ через вызовы.
+//! Список устройств: из DT (virtio-mmio), мосты PCIe (`device::PCI_HOST`: окно ECAM — для
+//! сервиса шины) и функции PCIe, которые сервис шины зарегистрировал (`PCI_ATTACH`).
+//! Корневую capability `Devices` получает init, а с ней — право брать устройства
+//! (`DEVICE_CLAIM`). Взятое устройство даёт capability:
+//! - `Mmio` — доступ ровно к его областям (`MMIO_READ`/`MMIO_WRITE`, Device-nGnRE; номер
+//!   области — в старших битах смещения, у функции PCIe — номер BAR). У virtio-mmio окна
+//!   устройств по 0x200 байт делят страницу, и отображение страницы открыло бы драйверу
+//!   чужие регистры — поэтому доступ через вызовы.
 //! - `Interrupt` — прерывание, привязанное к уведомлению; деактивирует его драйвер
-//!   (`IRQ_ACK`), ядро только сбрасывает приоритет (12.1).
+//!   (`IRQ_ACK`), ядро только сбрасывает приоритет (12.1). У функции PCIe это MSI: первая
+//!   привязка заводит вектор у ITS (LPI, у него нет активного состояния — `IRQ_ACK` пуст),
+//!   окно звонка ITS в домене DMA и включает MSI функции.
+//! - `DmaDomain` — у устройства за SMMU: его DMA идёт только через домен (`dma`, 12.5);
+//!   устройство снова свободно, когда ушли все три capability.
 //!
-//! `Dma` даёт устройствам адреса страниц объектов памяти. SMMU пока нет: адреса
-//! физические, и драйвер с этой capability входит в TCB («доверенный DMA», 12.5).
+//! Мост PCIe (ADR 035): запись конфигурации через его `Mmio` идёт под блокировкой моста
+//! через фильтр — функцию, зарегистрированную как устройство, сервис шины не пишет, а биты
+//! «память» и «DMA» команды не ставит никому: их включает ядро, когда функцию берёт драйвер.
+//! Регистрация (`PCI_ATTACH`) под той же блокировкой меряет BAR сама, сверяет их с 32-битным
+//! окном моста и с областями других функций, выключает функции декодирование, DMA и MSI —
+//! так две декодирующие функции не перекрываются, а устройство не получит DMA в обход домена.
+//!
+//! `Dma` даёт устройствам вне SMMU физические адреса страниц объектов памяти: драйвер с
+//! этой capability входит в TCB («доверенный DMA», 12.5).
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use aid_abi::Error;
+use aid_abi::device::{PCI, PCI_HOST, REGION_SHIFT};
 
+use crate::irq::its;
 use crate::lock::SpinLock;
 use crate::mmio::Mmio;
-use crate::platform::{Device, MAX_DEVICES, Platform};
+use crate::pcie::{self, Bdf, Ecam};
+use crate::platform::{Device, Io, MAX_PCI_HOSTS, PciHost, Platform};
 use crate::racy::InitCell;
-use crate::{irq, mm, notify};
+use crate::{dma, irq, mm, notify, smmu};
+
+/// Устройств в списке: из DT (`platform::MAX_DEVICES`), мосты и функции PCIe.
+pub const MAX: usize = 64;
+const REGIONS: usize = aid_abi::device::REGIONS as usize;
+
+/// Область регистров: физический адрес, размер, окно в ядре.
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub base: u64,
+    pub size: u64,
+    va: usize,
+}
+
+impl Region {
+    const NONE: Region = Region {
+        base: 0,
+        size: 0,
+        va: 0,
+    };
+}
+
+/// Функция PCIe в списке устройств.
+#[derive(Clone, Copy, Debug)]
+pub struct Pci {
+    /// Номер моста и RID функции.
+    pub host: u8,
+    pub rid: u32,
+    /// Идентификаторы: `vendor | device << 16`.
+    pub ids: u32,
+    /// StreamID у SMMU ядра (`iommu-map`); `None` — функция мимо SMMU.
+    pub stream: Option<u32>,
+    /// DeviceID у ITS (`msi-map`); `None` — MSI функции некуда слать.
+    pub devid: Option<u32>,
+}
+
+/// Устройство в списке ядра: описание (вид, первая область, линия прерывания), его области
+/// и, у функции PCIe, её адрес на шине; у моста — его номер.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    pub dev: Device,
+    pub pci: Option<Pci>,
+    pub bridge: Option<u8>,
+    pub regions: [Region; REGIONS],
+}
+
+/// Мост PCIe: конфигурация (ECAM), его описание из DT и окно 32-битной памяти, отображённое
+/// в ядро целиком при загрузке (окна BAR функций — его части: таблицы ядра во время работы
+/// не меняются).
+#[derive(Clone, Copy)]
+pub struct Host {
+    pub ecam: Ecam,
+    pub host: PciHost,
+    mem32_va: usize,
+}
 
 /// Взятость устройства: capabilities на регистры и на прерывание, привязка прерывания.
-/// Устройство свободно, только когда обе capability ушли и привязка снята, — всё под
-/// одной блокировкой, так что новый владелец не застанет недоделанную уборку.
+/// Устройство свободно, только когда обе capability ушли, привязка снята и домен DMA
+/// разобран, — всё под одной блокировкой, так что новый владелец не застанет недоделанную
+/// уборку.
 struct Claim {
     mmio_refs: u32,
     irq_refs: u32,
-    /// Уведомление, к которому привязано прерывание.
+    /// Домен DMA устройства (номер), пока не разобран.
+    dma: Option<u32>,
+    /// Уведомление, к которому привязана линия SPI (привязку MSI держит `irq`).
     notif: Option<u32>,
+    /// Вектор MSI функции PCI — с первой привязки прерывания.
+    msi: Option<its::Vector>,
 }
 
-struct State {
-    claim: SpinLock<Claim>,
-    /// Окно регистров в ядре (ioremap при загрузке), 0 — нет.
-    va: AtomicUsize,
+impl Claim {
+    const fn free(&self) -> bool {
+        self.mmio_refs == 0 && self.irq_refs == 0 && self.dma.is_none()
+    }
 }
 
-impl State {
-    const fn new() -> State {
-        State {
-            claim: SpinLock::new(Claim {
-                mmio_refs: 0,
-                irq_refs: 0,
-                notif: None,
-            }),
-            va: AtomicUsize::new(0),
+/// Записи списка: каждая заполняется один раз (при загрузке или регистрации функции).
+static ENTRIES: [InitCell<Entry>; MAX] = [const { InitCell::new() }; MAX];
+/// Следующий свободный номер.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+static CLAIMS: [SpinLock<Claim>; MAX] = [const {
+    SpinLock::new(Claim {
+        mmio_refs: 0,
+        irq_refs: 0,
+        dma: None,
+        notif: None,
+        msi: None,
+    })
+}; MAX];
+static HOSTS: InitCell<[Option<Host>; MAX_PCI_HOSTS]> = InitCell::new();
+/// Блокировки мостов: регистрация функций и запись конфигурации сервисом шины.
+static HOST_LOCKS: [SpinLock<()>; MAX_PCI_HOSTS] = [const { SpinLock::new(()) }; MAX_PCI_HOSTS];
+
+/// Внести запись; её номер. Номер занимается после всех проверок: дыр в списке нет.
+fn publish(e: Entry) -> Option<u32> {
+    let i = NEXT.fetch_add(1, Ordering::AcqRel);
+    ENTRIES.get(i)?.set(e).ok()?;
+    Some(i as u32)
+}
+
+/// Записать устройства из DT и мосты PCIe (окна ECAM и 32-битной памяти — в ядро целиком) —
+/// до запуска init, на одном ЦП-ядре (ioremap меняет таблицы ядра). Функции PCIe добавит
+/// сервис шины. Сколько записей.
+pub fn init(p: &Platform, io: &Io) -> usize {
+    for d in p.devices.iter().take(p.device_count) {
+        let mut regions = [Region::NONE; REGIONS];
+        regions[0] = Region {
+            base: d.base,
+            size: d.size,
+            va: mm::ioremap(d.base, d.size).unwrap_or(0),
+        };
+        let _ = publish(Entry {
+            dev: *d,
+            pci: None,
+            bridge: None,
+            regions,
+        });
+    }
+    let mut hosts = [None; MAX_PCI_HOSTS];
+    for (h, host) in io.pci_hosts().iter().enumerate() {
+        let Some(ecam) = Ecam::map(host) else {
+            continue;
+        };
+        let w = host.mem32;
+        let mem32_va = if w.size != 0 {
+            mm::ioremap(w.cpu, w.size).unwrap_or(0)
+        } else {
+            0
+        };
+        hosts[h] = Some(Host {
+            ecam,
+            host: *host,
+            mem32_va,
+        });
+        // Доступ к конфигурации — через `Ecam` с фильтром: окна в ядре у записи нет.
+        let mut regions = [Region::NONE; REGIONS];
+        regions[0] = Region {
+            base: host.ecam,
+            size: ecam.size(),
+            va: 0,
+        };
+        let _ = publish(Entry {
+            dev: Device {
+                kind: PCI_HOST,
+                base: host.ecam,
+                size: ecam.size(),
+                ..Device::EMPTY
+            },
+            pci: None,
+            bridge: Some(h as u8),
+            regions,
+        });
+    }
+    let _ = HOSTS.set(hosts);
+    count()
+}
+
+/// Записей в списке.
+pub fn count() -> usize {
+    NEXT.load(Ordering::Acquire).min(MAX)
+}
+
+pub fn info(i: u32) -> Option<Entry> {
+    ENTRIES.get(i as usize)?.get().copied()
+}
+
+/// Мост PCIe `h` (самопроверка SMMU, MSI, регистрация функций).
+pub fn host(h: u8) -> Option<Host> {
+    HOSTS.get()?.get(h as usize).copied().flatten()
+}
+
+/// Разрешить или запретить функции PCI `i` память и DMA (не PCI — ничего).
+pub fn pci_enable(i: u32, on: bool) {
+    if let Some(pci) = info(i).and_then(|e| e.pci)
+        && let Some(h) = host(pci.host)
+    {
+        h.ecam.enable(Bdf::from_rid(pci.rid), on);
+    }
+}
+
+/// Функция `rid` моста `h` уже зарегистрирована.
+fn attached(h: u8, rid: u32) -> bool {
+    (0..count() as u32)
+        .filter_map(|i| info(i).and_then(|e| e.pci))
+        .any(|p| p.host == h && p.rid == rid)
+}
+
+/// Окна моста (`PCI_HOST_INFO`): что — `pci::WINDOW32`, `WINDOW64` или `BUSES`.
+pub fn pci_host_info(i: u32, what: u64) -> Result<(u64, u64), Error> {
+    let h = info(i).and_then(|e| e.bridge).ok_or(Error::InvalidArgs)?;
+    let host = host(h).ok_or(Error::NotSupported)?.host;
+    match what {
+        aid_abi::pci::WINDOW32 => Ok((host.mem32.pci, host.mem32.size)),
+        aid_abi::pci::WINDOW64 => Ok((host.mem64.pci, host.mem64.size)),
+        aid_abi::pci::BUSES => Ok((u64::from(host.bus_start), u64::from(host.bus_end))),
+        _ => Err(Error::InvalidArgs),
+    }
+}
+
+/// Зарегистрировать функцию `rid` моста устройства `i` (`PCI_ATTACH`): BAR ядро меряет само,
+/// области памяти — в 32-битном окне моста и без пересечений с другими функциями;
+/// декодирование, DMA и MSI функции выключены до её взятия. Номер устройства — в ответе.
+pub fn pci_attach(i: u32, rid: u32) -> Result<u32, Error> {
+    let h = info(i).and_then(|e| e.bridge).ok_or(Error::InvalidArgs)?;
+    let host = host(h).ok_or(Error::NotSupported)?;
+    let _g = HOST_LOCKS[h as usize].lock();
+    let bus = rid >> 8;
+    if rid >> 16 != 0 || bus < u32::from(host.host.bus_start) || bus > u32::from(host.host.bus_end)
+    {
+        return Err(Error::OutOfRange);
+    }
+    let f = Bdf::from_rid(rid);
+    let ids = host.ecam.read32(f, 0);
+    if ids & 0xffff == 0xffff {
+        return Err(Error::NotFound);
+    }
+    let header = (host.ecam.read32(f, pcie::HEADER) >> 16) & 0x7f;
+    let class = host.ecam.read32(f, pcie::CLASS) >> 16;
+    if header != 0 || class == pcie::CLASS_HOST_BRIDGE {
+        return Err(Error::BadState);
+    }
+    if attached(h, rid) {
+        return Err(Error::AlreadyExists);
+    }
+    // До замера: функция не декодирует, не ведёт DMA и не шлёт MSI по чужому адресу.
+    host.ecam.enable(f, false);
+    host.ecam.msi_disable(f);
+    let w = host.host.mem32;
+    let mut regions = [Region::NONE; REGIONS];
+    let mut b = 0;
+    while b < pcie::BARS {
+        let Some((pci, size, wide)) = host.ecam.size_bar(f, b) else {
+            b += 1;
+            continue;
+        };
+        let inside = pci >= w.pci && pci.checked_add(size).is_some_and(|e| e <= w.pci + w.size);
+        if !inside || host.mem32_va == 0 {
+            return Err(Error::OutOfRange);
+        }
+        let off = pci - w.pci;
+        regions[b] = Region {
+            base: w.cpu + off,
+            size,
+            va: host.mem32_va + off as usize,
+        };
+        b += if wide { 2 } else { 1 };
+    }
+    // Области — без пересечений с областями других функций моста.
+    for j in 0..count() as u32 {
+        let Some(other) = info(j).filter(|e| e.pci.is_some_and(|p| p.host == h)) else {
+            continue;
+        };
+        let clash = regions.iter().filter(|r| r.size != 0).any(|r| {
+            other
+                .regions
+                .iter()
+                .filter(|o| o.size != 0)
+                .any(|o| r.base < o.base + o.size && o.base < r.base + r.size)
+        });
+        if clash {
+            return Err(Error::Busy);
         }
     }
+    let smmu = smmu::phandle();
+    let e = Entry {
+        dev: Device {
+            kind: PCI,
+            base: regions[0].base,
+            size: regions[0].size,
+            ..Device::EMPTY
+        },
+        pci: Some(Pci {
+            host: h,
+            rid,
+            ids,
+            stream: host
+                .host
+                .stream(rid)
+                .filter(|&(owner, _)| Some(owner) == smmu)
+                .map(|(_, sid)| sid),
+            devid: host.host.device_id(rid),
+        }),
+        bridge: None,
+        regions,
+    };
+    publish(e).ok_or(Error::NoResources)
 }
 
-static DEVICES: InitCell<([Device; MAX_DEVICES], usize)> = InitCell::new();
-/// До `init` устройств нет.
-static NO_DEVICES: ([Device; MAX_DEVICES], usize) = (
-    [Device {
-        kind: 0,
-        base: 0,
-        size: 0,
-        intid: 0,
-        edge: false,
-    }; MAX_DEVICES],
-    0,
-);
-static STATE: [State; MAX_DEVICES] = [const { State::new() }; MAX_DEVICES];
-
-/// Записать устройства и отобразить их регистры в ядро — до запуска init, на одном
-/// ЦП-ядре (ioremap меняет таблицы ядра).
-pub fn init(p: &Platform) -> usize {
-    let n = p.device_count.min(MAX_DEVICES);
-    if DEVICES.set((p.devices, n)).is_err() {
-        return devices().1;
-    }
-    for (i, d) in p.devices[..n].iter().enumerate() {
-        if let Some(va) = mm::ioremap(d.base, d.size) {
-            STATE[i].va.store(va, Ordering::Release);
-        }
-    }
-    n
+/// Область `r` устройства (`MMIO_REGION`): база и размер (0 — области нет).
+pub fn region(i: u32, r: u64) -> Result<(u64, u64), Error> {
+    let e = info(i).ok_or(Error::NotFound)?;
+    let reg = usize::try_from(r)
+        .ok()
+        .and_then(|r| e.regions.get(r))
+        .ok_or(Error::InvalidArgs)?;
+    Ok((reg.base, reg.size))
 }
 
-fn devices() -> &'static ([Device; MAX_DEVICES], usize) {
-    DEVICES.get().unwrap_or(&NO_DEVICES)
-}
-
-pub fn info(i: u32) -> Option<Device> {
-    let (list, n) = devices();
-    list[..*n].get(i as usize).copied()
-}
-
-/// Взять устройство: обе capability (Mmio и Interrupt) — по ссылке.
-pub fn claim(i: u32) -> Result<(), Error> {
-    info(i).ok_or(Error::NotFound)?;
-    let st = &STATE[i as usize];
-    if st.va.load(Ordering::Acquire) == 0 {
+/// Взять устройство: capability Mmio и Interrupt — по ссылке, а у устройства за SMMU — ещё
+/// домен DMA (его номер в ответе): поток устройства привязан к пустому домену раньше, чем
+/// функции PCI разрешён DMA.
+pub fn claim(i: u32) -> Result<Option<u32>, Error> {
+    let e = info(i).ok_or(Error::NotFound)?;
+    // Область без окна в ядре (не отобразилась) — брать нечего. У моста конфигурация идёт
+    // через `Ecam`.
+    if e.bridge.is_none() && e.regions.iter().any(|r| r.size != 0 && r.va == 0) {
         return Err(Error::NotSupported);
     }
-    let mut c = st.claim.lock();
-    if c.mmio_refs != 0 || c.irq_refs != 0 {
+    let mut c = CLAIMS[i as usize].lock();
+    if !c.free() {
         return Err(Error::Busy);
     }
+    let domain = match e.pci.and_then(|p| p.stream) {
+        Some(sid) => Some(dma::create(i, sid)?),
+        None => None,
+    };
     c.mmio_refs = 1;
     c.irq_refs = 1;
-    Ok(())
+    c.dma = domain;
+    // Под блокировкой взятия: освобождение не выключит функцию у нового владельца.
+    pci_enable(i, true);
+    Ok(domain)
+}
+
+/// Устройство освободилось целиком: функции PCI — запретить память и DMA.
+fn on_free(i: u32, c: &Claim) {
+    if c.free() {
+        pci_enable(i, false);
+    }
 }
 
 pub fn retain_mmio(i: u32) {
-    if let Some(st) = STATE.get(i as usize) {
-        st.claim.lock().mmio_refs += 1;
+    if let Some(c) = CLAIMS.get(i as usize) {
+        c.lock().mmio_refs += 1;
     }
 }
 
 pub fn release_mmio(i: u32) {
-    if let Some(st) = STATE.get(i as usize) {
-        let mut c = st.claim.lock();
+    if let Some(c) = CLAIMS.get(i as usize) {
+        let mut c = c.lock();
         c.mmio_refs = c.mmio_refs.saturating_sub(1);
+        on_free(i, &c);
+    }
+}
+
+/// Домен DMA устройства разобран (`dma::release`).
+pub fn release_dma(i: u32) {
+    if let Some(c) = CLAIMS.get(i as usize) {
+        let mut c = c.lock();
+        c.dma = None;
+        on_free(i, &c);
     }
 }
 
 pub fn retain_irq(i: u32) {
-    if let Some(st) = STATE.get(i as usize) {
-        st.claim.lock().irq_refs += 1;
+    if let Some(c) = CLAIMS.get(i as usize) {
+        c.lock().irq_refs += 1;
     }
 }
 
-/// Последняя capability на прерывание: линия выключается, привязка снимается.
+/// Последняя capability на прерывание: линия выключается (у функции PCI — MSI и вектор
+/// ITS), привязка снимается.
 pub fn release_irq(i: u32) {
-    let Some(st) = STATE.get(i as usize) else {
+    let (Some(c), Some(e)) = (CLAIMS.get(i as usize), info(i)) else {
         return;
     };
-    let notif = {
-        let mut c = st.claim.lock();
+    let (notif, msi) = {
+        let mut c = c.lock();
         c.irq_refs = c.irq_refs.saturating_sub(1);
         if c.irq_refs != 0 {
             return;
         }
-        if let Some(d) = info(i) {
-            irq::user_unbind(d.intid);
+        let mut notif = c.notif.take();
+        let msi = c.msi.take();
+        if let Some(v) = &msi {
+            if let Some(pci) = e.pci
+                && let Some(h) = host(pci.host)
+            {
+                h.ecam.msi_disable(Bdf::from_rid(pci.rid));
+            }
+            notif = irq::lpi_unbind(v.lpi);
+        } else if e.dev.intid >= 32 {
+            // Линии нет (INTID 0 у функции PCI и моста) — снимать нечего: 0 — это SGI.
+            irq::user_unbind(e.dev.intid);
         }
-        c.notif.take()
+        on_free(i, &c);
+        (notif, msi)
     };
+    if let Some(v) = msi {
+        its::unmap_vector(v);
+    }
     // Ссылку привязки — уже после снятия: обработчик прерывания её больше не увидит.
     if let Some(n) = notif {
         notify::release(n);
     }
 }
 
-fn window(i: u32, off: u64, width: u64) -> Result<Mmio, Error> {
-    let d = info(i).ok_or(Error::NotFound)?;
+/// Окно области устройства для доступа `width` байт по смещению `off` (номер области — в
+/// старших битах): (окно, смещение в нём).
+fn window(e: &Entry, off: u64, width: u64) -> Result<(Mmio, usize), Error> {
+    let r = e
+        .regions
+        .get((off >> REGION_SHIFT) as usize)
+        .ok_or(Error::OutOfRange)?;
+    let off = off & ((1 << REGION_SHIFT) - 1);
     if !matches!(width, 1 | 2 | 4 | 8) || !off.is_multiple_of(width) {
         return Err(Error::InvalidArgs);
     }
-    if off.checked_add(width).is_none_or(|e| e > d.size) {
+    if off.checked_add(width).is_none_or(|end| end > r.size) || r.va == 0 {
         return Err(Error::OutOfRange);
     }
-    // ioremap вернул адрес самих регистров (со смещением внутри страницы).
-    let va = STATE[i as usize].va.load(Ordering::Acquire);
-    // SAFETY: va — окно ioremap всего диапазона устройства, отображённое на всё время
-    // жизни ядра; смещение проверено по размеру устройства выше.
-    Ok(unsafe { Mmio::new(va) })
+    // SAFETY: va — окно ioremap всей области (или окна памяти моста, частью которого она
+    // является), отображённое на всё время жизни ядра; смещение проверено по размеру
+    // области выше.
+    Ok((unsafe { Mmio::new(r.va) }, off as usize))
+}
+
+/// Слово конфигурации моста: смещение в окне ECAM, словами по 4 байта.
+fn config_off(e: &Entry, off: u64, width: u64) -> Result<(Host, usize), Error> {
+    let h = e.bridge.ok_or(Error::Internal)?;
+    let host = host(h).ok_or(Error::NotSupported)?;
+    if width != 4 || !off.is_multiple_of(4) {
+        return Err(Error::InvalidArgs);
+    }
+    if off.checked_add(4).is_none_or(|end| end > host.ecam.size()) {
+        return Err(Error::OutOfRange);
+    }
+    Ok((host, off as usize))
 }
 
 pub fn mmio_read(i: u32, off: u64, width: u64) -> Result<u64, Error> {
-    let m = window(i, off, width)?;
-    let off = off as usize;
+    let e = info(i).ok_or(Error::NotFound)?;
+    if e.bridge.is_some() {
+        let (host, off) = config_off(&e, off, width)?;
+        return Ok(u64::from(host.ecam.read_off(off)));
+    }
+    let (m, off) = window(&e, off, width)?;
     Ok(match width {
         1 => u64::from(m.read8(off)),
         2 => u64::from(m.read16(off)),
@@ -172,8 +483,11 @@ pub fn mmio_read(i: u32, off: u64, width: u64) -> Result<u64, Error> {
 }
 
 pub fn mmio_write(i: u32, off: u64, width: u64, value: u64) -> Result<(), Error> {
-    let m = window(i, off, width)?;
-    let off = off as usize;
+    let e = info(i).ok_or(Error::NotFound)?;
+    if e.bridge.is_some() {
+        return config_write(&e, off, width, value);
+    }
+    let (m, off) = window(&e, off, width)?;
     match width {
         1 => m.write8(off, value as u8),
         2 => m.write16(off, value as u16),
@@ -183,30 +497,81 @@ pub fn mmio_write(i: u32, off: u64, width: u64, value: u64) -> Result<(), Error>
     Ok(())
 }
 
+/// Запись конфигурации сервисом шины — через фильтр, под блокировкой моста (`PCI_ATTACH`
+/// не проскочит между проверкой и записью): зарегистрированную функцию не трогать, памяти
+/// и DMA никому не включать.
+fn config_write(e: &Entry, off: u64, width: u64, value: u64) -> Result<(), Error> {
+    let (host, off) = config_off(e, off, width)?;
+    let h = e.bridge.ok_or(Error::Internal)?;
+    let _g = HOST_LOCKS[h as usize].lock();
+    let rid = (u32::from(host.host.bus_start) << 8) + (off >> 12) as u32;
+    if attached(h, rid) {
+        return Err(Error::AccessDenied);
+    }
+    if off & 0xfff == pcie::COMMAND && value as u32 & (pcie::CMD_MEMORY | pcie::CMD_MASTER) != 0 {
+        return Err(Error::AccessDenied);
+    }
+    host.ecam.write_off(off, value as u32);
+    Ok(())
+}
+
 /// Привязать прерывание устройства к уведомлению (ссылку на уведомление привязка уже
-/// держит); прежнее уведомление — в ответе.
+/// держит); прежнее уведомление — в ответе. У функции PCI — MSI: первая привязка заводит
+/// вектор (`enable_msi`).
 pub fn irq_bind(i: u32, notif: u32, bits: u64) -> Result<Option<u32>, Error> {
-    let d = info(i).ok_or(Error::NotFound)?;
-    let mut c = STATE[i as usize].claim.lock();
+    let e = info(i).ok_or(Error::NotFound)?;
+    let mut c = CLAIMS[i as usize].lock();
+    if let Some(pci) = e.pci {
+        let lpi = match &c.msi {
+            Some(v) => v.lpi,
+            None => {
+                let v = enable_msi(&pci, c.dma)?;
+                let lpi = v.lpi;
+                c.msi = Some(v);
+                lpi
+            }
+        };
+        return irq::lpi_bind(lpi, notif, bits).map_err(|_| Error::NoResources);
+    }
+    // Без линии — нечего привязывать.
+    if e.dev.intid < 32 {
+        return Err(Error::NotSupported);
+    }
     // Тип линии — из DT. Для фронта драйвер обязан привязать прерывание до того, как
     // устройство сможет его поднять: фронт, пришедший до включения линии, не повторится.
-    irq::user_bind(d.intid, d.edge, notif, bits).map_err(|_| Error::NoResources)?;
+    irq::user_bind(e.dev.intid, e.dev.edge, notif, bits).map_err(|_| Error::NoResources)?;
     Ok(c.notif.replace(notif))
 }
 
+/// MSI функции: вектор у ITS (событие 0 → LPI), адрес звонка — окно в домене DMA, если
+/// функция за SMMU (иначе — сам `GITS_TRANSLATER`), и MSI в конфигурации функции.
+fn enable_msi(pci: &Pci, domain: Option<u32>) -> Result<its::Vector, Error> {
+    let devid = pci.devid.ok_or(Error::NotSupported)?;
+    let h = host(pci.host).ok_or(Error::NotSupported)?;
+    let bell = its::doorbell().ok_or(Error::NotSupported)?;
+    let addr = match domain {
+        Some(d) => dma::msi_doorbell(d, bell)?,
+        None => bell,
+    };
+    let v = its::map_vector(devid)?;
+    if !h.ecam.msi_enable(Bdf::from_rid(pci.rid), addr, 0) {
+        its::unmap_vector(v);
+        return Err(Error::NotSupported);
+    }
+    Ok(v)
+}
+
+/// Устройство обслужено: линия SPI снова может сработать. У MSI (LPI) активного состояния
+/// нет — гасить нечего.
 pub fn irq_ack(i: u32) -> Result<(), Error> {
-    let d = info(i).ok_or(Error::NotFound)?;
-    irq::user_ack(d.intid);
+    let e = info(i).ok_or(Error::NotFound)?;
+    if e.pci.is_none() && e.dev.intid >= 32 {
+        irq::user_ack(e.dev.intid);
+    }
     Ok(())
 }
 
 /// Взятых устройств.
 pub fn claimed() -> usize {
-    STATE
-        .iter()
-        .filter(|s| {
-            let c = s.claim.lock();
-            c.mmio_refs != 0 || c.irq_refs != 0
-        })
-        .count()
+    CLAIMS.iter().filter(|c| !c.lock().free()).count()
 }

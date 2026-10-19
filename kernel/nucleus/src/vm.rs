@@ -59,6 +59,11 @@ fn granule() -> u64 {
     mm::state().granule.size()
 }
 
+/// Страница объекта памяти (гранула ядра), байт.
+pub fn page_size() -> u64 {
+    granule()
+}
+
 fn obj(id: u32) -> Result<&'static MemObj, Error> {
     OBJS.get(id as usize)
         .filter(|o| o.state.load(Ordering::Acquire) == LIVE)
@@ -400,7 +405,10 @@ fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), 
     Ok(())
 }
 
-/// Сменить права региона целиком (не шире данных при отображении).
+/// Сменить права региона целиком (не шире данных при отображении). Всё или ничего: записи
+/// таблиц меняются все разом или ни одна, запись региона — только после них; TLB
+/// сбрасывается на любом исходе, так что права в таблицах, в TLB и в регионе не
+/// расходятся.
 pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
     let mut rs = regions(pid)?.lock();
     let r = rs
@@ -408,24 +416,20 @@ pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
         .find(|r| r.used && r.start == va && r.len == len)
         .ok_or(Error::NotFound)?;
     check_prot(prot, r.max_prot)?;
-    r.prot = prot;
     let (mapper, mut s, g) = (process::mapper(pid), store(), granule());
-    let mut page_va = va;
-    while page_va < va + len {
-        if let Some((pa, _)) = mapper.translate(&s, page_va) {
-            mapper
-                .protect(&mut s, page_va, g, attrs(prot))
-                .map_err(|_| Error::Internal)?;
-            if prot & abi::PROT_EXEC != 0 {
-                let p = mm::phys_to_virt(pa as usize);
-                arch::sync_icache(p, p + g as usize);
-            }
+    let exec = prot & abi::PROT_EXEC != 0;
+    let done = mapper.protect_pages(&mut s, va, len, attrs(prot), |pa| {
+        if exec {
+            let p = mm::phys_to_virt(pa as usize);
+            arch::sync_icache(p, p + g as usize);
         }
-        page_va += g;
+    });
+    if done.is_ok() {
+        r.prot = prot;
     }
     drop(rs);
     arch::tlb_flush_asid(process::asid(pid));
-    Ok(())
+    done.map(|_| ()).map_err(|_| Error::Internal)
 }
 
 /// Обратиться к байту программы `pid` по `va` (страница EL0, для записи — ещё и

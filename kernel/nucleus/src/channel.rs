@@ -23,6 +23,7 @@ use aid_cap::{Cap, ObjRef};
 
 use crate::cap;
 use crate::lock::SpinLock;
+use crate::process::Ident;
 use crate::ring::{self, NoBuffer, Origin, Outcome};
 use crate::wait::{self, WaitList};
 use crate::{frames, mm, nest, process, sched, thread};
@@ -41,7 +42,7 @@ struct RingRead {
     origin: Origin,
     /// Однократная: куда положить сообщение (буфер и дескрипторы, как у вызова) и в чью
     /// память. `None` — многократная: в буферы группы кольца.
-    once: Option<(ReadArgs, u32)>,
+    once: Option<(ReadArgs, Ident)>,
 }
 
 impl RingRead {
@@ -404,24 +405,25 @@ pub struct ReadArgs {
     pub caps_len: u64,
 }
 
-/// Доставить сообщение читателю процесса `pid`: данные — в его буфер, capabilities — в
+/// Доставить сообщение читателю процесса `who`: данные — в его буфер, capabilities — в
 /// его CSpace, дескрипторы — в его массив. При неудаче сообщение возвращается вызывающему
 /// (чтобы вернуть его в очередь) вместе с ошибкой и нужными размерами.
 ///
 /// Дескрипторы пишутся в память читателя под блокировкой его CSpace: не вышло —
 /// вставленное забирается обратно, и capabilities возвращаются в очередь без копий.
-fn deliver(pid: u32, a: ReadArgs, m: &Msg) -> Result<(), (Error, u64, u64)> {
+fn deliver(who: Ident, a: ReadArgs, m: &Msg) -> Result<(), (Error, u64, u64)> {
     let need = (m.len as u64, m.ncaps as u64);
     if need.0 > a.buf_len || need.1 > a.caps_len {
         return Err((Error::BufferTooSmall, need.0, need.1));
     }
     // Читатель может быть в другом процессе, который сейчас снимают: его адресное
-    // пространство не разберут, пока мы в нём пишем.
-    if !process::pin_aspace(pid) {
+    // пространство не разберут, пока мы в нём пишем. Номер, ушедший другому процессу
+    // (заявка кольца пережила своего), — тоже некуда.
+    if !who.pin_aspace() {
         return Err((Error::BadState, 0, 0));
     }
-    let result = deliver_pinned(pid, a, m);
-    process::unpin_aspace(pid);
+    let result = deliver_pinned(who.pid, a, m);
+    process::unpin_aspace(who.pid);
     result
 }
 
@@ -556,7 +558,7 @@ pub fn nested(id: u32, mut f: impl FnMut(ObjRef)) {
 
 /// Заявка кольца `o` встаёт читать конец `id` — многократная или однократная (`once`:
 /// буфер программы и её процесс); накопленные сообщения — сразу ей.
-pub fn arm_ring(id: u32, o: Origin, once: Option<(ReadArgs, u32)>) -> Result<(), Error> {
+pub fn arm_ring(id: u32, o: Origin, once: Option<(ReadArgs, Ident)>) -> Result<(), Error> {
     let c = chan(id)?;
     let end = (id & 1) as usize;
     {
@@ -633,7 +635,7 @@ pub fn pump(id: u32) {
         };
         let outcome = match rr.once {
             None => deliver_buffer(c, end, rr, &msg),
-            Some((args, pid)) => deliver_once(c, end, rr.origin, args, pid, &msg),
+            Some((args, who)) => deliver_once(c, end, rr.origin, args, who, &msg),
         };
         if outcome == Outcome::Rearm {
             back = Some(rr);
@@ -643,14 +645,14 @@ pub fn pump(id: u32) {
 }
 
 /// Доставить сообщение `m` однократной заявке `o` — как вызову: данные в буфер, capabilities
-/// в CSpace процесса `pid`, размеры — в завершении; не вышло — сообщение возвращается в
+/// в CSpace процесса `who`, размеры — в завершении; не вышло — сообщение возвращается в
 /// голову очереди, а завершение несёт ошибку и нужные размеры.
-fn deliver_once(c: &Channel, end: usize, o: Origin, a: ReadArgs, pid: u32, m: &Msg) -> Outcome {
+fn deliver_once(c: &Channel, end: usize, o: Origin, a: ReadArgs, who: Ident, m: &Msg) -> Outcome {
     if !ring::begin(o) {
         requeue(c, end, m);
         return Outcome::Gone;
     }
-    let (status, v) = deliver_or_requeue(c, end, pid, a, m);
+    let (status, v) = deliver_or_requeue(c, end, who, a, m);
     ring::deliver(o, status as i32, 0, v)
 }
 
@@ -680,11 +682,13 @@ fn deliver_buffer(c: &Channel, end: usize, rr: RingRead, m: &Msg) -> Outcome {
         );
         return Outcome::Done;
     }
-    // Буферы — в памяти читателя (возможно, другого процесса): не разобрать её, пока пишем.
-    let written = if process::pin_aspace(b.pid) {
-        let r = crate::user::write_user(b.pid, b.va + BUF_DATA, &m.data[..m.len])
-            .and_then(|()| give_caps(b.pid, &m.caps[..m.ncaps], b.va));
-        process::unpin_aspace(b.pid);
+    // Буферы — в памяти читателя (возможно, другого процесса): не разобрать её, пока пишем;
+    // номер процесса группы ушёл другому — писать некуда.
+    let written = if b.owner.pin_aspace() {
+        let pid = b.owner.pid;
+        let r = crate::user::write_user(pid, b.va + BUF_DATA, &m.data[..m.len])
+            .and_then(|()| give_caps(pid, &m.caps[..m.ncaps], b.va));
+        process::unpin_aspace(pid);
         r
     } else {
         Err(Error::BadState)
@@ -767,7 +771,8 @@ pub fn complete_for(end_id: u32, mut r: wait::Claimed) {
         wait::finish(r);
         return;
     }
-    let pid = thread::get(r.tid()).map_or(0, |t| t.process.load(Ordering::Relaxed));
+    let who =
+        Ident::of(thread::get(r.tid()).map_or(u32::MAX, |t| t.process.load(Ordering::Relaxed)));
     // Аргументы — регистры читателя при вызове.
     let f = r.frame();
     let a = ReadArgs {
@@ -776,7 +781,7 @@ pub fn complete_for(end_id: u32, mut r: wait::Claimed) {
         caps: f.x[3],
         caps_len: f.x[4],
     };
-    let (status, v) = deliver_or_requeue(c, end, pid, a, &m);
+    let (status, v) = deliver_or_requeue(c, end, who, a, &m);
     drop(nesting);
     r.set_result(status, &v);
     wait::finish(r);
@@ -784,8 +789,14 @@ pub fn complete_for(end_id: u32, mut r: wait::Claimed) {
 
 /// Доставить вынутое сообщение; не вышло — вернуть его в голову очереди. Статус и
 /// значения — как x0–x2 у `CHANNEL_READ`.
-fn deliver_or_requeue(c: &Channel, end: usize, pid: u32, a: ReadArgs, m: &Msg) -> (i64, [u64; 2]) {
-    match deliver(pid, a, m) {
+fn deliver_or_requeue(
+    c: &Channel,
+    end: usize,
+    who: Ident,
+    a: ReadArgs,
+    m: &Msg,
+) -> (i64, [u64; 2]) {
+    match deliver(who, a, m) {
         Ok(()) => (0, [m.len as u64, m.ncaps as u64]),
         Err((e, need_len, need_caps)) => {
             requeue(c, end, m);
@@ -847,7 +858,7 @@ pub fn read(
         sched::block_current(me);
         return Ok(crate::ipc::Flow::Blocked);
     }
-    let (status, v) = deliver_or_requeue(c, end, pid, a, &m);
+    let (status, v) = deliver_or_requeue(c, end, Ident::of(pid), a, &m);
     drop(nesting);
     Ok(crate::ipc::Flow::done(status, v, 2))
 }
@@ -876,7 +887,7 @@ pub fn try_read(id: u32, pid: u32, a: ReadArgs) -> Result<(i64, [u64; 2]), Error
             Error::WouldBlock
         });
     }
-    let done = deliver_or_requeue(c, end, pid, a, &m);
+    let done = deliver_or_requeue(c, end, Ident::of(pid), a, &m);
     drop(nesting);
     Ok(done)
 }

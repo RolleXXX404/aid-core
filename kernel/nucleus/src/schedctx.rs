@@ -241,16 +241,35 @@ pub enum BindError {
     NoSuchThread,
 }
 
-/// Привязать контекст к потоку; прежний контекст потока отвязывается.
+/// Поток жив: создан или запущен и ещё не снят (у снятого и свободного слота контекста
+/// быть не должно).
+fn alive(t: &thread::Tcb) -> bool {
+    matches!(
+        t.state(),
+        thread::State::New | thread::State::Runnable | thread::State::Blocked
+    )
+}
+
+/// Привязать контекст к потоку; прежний контекст потока отвязывается. Связь двусторонняя
+/// (`SchedCtx::bound` и `Tcb::sc`) и после успеха согласована с обеих сторон. Вызывающий
+/// держит ссылку на поток, поэтому его слот не освободится посреди привязки; а снятие потока
+/// (`unbind_thread` после `thread::mark_dead`) и привязка разведены парой «запись — барьер —
+/// чтение» с обеих сторон: либо привязка видит снятый поток и откатывается, либо снятие
+/// видит привязку и снимает её.
 pub fn bind(id: u32, tid: u32) -> Result<(), BindError> {
     let c = get(id).ok_or(BindError::NoSuchThread)?;
     let t = thread::get(tid).ok_or(BindError::NoSuchThread)?;
+    if !alive(t) {
+        return Err(BindError::NoSuchThread);
+    }
     match c
         .bound
         .compare_exchange(NONE, tid, Ordering::AcqRel, Ordering::Acquire)
     {
         Ok(_) => {}
-        Err(cur) if cur == tid => return Ok(()),
+        // Уже привязан к этому потоку — успех, только если и обратная связь на месте.
+        Err(cur) if cur == tid && t.sc.load(Ordering::Acquire) == id => return Ok(()),
+        Err(cur) if cur == tid => {}
         Err(_) => return Err(BindError::Busy),
     }
     c.used_ns.store(0, Ordering::Relaxed);
@@ -265,15 +284,27 @@ pub fn bind(id: u32, tid: u32) -> Result<(), BindError> {
             .bound
             .compare_exchange(tid, NONE, Ordering::AcqRel, Ordering::Relaxed);
     }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if !alive(t) {
+        // Поток сняли, пока привязывали: снятие могло не увидеть новой связи — снять её здесь.
+        let _ =
+            t.sc.compare_exchange(id, NONE, Ordering::AcqRel, Ordering::Relaxed);
+        let _ = c
+            .bound
+            .compare_exchange(tid, NONE, Ordering::AcqRel, Ordering::Relaxed);
+        return Err(BindError::NoSuchThread);
+    }
     sched::update(tid);
     Ok(())
 }
 
-/// Поток завершён: его контекст свободен для другого.
+/// Поток снят или освобождён: его контекст свободен для другого. Звать после смены
+/// состояния потока (`thread::mark_dead`, освобождение слота) — пара с проверкой в `bind`.
 pub fn unbind_thread(tid: u32) {
     let Some(t) = thread::get(tid) else {
         return;
     };
+    core::sync::atomic::fence(Ordering::SeqCst);
     let id = t.sc.swap(NONE, Ordering::AcqRel);
     if let Some(c) = TABLE.get(id as usize) {
         let _ = c

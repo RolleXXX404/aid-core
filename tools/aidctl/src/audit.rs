@@ -132,7 +132,7 @@ fn scan(root: &Path, path: &Path, text: &str, stats: &mut Stats) {
     }
 }
 
-/// Строки, где индекс дескриптора (`.index()`) берётся в обход `clamp(` — до модуля
+/// Строки, где индекс дескриптора (`.slot_index(`) берётся в обход `clamp(` — до модуля
 /// тестов: в тестах индексы не приходят от пользователя.
 fn nospec_violations(root: &Path, path: &Path, text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -142,7 +142,7 @@ fn nospec_violations(root: &Path, path: &Path, text: &str) -> Vec<String> {
             break;
         }
         let code = trimmed.split("//").next().unwrap_or(trimmed);
-        if code.contains(".index()") && !code.contains("clamp(") {
+        if code.contains(".slot_index(") && !code.contains("clamp(") {
             out.push(format!("{}:{}", util::rel(root, path), i + 1));
         }
     }
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn nospec_requires_clamp_outside_tests() {
-        let text = "fn index(&self, h: Handle) {\n    let i = G::clamp(h.index(), N);\n    let j = h.index();\n    // h.index() в комментарии не в счёт\n}\n#[cfg(test)]\nmod tests {\n    fn t() { h.index(); }\n}\n";
+        let text = "fn index(&self, h: Handle) {\n    let i = G::clamp(h.slot_index(B), N);\n    let j = h.slot_index(B);\n    // h.slot_index(B) в комментарии не в счёт\n    let k = self.index(h);\n}\n#[cfg(test)]\nmod tests {\n    fn t() { h.slot_index(B); }\n}\n";
         let found = nospec_violations(Path::new("/"), Path::new("/c.rs"), text);
         assert_eq!(found, ["c.rs:3"]);
     }

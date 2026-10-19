@@ -68,6 +68,16 @@ impl IpcRet {
     pub fn label(&self) -> u32 {
         MsgInfo::decode(self.x8).unwrap_or_default().label
     }
+
+    /// Слов данных в сообщении.
+    pub fn words(&self) -> u8 {
+        MsgInfo::decode(self.x8).unwrap_or_default().words
+    }
+
+    /// Capabilities в сообщении: их номера — в словах сразу за данными.
+    pub fn caps(&self) -> u8 {
+        MsgInfo::decode(self.x8).unwrap_or_default().caps
+    }
 }
 
 /// Вызов с полным набором регистров IPC: x8 — номер и метка, x0 — дескриптор,
@@ -113,6 +123,12 @@ pub fn ipc_raw(x8: u64, x0: u64, w: [u64; 7]) -> IpcRet {
 /// IPC с меткой `label` и `words` словами.
 pub fn ipc(nr: u64, h: u64, label: u32, words: u8, w: [u64; 7]) -> IpcRet {
     ipc_raw(MsgInfo::new(label, words).encode() | nr, h, w)
+}
+
+/// IPC с `words` словами данных и `caps` capabilities: их номера — в словах сразу за
+/// данными, и они перемещаются получателю (ADR 036).
+pub fn ipc_caps(nr: u64, h: u64, label: u32, words: u8, caps: u8, w: [u64; 7]) -> IpcRet {
+    ipc_raw(MsgInfo { label, words, caps }.encode() | nr, h, w)
 }
 
 pub fn write(log: u64, s: &str) -> [u64; 4] {
@@ -205,6 +221,19 @@ impl Ring {
             sq_tail: 0,
             cq_head: 0,
         }
+    }
+
+    /// Обёртка над кольцом, которым уже пользовались (другой процесс, прежняя обёртка): хвост
+    /// SQ и голова CQ — из заголовка кольца.
+    ///
+    /// # Safety
+    /// Как у `new`; прежняя обёртка кольца больше не пишет.
+    pub unsafe fn attach(handle: u64, base: *mut u8, entries: u32) -> Ring {
+        // SAFETY: условия `new` — в контракте.
+        let mut r = unsafe { Ring::new(handle, base, entries) };
+        let load = |w: usize| r.word(w).load(core::sync::atomic::Ordering::Acquire);
+        (r.sq_tail, r.cq_head) = (load(aid_abi::ring::SQ_TAIL), load(aid_abi::ring::CQ_HEAD));
+        r
     }
 
     fn word(&self, offset: usize) -> &core::sync::atomic::AtomicU32 {

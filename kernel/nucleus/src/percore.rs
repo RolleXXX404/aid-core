@@ -35,6 +35,9 @@ pub struct PerCore {
     /// отказов (вызов ушёл обычному пути).
     pub ipc_fast: AtomicU64,
     pub ipc_slow: AtomicU64,
+    /// Прерываний таймера этого ЦП-ядра (самопроверка `timers` считает только свои: у
+    /// других ЦП-ядер в простое — свои сроки).
+    pub timer_irqs: AtomicU64,
     /// Наибольшая глубина стека ядра, байт: меряет само ЦП-ядро (`measure_stack`).
     pub stack_peak: AtomicUsize,
     /// Замеров стека: растёт после каждого — по нему ждут ответа на просьбу замерить.
@@ -58,6 +61,7 @@ impl PerCore {
             throttles: AtomicU64::new(0),
             ipc_fast: AtomicU64::new(0),
             ipc_slow: AtomicU64::new(0),
+            timer_irqs: AtomicU64::new(0),
             stack_peak: AtomicUsize::new(0),
             stack_marks: AtomicU64::new(0),
             data: AtomicUsize::new(0),

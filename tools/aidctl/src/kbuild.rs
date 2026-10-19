@@ -106,7 +106,7 @@ pub fn artifact_stem(level: IsaLevel, release: bool) -> String {
 }
 
 /// Программы загрузочного пакета: пакет cargo и имя записи в пакете.
-pub const PROGRAMS: [(&str, &str); 8] = [
+pub const PROGRAMS: [(&str, &str); 10] = [
     ("aid-init", "init"),
     ("aid-echo", "echo"),
     ("aid-probe", "probe"),
@@ -115,6 +115,8 @@ pub const PROGRAMS: [(&str, &str); 8] = [
     ("aid-vcon", "vcon"),
     ("aid-shell", "shell"),
     ("aid-fuzz", "fuzz"),
+    ("aid-pcid", "pcid"),
+    ("aid-ringcheck", "ringcheck"),
 ];
 
 /// `--config`, дописывающий флаги `-C` к rustflags цели из .cargo/config.toml (массивы

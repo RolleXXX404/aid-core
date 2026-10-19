@@ -320,13 +320,15 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
 /// до переполнения: у стеков ЦП-ядер нет защитной страницы, и переполнение молча портит
 /// соседнюю память.
 fn check_init_and_stack(out: &Outcome, r: &mut Report) {
-    if let Some(code) = out.event("init").and_then(|e| e.get("exit"))
+    // Событий `init` два: `start` при запуске и `exit` в конце — код несёт второе.
+    if let Some(code) = out.events_named("init").find_map(|e| e.get("exit"))
         && code != "0"
     {
         let failed: Vec<String> = out
             .lines
             .iter()
-            .filter(|l| l.contains("ПРОВАЛ:"))
+            // Строка журнала init, без её копии событием `@aid:user`.
+            .filter(|l| l.contains("ПРОВАЛ:") && !l.starts_with("@aid:"))
             .take(8)
             .cloned()
             .collect();
@@ -348,7 +350,10 @@ fn check_init_and_stack(out: &Outcome, r: &mut Report) {
     if peak >= size {
         r.error("AID-RUN-0006", format!("стек ядра переполнен: {detail}"));
     } else if peak * 4 > size * 3 {
-        r.warn("AID-RUN-0006", format!("стек ядра: запас меньше четверти — {detail}"));
+        r.warn(
+            "AID-RUN-0006",
+            format!("стек ядра: запас меньше четверти — {detail}"),
+        );
     } else {
         r.ok("стек ядра", detail);
     }
@@ -495,6 +500,28 @@ mod tests {
         );
         assert_eq!(r.findings[0].code, "AID-CRS-0001");
         assert!(r.findings[0].message.contains("boom (a.rs:3)"));
+    }
+
+    #[test]
+    fn init_failures_are_errors() {
+        let lines = [
+            "@aid:init start elf_bytes=1 entry=0x1 segments=1 relocs=0 caps=9",
+            "[init] ПРОВАЛ: что-то",
+            "@aid:user name=init text=\"ПРОВАЛ: что-то\"",
+            "@aid:init exit=1",
+            "@aid:done status=ok",
+        ];
+        let out = Outcome {
+            events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            exit: Some(0),
+            ..Outcome::default()
+        };
+        let mut r = Report::new("run");
+        check_init_and_stack(&out, &mut r);
+        assert_eq!(r.findings.len(), 1, "код выхода — во втором событии init");
+        assert_eq!(r.findings[0].code, "AID-RUN-0005");
+        assert_eq!(r.findings[0].details, ["[init] ПРОВАЛ: что-то"]);
     }
 
     #[test]

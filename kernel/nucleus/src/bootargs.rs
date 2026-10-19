@@ -1,5 +1,5 @@
 //! Параметры ядра из `/chosen/bootargs`:
-//! `aid.selftest=brk,frames,irq,timers,smp,panic,undef,rodata,nx|none` (по умолчанию
+//! `aid.selftest=brk,frames,irq,timers,smp,smmu,panic,undef,rodata,nx|none` (по умолчанию
 //! `brk,frames,irq,timers,smp`), `aid.halt=1`,
 //! `aid.kaslr=0`, `aid.granule=4k|16k`, `aid.errata=spec-unpriv` (обход эрраты
 //! спекулятивной непривилегированной загрузки на всех ЦП-ядрах — проверить его в QEMU, где
@@ -23,6 +23,8 @@ pub const SELFTEST_TIMERS: u32 = 1 << 7;
 pub const SELFTEST_SMP: u32 = 1 << 8;
 /// Метка конца стека ЦП-ядра стёрта — проверка планировщика обязана паниковать.
 pub const SELFTEST_STACKEND: u32 = 1 << 9;
+/// DMA устройства edu через домен SMMU (QEMU `iommu=smmuv3`, `-device edu`).
+pub const SELFTEST_SMMU: u32 = 1 << 10;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -32,7 +34,8 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_IRQ
     | SELFTEST_TIMERS
     | SELFTEST_SMP
-    | SELFTEST_STACKEND;
+    | SELFTEST_STACKEND
+    | SELFTEST_SMMU;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 =
     SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP;
@@ -63,6 +66,7 @@ pub fn parse(args: &str) {
                         "timers" => SELFTEST_TIMERS,
                         "smp" => SELFTEST_SMP,
                         "stackend" => SELFTEST_STACKEND,
+                        "smmu" => SELFTEST_SMMU,
                         "none" | "" => 0,
                         other => {
                             kprintln!("Предупреждение: неизвестная самопроверка «{other}»");

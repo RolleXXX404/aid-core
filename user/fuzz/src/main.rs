@@ -8,6 +8,7 @@
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 
+use aid_abi::ipc::MsgInfo;
 use aid_abi::{Error, obj, ring, sys};
 use aid_sys::{call1, decimal, exit, start_info, syscall8, write_parts};
 
@@ -20,7 +21,7 @@ const BUF_LEN: usize = 16 << 10;
 
 /// Вызовы без ожидания. Ждущие (IPC с ожиданием, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`)
 /// не берутся, а у `CHANNEL_READ` и `RING_ENTER` ожидание снимается в аргументах.
-const CALLS: [u64; 37] = [
+const CALLS: [u64; 44] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -58,6 +59,13 @@ const CALLS: [u64; 37] = [
     sys::RING_BUF_RETURN,
     sys::RING_REGISTER,
     sys::RING_POLL,
+    sys::DMA_MAP,
+    sys::DMA_UNMAP,
+    sys::DMA_INFO,
+    sys::DMA_BIND,
+    sys::PCI_HOST_INFO,
+    sys::PCI_ATTACH,
+    sys::MMIO_REGION,
 ];
 
 /// Буфер для аргументов-адресов: в него ядро пишет и из него читает.
@@ -149,6 +157,28 @@ fn args(r: &mut Rng, pool: &[u64; POOL], buf: u64, n: u64) -> [u64; 8] {
     a
 }
 
+/// Метка IPC в x8 вызова `n`: у `IPC_TRY_SEND` и `IPC_REPLY` — через раз случайная, с
+/// дескрипторами пула в словах за данными (ADR 036), в том числе с неверными сочетаниями
+/// (capabilities больше `CAPS_MAX`, вместе со словами — больше семи).
+fn ipc_info(r: &mut Rng, pool: &[u64; POOL], n: u64, a: &mut [u64; 8]) -> u64 {
+    if !matches!(n, sys::IPC_TRY_SEND | sys::IPC_REPLY) || r.below(2) == 0 {
+        return 0;
+    }
+    let words = r.below(8) as u8;
+    let caps = r.below(8) as u8;
+    for k in 0..usize::from(caps) {
+        if let Some(x) = a.get_mut(1 + usize::from(words) + k) {
+            *x = pool[r.below(POOL as u64) as usize];
+        }
+    }
+    MsgInfo {
+        label: r.next() as u32,
+        words,
+        caps,
+    }
+    .encode()
+}
+
 /// Новые дескрипторы из ответа — в пул; вытесненные закроет разбор процесса. Сколько взято.
 fn keep(r: &mut Rng, pool: &mut [u64; POOL], n: u64, a: &[u64; 8], ret: [u64; 4], buf: u64) -> u64 {
     let mut put = |h: u64| pool[r.below(POOL as u64) as usize] = h;
@@ -229,9 +259,13 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         }
         // Изредка — номер вне таблицы вызовов.
         let i = rng.below(CALLS.len() as u64 + 1) as usize;
-        let n = CALLS.get(i).copied().unwrap_or(63 + rng.below(64));
-        let a = args(&mut rng, &pool, buf, n);
-        let ret = syscall8(n, a);
+        let n = CALLS
+            .get(i)
+            .copied()
+            .unwrap_or(sys::MMIO_REGION + 1 + rng.below(64));
+        let mut a = args(&mut rng, &pool, buf, n);
+        let info = ipc_info(&mut rng, &pool, n, &mut a);
+        let ret = syscall8(n | info, a);
         calls += 1;
         if ret[0] == 0 {
             oks += 1;

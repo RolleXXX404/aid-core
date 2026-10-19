@@ -60,6 +60,7 @@ use crate::ipc::{Client, Flow, MAX_ENDPOINTS};
 use crate::ipi::{self, Work};
 use crate::lock::SpinLock;
 use crate::notify::MAX_NOTIFICATIONS;
+use crate::process::Ident;
 use crate::smp::MAX_CORES;
 use crate::user::Undo;
 use crate::wait::{self, WaitList};
@@ -141,8 +142,8 @@ pub struct Buffer {
     pub slot: u32,
     pub va: u64,
     pub size: u64,
-    /// Процесс, в памяти которого буферы.
-    pub pid: u32,
+    /// Процесс, в памяти которого буферы (писать — закрепив его, `Ident::pin_aspace`).
+    pub owner: Ident,
 }
 
 /// Почему буфер не дан.
@@ -242,25 +243,26 @@ impl Reply {
 }
 
 /// Слот зарегистрированного дескриптора: копия capability (её ссылку на объект учёл
-/// `RING_REGISTER`) и процесс, который её положил, — брать её могут только его операции.
+/// `RING_REGISTER`) и процесс, который её положил, — брать её могут только его операции (не
+/// того, кто занял его номер).
 #[derive(Clone, Copy)]
 struct Fixed {
     cap: Cap,
-    pid: u32,
+    owner: Ident,
 }
 
 impl Fixed {
     const EMPTY: Fixed = Fixed {
         cap: Cap::NULL,
-        pid: 0,
+        owner: Ident::NONE,
     };
 }
 
-/// Группа буферов: `count` буферов по `size` байт с адреса `base` в памяти процесса `pid`;
-/// `free` — свободные (бит — номер буфера).
+/// Группа буферов: `count` буферов по `size` байт с адреса `base` в памяти процесса
+/// `owner`; `free` — свободные (бит — номер буфера).
 #[derive(Clone, Copy)]
 struct Group {
-    pid: u32,
+    owner: Ident,
     base: u64,
     size: u64,
     count: u32,
@@ -269,7 +271,7 @@ struct Group {
 
 impl Group {
     const NONE: Group = Group {
-        pid: 0,
+        owner: Ident::NONE,
         base: 0,
         size: 0,
         count: 0,
@@ -353,8 +355,8 @@ struct Inner {
 struct Poll {
     /// Опрашивающее ЦП-ядро.
     core: u16,
-    /// От чьего имени подаются заявки.
-    pid: u32,
+    /// От чьего имени подаются заявки (номер ушёл другому процессу — опрос кончен).
+    owner: Ident,
     /// Тиков без заявок до сна.
     idle: u64,
     /// Счётчик, когда опрос в последний раз подал заявки (или был разбужен).
@@ -1127,8 +1129,7 @@ fn submit(r: &Ring, id: u32, pid: u32, to_submit: u64, poll: Option<usize>) -> R
             wake = !g.waiters.is_empty();
             let mut next = None;
             if resolve.is_none() {
-                let detached =
-                    poll.is_some_and(|c| g.poll.map(|p| usize::from(p.core)) != Some(c));
+                let detached = poll.is_some_and(|c| g.poll.map(|p| usize::from(p.core)) != Some(c));
                 if u64::from(submitted) < to_submit && g.cq_room() && !detached {
                     match g.peek() {
                         // Барьер или ждущее звено: заявка остаётся в SQ, подача кончается.
@@ -1346,7 +1347,8 @@ pub fn register(id: u32, pid: u32, slot: usize, cap: Option<Cap>) -> Result<(), 
         return Err(Error::Busy);
     }
     let f = g.fixed.get_mut(slot).ok_or(Error::InvalidArgs)?;
-    let old = core::mem::replace(f, cap.map_or(Fixed::EMPTY, |cap| Fixed { cap, pid }));
+    let owner = Ident::of(pid);
+    let old = core::mem::replace(f, cap.map_or(Fixed::EMPTY, |cap| Fixed { cap, owner }));
     if !old.cap.is_null() {
         cap::defer_release(old.cap.obj);
     }
@@ -1382,10 +1384,11 @@ pub fn fixed(pid: u32, slot: u64, kind: ObjKind, need: Rights) -> Result<Granted
         .filter(|&s| s < FIXED_MAX)
         .ok_or_else(invalid)?;
     let r = get(id).ok_or_else(invalid)?;
+    let me = Ident::of(pid);
     {
         let g = r.inner.lock();
         let f = &g.fixed[slot];
-        if f.cap.is_null() || f.pid != pid {
+        if f.cap.is_null() || f.owner != me {
             return Err(invalid());
         }
         if f.cap.chain.is_empty() {
@@ -1396,7 +1399,7 @@ pub fn fixed(pid: u32, slot: u64, kind: ObjKind, need: Rights) -> Result<Granted
     let objs = cap::OBJECTS.lock();
     let mut g = r.inner.lock();
     let f = g.fixed[slot];
-    if f.cap.is_null() || f.pid != pid {
+    if f.cap.is_null() || f.owner != me {
         return Err(invalid());
     }
     let alive = f
@@ -1537,7 +1540,7 @@ pub fn set_poll(id: u32, pid: u32, target: Option<(usize, u64)>) -> Result<(), E
         let wake = target.map(|(core, idle_ns)| {
             g.poll = Some(Poll {
                 core: core as u16,
-                pid,
+                owner: Ident::of(pid),
                 idle: timer::clock().ticks(idle_ns),
                 last: arch::counter(),
                 asleep: false,
@@ -1598,7 +1601,7 @@ fn poll_ring(id: u32, core: usize) -> bool {
     let Some(r) = get(id) else {
         return false;
     };
-    let (version, pid) = {
+    let (version, owner) = {
         let mut g = r.inner.lock();
         let Some(p) = g.poll.filter(|p| usize::from(p.core) == core && !p.asleep) else {
             return false;
@@ -1619,7 +1622,7 @@ fn poll_ring(id: u32, core: usize) -> bool {
             g.word(abi::SQ_FLAGS)
                 .fetch_and(!abi::NEED_WAKEUP, Ordering::Release);
         }
-        (r.version.load(Ordering::Relaxed), p.pid)
+        (r.version.load(Ordering::Relaxed), p.owner)
     };
     // Подача — как у `RING_ENTER`: со ссылкой на кольцо (то же поколение) и с закреплённым
     // адресным пространством процесса, от чьего имени идут операции.
@@ -1627,17 +1630,17 @@ fn poll_ring(id: u32, core: usize) -> bool {
         return false;
     }
     if r.version.load(Ordering::Acquire) == version {
-        if process::pin_aspace(pid) {
-            let took = submit(r, id, pid, u64::MAX, Some(core)).unwrap_or(0);
-            process::unpin_aspace(pid);
+        if owner.pin_aspace() {
+            let took = submit(r, id, owner.pid, u64::MAX, Some(core)).unwrap_or(0);
+            process::unpin_aspace(owner.pid);
             if took != 0
                 && let Some(p) = r.inner.lock().poll.as_mut()
             {
                 p.last = arch::counter();
             }
         } else {
-            // Процесс разбирается — опрос от его имени кончен.
-            let _ = set_poll(id, pid, None);
+            // Процесс разбирается (или его номер уже у другого) — опрос от его имени кончен.
+            let _ = set_poll(id, owner.pid, None);
         }
     }
     release(id);
@@ -1873,7 +1876,7 @@ pub fn arm_channel_once(
     pid: u32,
 ) -> Result<(), Error> {
     let o = add(base, Wait::Channel, end, 0, false)?;
-    let r = channel::arm_ring(end, o, Some((args, pid)));
+    let r = channel::arm_ring(end, o, Some((args, Ident::of(pid))));
     if r.is_err() {
         discard(o);
     }
@@ -1913,7 +1916,7 @@ pub fn arm_channel(base: Origin, end: u32, group: u64, pid: u32) -> Result<(), E
         let g = r.inner.lock();
         let grp = g.groups[usize::from(group)];
         // Буферы — в памяти того, кто читает: туда же уйдут и capabilities сообщений.
-        if grp.count == 0 || grp.pid != pid {
+        if grp.count == 0 || grp.owner != Ident::of(pid) {
             return Err(Error::BadState);
         }
     }
@@ -2014,7 +2017,7 @@ pub fn take_buffer(o: Origin) -> Result<Buffer, NoBuffer> {
         slot,
         va: grp.base + u64::from(slot) * grp.size,
         size: grp.size,
-        pid: grp.pid,
+        owner: grp.owner,
     };
     g.pending[i].busy = true;
     Ok(buffer)
@@ -2149,7 +2152,7 @@ pub fn set_buffers(
         return Err(Error::Busy);
     }
     *grp = Group {
-        pid,
+        owner: Ident::of(pid),
         base,
         size,
         count: count as u32,
@@ -2183,7 +2186,7 @@ fn msg_group(g: &Inner, group: u64, pid: u32) -> Result<u8, Error> {
         .filter(|&gi| usize::from(gi) < GROUPS)
         .ok_or(Error::InvalidArgs)?;
     let grp = &g.groups[usize::from(gi)];
-    if grp.count == 0 || grp.pid != pid {
+    if grp.count == 0 || grp.owner != Ident::of(pid) {
         return Err(Error::BadState);
     }
     if grp.size < abi::MSG_BUF_BYTES {
@@ -2192,25 +2195,27 @@ fn msg_group(g: &Inner, group: u64, pid: u32) -> Result<u8, Error> {
     Ok(gi)
 }
 
-/// `IPC_SEND` и `IPC_CALL` из кольца: заявка — отправитель точки входа `ep` с копией
-/// сообщения и бэджем своей capability. `reply` — ждать ответа (`IPC_CALL`): группа буферов
-/// процесса `pid`, буфер под ответ берётся сразу — нет свободного, `NO_RESOURCES`.
-/// Завершение `IPC_SEND` — когда сообщение взял получатель; `IPC_CALL` — ответ в буфере.
+/// `IPC_SEND` и `IPC_CALL` из кольца процесса `pid`: заявка — отправитель точки входа `ep`
+/// с копией сообщения и бэджем своей capability (capabilities сообщения — в CSpace `pid`).
+/// `reply` — ждать ответа (`IPC_CALL`): группа буферов процесса `pid`, буфер под ответ
+/// берётся сразу — нет свободного, `NO_RESOURCES`. Завершение `IPC_SEND` — когда сообщение
+/// взял получатель; `IPC_CALL` — ответ в буфере.
 pub fn arm_send(
     base: Origin,
+    pid: u32,
     ep: u32,
     badge: u64,
     msg: &crate::ipc::Msg,
-    reply: Option<(u64, u32)>,
+    reply: Option<u64>,
 ) -> Result<(), Error> {
     let o = add(base, Wait::Endpoint, ep, 0, false)?;
-    if let Some((group, pid)) = reply
+    if let Some(group) = reply
         && let Err(e) = reserve_buffer(o, group, pid)
     {
         discard(o);
         return Err(e);
     }
-    let r = crate::ipc::ring_send(ep, badge, o, msg, reply.is_some());
+    let r = crate::ipc::ring_send(ep, badge, o, pid, msg, reply.is_some());
     if r.is_err() {
         discard(o);
     }
@@ -2268,7 +2273,7 @@ pub fn msg_buffer(o: Origin) -> Result<Buffer, NoBuffer> {
                 slot,
                 va: grp.base + u64::from(slot) * grp.size,
                 size: grp.size,
-                pid: grp.pid,
+                owner: grp.owner,
             }
         })
     };

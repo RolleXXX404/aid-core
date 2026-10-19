@@ -171,6 +171,9 @@ fn reprogram(q: &TimerQueue<(Callback, u64)>) {
 
 fn on_irq(_intid: u32) {
     IRQS.fetch_add(1, Ordering::Relaxed);
+    if let Some(core) = percore::current() {
+        percore::bump(&core.timer_irqs);
+    }
     let now = arch::counter();
     while let Some(t) = with_queue(|q| q.pop_expired(now)) {
         CALLBACKS.fetch_add(1, Ordering::Relaxed);
@@ -197,9 +200,14 @@ pub fn intid() -> u32 {
     INTID.load(Ordering::Relaxed) as u32
 }
 
-/// Прерываний таймера с загрузки.
+/// Прерываний таймера с загрузки (всех ЦП-ядер).
 pub fn irqs() -> u64 {
     IRQS.load(Ordering::Relaxed)
+}
+
+/// Прерываний таймера этого ЦП-ядра с загрузки.
+pub fn irqs_here() -> u64 {
+    percore::current().map_or(0, |c| c.timer_irqs.load(Ordering::Relaxed))
 }
 
 /// Вызванных обработчиков с загрузки.

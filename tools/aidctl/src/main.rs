@@ -59,8 +59,9 @@ const USAGE: &str = "\
 Параметры машины:
   --cpu МОДЕЛЬ (cortex-a53)   --smp N (4)   --clusters N   --gic 2|3 (3)
   --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
-  --release   --selftest brk,panic,undef,stackend|none   --halt   --timeout СЕК (60)
+  --release   --selftest brk,smmu,panic,undef,stackend|none   --halt   --timeout СЕК (60)
   --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
+  --smmu (SMMUv3 и устройство edu на PCIe; с --selftest …,smmu — проверка DMA через домен)
   --append \"параметры ядра\"
 
 Коды выхода: 0 — порядок, 1 — есть ошибки, 2 — ошибка использования, 3 — сбой aidctl.";
@@ -144,6 +145,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         initrd: None,
         console: None,
         uefi: None,
+        smmu: args.flag("--smmu"),
     };
     if machine.smp == 0 || machine.smp > 512 {
         return Err(format!("--smp: {} (1..512)", machine.smp));

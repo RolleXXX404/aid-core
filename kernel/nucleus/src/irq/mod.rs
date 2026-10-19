@@ -5,6 +5,7 @@
 
 mod gicv2;
 mod gicv3;
+pub mod its;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,6 +66,7 @@ pub fn init(p: &Platform) -> Result<u8, &'static str> {
             Driver::V3(gicv3::GicV3::new(
                 dist,
                 redist,
+                gic.cpu_or_redist,
                 size as usize,
                 gic.redist_stride as usize,
             )?)
@@ -104,6 +106,23 @@ pub fn register(intid: u32, handler: fn(u32), priority: u8) -> Result<(), &'stat
         Driver::V3(g) => g.enable(intid, priority),
     }
     Ok(())
+}
+
+/// Как `register`, для SPI с типом срабатывания из DT (фронт или уровень).
+pub fn register_spi(
+    intid: u32,
+    edge: bool,
+    handler: fn(u32),
+    priority: u8,
+) -> Result<(), &'static str> {
+    if !(32..SPECIAL).contains(&intid) {
+        return Err("не SPI");
+    }
+    match &irq().ok_or("GIC не настроен")?.driver {
+        Driver::V2(g) => g.set_edge(intid, edge),
+        Driver::V3(g) => g.set_edge(intid, edge),
+    }
+    register(intid, handler, priority)
 }
 
 /// Прерывания драйверов EL0 (12.1): линия → уведомление и биты.
@@ -181,6 +200,85 @@ pub fn user_ack(intid: u32) {
     }
 }
 
+/// Первый номер LPI (GICv3): MSI устройств через ITS.
+pub const LPI_BASE: u32 = 8192;
+/// LPI драйверов: LPI → уведомление и биты.
+const LPI_MAX: usize = 32;
+static LPIS: crate::lock::SpinLock<[Option<UserIrq>; LPI_MAX]> =
+    crate::lock::SpinLock::new([None; LPI_MAX]);
+
+/// LPI: у них нет активного состояния — сигнал привязанному уведомлению и сброс приоритета.
+/// Сигнал — под блокировкой таблицы, как у SPI драйверов.
+fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
+    {
+        let table = LPIS.lock();
+        match table.iter().flatten().find(|u| u.intid == intid) {
+            Some(u) => {
+                USER_FIRED.fetch_add(1, Ordering::Relaxed);
+                let _ = crate::notify::signal(u.notif, u.bits);
+            }
+            None => {
+                SPURIOUS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if let Driver::V3(g) = &irq.driver {
+        g.eoi_lpi(raw);
+    }
+    HANDLED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Привязать LPI к уведомлению (ссылку на уведомление привязка уже держит); прежнее
+/// уведомление этого LPI — в ответе.
+pub fn lpi_bind(lpi: u32, notif: u32, bits: u64) -> Result<Option<u32>, &'static str> {
+    if lpi < LPI_BASE {
+        return Err("не LPI");
+    }
+    let mut t = LPIS.lock();
+    if let Some(e) = t.iter_mut().flatten().find(|u| u.intid == lpi) {
+        let old = e.notif;
+        *e = UserIrq {
+            intid: lpi,
+            notif,
+            bits,
+        };
+        return Ok(Some(old));
+    }
+    let e = t
+        .iter_mut()
+        .find(|e| e.is_none())
+        .ok_or("таблица LPI драйверов заполнена")?;
+    *e = Some(UserIrq {
+        intid: lpi,
+        notif,
+        bits,
+    });
+    Ok(None)
+}
+
+/// Снять привязку LPI; уведомление — в ответе (ссылку отпустить вызывающему).
+pub fn lpi_unbind(lpi: u32) -> Option<u32> {
+    let mut t = LPIS.lock();
+    let e = t.iter_mut().find(|e| e.is_some_and(|u| u.intid == lpi))?;
+    e.take().map(|u| u.notif)
+}
+
+/// Бит номера прерывания минус 1, если GIC поддерживает LPI.
+pub fn lpi_idbits() -> Option<u32> {
+    match &irq()?.driver {
+        Driver::V3(g) => g.lpi_idbits(),
+        Driver::V2(_) => None,
+    }
+}
+
+/// Включить LPI на текущем ЦП-ядре (`gicv3::GicV3::enable_lpis`).
+pub fn enable_lpis(prop: u64, pend: u64, idbits: u32) -> Result<(u64, u64), &'static str> {
+    match &irq().ok_or("GIC не настроен")?.driver {
+        Driver::V3(g) => g.enable_lpis(prop, pend, idbits),
+        Driver::V2(_) => Err("LPI — только у GICv3"),
+    }
+}
+
 /// Срабатываний прерываний драйверов с загрузки.
 pub fn user_fired() -> u64 {
     USER_FIRED.load(Ordering::Relaxed)
@@ -196,6 +294,10 @@ pub fn handle() {
         Driver::V2(g) => g.ack(),
         Driver::V3(g) => g.ack(),
     };
+    if intid >= LPI_BASE {
+        handle_lpi(irq, raw, intid);
+        return;
+    }
     if intid >= SPECIAL {
         SPURIOUS.fetch_add(1, Ordering::Relaxed);
         return;
