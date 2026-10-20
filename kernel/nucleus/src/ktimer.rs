@@ -1,5 +1,7 @@
-//! Объекты-таймеры (раздел 13.2, веха M3.2): срабатывание выставляет биты привязанного
-//! уведомления — поток ждёт таймеры, прерывания и сообщения одним `NOTIFY_WAIT`.
+//! Объекты-таймеры (раздел 13.2, веха M3.2): срабатывание шлёт событие цели таймера —
+//! биты уведомления или пакет порта (`port::Target`, 11.3): поток ждёт таймеры,
+//! прерывания и сообщения одним ожиданием. Цель меняет `PORT_BIND`; срабатывание идёт под
+//! блокировкой цели, так что прежняя цель после перепривязки событий не получает.
 //!
 //! Таймер ставится в очередь того ЦП-ядра, где его взвели, и у объекта не больше одной
 //! действующей записи. Перевзвод и снятие убирают прежнюю запись: на своём ЦП-ядре —
@@ -8,14 +10,15 @@
 //! поколением, сработавшая до уборки, ничего не сигналит.
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use aid_abi::Error;
 use aid_time::TimerId;
 
 use crate::ipi::{self, Work};
 use crate::lock::SpinLock;
-use crate::{notify, percore, timer};
+use crate::port::Target;
+use crate::{percore, timer};
 
 pub const MAX_TIMERS: usize = 64;
 
@@ -29,9 +32,8 @@ const ID_MASK: u64 = 0xffff;
 pub struct Timer {
     state: AtomicU32,
     refs: AtomicU32,
-    /// Уведомление и биты.
-    notif: AtomicU32,
-    bits: AtomicU64,
+    /// Цель событий (`None` — таймер ни к чему не привязан); её ссылку держит таймер.
+    target: SpinLock<Option<Target>>,
     /// Поколение взвода: срабатывание с другим поколением устарело.
     generation: AtomicU32,
     /// Действующая запись: `(ЦП-ядро + 1) << 32 | номер таймера` в его очереди; 0 — нет.
@@ -44,8 +46,7 @@ impl Timer {
         Timer {
             state: AtomicU32::new(FREE),
             refs: AtomicU32::new(0),
-            notif: AtomicU32::new(0),
-            bits: AtomicU64::new(0),
+            target: SpinLock::new(None),
             generation: AtomicU32::new(0),
             entry: SpinLock::new(0),
         }
@@ -60,8 +61,8 @@ fn get(id: u32) -> Option<&'static Timer> {
         .filter(|t| t.state.load(Ordering::Acquire) == LIVE)
 }
 
-/// Новый таймер, привязанный к уведомлению `notif` (ссылку на него таймер уже держит).
-pub fn create(notif: u32, bits: u64) -> Result<u32, Error> {
+/// Новый таймер с целью `target` (её ссылку таймер уже держит).
+pub fn create(target: Option<Target>) -> Result<u32, Error> {
     let (id, t) = TABLE
         .iter()
         .enumerate()
@@ -71,8 +72,7 @@ pub fn create(notif: u32, bits: u64) -> Result<u32, Error> {
                 .is_ok()
         })
         .ok_or(Error::NoResources)?;
-    t.notif.store(notif, Ordering::Relaxed);
-    t.bits.store(bits, Ordering::Relaxed);
+    *t.target.lock() = target;
     t.generation.fetch_add(1, Ordering::Relaxed);
     *t.entry.lock() = 0;
     t.refs.store(1, Ordering::Release);
@@ -85,9 +85,8 @@ pub fn retain(id: u32) {
     }
 }
 
-/// Последняя ссылка: таймер снят, ссылка на уведомление — в ответе, её отпускает
-/// вызывающий.
-pub fn release(id: u32) -> Option<u32> {
+/// Последняя ссылка: таймер снят, его цель — в ответе, её отпускает вызывающий.
+pub fn release(id: u32) -> Option<Target> {
     let t = get(id)?;
     if t.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
         return None;
@@ -97,8 +96,15 @@ pub fn release(id: u32) -> Option<u32> {
         t.generation.fetch_add(1, Ordering::AcqRel);
         drop_entry(id, core::mem::take(&mut *entry));
     }
+    let target = t.target.lock().take();
     t.state.store(FREE, Ordering::Release);
-    Some(t.notif.load(Ordering::Relaxed))
+    target
+}
+
+/// Сменить цель таймера (ссылку на новую вызывающий уже взял); прежняя — в ответе.
+pub fn rebind(id: u32, target: Option<Target>) -> Result<Option<Target>, Error> {
+    let t = get(id).ok_or(Error::BadState)?;
+    Ok(core::mem::replace(&mut *t.target.lock(), target))
 }
 
 /// Убрать запись `entry` объекта `id` (его поколение уже сменилось).
@@ -162,10 +168,11 @@ fn on_fire(tm: TimerId, arg: u64) {
             *entry = 0;
         }
     }
-    let _ = notify::signal(
-        t.notif.load(Ordering::Relaxed),
-        t.bits.load(Ordering::Relaxed),
-    );
+    // Под блокировкой цели: перепривязка не проскочит между чтением цели и событием.
+    let target = t.target.lock();
+    if let Some(target) = *target {
+        target.fire(aid_abi::port::TIMER, 0);
+    }
 }
 
 /// Просьба с другого ЦП-ядра: убрать из очереди этого ЦП-ядра записи объекта `id` с

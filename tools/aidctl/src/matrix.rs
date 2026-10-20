@@ -40,6 +40,12 @@ const TICKLESS: Expect = ("selftest", "idle_irqs", "0");
 const SMP_TEST: Expect = ("selftest", "name", "smp");
 /// DMA устройства edu через домен SMMU и отказы трансляции.
 const SMMU_TEST: Expect = ("selftest", "name", "smmu");
+/// init взял edu с доменом DMA и проверил его (а не обошёл как функцию за незапущенной SMMU).
+const DMA_TESTED: Expect = (
+    "user",
+    "text",
+    "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI через ITS и снятие проверены",
+);
 const NO_DROPS: Expect = ("selftest", "dropped", "0");
 /// init отработал в EL0 и вышел с кодом 0.
 const INIT_OK: Expect = ("init", "exit", "0");
@@ -58,6 +64,8 @@ const MEMOBJS_CLEAN: Expect = ("vm", "memobjs", "0");
 const CHANNELS_CLEAN: Expect = ("objs", "channels", "0");
 const TIMERS_CLEAN: Expect = ("objs", "timers", "0");
 const RINGS_CLEAN: Expect = ("objs", "rings", "0");
+/// Порты освобождены: последние ссылки (capability и привязки источников) отпущены.
+const PORTS_CLEAN: Expect = ("objs", "ports", "0");
 /// Сроки колец (`CLOCK_SLEEP` в кольце) не остались в очередях таймеров: отменённые и
 /// разобранные сняты, в том числе на чужих ЦП-ядрах.
 const SLEEPS_CLEAN: Expect = ("objs", "sleeps", "0");
@@ -123,6 +131,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -157,6 +166,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -196,6 +206,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -237,6 +248,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -275,6 +287,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -308,6 +321,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -345,6 +359,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -373,6 +388,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -391,6 +407,7 @@ pub const CASES: &[Case] = &[
         expect: &[
             SMMU_TEST,
             ("smmu", "two_level", "1"),
+            DMA_TESTED,
             MMU_ON,
             INIT_OK,
             INIT_SPOKE,
@@ -399,6 +416,37 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            PORTS_CLEAN,
+            DMA_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    // SMMU есть, но ядро её не ведёт (aid.smmu=off — как неудачный запуск): она в глобальном
+    // «abort», а функцию за ней ядро не отдаёт — ни памяти, ни DMA.
+    Case {
+        name: "smmu-off",
+        smp: 2,
+        selftest: "brk,frames,irq,timers,smp",
+        smmu: true,
+        append: "aid.smmu=off",
+        expect: &[
+            (
+                "user",
+                "text",
+                "домены DMA: SMMU не запущена — функция за ней не взята",
+            ),
+            MMU_ON,
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            PORTS_CLEAN,
             DMA_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
@@ -428,6 +476,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -457,6 +506,7 @@ pub const CASES: &[Case] = &[
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
+            PORTS_CLEAN,
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
@@ -489,6 +539,41 @@ pub const CASES: &[Case] = &[
             ("done", "status", "panic"),
         ],
         crash_symbol: Some("check_stack_end"),
+        ..BASE
+    },
+    // Защитная страница стека (ADR 039): запись под стеком ЦП-ядра — отказ, вход исключения
+    // видит переполнение, отчёт идёт с запасного стека, сбойная инструкция — в бэктрейсе.
+    Case {
+        name: "stack-guard",
+        smp: 1,
+        selftest: "stackguard",
+        expect: &[
+            (
+                "panic",
+                "msg",
+                "стек ядра переполнен: указатель стека в защитной странице",
+            ),
+            ("done", "status", "panic"),
+        ],
+        crash_symbol: Some("overflow_stack_at"),
+        ..BASE
+    },
+    // То же на вторичном ЦП-ядре: его стек — в окне стеков, запасной — из кадров; просьба
+    // `StackProbe` переполняет стек в обработчике прерывания.
+    Case {
+        name: "stack-guard-smp",
+        smp: 2,
+        selftest: "stackguard",
+        expect: &[
+            (
+                "panic",
+                "msg",
+                "стек ядра переполнен: указатель стека в защитной странице",
+            ),
+            ("panic", "core", "0x1"),
+            ("done", "status", "panic"),
+        ],
+        crash_symbol: Some("overflow_stack_at"),
         ..BASE
     },
     Case {

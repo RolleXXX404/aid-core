@@ -26,6 +26,7 @@ members = [
     "user/fuzz",
     "user/pcid",
     "user/ringcheck",
+    "user/vblk",
     "tools/aidctl",
 ]
 # Ядро (nucleus) собирается только под aarch64-unknown-none-softfloat через aidctl;

@@ -125,23 +125,23 @@ pub fn register_spi(
     register(intid, handler, priority)
 }
 
-/// Прерывания драйверов EL0 (12.1): линия → уведомление и биты.
+/// Прерывания драйверов EL0 (12.1): линия → цель событий (уведомление или порт). Ссылку на
+/// цель держит взятие устройства (`dev`), таблица — копию.
 const USER_MAX: usize = 32;
 
 #[derive(Clone, Copy)]
 struct UserIrq {
     intid: u32,
-    notif: u32,
-    bits: u64,
+    target: crate::port::Target,
 }
 
 static USER: crate::lock::SpinLock<[Option<UserIrq>; USER_MAX]> =
     crate::lock::SpinLock::new([None; USER_MAX]);
 static USER_FIRED: AtomicU64 = AtomicU64::new(0);
 
-/// Привязать SPI к уведомлению: срабатывание выставит биты, а деактивирует линию
-/// драйвер (`user_ack`). Можно звать в любой момент: SPI — общие для всех ЦП-ядер.
-pub fn user_bind(intid: u32, edge: bool, notif: u32, bits: u64) -> Result<(), &'static str> {
+/// Привязать SPI к цели: срабатывание шлёт ей событие, а деактивирует линию драйвер
+/// (`user_ack`). Можно звать в любой момент: SPI — общие для всех ЦП-ядер.
+pub fn user_bind(intid: u32, edge: bool, target: crate::port::Target) -> Result<(), &'static str> {
     let irq = irq().ok_or("GIC не настроен")?;
     if !(32..SPECIAL).contains(&intid) {
         return Err("не SPI");
@@ -149,13 +149,13 @@ pub fn user_bind(intid: u32, edge: bool, notif: u32, bits: u64) -> Result<(), &'
     {
         let mut t = USER.lock();
         match t.iter_mut().find(|e| e.is_some_and(|u| u.intid == intid)) {
-            Some(e) => *e = Some(UserIrq { intid, notif, bits }),
+            Some(e) => *e = Some(UserIrq { intid, target }),
             None => {
                 let e = t
                     .iter_mut()
                     .find(|e| e.is_none())
                     .ok_or("таблица прерываний драйверов заполнена")?;
-                *e = Some(UserIrq { intid, notif, bits });
+                *e = Some(UserIrq { intid, target });
             }
         }
     }
@@ -172,9 +172,11 @@ pub fn user_bind(intid: u32, edge: bool, notif: u32, bits: u64) -> Result<(), &'
     Ok(())
 }
 
-/// Снять привязку: линия выключена и деактивирована; уведомление — в ответе.
-pub fn user_unbind(intid: u32) -> Option<u32> {
-    let irq = irq()?;
+/// Снять привязку: линия выключена и деактивирована.
+pub fn user_unbind(intid: u32) {
+    let Some(irq) = irq() else {
+        return;
+    };
     match &irq.driver {
         Driver::V2(g) => {
             g.disable(intid);
@@ -186,8 +188,9 @@ pub fn user_unbind(intid: u32) -> Option<u32> {
         }
     }
     let mut t = USER.lock();
-    let e = t.iter_mut().find(|e| e.is_some_and(|u| u.intid == intid))?;
-    e.take().map(|u| u.notif)
+    if let Some(e) = t.iter_mut().find(|e| e.is_some_and(|u| u.intid == intid)) {
+        *e = None;
+    }
 }
 
 /// Драйвер обслужил устройство — линия снова может сработать.
@@ -215,7 +218,7 @@ fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
         match table.iter().flatten().find(|u| u.intid == intid) {
             Some(u) => {
                 USER_FIRED.fetch_add(1, Ordering::Relaxed);
-                let _ = crate::notify::signal(u.notif, u.bits);
+                u.target.fire(aid_abi::port::IRQ, 0);
             }
             None => {
                 SPURIOUS.fetch_add(1, Ordering::Relaxed);
@@ -228,39 +231,30 @@ fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
     HANDLED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Привязать LPI к уведомлению (ссылку на уведомление привязка уже держит); прежнее
-/// уведомление этого LPI — в ответе.
-pub fn lpi_bind(lpi: u32, notif: u32, bits: u64) -> Result<Option<u32>, &'static str> {
+/// Привязать LPI к цели (её ссылку держит взятие устройства).
+pub fn lpi_bind(lpi: u32, target: crate::port::Target) -> Result<(), &'static str> {
     if lpi < LPI_BASE {
         return Err("не LPI");
     }
     let mut t = LPIS.lock();
     if let Some(e) = t.iter_mut().flatten().find(|u| u.intid == lpi) {
-        let old = e.notif;
-        *e = UserIrq {
-            intid: lpi,
-            notif,
-            bits,
-        };
-        return Ok(Some(old));
+        e.target = target;
+        return Ok(());
     }
     let e = t
         .iter_mut()
         .find(|e| e.is_none())
         .ok_or("таблица LPI драйверов заполнена")?;
-    *e = Some(UserIrq {
-        intid: lpi,
-        notif,
-        bits,
-    });
-    Ok(None)
+    *e = Some(UserIrq { intid: lpi, target });
+    Ok(())
 }
 
-/// Снять привязку LPI; уведомление — в ответе (ссылку отпустить вызывающему).
-pub fn lpi_unbind(lpi: u32) -> Option<u32> {
+/// Снять привязку LPI.
+pub fn lpi_unbind(lpi: u32) {
     let mut t = LPIS.lock();
-    let e = t.iter_mut().find(|e| e.is_some_and(|u| u.intid == lpi))?;
-    e.take().map(|u| u.notif)
+    if let Some(e) = t.iter_mut().find(|e| e.is_some_and(|u| u.intid == lpi)) {
+        *e = None;
+    }
 }
 
 /// Бит номера прерывания минус 1, если GIC поддерживает LPI.
@@ -312,9 +306,9 @@ pub fn handle() {
             }
             USER_FIRED.fetch_add(1, Ordering::Relaxed);
             HANDLED.fetch_add(1, Ordering::Relaxed);
-            // Сигнал — под блокировкой таблицы: снятие привязки (и с ним освобождение
-            // уведомления) не проскочит между поиском и сигналом.
-            let _ = crate::notify::signal(u.notif, u.bits);
+            // Событие — под блокировкой таблицы: снятие привязки (и с ним освобождение
+            // цели) не проскочит между поиском и событием.
+            u.target.fire(aid_abi::port::IRQ, 0);
             return;
         }
     }

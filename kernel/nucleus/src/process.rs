@@ -12,6 +12,7 @@ use aid_mm::Mapper;
 use crate::cap::{KCSpace, OBJECTS};
 use crate::lock::SpinLock;
 use crate::mm::FrameStore;
+use crate::port::Target;
 use crate::{arch, frames, mm, sched, thread};
 
 pub const MAX_PROCESSES: usize = 8;
@@ -55,6 +56,9 @@ pub struct Process {
     pub exc_badge: AtomicU64,
     /// Порядок блокировок: эта, затем `cap::OBJECTS`.
     pub cspace: SpinLock<KCSpace>,
+    /// Цель события о завершении (`PORT_BIND`); её ссылку держит процесс. Под этой же
+    /// блокировкой сверяется `DEAD`: событие приходит ровно один раз.
+    exit_watch: SpinLock<Option<Target>>,
     /// Поколение слота: растёт со смертью процесса — в начале разбора, до очистки CSpace и
     /// задолго до того, как слот достанется другому. Кто запомнил процесс надолго, держит
     /// его `Ident` и сверяет поколение.
@@ -121,6 +125,7 @@ impl Process {
             exc_ep: AtomicU32::new(0),
             exc_badge: AtomicU64::new(0),
             cspace: SpinLock::new(KCSpace::new()),
+            exit_watch: SpinLock::new(None),
             generation: AtomicU32::new(0),
         }
     }
@@ -415,6 +420,7 @@ fn teardown(pid: u32) {
     let leaked = free_aspace(pid);
     // Разбор кончен: снаружи процесс мёртв, его capabilities закрыты.
     p.state.store(DEAD, Ordering::Release);
+    exited(p, code);
     crate::user::on_process_exit(pid, code, closed, leaked);
     release(pid);
 }
@@ -486,6 +492,37 @@ pub fn discard(pid: u32) {
     wait_aspace_users(p);
     crate::vm::release_process(pid);
     free_aspace(pid);
+    exited(p, 0);
     p.refs.store(0, Ordering::Relaxed);
     p.state.store(FREE, Ordering::Release);
+}
+
+/// Процесс `p` кончился: событие его цели — с кодом `code`.
+fn exited(p: &Process, code: i64) {
+    let watch = p.exit_watch.lock().take();
+    if let Some(w) = watch {
+        w.fire(aid_abi::port::TERMINATED, code as u64);
+        w.release();
+    }
+}
+
+/// Цель события о завершении процесса `pid` (`None` — снять); прежняя — в ответе (её
+/// отпускает вызывающий). Процесс уже разбирается или мёртв — событие сразу, и новая цель
+/// не хранится.
+pub fn watch_exit(pid: u32, target: Option<Target>) -> Result<Option<Target>, aid_abi::Error> {
+    let p = get(pid).ok_or(aid_abi::Error::BadState)?;
+    let mut w = p.exit_watch.lock();
+    let old = core::mem::replace(&mut *w, target);
+    // Разбирается или разобран: его событие уже отдано (или вот-вот отдано без этой цели).
+    let now = if matches!(p.state.load(Ordering::Acquire), ALIVE | EXITING) {
+        None
+    } else {
+        w.take()
+    };
+    drop(w);
+    if let Some(n) = now {
+        n.fire(aid_abi::port::TERMINATED, p.exit_code() as u64);
+        n.release();
+    }
+    Ok(old)
 }

@@ -53,6 +53,9 @@ pub struct Machine {
     pub initrd: Option<PathBuf>,
     /// virtio-console: файл ввода и файл вывода (оболочка AID, драйвер в EL0).
     pub console: Option<(PathBuf, PathBuf)>,
+    /// virtio-blk: образ проверочного диска (драйвер `vblk` в EL0); на пути UEFI не
+    /// подключается — EDK2 искал бы на нём загрузчик.
+    pub disk: Option<PathBuf>,
     /// Путь UEFI (раздел 5.1): прошивка EDK2 и каталог ESP с `aid-boot` — вместо `-kernel`.
     pub uefi: Option<Uefi>,
     /// SMMUv3 (`iommu=smmuv3`, переводит только PCIe) и устройство `edu` на PCIe — для
@@ -115,6 +118,7 @@ impl Default for Machine {
             serial: None,
             initrd: None,
             console: None,
+            disk: None,
             uefi: None,
             smmu: false,
         }
@@ -195,8 +199,6 @@ impl Machine {
             };
             // virtio 1.x поверх MMIO; консоль — файлы ввода и вывода.
             for a in [
-                "-global",
-                "virtio-mmio.force-legacy=false",
                 "-device",
                 "virtio-serial-device",
                 "-chardev",
@@ -210,6 +212,20 @@ impl Machine {
             ] {
                 args.push(a.to_string());
             }
+        }
+        if let Some(disk) = self.disk.as_ref().filter(|_| self.uefi.is_none()) {
+            args.push("-drive".into());
+            args.push(format!(
+                "if=none,id=vblk,format=raw,file={}",
+                disk.display()
+            ));
+            args.push("-device".into());
+            args.push("virtio-blk-device,drive=vblk".into());
+        }
+        if self.console.is_some() || self.disk.is_some() {
+            // Устройства virtio-mmio — только virtio 1.x (драйверы не знают устаревший интерфейс).
+            args.push("-global".into());
+            args.push("virtio-mmio.force-legacy=false".into());
         }
         if self.smmu {
             // PCI-устройство с DMA за SMMU: самопроверка `smmu` гоняет через него домен.

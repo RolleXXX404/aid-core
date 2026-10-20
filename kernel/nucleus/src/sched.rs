@@ -438,6 +438,7 @@ fn retire(cs: &mut CoreSched, id: u32, code: i64, now: u64) -> bool {
 fn finish_thread(id: u32, code: i64) {
     ipc::server_died(id);
     crate::excmsg::forget_thread(id);
+    thread::exited(id, code);
     let pid = thread::get(id).map_or(0, |t| t.process.load(Ordering::Relaxed));
     thread::release(id);
     process::thread_exited(pid, code);

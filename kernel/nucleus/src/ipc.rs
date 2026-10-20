@@ -932,6 +932,7 @@ pub fn cancel_wait(id: u32) -> Option<wait::Claimed> {
             }
         }
         wait::NOTIFY => crate::notify::remove(on, id),
+        wait::PORT => crate::port::remove(on, id),
         wait::ADDR => crate::waitaddr::remove(on, id),
         wait::CHANNEL => crate::channel::remove(on, id),
         wait::RING => crate::ring::remove(on, id),

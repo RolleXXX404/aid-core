@@ -136,6 +136,11 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             timeout: Duration::from_secs(90),
             initrd: Some(package.clone()),
             console: run::console_files(root),
+            disk: if case.uefi {
+                None
+            } else {
+                run::disk_file(root)
+            },
             smmu: case.smmu,
             ..Machine::default()
         };
@@ -179,6 +184,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         );
         if outcome.event("init").is_some() {
             run::check_console(root, &machine.console, &mut sub);
+            run::check_disk(root, &machine, &mut sub);
         }
         let mut failures = Vec::new();
         for f in sub

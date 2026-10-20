@@ -25,6 +25,8 @@ pub const SELFTEST_SMP: u32 = 1 << 8;
 pub const SELFTEST_STACKEND: u32 = 1 << 9;
 /// DMA устройства edu через домен SMMU (QEMU `iommu=smmuv3`, `-device edu`).
 pub const SELFTEST_SMMU: u32 = 1 << 10;
+/// Запись под стеком ЦП-ядра — в защитную страницу: обязан быть отчёт о переполнении.
+pub const SELFTEST_STACKGUARD: u32 = 1 << 11;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -35,10 +37,12 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_TIMERS
     | SELFTEST_SMP
     | SELFTEST_STACKEND
-    | SELFTEST_SMMU;
+    | SELFTEST_SMMU
+    | SELFTEST_STACKGUARD;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 =
     SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP;
+const SMMU_OFF: u32 = 1 << 26;
 const ERRATA_SPEC_UNPRIV: u32 = 1 << 27;
 const GRANULE_4K: u32 = 1 << 28;
 const GRANULE_16K: u32 = 1 << 29;
@@ -67,6 +71,7 @@ pub fn parse(args: &str) {
                         "smp" => SELFTEST_SMP,
                         "stackend" => SELFTEST_STACKEND,
                         "smmu" => SELFTEST_SMMU,
+                        "stackguard" => SELFTEST_STACKGUARD,
                         "none" | "" => 0,
                         other => {
                             kprintln!("Предупреждение: неизвестная самопроверка «{other}»");
@@ -77,6 +82,8 @@ pub fn parse(args: &str) {
             }
             "aid.halt" if value == "1" => flags |= HALT,
             "aid.halt" => flags &= !HALT,
+            "aid.smmu" if value == "off" => flags |= SMMU_OFF,
+            "aid.smmu" => flags &= !SMMU_OFF,
             "aid.kaslr" if value == "0" => flags |= KASLR_OFF,
             "aid.kaslr" => flags &= !KASLR_OFF,
             "aid.errata" => {
@@ -111,6 +118,12 @@ pub fn selftests() -> u32 {
 /// ЦП-ядрах, а не только на затронутых.
 pub fn force_spec_unpriv() -> bool {
     FLAGS.load(Ordering::Relaxed) & ERRATA_SPEC_UNPRIV != 0
+}
+
+/// `aid.smmu=off`: SMMU не запускать — она остаётся в глобальном «abort», как после неудачного
+/// запуска (проверка: функции за ней ни DMA, ни захвата).
+pub fn smmu_off() -> bool {
+    FLAGS.load(Ordering::Relaxed) & SMMU_OFF != 0
 }
 
 /// `aid.halt=1`: после загрузки не выключать машину (для отладки в gdb).

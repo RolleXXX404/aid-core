@@ -30,6 +30,7 @@ mod panic;
 mod pcie;
 mod percore;
 mod platform;
+mod port;
 mod process;
 mod racy;
 mod ring;
@@ -254,6 +255,10 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
         panic!("релокация не R_AARCH64_RELATIVE");
     }
     arch::set_load_delta(mm.kaslr_offset);
+    // Запасной стек загрузочного ЦП-ядра (ADR 039): и под его номером, и под номером 0 —
+    // для переполнения до того, как номер ЦП-ядра задан.
+    arch::set_overflow_stack(0, arch::boot_overflow_top());
+    arch::set_overflow_stack(smp::boot_index(), arch::boot_overflow_top());
     // Память теперь Normal: RMW-атомики разрешены — включить блокировку консоли
     // и данные загрузочного ЦП-ядра.
     console::enable_lock();

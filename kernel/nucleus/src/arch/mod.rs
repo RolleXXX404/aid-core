@@ -6,7 +6,7 @@ pub mod psci;
 
 use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use aid_hwgraph::IdRegs;
 
@@ -18,8 +18,10 @@ use crate::smp::{PROBE_DONE, ProbeSlot, SecondaryBoot};
 pub const SCTLR_EL1_INIT: u32 = 0x30d0_0800;
 /// SCTLR_EL2 при `E2H = 0` с выключенными MMU и кэшами: RES1-биты.
 pub const SCTLR_EL2_INIT: u32 = 0x30c5_0830;
-/// Размер загрузочного стека.
-pub const BOOT_STACK_SIZE: usize = 64 << 10;
+/// Размер стека ЦП-ядра (и загрузочного): он же — размер защитной половины под ним.
+pub const BOOT_STACK_SIZE: usize = aid_mm::layout::STACK_SIZE as usize;
+/// Запасной стек ЦП-ядра: на нём вход исключения сообщает о переполнении стека.
+pub const OVERFLOW_STACK_SIZE: usize = 16 << 10;
 
 const HCR_EL2_RW: u64 = 1 << 31;
 const HCR_EL2_TGE: u64 = 1 << 27;
@@ -34,6 +36,8 @@ global_asm!(
     SCTLR_EL2_INIT = const SCTLR_EL2_INIT,
     R_AARCH64_RELATIVE = const 1027,
     BOOT_STACK_SIZE = const BOOT_STACK_SIZE,
+    BOOT_STACK_ALIGN = const 2 * BOOT_STACK_SIZE,
+    OVERFLOW_STACK_SIZE = const OVERFLOW_STACK_SIZE,
     IR_MIDR = const offset_of!(IdRegs, midr),
     IR_MPIDR = const offset_of!(IdRegs, mpidr),
     IR_REVIDR = const offset_of!(IdRegs, revidr),
@@ -83,6 +87,8 @@ global_asm!(
     TF_FAR = const offset_of!(TrapFrame, far),
     TF_FPREC = const offset_of!(TrapFrame, fp_rec),
     TF_KSTACK = const crate::thread::KSTACK_OFFSET,
+    STACK_SHIFT = const aid_mm::layout::STACK_SHIFT,
+    MAX_CORES = const crate::smp::MAX_CORES,
 );
 
 // Сохранение и восстановление FP/SIMD (раздел 6.5). Ядро собрано softfloat и само этих
@@ -145,8 +151,11 @@ const _: () = assert!(offset_of!(crate::thread::FpState, fpsr) == 520);
 
 unsafe extern "C" {
     static _start: u8;
+    static aid_boot_guard: u8;
     static aid_boot_stack: u8;
     static __boot_stack_top: u8;
+    static aid_overflow_stack0_top: u8;
+    static aid_overflow_sp: [AtomicU64; crate::smp::MAX_CORES];
     fn aid_read_id_regs(regs: *mut IdRegs);
     fn aid_drop_to_el1(entry: extern "C" fn(usize) -> !, sp: usize, arg: usize) -> !;
     pub fn aid_probe_entry();
@@ -283,6 +292,29 @@ pub fn boot_stack() -> (usize, usize) {
         (&raw const aid_boot_stack) as usize,
         (&raw const __boot_stack_top) as usize,
     )
+}
+
+/// Защитная половина под загрузочным стеком — таблицы ядра её не отображают.
+pub fn boot_guard() -> (usize, usize) {
+    (
+        (&raw const aid_boot_guard) as usize,
+        (&raw const aid_boot_stack) as usize,
+    )
+}
+
+/// Вершина запасного стека загрузочного ЦП-ядра.
+pub fn boot_overflow_top() -> usize {
+    (&raw const aid_overflow_stack0_top) as usize
+}
+
+/// Запасной стек ЦП-ядра `index` (вершина): на нём вход исключения сообщит о
+/// переполнении стека ЦП-ядра.
+pub fn set_overflow_stack(index: usize, top: usize) {
+    // SAFETY: таблица вершин — в .bss vectors.S, `MAX_CORES` атомарных слов; её читает
+    // только вход исключения при переполнении.
+    if let Some(slot) = unsafe { aid_overflow_sp.get(index) } {
+        slot.store(top as u64, Ordering::Release);
+    }
 }
 
 /// Снимок ID-регистров текущего ЦП-ядра.

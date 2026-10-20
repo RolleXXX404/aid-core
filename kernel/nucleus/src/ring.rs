@@ -92,6 +92,7 @@ const NOTIF_WORDS: usize = MAX_NOTIFICATIONS.div_ceil(64);
 const END_WORDS: usize = (2 * MAX_CHANNELS).div_ceil(64);
 const ADDR_WORDS: usize = waitaddr::BUCKETS.div_ceil(64);
 const EP_WORDS: usize = MAX_ENDPOINTS.div_ceil(64);
+const PORT_WORDS: usize = crate::port::MAX_PORTS.div_ceil(64);
 /// Прав ответа кольца-сервера (IPC в кольце): сообщений с ответом, принятых и ещё не
 /// отвеченных.
 const REPLIES: usize = 32;
@@ -171,6 +172,8 @@ enum Wait {
     Reply,
     /// Срок (`CLOCK_SLEEP`): таймер ЦП-ядра, где заявку подали.
     Sleep,
+    /// Порт `on` (`PORT_WAIT`).
+    Port,
 }
 
 /// Снять заявку `o` с объекта, где она ждала (без блокировки кольца: блокировки кольца и
@@ -181,6 +184,7 @@ fn unwait(wait: Wait, on: u32, o: Origin) {
         Wait::Notify => notify::cancel_req(on, o),
         Wait::Addr => waitaddr::cancel_req(on, o),
         Wait::Endpoint => crate::ipc::cancel_req(on, o),
+        Wait::Port => crate::port::cancel_req(on, o),
         Wait::Reply | Wait::Sleep => {}
     }
 }
@@ -344,6 +348,7 @@ struct Inner {
     ends: [u64; END_WORDS],
     addrs: [u64; ADDR_WORDS],
     eps: [u64; EP_WORDS],
+    ports: [u64; PORT_WORDS],
     /// Права ответа на сообщения, принятые кольцом (`IPC_RECV`).
     replies: [Reply; REPLIES],
     /// Режим опроса: заявки берёт простой ЦП-ядра (`RING_POLL`).
@@ -400,6 +405,7 @@ impl Inner {
             ends: [0; END_WORDS],
             addrs: [0; ADDR_WORDS],
             eps: [0; EP_WORDS],
+            ports: [0; PORT_WORDS],
             replies: [Reply::FREE; REPLIES],
             poll: None,
         }
@@ -442,6 +448,7 @@ impl Inner {
             ends,
             addrs,
             eps,
+            ports,
             replies,
             poll,
         } = self;
@@ -466,6 +473,7 @@ impl Inner {
         ends.fill(0);
         addrs.fill(0);
         eps.fill(0);
+        ports.fill(0);
         replies.fill(Reply::FREE);
         *poll = None;
     }
@@ -778,6 +786,7 @@ impl Inner {
             Wait::Notify => &mut self.notifs,
             Wait::Addr => &mut self.addrs,
             Wait::Endpoint => &mut self.eps,
+            Wait::Port => &mut self.ports,
             // Срок — не объект: его запись таймера снимается по таблице заявок; ответ ждёт
             // у сервера.
             Wait::Reply | Wait::Sleep => return,
@@ -958,7 +967,7 @@ pub fn release(id: u32) {
     }
     // Без копий таблиц на стеке: в отладочной сборке они вместе занимали десятки КиБ стека
     // ядра (раздел 17.6).
-    let (version, memobj, notifs, ends, addrs, eps) = {
+    let (version, memobj, notifs, ends, addrs, eps, ports) = {
         let mut g = r.inner.lock();
         // Доставки, начатые до этого, теперь устарели (`Gone`), и сработавший позже срок —
         // тоже.
@@ -979,6 +988,7 @@ pub fn release(id: u32) {
             core::mem::take(&mut g.ends),
             core::mem::take(&mut g.addrs),
             core::mem::take(&mut g.eps),
+            core::mem::take(&mut g.ports),
         )
     };
     // Записи сроков ждущих заявок — по одной, без блокировки кольца.
@@ -1022,6 +1032,7 @@ pub fn release(id: u32) {
     sweep(&ends, channel::cancel_ring);
     sweep(&addrs, waitaddr::cancel_ring);
     sweep(&eps, crate::ipc::cancel_ring);
+    sweep(&ports, crate::port::cancel_ring);
     // Права ответа: ответа не будет — клиентам `PEER_CLOSED` (по одному, без блокировки
     // кольца).
     loop {
@@ -1453,6 +1464,17 @@ fn granted(cap: &Cap, kind: ObjKind, need: Rights) -> Result<Granted, Error> {
 pub fn arm_notify(base: Origin, n: u32, multishot: bool) -> Result<(), Error> {
     let o = add(base, Wait::Notify, n, 0, multishot)?;
     let r = notify::arm_ring(n, o);
+    if r.is_err() {
+        discard(o);
+    }
+    r
+}
+
+/// `PORT_WAIT` из кольца: заявка ждёт пакет порта `port` (`MULTISHOT` — пакет на
+/// завершение); пакеты, уже ждущие, — сразу.
+pub fn arm_port(base: Origin, port: u32, multishot: bool) -> Result<(), Error> {
+    let o = add(base, Wait::Port, port, 0, multishot)?;
+    let r = crate::port::arm_ring(port, o);
     if r.is_err() {
         discard(o);
     }

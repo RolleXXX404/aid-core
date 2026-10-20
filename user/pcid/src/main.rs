@@ -12,6 +12,7 @@
 
 use core::panic::PanicInfo;
 
+use aid_abi::pci::{BARS, Bar, place_bars};
 use aid_abi::{obj, pci, sys};
 use aid_sys::{decimal, exit, ok, start_info, syscall, syscall8, write, write_parts};
 
@@ -22,7 +23,6 @@ const BAR0: u64 = 0x10;
 /// Биты «память» и «DMA» команды: снять можно, поставить — только ядру.
 const CMD_DECODE: u32 = 0b110;
 const CLASS_HOST_BRIDGE: u32 = 0x0600;
-const BARS: u64 = 6;
 /// Номер в последней записи отчёта.
 const END: u32 = u32::MAX;
 
@@ -45,54 +45,60 @@ fn report(ch: u64, index: u32, rid: u32, ids: u32) {
     );
 }
 
-/// Назначить BAR памяти функции (её конфигурация — с `off`) в окне `[*next, end)`, каждый —
-/// выровненный на свой размер; `false` — не поместились.
-fn assign(host: u64, off: u64, next: &mut u64, end: u64) -> bool {
-    // Декодирование — выключено, пока BAR меряются и меняются.
-    let cmd = read(host, off + COMMAND) & 0xffff;
-    put(host, off + COMMAND, cmd & !CMD_DECODE);
+/// Замерить BAR памяти функции (её конфигурация — с `off`): каждый BAR после замера
+/// получает прежнее значение. BAR ввода-вывода не нужен — его размер 0.
+fn size_bars(host: u64, off: u64) -> [Bar; BARS] {
+    let mut bars = [Bar::default(); BARS];
     let mut i = 0;
     while i < BARS {
-        let reg = off + BAR0 + 4 * i;
+        let reg = off + BAR0 + 4 * i as u64;
         let old = read(host, reg);
-        // BAR ввода-вывода не нужен.
+        let wide = old & 1 == 0 && (old >> 1) & 0b11 == 0b10 && i + 1 < BARS;
         if old & 1 != 0 {
             i += 1;
             continue;
         }
-        let wide = (old >> 1) & 0b11 == 0b10 && i + 1 < BARS;
         let old_hi = if wide { read(host, reg + 4) } else { 0 };
         put(host, reg, u32::MAX);
         let lo = read(host, reg) & !0xf;
+        put(host, reg, old);
         let hi = if wide {
             put(host, reg + 4, u32::MAX);
-            read(host, reg + 4)
+            let hi = read(host, reg + 4);
+            put(host, reg + 4, old_hi);
+            hi
         } else {
             u32::MAX
         };
-        let step = if wide { 2 } else { 1 };
-        if lo == 0 && (!wide || hi == 0) {
-            put(host, reg, old);
-            if wide {
-                put(host, reg + 4, old_hi);
-            }
-            i += step;
-            continue;
+        if lo != 0 || wide && hi != 0 {
+            let size = (!((u64::from(hi) << 32) | u64::from(lo))).wrapping_add(1);
+            bars[i] = Bar { size, wide };
         }
-        let size = (!((u64::from(hi) << 32) | u64::from(lo))).wrapping_add(1);
-        let Some(addr) = next.checked_next_multiple_of(size) else {
-            return false;
-        };
-        if addr.checked_add(size).is_none_or(|e| e > end) {
-            return false;
-        }
-        put(host, reg, addr as u32);
-        if wide {
-            put(host, reg + 4, (addr >> 32) as u32);
-        }
-        *next = addr + size;
-        i += step;
+        i += if wide { 2 } else { 1 };
     }
+    bars
+}
+
+/// Назначить BAR памяти функции (её конфигурация — с `off`) в окне `[*next, end)`, каждый —
+/// выровненный на свой размер. Целиком или никак: сначала замер (значения BAR тут же
+/// восстанавливаются), затем расчёт, и только он удался — запись адресов и сдвиг `next`.
+/// `false` — не поместились: BAR и `next` прежние. Декодирование функции остаётся
+/// выключенным — его включает ядро, когда функцию берёт драйвер.
+fn assign(host: u64, off: u64, next: &mut u64, end: u64) -> bool {
+    let cmd = read(host, off + COMMAND) & 0xffff;
+    put(host, off + COMMAND, cmd & !CMD_DECODE);
+    let bars = size_bars(host, off);
+    let Some((at, top)) = place_bars(&bars, *next, end) else {
+        return false;
+    };
+    for (i, b) in bars.iter().enumerate().filter(|(_, b)| b.size != 0) {
+        let reg = off + BAR0 + 4 * i as u64;
+        put(host, reg, at[i] as u32);
+        if b.wide {
+            put(host, reg + 4, (at[i] >> 32) as u32);
+        }
+    }
+    *next = top;
     true
 }
 

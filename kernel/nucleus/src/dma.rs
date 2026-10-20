@@ -19,7 +19,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use aid_abi::Error;
 
 use crate::lock::SpinLock;
-use crate::{dev, kprintln, notify, smmu, vm};
+use crate::port::Target;
+use crate::{dev, kprintln, smmu, vm};
 
 pub const MAX_DOMAINS: usize = 16;
 /// Отображений в домене.
@@ -43,6 +44,9 @@ struct Inner {
     maps: [Option<Map>; MAX_MAPS],
     /// Окно звонка MSI (страница ITS) отображено по `dma::MSI_IOVA`.
     msi: bool,
+    /// SMMU не подтвердила снятие (откат `DMA_MAP`): новые отображения не принимаются, а
+    /// снятое не доказано — запись о нём с объектом памяти остаётся до разбора домена.
+    broken: bool,
 }
 
 struct Slot {
@@ -55,7 +59,7 @@ struct Slot {
     /// Был отказ, о котором уведомление ещё не знает.
     pending: AtomicBool,
     /// Уведомление для отказов и биты (`DMA_BIND`); ссылку на уведомление держит привязка.
-    bind: SpinLock<Option<(u32, u64)>>,
+    bind: SpinLock<Option<Target>>,
     inner: SpinLock<Option<Inner>>,
 }
 
@@ -100,7 +104,12 @@ pub fn create(dev: u32, sid: u32) -> Result<u32, Error> {
         }
     };
     if let Err(e) = smmu::attach(sid, &mut domain) {
-        let _ = domain.destroy();
+        // Поток мог остаться на домене (abort не подтвердился) — тогда его таблицы, CD и
+        // ASID не отдаются никогда.
+        if let Err(d) = domain.destroy() {
+            kprintln!("DMA: домен потока {sid} удержан — SMMU не подтвердила отказ от него");
+            core::mem::forget(d);
+        }
         s.state.store(FREE, Ordering::Release);
         return Err(e);
     }
@@ -110,6 +119,7 @@ pub fn create(dev: u32, sid: u32) -> Result<u32, Error> {
         sid,
         maps: [None; MAX_MAPS],
         msi: false,
+        broken: false,
     });
     s.faults.store(0, Ordering::Relaxed);
     s.last_fault.store(0, Ordering::Relaxed);
@@ -134,8 +144,9 @@ pub fn release(id: u32) {
         return;
     }
     s.sid.store(NO_SID, Ordering::Release);
-    if let Some((n, _)) = s.bind.lock().take() {
-        notify::release(n);
+    let bound = s.bind.lock().take();
+    if let Some(t) = bound {
+        t.release();
     }
     let inner = s.inner.lock().take();
     if let Some(mut inner) = inner {
@@ -161,8 +172,17 @@ pub fn release(id: u32) {
 }
 
 /// Отобразить `[offset, offset + len)` объекта памяти `obj` в домен с `iova`; `write` —
-/// устройство и пишет. Страницы выделяются сразу; отображение держит объект.
-pub fn map(id: u32, obj: u32, iova: u64, offset: u64, len: u64, write: bool) -> Result<(), Error> {
+/// устройство и пишет. Страницы выделяются сразу; отображение держит объект. `fault` —
+/// заказанный отказ (`aid_abi::dma_fault`, только отладочное ядро).
+pub fn map(
+    id: u32,
+    obj: u32,
+    iova: u64,
+    offset: u64,
+    len: u64,
+    write: bool,
+    fault: u64,
+) -> Result<(), Error> {
     let align = aid_abi::vm::ALIGN;
     if len == 0 || !iova.is_multiple_of(align) || !offset.is_multiple_of(align) {
         return Err(Error::InvalidArgs);
@@ -191,6 +211,9 @@ pub fn map(id: u32, obj: u32, iova: u64, offset: u64, len: u64, write: bool) -> 
     let s = slot(id)?;
     let mut g = s.inner.lock();
     let inner = g.as_mut().ok_or(Error::BadState)?;
+    if inner.broken {
+        return Err(Error::BadState);
+    }
     let overlap = inner
         .maps
         .iter()
@@ -211,14 +234,30 @@ pub fn map(id: u32, obj: u32, iova: u64, offset: u64, len: u64, write: bool) -> 
     while done < len {
         result = vm::dma_addr(obj, offset + done)
             .and_then(|pa| inner.domain.map(iova + done, pa, page, write));
+        // Заказ: отказ на второй странице, и откат не подтверждается.
+        if fault == aid_abi::dma_fault::ROLLBACK && done == page {
+            result = Err(Error::Internal);
+            #[cfg(debug_assertions)]
+            smmu::inject_failures(0, 1);
+        }
         if result.is_err() {
             break;
         }
         done += page;
     }
     if let Err(e) = result {
-        if done > 0 {
-            let _ = inner.domain.unmap(iova, done);
+        // Объект отпускается только после подтверждённого снятия: иначе SMMU могла бы
+        // ещё переводить IOVA в кадры, отданные другим. Не подтвердилось — запись о снятом
+        // остаётся с объектом (её снимет разбор домена), домен больше не отображает.
+        if done > 0 && inner.domain.unmap(iova, done).is_err() {
+            inner.maps[free] = Some(Map {
+                iova,
+                len: done,
+                obj,
+            });
+            inner.broken = true;
+            kprintln!("домен DMA {id}: SMMU не подтвердила откат отображения — память удержана");
+            return Err(e);
         }
         drop(g);
         vm::release(obj);
@@ -300,29 +339,34 @@ pub fn on_fault(e: &smmu::Event) {
     }
 }
 
-/// Уведомить привязанные уведомления о новых отказах (после разбора очереди событий, вне
-/// блокировки SMMU). Сигнал — под блокировкой привязки: снятие привязки (и с ним
-/// освобождение уведомления) не проскочит между поиском и сигналом.
+/// Сообщить привязанным целям о новых отказах (после разбора очереди событий, вне
+/// блокировки SMMU; значение — младшие биты IOVA последнего). Событие — под блокировкой
+/// привязки: снятие привязки (и с ним освобождение цели) не проскочит между поиском и
+/// событием.
 pub fn deliver_faults() {
     for s in &DOMAINS {
-        if s.pending.swap(false, Ordering::AcqRel)
-            && let Some((n, bits)) = *s.bind.lock()
-        {
-            let _ = notify::signal(n, bits);
+        if !s.pending.swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        let bind = s.bind.lock();
+        if let Some(t) = *bind {
+            t.fire(
+                aid_abi::port::DMA_FAULT,
+                s.last_fault.load(Ordering::Relaxed),
+            );
         }
     }
 }
 
 /// Привязать отказы домена к уведомлению `notif` (ссылку на него вызывающий уже взял) с
 /// битами `bits`; `None` — снять. Прежнее уведомление — в ответе (ссылку отпустить ему).
-pub fn bind(id: u32, notif: Option<(u32, u64)>) -> Result<Option<u32>, Error> {
+pub fn bind(id: u32, target: Option<Target>) -> Result<Option<Target>, Error> {
     let s = slot(id)?;
     if s.inner.lock().is_none() {
         return Err(Error::BadState);
     }
     let mut b = s.bind.lock();
-    let old = core::mem::replace(&mut *b, notif);
-    Ok(old.map(|(n, _)| n))
+    Ok(core::mem::replace(&mut *b, target))
 }
 
 /// Живых доменов.

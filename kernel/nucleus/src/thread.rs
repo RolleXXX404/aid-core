@@ -23,6 +23,8 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsiz
 use aid_sched::{Entity, SLICE_DEFAULT_NS, WEIGHT_DEFAULT};
 
 use crate::arch::TrapFrame;
+use crate::lock::SpinLock;
+use crate::port::Target;
 
 pub const MAX_THREADS: usize = 256;
 
@@ -126,6 +128,9 @@ pub struct Tcb {
     /// исключении — в `exc_msg` (регистры потока не трогаются: они нужны для продолжения).
     pub in_exception: AtomicBool,
     exc_msg: [AtomicU64; 8],
+    /// Цель события о завершении (`PORT_BIND`); её ссылку держит поток. Под этой же
+    /// блокировкой сверяется смерть потока: событие приходит ровно один раз.
+    exit_watch: SpinLock<Option<Target>>,
 }
 
 /// «Нет потока» в полях с номером потока (`exc_ep` и других).
@@ -173,6 +178,7 @@ impl Tcb {
             exc_badge: AtomicU64::new(0),
             in_exception: AtomicBool::new(false),
             exc_msg: [const { AtomicU64::new(0) }; 8],
+            exit_watch: SpinLock::new(None),
         }
     }
 
@@ -328,8 +334,13 @@ pub fn release(id: u32) {
             panic!("последняя ссылка на живой поток {id}");
         }
         let pid = t.process.load(Ordering::Relaxed);
-        // До освобождения слота: свободный слот может сразу занять другой поток.
+        // До освобождения слота: свободный слот может сразу занять другой поток. Поток, так
+        // и не запущенный, событий не шлёт — цель просто отпускается.
         crate::schedctx::unbind_thread(id);
+        let watch = t.exit_watch.lock().take();
+        if let Some(w) = watch {
+            w.release();
+        }
         t.state.store(State::Free as u32, Ordering::Release);
         LIVE.fetch_sub(1, Ordering::Relaxed);
         crate::process::release(pid);
@@ -363,6 +374,40 @@ pub fn mark_started(id: u32, home: usize, kstack: u64) -> bool {
         t.refs.fetch_add(1, Ordering::Relaxed);
     }
     ok
+}
+
+/// Цель события о завершении потока `id` (`None` — снять); прежняя — в ответе (её
+/// отпускает вызывающий). Поток уже завершён — событие сразу, и новая цель не хранится.
+pub fn watch_exit(id: u32, target: Option<Target>) -> Result<Option<Target>, aid_abi::Error> {
+    let t = get(id).ok_or(aid_abi::Error::BadState)?;
+    let mut w = t.exit_watch.lock();
+    let old = core::mem::replace(&mut *w, target);
+    let now = if t.state() == State::Dead {
+        w.take()
+    } else {
+        None
+    };
+    drop(w);
+    if let Some(n) = now {
+        n.fire(
+            aid_abi::port::TERMINATED,
+            t.exit_code.load(Ordering::Relaxed) as u64,
+        );
+        n.release();
+    }
+    Ok(old)
+}
+
+/// Поток `id` завершился (уже `Dead`): событие его цели — с кодом `code`.
+pub fn exited(id: u32, code: i64) {
+    let Some(t) = get(id) else {
+        return;
+    };
+    let watch = t.exit_watch.lock().take();
+    if let Some(w) = watch {
+        w.fire(aid_abi::port::TERMINATED, code as u64);
+        w.release();
+    }
 }
 
 /// `Runnable/Blocked → Dead` с кодом завершения. Ссылку потока на себя отпускает

@@ -19,8 +19,8 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use aid_abi::{
-    ABI_VERSION, ANY_CORE, Error, channel, exception, features, obj, process_state, rights, ring,
-    spawn_fault, sys, thread_state, timer, vm,
+    ABI_VERSION, ANY_CORE, Error, blk, channel, exception, features, obj, port, process_state,
+    rights, ring, spawn_fault, sys, thread_state, timer, vm,
 };
 use aid_sys::{
     IpcRet, Ring, call1, decimal, exit, failed_with, ipc, ipc_caps, ipc_raw, new_handle, ok,
@@ -3562,6 +3562,216 @@ fn ringcheck_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
     }
 }
 
+/// Поток, который сразу завершается с кодом из аргумента.
+extern "C" fn exit_with(code: u64) -> ! {
+    exit(code)
+}
+
+/// Пакет порта `p` (срок — `timeout_ns`): (статус, ключ, сигналы, счётчик, значение).
+fn port_wait(p: u64, timeout_ns: u64) -> (i64, u64, u16, u16, u32) {
+    let [st, key, info, _] = syscall(sys::PORT_WAIT, [p, timeout_ns, 0, 0]);
+    (
+        st as i64,
+        key,
+        port::signals(info),
+        port::count(info),
+        port::value(info),
+    )
+}
+
+/// Порты (11.3, ADR 038): пакеты программы и срок ожидания; источники с ключами — конец
+/// канала (сообщения сливаются в один пакет со счётчиком, закрытие другого конца — новый
+/// пакет), таймер без уведомления, выход потока (привязка до запуска) и процесса; привязка
+/// заменяет уведомление и снимается; многократная заявка кольца; отказы.
+fn port_test(t: &mut Checks, proc_h: u64, pkg: u64) {
+    const MS: u64 = 1_000_000;
+    // Ни одно ожидание не бесконечно: пропавший пакет — провал, а не зависание.
+    const WAIT: u64 = 1000 * MS;
+    let p = new_handle(call1(sys::PORT_CREATE, 0));
+    t.check(
+        "PORT_CREATE: дескриптор порта",
+        p != 0 && inspect(p)[1] == u64::from(obj::PORT),
+    );
+    // Пакет программы и пустой порт со сроком.
+    let queued = ok(syscall(sys::PORT_QUEUE, [p, 7, 42, 0]));
+    let got = port_wait(p, WAIT);
+    t.check(
+        "PORT_QUEUE и PORT_WAIT: ключ, сигнал USER, значение",
+        queued && got == (0, 7, port::USER, 1, 42),
+    );
+    t.check(
+        "PORT_WAIT по пустому порту — TIMED_OUT по сроку",
+        port_wait(p, 2 * MS).0 == Error::TimedOut.status(),
+    );
+
+    // Конец канала: уже ждущие сообщения — пакет сразу; три сообщения — один пакет со
+    // счётчиком; закрытие другого конца — новый пакет.
+    let [_, a, b, _] = call1(sys::CHANNEL_CREATE, 0);
+    ch_write(a, b"x", &[]);
+    let bound = ok(syscall(sys::PORT_BIND, [p, b, 0xb, 0]));
+    let first = port_wait(p, WAIT);
+    for m in [&b"ab"[..], b"abc", b"abcd"] {
+        ch_write(a, m, &[]);
+    }
+    let merged = port_wait(p, WAIT);
+    close(a);
+    let closed = port_wait(p, WAIT);
+    t.check(
+        "порт и канал: сообщения сливаются в пакет со счётчиком, закрытие — новым пакетом",
+        bound
+            && first.0 == 0
+            && first.1 == 0xb
+            && first.2 == port::READABLE
+            && merged == (0, 0xb, port::READABLE, 3, 4)
+            && closed.0 == 0
+            && closed.2 & port::PEER_CLOSED != 0,
+    );
+    // Снятая привязка: событий больше нет.
+    let [_, c, d, _] = call1(sys::CHANNEL_CREATE, 0);
+    syscall(sys::PORT_BIND, [p, d, 0xd, 0]);
+    let unbound = ok(syscall(sys::PORT_BIND, [0, d, 0, 0]));
+    ch_write(c, b"y", &[]);
+    t.check(
+        "PORT_BIND с портом 0 снимает привязку",
+        unbound && port_wait(p, 2 * MS).0 == Error::TimedOut.status(),
+    );
+    // Привязка к порту заменяет уведомление.
+    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    // Сторож: без сигнала канала ожидание кончится по таймеру, а не зависнет.
+    let dog = new_handle(syscall(sys::TIMER_CREATE, [n, WATCHDOG_BIT, 0, 0]));
+    syscall(sys::CHANNEL_BIND, [d, n, 1, 0]);
+    let drained = wait_bits(n, dog, 1) & 1 != 0;
+    close(dog);
+    syscall(sys::PORT_BIND, [p, d, 0xdd, 0]);
+    let from_port = port_wait(p, WAIT);
+    ch_write(c, b"z", &[]);
+    let again = port_wait(p, WAIT);
+    let mut buf = [0u8; 8];
+    ch_read(d, &mut buf, &mut [], 0);
+    ch_read(d, &mut buf, &mut [], 0);
+    // Уведомлению больше ничего: сигнал самому себе — единственные биты.
+    syscall(sys::NOTIFY_SIGNAL, [n, 2, 0, 0]);
+    t.check(
+        "привязка к порту заменяет уведомление",
+        drained
+            && from_port.1 == 0xdd
+            && again == (0, 0xdd, port::READABLE, 1, 1)
+            && call1(sys::NOTIFY_WAIT, n)[1] == 2,
+    );
+    // Закрыт другой конец — пакет; сам конец закрыт следом, и его наблюдатель отвязан, но
+    // невыданный пакет всё равно доходит.
+    for h in [b, c, d, n] {
+        close(h);
+    }
+    t.check(
+        "пакет отвязанного наблюдателя доходит после закрытия источника",
+        port_wait(p, WAIT) == (0, 0xdd, port::PEER_CLOSED, 1, 0),
+    );
+
+    // Таймер без уведомления, привязанный к порту.
+    let tm = new_handle(syscall(sys::TIMER_CREATE, [0, 0, 0, 0]));
+    let tb = ok(syscall(sys::PORT_BIND, [p, tm, 0x7, 0]));
+    syscall(sys::TIMER_SET, [tm, MS, 0, 0]);
+    let fired = port_wait(p, WAIT);
+    t.check(
+        "таймер без уведомления — пакет TIMER в порт",
+        tm != 0 && tb && fired == (0, 0x7, port::TIMER, 1, 0),
+    );
+    close(tm);
+
+    // Выход потока: привязка до запуска — пакет с кодом; к мёртвому — пакет сразу.
+    let top = STACKS[8].0.get() as u64 + WORKER_STACK as u64;
+    let th = new_handle(syscall(
+        sys::THREAD_CREATE,
+        [proc_h, exit_with as *const () as u64, top, 5],
+    ));
+    syscall(sys::PORT_BIND, [p, th, 0x70, 0]);
+    call1(sys::THREAD_START, th);
+    let done = port_wait(p, WAIT);
+    let late = ok(syscall(sys::PORT_BIND, [p, th, 0x71, 0]))
+        && port_wait(p, WAIT) == (0, 0x71, port::TERMINATED, 1, 5);
+    t.check(
+        "выход потока — пакет TERMINATED с кодом; привязка к мёртвому — пакет сразу",
+        done == (0, 0x70, port::TERMINATED, 1, 5) && late,
+    );
+    close(th);
+    // Выход процесса: echo без журнала завершается с кодом 91.
+    let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let probe = new_handle(dup(ep, rights::READ | rights::TRANSFER));
+    let r = spawn(pkg, "echo", &[probe as u32], 0);
+    let pb = ok(r) && ok(syscall(sys::PORT_BIND, [p, r[1], 0x91, 0]));
+    let gone = port_wait(p, WAIT);
+    t.check(
+        "выход процесса — пакет TERMINATED с кодом",
+        pb && gone == (0, 0x91, port::TERMINATED, 1, 91),
+    );
+    if ok(r) {
+        close(r[1]);
+        close(r[2]);
+    }
+    close(ep);
+
+    // Многократная заявка кольца: пакет на завершение (с MORE), отмена — CANCELLED.
+    let base = vm::MAP_BASE + (18 << 30);
+    if let Some((rh, mo, mut ring)) = ring_at(proc_h, base, 16) {
+        ring.push(&sqe(
+            sys::PORT_WAIT,
+            ring::MULTISHOT,
+            0x90,
+            [p, 0, 0, 0, 0, 0],
+        ));
+        ring.enter(1, 0, 0);
+        syscall(sys::PORT_QUEUE, [p, 1, 10, 0]);
+        syscall(sys::PORT_QUEUE, [p, 2, 20, 0]);
+        let take = |ring: &mut Ring, key: u64, value: u32| {
+            ring.pop().is_some_and(|c| {
+                c.user_data == 0x90
+                    && c.status == 0
+                    && c.more()
+                    && c.values[0] == key
+                    && port::value(c.values[1]) == value
+            })
+        };
+        let shots = take(&mut ring, 1, 10) && take(&mut ring, 2, 20);
+        ring.cancel(0x90);
+        t.check(
+            "PORT_WAIT в кольце: многократная заявка — пакет на завершение, отмена",
+            shots && next_is(&mut ring, 0x90, Error::Cancelled.status()),
+        );
+        ring_drop(proc_h, base, 16, rh, mo);
+    } else {
+        t.check("порт: кольцо создано", false);
+    }
+
+    // Отказы: объект без событий, права, исчерпание наблюдателей.
+    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    let weak = new_handle(dup(p, rights::SIGNAL));
+    let mut filled = 0;
+    while filled < 64 && ok(syscall(sys::PORT_QUEUE, [p, filled, 0, 0])) {
+        filled += 1;
+    }
+    let full = failed_with(syscall(sys::PORT_QUEUE, [p, 0, 0, 0]), Error::NoResources);
+    // Срок в 1 нс — опрос без ожидания.
+    let mut drained = 0;
+    while port_wait(p, 1).0 == 0 && drained < 64 {
+        drained += 1;
+    }
+    t.check(
+        "порт: отказы — объект без событий, без права WAIT, наблюдателей не больше 32",
+        failed_with(syscall(sys::PORT_BIND, [p, n, 0, 0]), Error::WrongType)
+            && failed_with(
+                syscall(sys::PORT_WAIT, [weak, 0, 0, 0]),
+                Error::AccessDenied,
+            )
+            && filled == port::OBSERVERS as u64
+            && full
+            && drained == port::OBSERVERS as u64,
+    );
+    for h in [weak, n, p] {
+        close(h);
+    }
+}
+
 /// Слово ожидания на адресе для проверок кольца.
 static RING_FUTEX: AtomicU32 = AtomicU32::new(0);
 
@@ -4752,6 +4962,7 @@ fn multishot_test(t: &mut Checks, log: u64, proc_h: u64) {
 
 /// Регистры virtio-mmio (virtio 1.x, раздел 4.2.2 спецификации).
 const VIRTIO_MAGIC: u64 = 0x7472_6976;
+const VIRTIO_BLOCK: u64 = 2;
 const VIRTIO_CONSOLE: u64 = 3;
 
 fn mmio_read(m: u64, off: u64) -> u64 {
@@ -4790,7 +5001,7 @@ fn edu_dma(clock: u64, m: u64, src: u64, dst: u64, len: u64, to_ram: bool, irq: 
 /// функциям BAR и регистрирует их (`PCI_ATTACH`) — они появляются в списке устройств. Дальше
 /// конфигурацию зарегистрированной функции сервис не пишет, а биты «память» и «DMA» не
 /// ставит никому. Нет моста — пропуск.
-fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, pkg: u64) {
+fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: u64) {
     let host = (0..64)
         .map_while(|i| {
             let r = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
@@ -4874,6 +5085,50 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, pkg: u64) {
             ),
         );
     }
+    // DMA функции — только явный: за запущенной SMMU — домен; за SMMU, которую ядро не ведёт,
+    // функция не берётся; мимо SMMU — одна память, а DMA — по праву доверенного DMA. Свободной
+    // функции не разрешено ничего.
+    let [_, bus0, _, _] = syscall(sys::PCI_HOST_INFO, [keep, aid_abi::pci::BUSES, 0, 0]);
+    let command = |rid: u32| {
+        let off = ((u64::from(rid >> 8) - bus0) << 20) | (u64::from(rid & 0xff) << 12);
+        syscall(sys::MMIO_READ, [keep, off + 0x04, 4, 0])[1] & 0b110
+    };
+    let (memory, master) = (0b010, 0b100);
+    for &(i, rid, _) in &funcs[..n] {
+        let i = u64::from(i);
+        let r = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
+        if failed_with(r, Error::NotSupported) {
+            t.check(
+                "функция за SMMU, которую ядро не ведёт, не берётся: память и DMA выключены",
+                command(rid) == 0,
+            );
+            continue;
+        }
+        let [st, m, irq, dom] = r;
+        let held = if st == 0 { command(rid) } else { u64::MAX };
+        if st == 0 {
+            for h in [m, irq, dom].into_iter().filter(|&h| h != 0) {
+                close(h);
+            }
+        }
+        if dom != 0 {
+            t.check(
+                "функция за SMMU: домен DMA и разрешённый DMA",
+                held == memory | master && command(rid) == 0,
+            );
+            continue;
+        }
+        let [st2, m2, irq2, _] = syscall(sys::DEVICE_CLAIM, [devs, i, dma, 0]);
+        let trusted = st2 == 0 && command(rid) == memory | master;
+        if st2 == 0 {
+            close(m2);
+            close(irq2);
+        }
+        t.check(
+            "функция мимо SMMU: без права доверенного DMA — одна память, с правом — и DMA",
+            held == memory && trusted && command(rid) == 0,
+        );
+    }
     close(keep);
     close(a);
     let mut buf = [0u8; 20];
@@ -4929,7 +5184,16 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
         write(log, "домены DMA: нет edu за SMMU — пропуск");
         return;
     };
-    let [st, m, irq, dom] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
+    let r = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
+    if failed_with(r, Error::NotSupported) {
+        // SMMU не запущена (кейс smmu-off): отказ во взятии проверил pci_bus_test.
+        write(
+            log,
+            "домены DMA: SMMU не запущена — функция за ней не взята",
+        );
+        return;
+    }
+    let [st, m, irq, dom] = r;
     let claimed = st == 0 && dom != 0;
     t.check("edu взят вместе с доменом DMA", claimed);
     if !claimed {
@@ -5018,6 +5282,33 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
             && maps2 == 0
             && (32..40).all(|i| peek(va, i) == 0),
     );
+    // Те же источники — в порт (PORT_BIND заменяет уведомления): прерывание edu и отказ
+    // трансляции на неотображённом IOVA — пакетами с ключами.
+    let p = new_handle(call1(sys::PORT_CREATE, 0));
+    let bound = msi
+        && ok(syscall(sys::PORT_BIND, [p, irq, 0x1e, 0]))
+        && ok(syscall(sys::PORT_BIND, [p, dom, 0xd0, 0]));
+    mmio_put(m, 0x60, 4, 1);
+    let irq_pkt = port_wait(p, 2_000_000_000);
+    let status = mmio_read(m, 0x24);
+    mmio_put(m, 0x64, 4, status);
+    let faulted = bound && edu_dma(clock, m, EDU_BUF, IOVA_BAD, 64, true, false);
+    // Отказ доходит после разбора очереди событий: DMA_INFO разбирает её сразу.
+    let _ = info();
+    let fault_pkt = port_wait(p, 2_000_000_000);
+    t.check(
+        "прерывание и отказ DMA — пакетами в порт",
+        bound
+            && irq_pkt.0 == 0
+            && irq_pkt.1 == 0x1e
+            && irq_pkt.2 == port::IRQ
+            && faulted
+            && fault_pkt.0 == 0
+            && fault_pkt.1 == 0xd0
+            && fault_pkt.2 == port::DMA_FAULT
+            && u64::from(fault_pkt.4) & !0xfff == IOVA_BAD,
+    );
+    close(p);
     // Ошибки: выравнивание, права объекта (запись устройством — только с WRITE),
     // пересечение, границы IOVA, снятие неотображённого.
     let ro = new_handle(dup(mo, rights::MAP | rights::READ));
@@ -5034,6 +5325,39 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
                 Error::NotFound,
             ),
     );
+    // Сбой посреди DMA_MAP, после которого SMMU не подтвердила откат (заказ отладочного
+    // ядра): объект остаётся за доменом (отображений на одно больше), новые отображения —
+    // BAD_STATE; снимет его разбор домена (сверка memobjs=0 в конце работы init).
+    const IOVA_ROLLBACK: u64 = 0x40_0000;
+    let mo2 = new_handle(call1(sys::MEMOBJ_CREATE, 2 * vm::ALIGN));
+    let maps = info()[3];
+    let r = syscall8(
+        sys::DMA_MAP,
+        [
+            dom,
+            mo2,
+            IOVA_ROLLBACK,
+            0,
+            2 * vm::ALIGN,
+            rw,
+            aid_abi::dma_fault::ROLLBACK,
+            0,
+        ],
+    );
+    if failed_with(r, Error::NotSupported) {
+        t.check(
+            "DMA_MAP: release-ядро отвергает заказанный отказ",
+            info()[3] == maps,
+        );
+    } else {
+        t.check(
+            "DMA_MAP: откат без подтверждения SMMU — объект за доменом, новых отображений нет",
+            failed_with(r, Error::Internal)
+                && info()[3] == maps + 1
+                && failed_with(map(mo2, IOVA_ROLLBACK + 2 * vm::ALIGN, rw), Error::BadState),
+        );
+    }
+    close(mo2);
     close(ro);
     if mapped {
         aspace_unmap(proc_h, va, vm::ALIGN);
@@ -5143,43 +5467,57 @@ const CONSOLE_RESTARTED: &[u8] = "AID: консоль после перезап�
 /// Бэдж capability, по которой ядро сообщает супервизору об исключениях драйвера.
 const SUPERVISOR_BADGE: u64 = 0x5e1f;
 
-/// Запущенный драйвер консоли.
-struct Console {
+/// Запущенный драйвер virtio.
+struct Driver {
     process: u64,
     thread: u64,
-    /// Управляющий канал и клиентский конец (у init, пока не отдан оболочке).
+    /// Управляющий канал и клиентский конец (у init, пока не отдан клиенту).
     control: u64,
     client: u64,
     memory: u64,
 }
 
-/// Запустить драйвер virtio-console: взять устройство, дать драйверу объект памяти под
-/// очереди, назначить супервизора обработчиком его исключений, отправить конфигурацию.
-fn start_console(log: u64, devs: u64, dma: u64, pkg: u64, supervisor: u64) -> Option<Console> {
+/// Взять устройство virtio-mmio с идентификатором `id`: регистры и прерывание.
+fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64)> {
     let mut device = None;
     for i in 0..32 {
         let [st, m, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
         if st != 0 {
             continue;
         }
-        if device.is_none() && mmio_read(m, 0x08) == VIRTIO_CONSOLE {
+        if device.is_none() && mmio_read(m, 0x08) == id {
             device = Some((m, irq));
         } else {
             close(m);
             close(irq);
         }
     }
-    let (mmio, irq) = device?;
+    device
+}
+
+/// Запустить драйвер `name` для устройства `(mmio, irq)`: дать ему объект памяти под
+/// очереди, назначить супервизора обработчиком его исключений (0 — без него), отправить
+/// конфигурацию и дождаться готовности.
+fn start_driver(
+    log: u64,
+    dma: u64,
+    pkg: u64,
+    name: &str,
+    (mmio, irq): (u64, u64),
+    supervisor: u64,
+) -> Option<Driver> {
     let memory = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
     let [_, control, ctl_b, _] = call1(sys::CHANNEL_CREATE, 0);
     let [_, client, cli_b, _] = call1(sys::CHANNEL_CREATE, 0);
     let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
-    let r = spawn(pkg, "vcon", &[child_log as u32, ctl_b as u32], 0);
+    let r = spawn(pkg, name, &[child_log as u32, ctl_b as u32], 0);
     if !ok(r) {
         return None;
     }
     let (process, thread) = (r[1], r[2]);
-    syscall(sys::EXCEPTION_SET, [process, supervisor, 0, 0]);
+    if supervisor != 0 {
+        syscall(sys::EXCEPTION_SET, [process, supervisor, 0, 0]);
+    }
     let rw = vm::PROT_READ | vm::PROT_WRITE;
     aspace_map(process, memory, vm::MAP_BASE, 0, vm::ALIGN, rw);
     let dma_gift = new_handle(dup(dma, rights::MANAGE | rights::TRANSFER));
@@ -5198,7 +5536,7 @@ fn start_console(log: u64, devs: u64, dma: u64, pkg: u64, supervisor: u64) -> Op
     let mut buf = [0u8; 16];
     let mut caps = [0u32; 1];
     let [st, len, _, _] = ch_read(control, &mut buf, &mut caps, channel::WAIT);
-    (st == 0 && &buf[..len as usize] == b"ready").then_some(Console {
+    (st == 0 && &buf[..len as usize] == b"ready").then_some(Driver {
         process,
         thread,
         control,
@@ -5221,7 +5559,11 @@ fn console_service_test(
 ) {
     let sup = new_handle(call1(sys::ENDPOINT_CREATE, 0));
     let handler = new_handle(mint(sup, rights::WRITE, SUPERVISOR_BADGE, 0));
-    let Some(first) = start_console(log, devs, dma, pkg, handler) else {
+    let start = || {
+        claim_virtio(devs, VIRTIO_CONSOLE)
+            .and_then(|dev| start_driver(log, dma, pkg, "vcon", dev, handler))
+    };
+    let Some(first) = start() else {
         t.check("драйвер консоли запущен", false);
         return;
     };
@@ -5261,7 +5603,7 @@ fn console_service_test(
     // Перезапуск: устройство вернулось вместе с процессом драйвера. Память очередей
     // прежнего драйвера освобождается только после того, как новый сбросил устройство:
     // до сброса оно может писать по её физическим адресам (доверенный DMA, 12.5).
-    let Some(second) = start_console(log, devs, dma, pkg, handler) else {
+    let Some(second) = start() else {
         t.check("драйвер перезапущен", false);
         return;
     };
@@ -5303,6 +5645,310 @@ fn console_service_test(
     write(
         log,
         "консоль: падение и перезапуск драйвера, оболочка на virtio-console проверены",
+    );
+}
+
+/// Окна клиента блочного устройства у init: два наибольших запроса; второе — для барьера
+/// `ATTACH`.
+const BLK_WINDOW: u64 = 2 * blk::MAX_BYTES;
+const BLK_VA: u64 = vm::MAP_BASE + (19 << 30);
+const BLK_VA2: u64 = BLK_VA + BLK_WINDOW;
+/// Срок ответа драйвера.
+const BLK_WAIT_NS: u64 = 3_000_000_000;
+
+fn blk_rq(op: u32, tag: u32, sector: u64, count: u32, offset: u64) -> blk::Request {
+    blk::Request {
+        op,
+        tag,
+        sector,
+        count,
+        offset,
+    }
+}
+
+fn blk_send(client: u64, q: blk::Request, caps: &[u32]) -> bool {
+    ok(ch_write(client, &q.to_bytes(), caps))
+}
+
+/// Следующий ответ драйвера; `None` — за `BLK_WAIT_NS` ответа нет или канал закрыт. Порт
+/// `p` получает события клиентского конца.
+fn blk_reply(p: u64, client: u64) -> Option<blk::Reply> {
+    let mut buf = [0u8; blk::Reply::BYTES];
+    loop {
+        let [st, len, _, _] = ch_read(client, &mut buf, &mut [], 0);
+        if st == 0 {
+            return blk::Reply::from_bytes(&buf[..len as usize]);
+        }
+        if st as i64 != Error::WouldBlock.status() || port_wait(p, BLK_WAIT_NS).0 != 0 {
+            return None;
+        }
+    }
+}
+
+/// Запрос, когда других в полёте нет, и ответ на него.
+fn blk_call(p: u64, client: u64, q: blk::Request, caps: &[u32]) -> Option<blk::Reply> {
+    if !blk_send(client, q, caps) {
+        return None;
+    }
+    blk_reply(p, client).filter(|r| r.tag == q.tag)
+}
+
+fn blk_failed(r: Option<blk::Reply>, e: Error) -> bool {
+    r.is_some_and(|r| i64::from(r.status) == e.status())
+}
+
+fn blk_done(r: Option<blk::Reply>) -> bool {
+    r.is_some_and(|r| r.status == 0)
+}
+
+/// Ответы на `n` запросов с метками `first..first + n` (n ≤ 32): битовая карта успешных.
+fn blk_collect(p: u64, client: u64, first: u32, n: u32) -> u32 {
+    let mut seen = 0u32;
+    for _ in 0..n {
+        match blk_reply(p, client) {
+            Some(r) if r.status == 0 && r.tag.wrapping_sub(first) < n => {
+                seen |= 1 << (r.tag - first);
+            }
+            _ => break,
+        }
+    }
+    seen
+}
+
+fn fill(va: u64, len: usize, f: impl Fn(usize) -> u8) {
+    for i in 0..len {
+        // SAFETY: окно отображено на запись, `va + len` — в его пределах.
+        unsafe { ((va + i as u64) as *mut u8).write_volatile(f(i)) }
+    }
+}
+
+fn holds(va: u64, len: usize, f: impl Fn(usize) -> u8) -> bool {
+    // SAFETY: как в fill; устройство пишет в окно мимо компилятора — чтение volatile.
+    (0..len).all(|i| unsafe { ((va + i as u64) as *const u8).read_volatile() } == f(i))
+}
+
+/// Блочное устройство (12.7, 20.3): драйвер virtio-blk в EL0 по протоколу `aid.block.Device`.
+/// Окно клиента, чтение узора образа aidctl, запись со сбросом кэша (её aidctl потом найдёт в
+/// образе), запросы в полёте и обратное давление, барьер `ATTACH`, отказы; клиент ушёл —
+/// драйвер сбрасывает устройство и завершается. Нет устройства (UEFI, замеры) — пропуск.
+fn block_service_test(
+    t: &mut Checks,
+    log: u64,
+    clock: u64,
+    devs: u64,
+    dma: u64,
+    pkg: u64,
+    proc_h: u64,
+) {
+    let Some(dev) = claim_virtio(devs, VIRTIO_BLOCK) else {
+        write(log, "блочное устройство: virtio-blk нет — пропуск");
+        return;
+    };
+    let drv = start_driver(log, dma, pkg, "vblk", dev, 0);
+    t.check("драйвер virtio-blk запущен", drv.is_some());
+    let Some(drv) = drv else {
+        return;
+    };
+    let c = drv.client;
+    let p = new_handle(call1(sys::PORT_CREATE, 0));
+    syscall(sys::PORT_BIND, [p, c, 1, 0]);
+    let call = |q: blk::Request| blk_call(p, c, q, &[]);
+    let info = call(blk_rq(blk::INFO, 1, 0, 0, 0));
+    t.check(
+        "INFO: ёмкость образа, блок 512, запись и сброс кэша",
+        info.is_some_and(|r| {
+            r.status == 0
+                && r.a == blk::TEST_SECTORS
+                && r.b & 0xffff_ffff == blk::SECTOR
+                && (r.b >> 32) & (blk::F_RO | blk::F_FLUSH) == blk::F_FLUSH
+        }),
+    );
+    t.check(
+        "READ до ATTACH — BAD_STATE",
+        blk_failed(call(blk_rq(blk::READ, 2, 0, 1, 0)), Error::BadState),
+    );
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    let window = new_handle(call1(sys::MEMOBJ_CREATE, BLK_WINDOW));
+    let second = new_handle(call1(sys::MEMOBJ_CREATE, BLK_WINDOW));
+    let mapped = ok(aspace_map(proc_h, window, BLK_VA, 0, BLK_WINDOW, rw))
+        && ok(aspace_map(proc_h, second, BLK_VA2, 0, BLK_WINDOW, rw));
+    t.check("окна отображены", mapped);
+    if !mapped {
+        return;
+    }
+    // Страницы окна — в обратном порядке: соседние в окне не соседние в памяти.
+    for k in (0..BLK_WINDOW / 4096).rev() {
+        fill(BLK_VA + k * 4096, 1, |_| 0);
+    }
+    let full = rights::MAP | rights::READ | rights::WRITE | rights::INSPECT | rights::TRANSFER;
+    let gift = |mo: u64, mask: u32| new_handle(dup(mo, mask)) as u32;
+    let attach = |tag: u32, size: u64, caps: &[u32]| {
+        blk_call(p, c, blk_rq(blk::ATTACH, tag, 0, 0, size), caps)
+    };
+    t.check(
+        "ATTACH без окна, больше объекта, без WRITE — отказ",
+        blk_failed(attach(3, BLK_WINDOW, &[]), Error::InvalidArgs)
+            && blk_failed(
+                attach(4, BLK_WINDOW + 1, &[gift(window, full)]),
+                Error::InvalidArgs,
+            )
+            && blk_failed(
+                attach(5, BLK_WINDOW, &[gift(window, full & !rights::WRITE)]),
+                Error::AccessDenied,
+            ),
+    );
+    t.check(
+        "ATTACH",
+        blk_done(attach(6, BLK_WINDOW, &[gift(window, full)])),
+    );
+    t.check(
+        "READ: узор образа aidctl",
+        blk_done(call(blk_rq(blk::READ, 7, blk::PROBE_SECTOR, 1, 0)))
+            && holds(BLK_VA, 512, |i| blk::pattern(blk::PROBE_SEED, i)),
+    );
+    // Запись и сброс кэша: aidctl найдёт эти секторы в образе после прогона.
+    let len = blk::WRITE_COUNT as usize * blk::SECTOR as usize;
+    let out = 0x4000;
+    fill(BLK_VA + out, len, |i| blk::pattern(blk::WRITE_SEED, i));
+    t.check(
+        "WRITE и FLUSH",
+        blk_done(call(blk_rq(
+            blk::WRITE,
+            8,
+            blk::WRITE_SECTOR,
+            blk::WRITE_COUNT,
+            out,
+        ))) && blk_done(call(blk_rq(blk::FLUSH, 9, 0, 0, 0))),
+    );
+    // Обратно — в другое место окна: смещение нечётное, данные пересекают границу страниц,
+    // несмежных в памяти (адреса — `DMA_ADDR`), — драйвер обязан разбить их на куски.
+    let pa = |off: u64| syscall(sys::DMA_ADDR, [dma, window, off, 0])[1];
+    let edge = (1..BLK_WINDOW / 4096)
+        .map(|k| k * 4096)
+        .find(|&e| pa(e) != pa(e - 1) + 1)
+        .unwrap_or(0x1_0000);
+    let back = edge - 0x301;
+    fill(BLK_VA + back, len, |_| 0);
+    t.check(
+        "READ записанного: нечётное смещение, через границу несмежных страниц",
+        blk_done(call(blk_rq(
+            blk::READ,
+            10,
+            blk::WRITE_SECTOR,
+            blk::WRITE_COUNT,
+            back,
+        ))) && holds(BLK_VA + back, len, |i| blk::pattern(blk::WRITE_SEED, i)),
+    );
+    let max = (blk::MAX_BYTES / blk::SECTOR) as u32;
+    t.check(
+        "за концом устройства или окна — OUT_OF_RANGE",
+        blk_failed(
+            call(blk_rq(blk::READ, 11, blk::TEST_SECTORS - 1, 2, 0)),
+            Error::OutOfRange,
+        ) && blk_failed(
+            call(blk_rq(blk::READ, 12, u64::MAX, 1, 0)),
+            Error::OutOfRange,
+        ) && blk_failed(
+            call(blk_rq(blk::READ, 13, 0, 1, BLK_WINDOW - 256)),
+            Error::OutOfRange,
+        ),
+    );
+    let garbage = ok(ch_write(c, b"blk", &[]))
+        && blk_reply(p, c)
+            .is_some_and(|r| r.tag == 0 && i64::from(r.status) == Error::InvalidArgs.status());
+    t.check(
+        "пустой, длиннее наибольшего, неизвестный и испорченный запросы — отказ",
+        blk_failed(call(blk_rq(blk::READ, 14, 0, 0, 0)), Error::InvalidArgs)
+            && blk_failed(
+                call(blk_rq(blk::READ, 15, 0, max + 1, 0)),
+                Error::InvalidArgs,
+            )
+            && blk_failed(call(blk_rq(99, 16, 0, 1, 0)), Error::NotSupported)
+            && garbage,
+    );
+    // Наибольшее число запросов сразу: ответы — в любом порядке, у каждого свои данные.
+    let n = blk::MAX_INFLIGHT as u32;
+    let base = blk::WRITE_SECTOR - 4;
+    fill(BLK_VA, n as usize * 512, |_| 0xee);
+    let sent = (0..n).fold(true, |acc, i| {
+        let q = blk_rq(
+            blk::READ,
+            100 + i,
+            base + u64::from(i),
+            1,
+            u64::from(i) * 512,
+        );
+        blk_send(c, q, &[]) && acc
+    });
+    let seen = blk_collect(p, c, 100, n);
+    let data = (0..u64::from(n)).all(|i| {
+        let at = BLK_VA + i * 512;
+        match (base + i).checked_sub(blk::WRITE_SECTOR) {
+            Some(k) if k < u64::from(blk::WRITE_COUNT) => holds(at, 512, |j| {
+                blk::pattern(blk::WRITE_SEED, k as usize * 512 + j)
+            }),
+            _ => holds(at, 512, |_| 0),
+        }
+    });
+    t.check(
+        "16 запросов в полёте: все ответы, данные каждого на месте",
+        sent && seen == (1 << n) - 1 && data,
+    );
+    // Обратное давление: у наибольших запросов дескрипторов хватает на три в полёте —
+    // остальные ждут в канале, пока завершения не вернут дескрипторы.
+    let sent = (0..n).fold(true, |acc, i| {
+        let q = blk_rq(
+            blk::READ,
+            200 + i,
+            u64::from(i) * u64::from(max),
+            max,
+            u64::from(i % 2) * blk::MAX_BYTES,
+        );
+        blk_send(c, q, &[]) && acc
+    });
+    t.check(
+        "16 наибольших запросов (весь диск): обратное давление",
+        sent && blk_collect(p, c, 200, n) == (1 << n) - 1,
+    );
+    // ATTACH — барьер: запрос до него пишет в прежнее окно, после — уже в новое.
+    fill(BLK_VA, 512, |_| 0);
+    fill(BLK_VA2, 512, |_| 0);
+    let sent = blk_send(c, blk_rq(blk::READ, 300, blk::PROBE_SECTOR, 1, 0), &[])
+        && blk_send(
+            c,
+            blk_rq(blk::ATTACH, 301, 0, 0, BLK_WINDOW),
+            &[gift(second, full)],
+        )
+        && blk_send(c, blk_rq(blk::READ, 302, blk::WRITE_SECTOR, 1, 0), &[]);
+    let order: [Option<u32>; 3] =
+        core::array::from_fn(|_| blk_reply(p, c).filter(|r| r.status == 0).map(|r| r.tag));
+    t.check(
+        "ATTACH — барьер: ответы по порядку, данные — в своих окнах",
+        sent && order == [Some(300), Some(301), Some(302)]
+            && holds(BLK_VA, 512, |i| blk::pattern(blk::PROBE_SEED, i))
+            && holds(BLK_VA2, 512, |i| blk::pattern(blk::WRITE_SEED, i)),
+    );
+    // Клиент ушёл — драйвер сбрасывает устройство и завершается сам; окна свободны.
+    close(c);
+    t.check(
+        "драйвер завершился за клиентом",
+        process_code(clock, drv.process, drv.thread) == Some(0),
+    );
+    aspace_unmap(proc_h, BLK_VA, 2 * BLK_WINDOW);
+    for h in [
+        drv.process,
+        drv.thread,
+        drv.control,
+        drv.memory,
+        p,
+        window,
+        second,
+    ] {
+        close(h);
+    }
+    write(
+        log,
+        "блочное устройство: virtio-blk — чтение, запись со сбросом кэша, запросы в полёте, обратное давление, барьер ATTACH и отказы проверены",
     );
 }
 
@@ -5364,7 +6010,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::RING_FIXED != 0
             && feats & features::RING_DEADLINE != 0
             && feats & features::RING_POLL != 0
-            && feats & features::IPC_CAPS != 0,
+            && feats & features::IPC_CAPS != 0
+            && feats & features::PORTS != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);
@@ -5578,14 +6225,16 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ring_wait_test(&mut t, clock, proc_h);
     ring_ipc_test(&mut t, log, clock, proc_h, ctl_h, main_core, pkg_h);
     ringcheck_test(&mut t, log, clock, pkg_h);
+    port_test(&mut t, proc_h, pkg_h);
     channel_cycle_test(&mut t, proc_h);
     unstarted_nest_test(&mut t, proc_h);
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
     device_test(&mut t, log, devs_h, dma_h);
-    pci_bus_test(&mut t, log, clock, devs_h, pkg_h);
+    pci_bus_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     dma_domain_test(&mut t, log, clock, proc_h, devs_h);
     console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
+    block_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, proc_h);
     fuzz_test(&mut t, clock, log, pkg_h);
 
     let (mut p, mut f, mut u) = ([0u8; 20], [0u8; 20], [0u8; 20]);

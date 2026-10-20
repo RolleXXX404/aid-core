@@ -163,6 +163,14 @@ name = "aid-time"
 version = "0.1.0"
 
 [[package]]
+name = "aid-vblk"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+]
+
+[[package]]
 name = "aid-vcon"
 version = "0.1.0"
 dependencies = [

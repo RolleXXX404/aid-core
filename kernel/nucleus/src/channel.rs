@@ -23,6 +23,7 @@ use aid_cap::{Cap, ObjRef};
 
 use crate::cap;
 use crate::lock::SpinLock;
+use crate::port::Target;
 use crate::process::Ident;
 use crate::ring::{self, NoBuffer, Origin, Outcome};
 use crate::wait::{self, WaitList};
@@ -53,8 +54,8 @@ impl RingRead {
     };
 }
 
-/// Привязка конца к уведомлению: его номер и биты.
-pub type Binding = Option<(u32, u64)>;
+/// Цель событий конца: уведомление или наблюдатель порта (`port::Target`).
+pub type Binding = Option<Target>;
 /// Кольцо данных одного направления.
 const RING: usize = 16 << 10;
 
@@ -257,16 +258,10 @@ pub fn release(id: u32) {
         return;
     }
     let peer = 1 - end;
-    let peer_bind = {
+    let (own_bind, peer_bind) = {
         let mut q = c.q.lock();
         q.closed[end] = true;
-        if let Some((n, _)) = q.bind[end].take() {
-            // Под блокировками вызывающего — отпустим позже.
-            cap::defer_release(aid_cap::ObjRef {
-                kind: aid_cap::ObjKind::Notification,
-                id: n,
-            });
-        }
+        let own = q.bind[end].take();
         if let Some(d) = q.dir(end) {
             while d.count > 0 {
                 let m = d.msgs[d.head];
@@ -280,10 +275,14 @@ pub fn release(id: u32) {
             d.ring_used = 0;
             d.holds = 0;
         }
-        q.bind[peer]
+        (own, q.bind[peer])
     };
-    if let Some((n, bits)) = peer_bind {
-        let _ = crate::notify::signal(n, bits);
+    // Под блокировками вызывающего — ссылку на цель отпустим позже.
+    if let Some(t) = own_bind {
+        t.release_later();
+    }
+    if let Some(t) = peer_bind {
+        t.fire(aid_abi::port::PEER_CLOSED, 0);
     }
     // Читателям другого конца, которым больше нечего ждать, — PEER_CLOSED.
     loop {
@@ -730,16 +729,22 @@ pub fn cancel_req(id: u32, o: Origin) {
     }
 }
 
-/// Привязать конец `id` к уведомлению (`None` — отвязать); прежняя привязка — в ответе
-/// (ссылку на её уведомление отпускает вызывающий). Если сообщения уже есть или другой
-/// конец закрыт — биты выставляются сразу.
-pub fn bind(id: u32, to: Binding) -> Result<(Binding, bool), Error> {
+/// Привязать конец `id` к цели (`None` — отвязать); прежняя привязка — в ответе (её
+/// отпускает вызывающий), с ней — сигналы, которые уже верны (сообщения в очереди, другой
+/// конец закрыт): их вызывающий шлёт новой цели сразу.
+pub fn bind(id: u32, to: Binding) -> Result<(Binding, u16), Error> {
     let c = chan(id)?;
     let end = (id & 1) as usize;
     let mut q = c.q.lock();
     let old = core::mem::replace(&mut q.bind[end], to);
-    let pending = q.queued(end) > 0 || q.closed[1 - end];
-    Ok((old, pending))
+    let mut now = 0;
+    if q.queued(end) > 0 {
+        now |= aid_abi::port::READABLE;
+    }
+    if q.closed[1 - end] {
+        now |= aid_abi::port::PEER_CLOSED;
+    }
+    Ok((old, now))
 }
 
 /// Ждущий читатель `r` конца `end_id` забран: вынуть сообщение и доставить ему.

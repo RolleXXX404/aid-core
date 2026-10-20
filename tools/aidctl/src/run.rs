@@ -26,7 +26,10 @@ impl Expected {
             .any(|n| matches!(*n, "undef" | "rodata" | "nx"))
         {
             Expected::Exception
-        } else if names.iter().any(|n| matches!(*n, "panic" | "stackend")) {
+        } else if names
+            .iter()
+            .any(|n| matches!(*n, "panic" | "stackend" | "stackguard"))
+        {
             Expected::Panic
         } else {
             Expected::Clean
@@ -151,6 +154,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     machine.append = bootargs(opts.selftest.as_deref(), opts.halt, &machine.append);
     machine.initrd = Some(built.package.clone());
     machine.console = console_files(root);
+    machine.disk = disk_file(root);
     if opts.uefi {
         let esp = root.join("target").join("aidctl").join("esp");
         let paths = (built.image.as_path(), built.package.as_path());
@@ -161,6 +165,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     let outcome = qemu::run(&machine, &built.image, &[], opts.echo);
     if outcome.event("init").is_some() {
         check_console(root, &machine.console, &mut r);
+        check_disk(root, &machine, &mut r);
     }
     let expected = Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""));
     let data = analyze(root, &built.elf, &outcome, expected, &mut r);
@@ -377,6 +382,59 @@ pub fn boot_summary(out: &Outcome) -> String {
         get("hw", "sys_level"),
         get("boot", "image")
     )
+}
+
+/// Образ проверочного диска virtio-blk (`aid_abi::blk`): нули и узор в секторе
+/// `PROBE_SECTOR`; пересоздаётся перед каждым запуском.
+pub fn disk_file(root: &Path) -> Option<PathBuf> {
+    use aid_abi::blk;
+    let dir = root.join("target").join("aidctl");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("vblk.img");
+    let mut img = vec![0u8; (blk::TEST_SECTORS * blk::SECTOR) as usize];
+    let at = (blk::PROBE_SECTOR * blk::SECTOR) as usize;
+    for (i, b) in img[at..at + blk::SECTOR as usize].iter_mut().enumerate() {
+        *b = blk::pattern(blk::PROBE_SEED, i);
+    }
+    std::fs::write(&path, img).ok()?;
+    Some(path)
+}
+
+/// Сверить образ диска после запуска: то, что init записал через драйвер и сбросил
+/// (`FLUSH`), должно лежать в образе — запись дошла до «накопителя».
+pub fn check_disk(root: &Path, machine: &Machine, r: &mut Report) {
+    use aid_abi::blk;
+    let Some(path) = machine.disk.as_ref().filter(|_| machine.uefi.is_none()) else {
+        return;
+    };
+    let img = std::fs::read(path).unwrap_or_default();
+    let at = (blk::WRITE_SECTOR * blk::SECTOR) as usize;
+    let len = blk::WRITE_COUNT as usize * blk::SECTOR as usize;
+    let written = img.get(at..at + len).is_some_and(|w| {
+        w.iter()
+            .enumerate()
+            .all(|(i, &b)| b == blk::pattern(blk::WRITE_SEED, i))
+    });
+    if written {
+        r.ok(
+            "virtio-blk",
+            format!(
+                "запись init через драйвер дошла до образа — {} (секторы {}–{})",
+                crate::util::rel(root, path),
+                blk::WRITE_SECTOR,
+                blk::WRITE_SECTOR + u64::from(blk::WRITE_COUNT) - 1
+            ),
+        );
+    } else {
+        r.error(
+            "AID-TST-0005",
+            format!(
+                "в образе {} нет записанного init (секторы с {})",
+                crate::util::rel(root, path),
+                blk::WRITE_SECTOR
+            ),
+        );
+    }
 }
 
 /// Файлы virtio-console: ввод (сценарий для оболочки) и вывод; ввод пересоздаётся.

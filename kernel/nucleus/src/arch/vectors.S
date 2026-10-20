@@ -24,6 +24,24 @@
     b       \common
 .endm
 
+// Вход исключения в ядре (текущий EL, SP_ELx): до первой записи в стек — проверка
+// переполнения (ADR 039). Стек ЦП-ядра — верхняя половина блока, выровненного на
+// удвоенный размер: у указателя внутри стека бит STACK_SHIFT — 1, а ушедшего в защитную
+// половину — 0. Свободного регистра нет, поэтому x0 на время проверки прячется в sp (как в
+// Linux): sp = sp + x0, x0 = sp − x0 — это указатель после кадра; затем обратно.
+.macro aid_kentry idx, tag, common, el
+    .balign 0x80
+    sub     sp, sp, #{TF_SIZE}
+    add     sp, sp, x0
+    sub     x0, sp, x0
+    tbz     x0, #{STACK_SHIFT}, aid_stack_overflow_\el
+    sub     x0, sp, x0
+    sub     sp, sp, x0
+    stp     x0, x1, [sp]
+    mov     x0, #((\tag << 8) | \idx)
+    b       \common
+.endm
+
 .macro aid_vtable name, el, tag, sfx
     .balign 0x800
     .global \name
@@ -32,10 +50,10 @@
     aid_ventry 1, \tag, aid_exc_common_\el
     aid_ventry 2, \tag, aid_exc_common_\el
     aid_ventry 3, \tag, aid_exc_common_\el
-    aid_ventry 4, \tag, aid_exc_common_\el      // текущий EL, SP_ELx
-    aid_ventry 5, \tag, aid_exc_common_\el
-    aid_ventry 6, \tag, aid_exc_common_\el
-    aid_ventry 7, \tag, aid_exc_common_\el
+    aid_kentry 4, \tag, aid_exc_common_\el, \el      // текущий EL, SP_ELx
+    aid_kentry 5, \tag, aid_exc_common_\el, \el
+    aid_kentry 6, \tag, aid_exc_common_\el, \el
+    aid_kentry 7, \tag, aid_exc_common_\el, \el
     aid_ventry 8, \tag, aid_user_common_\el\()\sfx    // нижний EL, AArch64: регистры — в TCB
     aid_ventry 9, \tag, aid_user_common_\el\()\sfx
     aid_ventry 10, \tag, aid_user_common_\el\()\sfx
@@ -112,6 +130,33 @@
     isb
 .endm
 
+// Стек ЦП-ядра исчерпан (aid_kentry): sp — мусор, x0 — указатель стека после кадра.
+// Регистры прерванного кода дальше не нужны, кроме x29 (цепочка кадров для бэктрейса):
+// переход на запасной стек ЦП-ядра (aid_overflow_sp, номер — из TPIDR) и отчёт. Номер ещё не
+// задан — запасной стек загрузочного ЦП-ядра; запасного стека нет — остановиться.
+.macro aid_stack_overflow el
+aid_stack_overflow_\el:
+    mov     x1, x0
+    mrs     x2, tpidr_\el
+    sub     x2, x2, #1
+    cmp     x2, #{MAX_CORES}
+    csel    x2, x2, xzr, lo
+    adrp    x3, aid_overflow_sp
+    add     x3, x3, :lo12:aid_overflow_sp
+    ldr     x3, [x3, x2, lsl #3]
+    cbz     x3, 2f
+    mov     sp, x3
+    mrs     x2, elr_\el
+    mrs     x3, far_\el
+    mov     x0, x1
+    mov     x1, x2
+    mov     x2, x3
+    mov     x3, x29
+    bl      aid_stack_overflow
+2:  wfe
+    b       2b
+.endm
+
 .macro aid_exc_common el
 aid_exc_common_\el:
     aid_save_regs \el
@@ -153,7 +198,16 @@ aid_vtable aid_vectors_el1_su, el1, 1, _su
 aid_vtable aid_vectors_el2_su, el2, 2, _su
 aid_exc_common el1
 aid_exc_common el2
+aid_stack_overflow el1
+aid_stack_overflow el2
 aid_user_common el1, , 0
 aid_user_common el2, , 0
 aid_user_common el1, _su, 1
 aid_user_common el2, _su, 1
+
+// Вершины запасных стеков ЦП-ядер (0 — нет): их заполняет ядро при запуске ЦП-ядер.
+.section .bss.aid_overflow_sp, "aw", %nobits
+.balign 8
+.global aid_overflow_sp
+aid_overflow_sp:
+    .space  8 * {MAX_CORES}

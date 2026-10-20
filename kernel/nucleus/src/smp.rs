@@ -390,8 +390,8 @@ static SECONDARY: RacyCell<SecondaryBoot> = RacyCell::new(SecondaryBoot {
     index: 0,
 });
 
-/// Стек вторичного ЦП-ядра.
-const STACK_BYTES: u64 = 64 << 10;
+/// Стек вторичного ЦП-ядра (ровно размер слота окна стеков, ADR 039).
+const STACK_BYTES: u64 = aid_mm::layout::STACK_SIZE;
 
 /// Номер загрузочного ЦП-ядра в таблице.
 pub fn boot_index() -> usize {
@@ -413,6 +413,10 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
     let mm = mm::state();
     let pool = frames::get().kernel_pool;
     let order = ((STACK_BYTES >> frames::get().shift) as usize).trailing_zeros() as usize;
+    let overflow_order = (arch::OVERFLOW_STACK_SIZE >> frames::get().shift)
+        .max(1)
+        .next_power_of_two()
+        .trailing_zeros() as usize;
     let second = arch::counter_freq().max(1);
     let ctx = SECONDARY.get();
     let mut result = SmpResult {
@@ -431,11 +435,21 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
             result.failed += 1;
             continue;
         }
-        let lo = mm::phys_to_virt(pa as usize);
-        percore::paint_stack(lo, lo + STACK_BYTES as usize);
+        // Стек — в окне стеков, над неотображённой защитной половиной; запасной стек для
+        // отчёта о переполнении — в линейном отображении (ADR 039).
+        let (Some((lo, hi)), Ok(spare)) =
+            (mm::map_stack(i, pa), frames::alloc(overflow_order, pool))
+        else {
+            result.failed += 1;
+            continue;
+        };
+        arch::set_overflow_stack(
+            i,
+            mm::phys_to_virt(spare as usize) + arch::OVERFLOW_STACK_SIZE,
+        );
+        percore::paint_stack(lo, hi);
         core.stack_lo.store(lo, Ordering::Relaxed);
-        core.stack_hi
-            .store(lo + STACK_BYTES as usize, Ordering::Relaxed);
+        core.stack_hi.store(hi, Ordering::Relaxed);
         core.online.store(0, Ordering::Release);
         let boot = SecondaryBoot {
             mode: match mode {
@@ -449,7 +463,7 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
             ttbr1: mm.kernel.root,
             sctlr: arch::SCTLR_MMU_ON,
             entry: entry as usize as u64,
-            stack: (lo + STACK_BYTES as usize) as u64,
+            stack: hi as u64,
             index: i as u64,
         };
         // SAFETY: предыдущее ЦП-ядро уже в сети и SECONDARY больше не читает.

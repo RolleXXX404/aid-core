@@ -101,6 +101,7 @@ pub fn retain_object(obj: ObjRef) {
         ObjKind::Interrupt => dev::retain_irq(obj.id),
         ObjKind::Ring => ring::retain(obj.id),
         ObjKind::DmaDomain => crate::dma::retain(obj.id),
+        ObjKind::Port => crate::port::retain(obj.id),
         _ => {}
     }
 }
@@ -115,14 +116,15 @@ fn release_object(obj: ObjRef) {
         ObjKind::MemObj => vm::release(obj.id),
         ObjKind::Channel => channel::release(obj.id),
         ObjKind::Timer => {
-            if let Some(n) = ktimer::release(obj.id) {
-                notify::release(n);
+            if let Some(t) = ktimer::release(obj.id) {
+                t.release();
             }
         }
         ObjKind::Mmio => dev::release_mmio(obj.id),
         ObjKind::Interrupt => dev::release_irq(obj.id),
         ObjKind::Ring => ring::release(obj.id),
         ObjKind::DmaDomain => crate::dma::release(obj.id),
+        ObjKind::Port => crate::port::release(obj.id),
         _ => {}
     }
 }

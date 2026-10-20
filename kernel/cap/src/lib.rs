@@ -99,6 +99,7 @@ pub enum ObjKind {
     Dma = obj::DMA,
     Ring = obj::RING,
     DmaDomain = obj::DMA_DOMAIN,
+    Port = obj::PORT,
 }
 
 impl ObjKind {
@@ -1018,6 +1019,39 @@ mod tests {
         assert!(cs.drop_hidden(last, &mut o));
         assert_eq!(cs.slots[i].tag, 0, "по кругу, без признака скрытия");
         assert_eq!(o.log_refs(), 0);
+    }
+
+    /// Остаточный риск поколения (10.1): устаревший дескриптор оживает, только когда его
+    /// слот занят ровно через 2^24 освобождений (полный круг поколения); в любом другом
+    /// поколении он недействителен. Круг воспроизводится сдвигом поколения свободного слота.
+    #[test]
+    fn stale_handle_revives_only_after_full_cycle() {
+        type K = CSpace<256>;
+        let (mut cs, mut o) = (K::new(), Objs::default());
+        let old = o.grant(&mut cs, LOG, Rights::ALL);
+        let i = old.slot_index(K::INDEX_BITS);
+        let g = old.generation(K::INDEX_BITS);
+        cs.close(old, &mut o).unwrap();
+        // Слот снова занят через 1, 2^24 − 1 и 2^24 освобождений: только последнее — старый номер.
+        for (cycles, revives) in [
+            (1u32, false),
+            (K::GENERATION, false),
+            (K::GENERATION + 1, true),
+        ] {
+            cs.slots[i].tag = g.wrapping_add(cycles) & K::GENERATION;
+            cs.cursor = i - 1;
+            let new = o.grant(&mut cs, CLOCK, Rights::READ);
+            assert_eq!(new.slot_index(K::INDEX_BITS), i);
+            assert_eq!(cs.get(old).is_ok(), revives, "через {cycles} освобождений");
+            if revives {
+                assert_eq!(
+                    cs.get(old).unwrap().obj,
+                    CLOCK,
+                    "оживший номер — чужая capability"
+                );
+            }
+            cs.close(new, &mut o).unwrap();
+        }
     }
 
     #[test]

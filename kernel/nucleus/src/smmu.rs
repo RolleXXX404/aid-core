@@ -225,6 +225,9 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
     // не смогло запустить, DMA не пропускает.
     set_gbpa_abort(&regs)?;
     write_cr0(&regs, 0)?;
+    if crate::bootargs::smmu_off() {
+        return Err("выключена параметром aid.smmu=off");
+    }
     let (idr0, idr1, idr5) = (regs.read32(IDR0), regs.read32(IDR1), regs.read32(IDR5));
     if idr0 & (1 << 1) == 0 {
         return Err("SMMU без этапа 1");
@@ -368,9 +371,42 @@ fn hw(e: &'static str) -> Error {
     Error::Internal
 }
 
+/// Заказанные отказы подач команд (отладочное ядро, проверки путей отказа): пропустить
+/// `FAIL_SKIP` подач, затем отказать `FAIL_LEFT` подачам подряд. Отказ — до записи в
+/// очередь: команды не поданы, подтверждения нет (`CMD_SYNC` — тоже подача).
+#[cfg(debug_assertions)]
+static FAIL_SKIP: AtomicU32 = AtomicU32::new(0);
+#[cfg(debug_assertions)]
+static FAIL_LEFT: AtomicU32 = AtomicU32::new(0);
+
+/// Заказать отказы подач: после `skip` удачных — `count` отказов (0 — снять заказ).
+#[cfg(debug_assertions)]
+pub fn inject_failures(skip: u32, count: u32) {
+    FAIL_SKIP.store(skip, Ordering::Relaxed);
+    FAIL_LEFT.store(count, Ordering::Relaxed);
+}
+
+/// Эта подача — заказанный отказ (зовётся под блокировкой SMMU).
+#[cfg(debug_assertions)]
+fn injected() -> bool {
+    if FAIL_LEFT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    if FAIL_SKIP.load(Ordering::Relaxed) > 0 {
+        FAIL_SKIP.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    FAIL_LEFT.fetch_sub(1, Ordering::Relaxed);
+    true
+}
+
 impl State {
     /// Подать команды (по 16 байт); ждать места, если очередь полна.
     fn submit(&mut self, cmds: &[[u64; 2]]) -> Result<(), &'static str> {
+        #[cfg(debug_assertions)]
+        if injected() {
+            return Err("заказанный отказ подачи");
+        }
         for c in cmds {
             let full = |q: &Queue, regs: &Window| q.full(q.pos, regs.read32(CMDQ_CONS));
             if full(&self.cmdq, &self.regs) && !wait(|| !full(&self.cmdq, &self.regs)) {
@@ -484,6 +520,12 @@ fn with<R>(f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
 /// `phandle` запущенной SMMU (для `iommu-map`).
 pub fn phandle() -> Option<u32> {
     SMMU.lock().as_ref().map(|s| s.phandle)
+}
+
+/// ASID занят (домен жив или удержан после неподтверждённого разбора).
+#[cfg(debug_assertions)]
+pub fn asid_used(asid: u16) -> bool {
+    with(|s| Ok(s.asids[asid as usize / 64] & (1 << (asid % 64)) != 0)).unwrap_or(false)
 }
 
 /// Событий, потерянных при переполнении очереди (сколько раз она переполнялась).
@@ -614,18 +656,29 @@ impl Domain {
         r.map_err(|_| Error::InvalidArgs)
     }
 
+    /// Привязанных потоков — и тех, чья привязка могла остаться в SMMU после отказа.
+    #[cfg(debug_assertions)]
+    pub const fn attached(&self) -> u32 {
+        self.attached
+    }
+
     /// Разобрать домен (без привязанных потоков): TLB домена сброшен, таблицы — в пул,
-    /// ASID свободен. Привязанный — `Err` с ним же.
+    /// ASID свободен. Привязанный или сброс TLB не подтверждён — `Err` с ним же: SMMU ещё
+    /// может ходить по его таблицам и держать записи с его ASID, и ни таблицы, ни ASID
+    /// отдавать нельзя (вызывающий удерживает домен навсегда).
     pub fn destroy(self) -> Result<(), Domain> {
         if self.attached != 0 {
             return Err(self);
         }
         let asid = self.asid;
-        let _ = with(|s| {
-            let r = s.invalidate_asid(asid);
+        let flushed = with(|s| {
+            s.invalidate_asid(asid)?;
             s.asids[asid as usize / 64] &= !(1 << (asid % 64));
-            r
+            Ok(())
         });
+        if flushed.is_err() {
+            return Err(self);
+        }
         let store = FrameStore::new(self.mapper.granule, mm::state().linear_offset);
         let pool = frames::get().kernel_pool;
         // Кадры страниц принадлежат объектам памяти — освобождаются только таблицы.
@@ -640,7 +693,10 @@ impl Domain {
     }
 }
 
-/// Привязать поток `sid` к домену: его транзакции идут через таблицы домена.
+/// Привязать поток `sid` к домену: его транзакции идут через таблицы домена. Привязка
+/// учитывается с первой записи STE: отказ после неё не доказывает, что SMMU её не видела.
+/// При отказе поток возвращается в «abort»; не подтвердилось и это — домен остаётся
+/// привязанным (`attached`), и разобрать его нельзя.
 pub fn attach(sid: u32, d: &mut Domain) -> Result<(), Error> {
     let words = [
         STE_V | STE_CFG_S1 | (d.cd.pa() & STE_S1CTXPTR),
@@ -652,14 +708,24 @@ pub fn attach(sid: u32, d: &mut Domain) -> Result<(), Error> {
         0,
         0,
     ];
-    with(|s| s.write_ste(sid, words))?;
     d.attached += 1;
-    Ok(())
+    let Err(e) = with(|s| s.write_ste(sid, words)) else {
+        return Ok(());
+    };
+    if with(|s| s.write_ste(sid, ABORT)).is_ok() {
+        d.attached -= 1;
+    } else {
+        kprintln!("SMMU: поток {sid} не вернулся в abort — домен удержан");
+    }
+    Err(e)
 }
+
+/// STE потока, транзакции которого отвергаются.
+const ABORT: [u64; STE_WORDS] = [STE_V | STE_CFG_ABORT, 0, 0, 0, 0, 0, 0, 0];
 
 /// Отвязать поток `sid` от домена `d`: дальше его транзакции отвергаются.
 pub fn detach(sid: u32, d: &mut Domain) -> Result<(), Error> {
-    with(|s| s.write_ste(sid, [STE_V | STE_CFG_ABORT, 0, 0, 0, 0, 0, 0, 0]))?;
+    with(|s| s.write_ste(sid, ABORT))?;
     d.attached = d.attached.saturating_sub(1);
     Ok(())
 }

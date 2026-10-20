@@ -175,6 +175,61 @@ pub fn run() {
         crate::percore::check_stack_end();
         kprintln!("@aid:selftest name=stackend result=fail");
     }
+    if tests & bootargs::SELFTEST_STACKGUARD != 0 {
+        stack_guard();
+    }
+}
+
+/// Самопроверка `stackguard` (ADR 039): запись под стеком ЦП-ядра. Есть вторичное ЦП-ядро —
+/// переполняется его стек (окно стеков, запасной стек из кадров) по просьбе
+/// `ipi::Work::StackProbe`, иначе — свой (загрузочный, в образе). Отчёт о переполнении
+/// останавливает машину; не пришёл за 5 с — провал.
+fn stack_guard() {
+    let me = crate::percore::current_index();
+    let other = (0..crate::smp::MAX_CORES).find(|&i| {
+        Some(i) != me
+            && crate::percore::get(i).is_some_and(|c| c.online.load(Ordering::Acquire) != 0)
+    });
+    let Some(core) = other else {
+        kprintln!(
+            "Самопроверка stackguard: запись под стеком ЦП-ядра — ожидается отчёт о переполнении"
+        );
+        overflow_own_stack(0);
+    };
+    kprintln!(
+        "Самопроверка stackguard: запись под стеком ЦП-ядра {core} — ожидается отчёт о переполнении"
+    );
+    ipi::post(core, ipi::Work::StackProbe, 0);
+    let deadline = arch::counter() + 5 * arch::counter_freq();
+    while arch::counter() < deadline {
+        core::hint::spin_loop();
+    }
+    kprintln!("@aid:selftest name=stackguard result=fail");
+}
+
+/// Переполнить стек текущего ЦП-ядра (`ipi::Work::StackProbe` и самопроверка).
+pub fn overflow_own_stack(_: u32) -> ! {
+    let (lo, _) = crate::percore::current()
+        .and_then(crate::percore::PerCore::stack)
+        .unwrap_or_else(arch::boot_stack);
+    overflow_stack_at(lo)
+}
+
+/// Указатель стека — на низ стека ЦП-ядра `lo`, и запись под ним: она попадает в защитную
+/// страницу, вход исключения видит переполнение и отчитывается с запасного стека (ADR 039).
+#[inline(never)]
+fn overflow_stack_at(lo: usize) -> ! {
+    // SAFETY: намеренный выход за стек: запись в неотображённую защитную страницу даёт
+    // исключение, из которого ядро не возвращается (отчёт о переполнении и остановка).
+    unsafe {
+        asm!(
+            "mov sp, {lo}",
+            "str xzr, [sp, #-16]!",
+            "b .",
+            lo = in(reg) lo,
+            options(noreturn)
+        )
+    }
 }
 
 /// Итог самопроверки SMMU.
@@ -255,7 +310,7 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
     }
     let (bar, size) = host.ecam.assign_bar0(f).ok_or("BAR0 edu не назначен")?;
     let regs = Window::map(bar, size.min(1 << 20)).ok_or("BAR0 edu не отобразился")?;
-    let off = |on: bool| host.ecam.enable(f, on);
+    let off = |on: bool| host.ecam.enable(f, on, on);
     off(true);
     regs.write32(EDU_LIVENESS, 0x5a5a_1234);
     if regs.read32(EDU_LIVENESS) != !0x5a5a_1234 {
@@ -329,12 +384,78 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
         return Err("домен не разобран");
     }
     drop(page);
+    #[cfg(debug_assertions)]
+    if result.is_ok() {
+        smmu_fault_paths(sid)?;
+    }
     result.map(|faults| SmmuReport {
         sid,
         asid,
         faults,
         tables,
     })
+}
+
+/// Отказы команд SMMU (заказанные, отладочное ядро) на каждой подаче привязки и разбора:
+/// домен, чей поток мог остаться в SMMU, и домен без подтверждённого сброса TLB не
+/// разбираются — их таблицы и ASID не достаются другим.
+#[cfg(debug_assertions)]
+fn smmu_fault_paths(sid: u32) -> Result<(), &'static str> {
+    use smmu::{Domain, attach, detach, inject_failures};
+    let fresh = || Domain::new().map_err(|_| "домен SMMU не создан");
+    // Поток уже в «abort» (V = 1): у привязки четыре подачи — снять, сбросить, записать,
+    // сбросить.
+    for skip in 0..4 {
+        // Одна подача отказала — поток вернулся в «abort», домен разбирается.
+        let mut d = fresh()?;
+        let asid = d.asid();
+        inject_failures(skip, 1);
+        let r = attach(sid, &mut d);
+        inject_failures(0, 0);
+        if r.is_ok() || d.attached() != 0 {
+            return Err("отказ подачи: поток не вернулся в abort");
+        }
+        if d.destroy().is_err() || smmu::asid_used(asid) {
+            return Err("отказ подачи: домен без потока не разобран");
+        }
+        // Подачи отказывают и дальше — abort не подтверждён: домен привязан, не разбирается,
+        // его ASID занят, новый домен получает другой.
+        let mut d = fresh()?;
+        let asid = d.asid();
+        inject_failures(skip, u32::MAX);
+        let r = attach(sid, &mut d);
+        inject_failures(0, 0);
+        if r.is_ok() || d.attached() == 0 {
+            return Err("неподтверждённый abort снял привязку");
+        }
+        let mut d = match d.destroy() {
+            Ok(()) => return Err("разобран домен, поток которого мог остаться в SMMU"),
+            Err(d) => d,
+        };
+        let other = fresh()?;
+        let reused = !smmu::asid_used(asid) || other.asid() == asid;
+        if other.destroy().is_err() || reused {
+            return Err("ASID удержанного домена отдан другому");
+        }
+        // Команды снова исполняются: abort с подтверждением, и домен разбирается.
+        if detach(sid, &mut d).is_err() || d.destroy().is_err() || smmu::asid_used(asid) {
+            return Err("удержанный домен не разобран после подтверждения");
+        }
+    }
+    // Сброс TLB не подтверждён: домен не разобран, его ASID занят.
+    let d = fresh()?;
+    let asid = d.asid();
+    inject_failures(0, 1);
+    let r = d.destroy();
+    inject_failures(0, 0);
+    let d = match r {
+        Ok(()) => return Err("домен разобран без подтверждённого сброса TLB"),
+        Err(d) => d,
+    };
+    if !smmu::asid_used(asid) || d.destroy().is_err() || smmu::asid_used(asid) {
+        return Err("домен без подтверждённого сброса TLB: ASID отдан или не разобран");
+    }
+    Ok(())
 }
 
 #[inline(never)]

@@ -46,6 +46,27 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     finish(false)
 }
 
+/// Сообщение о переполнении стека ядра (его ждёт кейс матрицы `stack-guard`).
+pub const STACK_OVERFLOW: &str = "стек ядра переполнен: указатель стека в защитной странице";
+
+/// Переполнение стека ЦП-ядра (вход исключения, ADR 039) — уже на запасном стеке. Первый
+/// кадр бэктрейса — сбойная инструкция, дальше — цепочка кадров прерванного кода.
+pub fn stack_overflow(sp: u64, elr: u64, far: u64, fp: u64) -> ! {
+    enter();
+    let core = arch::mpidr() & Mpidr::AFF_MASK;
+    kprintln!();
+    kprintln!("!!! ПАНИКА ядра на ЦП-ядре {core:#x}: {STACK_OVERFLOW}");
+    kprintln!(
+        "    SP {sp:#x}, ELR {elr:#x} (в ELF {:#x}), FAR {far:#x}",
+        arch::link_address(elr)
+    );
+    kprintln!("@aid:panic core={core:#x} msg={}", Quoted(STACK_OVERFLOW));
+    kprintln!("    стек вызовов (символы показывает aidctl):");
+    kprintln!("@aid:bt n=0 pc={:#x}", arch::link_address(elr));
+    walk(fp as usize, 1);
+    finish(false)
+}
+
 /// Необработанное исключение: расшифровка ESR, бэктрейс сквозь исключение.
 pub fn exception(frame: &TrapFrame, vector: Vector) -> ! {
     enter();
@@ -98,12 +119,17 @@ pub fn exception(frame: &TrapFrame, vector: Vector) -> ! {
 
 /// Бэктрейс по цепочке записей кадров (x29). Адреса — адреса связывания ELF:
 /// `aidctl` символизирует их (адрес возврата − 4 = инструкция вызова).
-fn backtrace(mut fp: usize) {
+fn backtrace(fp: usize) {
+    kprintln!("    стек вызовов (символы показывает aidctl):");
+    walk(fp, 0);
+}
+
+/// Цепочка кадров с `fp` по стеку ЦП-ядра; номера — с `first`.
+fn walk(mut fp: usize, first: usize) {
     let (lo, hi) = crate::percore::current()
         .and_then(|c| c.stack())
         .unwrap_or_else(arch::boot_stack);
-    kprintln!("    стек вызовов (символы показывает aidctl):");
-    for n in 0..MAX_FRAMES {
+    for n in first..first + MAX_FRAMES {
         if !fp.is_multiple_of(16) || fp < lo || fp > hi.saturating_sub(16) {
             break;
         }

@@ -10,9 +10,27 @@ pub const LINEAR_SIZE: u64 = 1 << 45;
 pub const IMAGE_BASE: u64 = 0xffff_c000_0000_0000;
 pub const IMAGE_SPAN: u64 = 1 << 38;
 pub const KASLR_ALIGN: u64 = 2 << 20;
+/// Окно стеков ЦП-ядер (ADR 039): у каждого ЦП-ядра слот `STACK_SLOT` байт.
+pub const STACKS_BASE: u64 = 0xffff_e000_0000_0000;
+pub const STACKS_SIZE: u64 = 1 << 32;
 /// Окно отображений MMIO (ioremap).
 pub const MMIO_BASE: u64 = 0xffff_f000_0000_0000;
 pub const MMIO_SIZE: u64 = 1 << 36;
+
+/// Стек ЦП-ядра: 2^`STACK_SHIFT` байт в верхней половине блока, выровненного на удвоенный
+/// размер; нижняя половина — защитная, не отображена. У указателя стека внутри стека бит
+/// `STACK_SHIFT` — 1, а ушедшего в защитную половину — 0: вход в исключение проверяет
+/// переполнение одной инструкцией, не трогая память.
+pub const STACK_SHIFT: u32 = 16;
+pub const STACK_SIZE: u64 = 1 << STACK_SHIFT;
+/// Слот окна: защитная половина, стек и столько же неотображённого сверху.
+pub const STACK_SLOT: u64 = 4 * STACK_SIZE;
+
+/// Границы стека ЦП-ядра `index` в окне стеков: `[низ, верх)`.
+pub const fn stack_slot(index: u64) -> (u64, u64) {
+    let lo = STACKS_BASE + index * STACK_SLOT + STACK_SIZE;
+    (lo, lo + STACK_SIZE)
+}
 
 /// Сдвиг образа внутри окна KASLR: кратен 2 МиБ, образ целиком помещается.
 pub const fn kaslr_offset(seed: u64, image_size: u64) -> u64 {
@@ -35,6 +53,7 @@ mod tests {
         let regions = [
             (LINEAR_BASE, LINEAR_SIZE),
             (IMAGE_BASE, IMAGE_SPAN),
+            (STACKS_BASE, STACKS_SIZE),
             (MMIO_BASE, MMIO_SIZE),
         ];
         for (i, (base, size)) in regions.iter().enumerate() {
@@ -44,6 +63,20 @@ mod tests {
                 assert!(base + size <= *b2);
             }
         }
+    }
+
+    #[test]
+    fn stack_bit_tells_stack_from_guard() {
+        let bit = |a: u64| a & STACK_SIZE != 0;
+        for index in [0u64, 1, 127] {
+            let (lo, hi) = stack_slot(index);
+            assert_eq!(lo % (2 * STACK_SIZE), STACK_SIZE, "верхняя половина блока");
+            assert!(hi <= STACKS_BASE + STACKS_SIZE);
+            // Внутри стека бит — 1, во всей защитной половине под ним — 0.
+            assert!(bit(lo) && bit(hi - 16));
+            assert!(!bit(lo - 16) && !bit(lo - STACK_SIZE));
+        }
+        assert_eq!(stack_slot(1).0 - stack_slot(0).1, STACK_SLOT - STACK_SIZE);
     }
 
     #[test]

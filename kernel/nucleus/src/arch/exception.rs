@@ -124,6 +124,14 @@ pub const fn fault_status(fsc: u64) -> &'static str {
     }
 }
 
+/// Переполнение стека ЦП-ядра: вход исключения увидел указатель стека `sp` в защитной
+/// половине и перешёл на запасной стек (vectors.S, ADR 039). `fp` — цепочка кадров
+/// прерванного кода.
+#[unsafe(no_mangle)]
+extern "C" fn aid_stack_overflow(sp: u64, elr: u64, far: u64, fp: u64) -> ! {
+    panic::stack_overflow(sp, elr, far, fp)
+}
+
 /// Диспетчер исключений в ядре (текущий EL); зовётся из vectors.S.
 #[unsafe(no_mangle)]
 extern "C" fn aid_exception(frame: &mut TrapFrame, kind: u64) {

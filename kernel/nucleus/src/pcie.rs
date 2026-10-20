@@ -213,11 +213,16 @@ impl Ecam {
         }
     }
 
-    /// Разрешить или запретить функции память и DMA (у взятого устройства — разрешены).
-    pub fn enable(&self, f: Bdf, on: bool) {
+    /// Разрешить функции память (`memory`) и DMA (`master`) или запретить их.
+    pub fn enable(&self, f: Bdf, memory: bool, master: bool) {
         // Состояние (старшие 16 бит) — «запись единицы сбрасывает»: не трогать.
-        let cmd = self.read32(f, COMMAND) & 0xffff;
-        let bits = CMD_MEMORY | CMD_MASTER;
-        self.write32(f, COMMAND, if on { cmd | bits } else { cmd & !bits });
+        let mut cmd = self.read32(f, COMMAND) & 0xffff & !(CMD_MEMORY | CMD_MASTER);
+        if memory {
+            cmd |= CMD_MEMORY;
+        }
+        if master {
+            cmd |= CMD_MASTER;
+        }
+        self.write32(f, COMMAND, cmd);
     }
 }

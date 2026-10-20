@@ -36,6 +36,8 @@ pub const CHANNEL: u32 = 7;
 pub const RING: u32 = 8;
 /// Спит до срока (`CLOCK_SLEEP`): очереди объекта нет, будит таймаут ожидания.
 pub const SLEEP: u32 = 9;
+/// Пакет порта (`PORT_WAIT`).
+pub const PORT: u32 = 10;
 pub const CLAIMED: u32 = 0xff;
 
 const KIND: u64 = 0xffff_ffff;

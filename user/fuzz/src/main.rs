@@ -21,7 +21,7 @@ const BUF_LEN: usize = 16 << 10;
 
 /// Вызовы без ожидания. Ждущие (IPC с ожиданием, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`)
 /// не берутся, а у `CHANNEL_READ` и `RING_ENTER` ожидание снимается в аргументах.
-const CALLS: [u64; 44] = [
+const CALLS: [u64; 47] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -66,6 +66,9 @@ const CALLS: [u64; 44] = [
     sys::PCI_HOST_INFO,
     sys::PCI_ATTACH,
     sys::MMIO_REGION,
+    sys::PORT_CREATE,
+    sys::PORT_BIND,
+    sys::PORT_QUEUE,
 ];
 
 /// Буфер для аргументов-адресов: в него ядро пишет и из него читает.
@@ -196,7 +199,8 @@ fn keep(r: &mut Rng, pool: &mut [u64; POOL], n: u64, a: &[u64; 8], ret: [u64; 4]
         | sys::NOTIFY_CREATE
         | sys::MEMOBJ_CREATE
         | sys::TIMER_CREATE
-        | sys::RING_CREATE => {
+        | sys::RING_CREATE
+        | sys::PORT_CREATE => {
             put(ret[1]);
             1
         }
@@ -250,8 +254,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let [_, ep, _, _] = create(sys::ENDPOINT_CREATE, 0, 0);
     let [_, rv, _, _] = create(sys::REVOKER_CREATE, 0, 0);
     let [_, sc, _, _] = create(sys::SCHEDCTX_CREATE, 0, 0);
+    let [_, pt, _, _] = create(sys::PORT_CREATE, 0, 0);
     let mut pool = [0u64; POOL];
-    pool[..9].copy_from_slice(&[c0, c1, nh, mo, tm, rh, ep, rv, sc]);
+    pool[..10].copy_from_slice(&[c0, c1, nh, mo, tm, rh, ep, rv, sc, pt]);
     let (mut calls, mut oks, mut made, mut odd) = (0u64, 0u64, 0u64, 0u64);
     while calls < MAX_CALLS {
         if calls % 256 == 0 && now().is_none_or(|t| t.saturating_sub(t0) >= BUDGET_NS) {
@@ -262,7 +267,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         let n = CALLS
             .get(i)
             .copied()
-            .unwrap_or(sys::MMIO_REGION + 1 + rng.below(64));
+            .unwrap_or(sys::PORT_QUEUE + 1 + rng.below(64));
         let mut a = args(&mut rng, &pool, buf, n);
         let info = ipc_info(&mut rng, &pool, n, &mut a);
         let ret = syscall8(n | info, a);

@@ -377,10 +377,23 @@ aid_secondary_entry:
 
 // ------------------------------------------------------- вход в EL0 (M2.1)
 // ------------------------------------------------------- загрузочный стек
+// Стек загрузочного ЦП-ядра — верхняя половина блока, выровненного на удвоенный размер;
+// нижняя половина — защитная: таблицы ядра её не отображают (ADR 039). Образ лежит по
+// адресу, кратному 2 МиБ, — выравнивание блока одинаково и до MMU, и после.
 .section .bss.aid_boot_stack, "aw", %nobits
-.balign 16
+.balign {BOOT_STACK_ALIGN}
+.global aid_boot_guard
+aid_boot_guard:
+    .space  {BOOT_STACK_SIZE}
 .global aid_boot_stack
 aid_boot_stack:
     .space  {BOOT_STACK_SIZE}
 .global __boot_stack_top
 __boot_stack_top:
+// Запасной стек загрузочного ЦП-ядра: на нём вход исключения сообщает о переполнении.
+.balign 16
+.global aid_overflow_stack0
+aid_overflow_stack0:
+    .space  {OVERFLOW_STACK_SIZE}
+.global aid_overflow_stack0_top
+aid_overflow_stack0_top:

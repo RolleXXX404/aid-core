@@ -218,11 +218,15 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
         Mapper::new(&mut store, granule, va_bits).unwrap_or_else(|e| panic!("TTBR1: {e:?}"));
     let idmap =
         Mapper::new(&mut store, granule, va_bits).unwrap_or_else(|e| panic!("TTBR0: {e:?}"));
-    // .rodata пока на запись: после включения MMU по ней ещё пройдут релокации.
+    // .rodata пока на запись: после включения MMU по ней ещё пройдут релокации. Защитная
+    // половина под загрузочным стеком в таблицы ядра не попадает (ADR 039): запись в неё —
+    // отказ, а не порча соседних данных.
+    let (guard_lo, guard_hi) = arch::boot_guard();
     let parts = [
         (text, rodata, Attrs::TEXT),
         (rodata, data, Attrs::DATA),
-        (data, image_end, Attrs::DATA),
+        (data, guard_lo, Attrs::DATA),
+        (guard_hi, image_end, Attrs::DATA),
     ];
     for (start, end, attrs) in parts {
         let size = (end - start) as u64;
@@ -230,6 +234,14 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             kernel.map(&mut store, va_of(start) as u64, start as u64, size, attrs),
             "образ",
         );
+    }
+    let parts = [
+        (text, rodata, Attrs::TEXT),
+        (rodata, data, Attrs::DATA),
+        (data, image_end, Attrs::DATA),
+    ];
+    for (start, end, attrs) in parts {
+        let size = (end - start) as u64;
         check(
             idmap.map(&mut store, start as u64, start as u64, size, attrs),
             "тождественное",
@@ -361,6 +373,26 @@ pub fn ioremap(pa: u64, size: u64) -> Option<usize> {
     // Запись было «пусто → отображено»: TLB чистить не нужно, нужна видимость для обхода таблиц.
     arch::mapping_barrier();
     Some((va + (pa - start)) as usize)
+}
+
+/// Отобразить стек ЦП-ядра `index` (кадры с `pa`, `STACK_SIZE` байт) в его слот окна стеков:
+/// под ним — неотображённая защитная половина (ADR 039). Границы стека — в ответе. Звать
+/// на загрузочном ЦП-ядре до запуска вторичных: таблицы ядра меняются без блокировки.
+pub fn map_stack(index: usize, pa: u64) -> Option<(usize, usize)> {
+    let mm = state_mut();
+    let (lo, hi) = layout::stack_slot(index as u64);
+    if hi > layout::STACKS_BASE + layout::STACKS_SIZE {
+        return None;
+    }
+    let mut store = FrameStore::new(mm.granule, mm.linear_offset);
+    let mapped = mm
+        .kernel
+        .map(&mut store, lo, pa, layout::STACK_SIZE, Attrs::DATA);
+    mm.tables += store.count;
+    mapped.ok()?;
+    // Запись было «пусто → отображено»: TLB чистить не нужно, нужна видимость для обхода таблиц.
+    arch::mapping_barrier();
+    Some((lo as usize, hi as usize))
 }
 
 /// Продолжение по VA после повторной релокации: .rodata — только чтение,

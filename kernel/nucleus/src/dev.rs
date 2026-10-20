@@ -35,8 +35,9 @@ use crate::lock::SpinLock;
 use crate::mmio::Mmio;
 use crate::pcie::{self, Bdf, Ecam};
 use crate::platform::{Device, Io, MAX_PCI_HOSTS, PciHost, Platform};
+use crate::port::Target;
 use crate::racy::InitCell;
-use crate::{dma, irq, mm, notify, smmu};
+use crate::{dma, irq, mm, smmu};
 
 /// Устройств в списке: из DT (`platform::MAX_DEVICES`), мосты и функции PCIe.
 pub const MAX: usize = 64;
@@ -66,8 +67,9 @@ pub struct Pci {
     pub rid: u32,
     /// Идентификаторы: `vendor | device << 16`.
     pub ids: u32,
-    /// StreamID у SMMU ядра (`iommu-map`); `None` — функция мимо SMMU.
-    pub stream: Option<u32>,
+    /// SMMU функции и StreamID у неё (`iommu-map`: phandle и номер) — как в описании, даже
+    /// если та SMMU не запущена; `None` — функция мимо SMMU.
+    pub stream: Option<(u32, u32)>,
     /// DeviceID у ITS (`msi-map`); `None` — MSI функции некуда слать.
     pub devid: Option<u32>,
 }
@@ -101,8 +103,9 @@ struct Claim {
     irq_refs: u32,
     /// Домен DMA устройства (номер), пока не разобран.
     dma: Option<u32>,
-    /// Уведомление, к которому привязана линия SPI (привязку MSI держит `irq`).
-    notif: Option<u32>,
+    /// Цель событий прерывания (линии SPI или вектора MSI); её ссылку держит взятие,
+    /// таблицы `irq` — копию.
+    target: Option<Target>,
     /// Вектор MSI функции PCI — с первой привязки прерывания.
     msi: Option<its::Vector>,
 }
@@ -122,7 +125,7 @@ static CLAIMS: [SpinLock<Claim>; MAX] = [const {
         mmio_refs: 0,
         irq_refs: 0,
         dma: None,
-        notif: None,
+        target: None,
         msi: None,
     })
 }; MAX];
@@ -209,11 +212,11 @@ pub fn host(h: u8) -> Option<Host> {
 }
 
 /// Разрешить или запретить функции PCI `i` память и DMA (не PCI — ничего).
-pub fn pci_enable(i: u32, on: bool) {
+pub fn pci_enable(i: u32, memory: bool, master: bool) {
     if let Some(pci) = info(i).and_then(|e| e.pci)
         && let Some(h) = host(pci.host)
     {
-        h.ecam.enable(Bdf::from_rid(pci.rid), on);
+        h.ecam.enable(Bdf::from_rid(pci.rid), memory, master);
     }
 }
 
@@ -262,7 +265,7 @@ pub fn pci_attach(i: u32, rid: u32) -> Result<u32, Error> {
         return Err(Error::AlreadyExists);
     }
     // До замера: функция не декодирует, не ведёт DMA и не шлёт MSI по чужому адресу.
-    host.ecam.enable(f, false);
+    host.ecam.enable(f, false, false);
     host.ecam.msi_disable(f);
     let w = host.host.mem32;
     let mut regions = [Region::NONE; REGIONS];
@@ -300,7 +303,6 @@ pub fn pci_attach(i: u32, rid: u32) -> Result<u32, Error> {
             return Err(Error::Busy);
         }
     }
-    let smmu = smmu::phandle();
     let e = Entry {
         dev: Device {
             kind: PCI,
@@ -312,11 +314,7 @@ pub fn pci_attach(i: u32, rid: u32) -> Result<u32, Error> {
             host: h,
             rid,
             ids,
-            stream: host
-                .host
-                .stream(rid)
-                .filter(|&(owner, _)| Some(owner) == smmu)
-                .map(|(_, sid)| sid),
+            stream: host.host.stream(rid),
             devid: host.host.device_id(rid),
         }),
         bridge: None,
@@ -337,8 +335,11 @@ pub fn region(i: u32, r: u64) -> Result<(u64, u64), Error> {
 
 /// Взять устройство: capability Mmio и Interrupt — по ссылке, а у устройства за SMMU — ещё
 /// домен DMA (его номер в ответе): поток устройства привязан к пустому домену раньше, чем
-/// функции PCI разрешён DMA.
-pub fn claim(i: u32) -> Result<Option<u32>, Error> {
+/// функции PCI разрешён DMA. DMA функции PCI — только явный: через домен запущенной SMMU,
+/// а у функции мимо SMMU — по праву доверенного DMA (`trusted`, capability `Dma`), иначе
+/// функции разрешена одна память. Функция за SMMU, которую ядро не ведёт (не запустилась,
+/// выключена, другая), не берётся: без домена её DMA не ограничить.
+pub fn claim(i: u32, trusted: bool) -> Result<Option<u32>, Error> {
     let e = info(i).ok_or(Error::NotFound)?;
     // Область без окна в ядре (не отобразилась) — брать нечего. У моста конфигурация идёт
     // через `Ecam`.
@@ -349,22 +350,26 @@ pub fn claim(i: u32) -> Result<Option<u32>, Error> {
     if !c.free() {
         return Err(Error::Busy);
     }
-    let domain = match e.pci.and_then(|p| p.stream) {
-        Some(sid) => Some(dma::create(i, sid)?),
-        None => None,
+    let (domain, master) = match e.pci.map(|p| p.stream) {
+        Some(Some((owner, sid))) if Some(owner) == smmu::phandle() => {
+            (Some(dma::create(i, sid)?), true)
+        }
+        Some(Some(_)) => return Err(Error::NotSupported),
+        Some(None) => (None, trusted),
+        None => (None, false),
     };
     c.mmio_refs = 1;
     c.irq_refs = 1;
     c.dma = domain;
     // Под блокировкой взятия: освобождение не выключит функцию у нового владельца.
-    pci_enable(i, true);
+    pci_enable(i, true, master);
     Ok(domain)
 }
 
 /// Устройство освободилось целиком: функции PCI — запретить память и DMA.
 fn on_free(i: u32, c: &Claim) {
     if c.free() {
-        pci_enable(i, false);
+        pci_enable(i, false, false);
     }
 }
 
@@ -403,13 +408,13 @@ pub fn release_irq(i: u32) {
     let (Some(c), Some(e)) = (CLAIMS.get(i as usize), info(i)) else {
         return;
     };
-    let (notif, msi) = {
+    let (target, msi) = {
         let mut c = c.lock();
         c.irq_refs = c.irq_refs.saturating_sub(1);
         if c.irq_refs != 0 {
             return;
         }
-        let mut notif = c.notif.take();
+        let target = c.target.take();
         let msi = c.msi.take();
         if let Some(v) = &msi {
             if let Some(pci) = e.pci
@@ -417,20 +422,20 @@ pub fn release_irq(i: u32) {
             {
                 h.ecam.msi_disable(Bdf::from_rid(pci.rid));
             }
-            notif = irq::lpi_unbind(v.lpi);
+            irq::lpi_unbind(v.lpi);
         } else if e.dev.intid >= 32 {
             // Линии нет (INTID 0 у функции PCI и моста) — снимать нечего: 0 — это SGI.
             irq::user_unbind(e.dev.intid);
         }
         on_free(i, &c);
-        (notif, msi)
+        (target, msi)
     };
     if let Some(v) = msi {
         its::unmap_vector(v);
     }
-    // Ссылку привязки — уже после снятия: обработчик прерывания её больше не увидит.
-    if let Some(n) = notif {
-        notify::release(n);
+    // Ссылку цели — уже после снятия: обработчик прерывания её больше не увидит.
+    if let Some(t) = target {
+        t.release();
     }
 }
 
@@ -515,10 +520,9 @@ fn config_write(e: &Entry, off: u64, width: u64, value: u64) -> Result<(), Error
     Ok(())
 }
 
-/// Привязать прерывание устройства к уведомлению (ссылку на уведомление привязка уже
-/// держит); прежнее уведомление — в ответе. У функции PCI — MSI: первая привязка заводит
-/// вектор (`enable_msi`).
-pub fn irq_bind(i: u32, notif: u32, bits: u64) -> Result<Option<u32>, Error> {
+/// Привязать прерывание устройства к цели (её ссылку привязка уже держит); прежняя цель —
+/// в ответе. У функции PCI — MSI: первая привязка заводит вектор (`enable_msi`).
+pub fn irq_bind(i: u32, target: Target) -> Result<Option<Target>, Error> {
     let e = info(i).ok_or(Error::NotFound)?;
     let mut c = CLAIMS[i as usize].lock();
     if let Some(pci) = e.pci {
@@ -531,7 +535,8 @@ pub fn irq_bind(i: u32, notif: u32, bits: u64) -> Result<Option<u32>, Error> {
                 lpi
             }
         };
-        return irq::lpi_bind(lpi, notif, bits).map_err(|_| Error::NoResources);
+        irq::lpi_bind(lpi, target).map_err(|_| Error::NoResources)?;
+        return Ok(c.target.replace(target));
     }
     // Без линии — нечего привязывать.
     if e.dev.intid < 32 {
@@ -539,8 +544,8 @@ pub fn irq_bind(i: u32, notif: u32, bits: u64) -> Result<Option<u32>, Error> {
     }
     // Тип линии — из DT. Для фронта драйвер обязан привязать прерывание до того, как
     // устройство сможет его поднять: фронт, пришедший до включения линии, не повторится.
-    irq::user_bind(e.dev.intid, e.dev.edge, notif, bits).map_err(|_| Error::NoResources)?;
-    Ok(c.notif.replace(notif))
+    irq::user_bind(e.dev.intid, e.dev.edge, target).map_err(|_| Error::NoResources)?;
+    Ok(c.target.replace(target))
 }
 
 /// MSI функции: вектор у ITS (событие 0 → LPI), адрес звонка — окно в домене DMA, если

@@ -21,6 +21,7 @@ use crate::cap::{self, AUDIT, OBJECTS};
 use crate::console::Quoted;
 use crate::ipc::{self, Flow};
 use crate::mm::{self, FrameStore};
+use crate::port::{self, Target};
 use crate::racy::InitCell;
 use crate::thread::{self, State};
 use crate::{
@@ -92,6 +93,11 @@ const RING_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::READ).union(Rights::WRITE)
 const THREAD_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MANAGE).union(Rights::TERMINATE);
 /// Права capability домена DMA: отображать объекты памяти, привязывать уведомление.
 const DMA_DOMAIN_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MAP).union(Rights::MANAGE);
+/// Права capability порта: ждать пакеты, класть свои, привязывать источники.
+const PORT_RIGHTS: Rights = ROOT_RIGHTS
+    .union(Rights::WAIT)
+    .union(Rights::SIGNAL)
+    .union(Rights::MANAGE);
 
 /// init: номер процесса и что делать после его завершения.
 struct Init {
@@ -556,13 +562,14 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         percore::total(|c| &c.ipc_slow)
     );
     kprintln!(
-        "@aid:objs channels={} timers={} rings={} sleeps={} polls={} dma_domains={}",
+        "@aid:objs channels={} timers={} rings={} sleeps={} polls={} dma_domains={} ports={}",
         crate::channel::live(),
         crate::ktimer::live(),
         crate::ring::live(),
         crate::ring::sleep_timers(),
         crate::ring::polled(),
-        crate::dma::live()
+        crate::dma::live(),
+        port::live()
     );
     kprintln!(
         "@aid:devices claimed={} irqs={}",
@@ -650,7 +657,8 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
                 | features::DMA_DOMAIN
                 | features::MSI
                 | features::PCI_BUS
-                | features::IPC_CAPS,
+                | features::IPC_CAPS
+                | features::PORTS,
             mm::state().granule.size(),
             0,
         ]),
@@ -707,7 +715,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
                 u64::from(e.dev.intid) | (u64::from(ids) << 32),
             ])
         }),
-        sys::DEVICE_CLAIM => device_claim(pid, a[0], a[1]),
+        sys::DEVICE_CLAIM => device_claim(pid, a[0], a[1], a[2]),
         sys::MMIO_READ => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
             .and_then(|c| crate::dev::mmio_read(c.obj.id, a[1], a[2]))
             .map(|v| [v, 0, 0, 0]),
@@ -765,6 +773,10 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::NOTIFY_CREATE => {
             grant_new(pid, ObjKind::Notification, notify::create(), NOTIFY_RIGHTS)
         }
+        sys::PORT_CREATE => grant_new(pid, ObjKind::Port, port::create(), PORT_RIGHTS),
+        sys::PORT_BIND => port_bind(pid, a),
+        sys::PORT_QUEUE => lookup(pid, a[0], ObjKind::Port, Rights::SIGNAL)
+            .and_then(|p| port::queue(p.obj.id, a[1], a[2]).map(|()| [0; 4])),
         sys::NOTIFY_SIGNAL => lookup(pid, a[0], ObjKind::Notification, Rights::SIGNAL)
             .and_then(|c| notify::signal(c.obj.id, a[1]))
             .map(|_| [0; 4]),
@@ -832,7 +844,12 @@ pub fn ring_op(
             Err(e) => Op::fail(e),
         };
     }
-    if multishot && (link || !matches!(nr, sys::NOTIFY_WAIT | sys::CHANNEL_READ | sys::IPC_RECV))
+    if multishot
+        && (link
+            || !matches!(
+                nr,
+                sys::NOTIFY_WAIT | sys::CHANNEL_READ | sys::IPC_RECV | sys::PORT_WAIT
+            ))
         || !may_wait && waits_in_ring(nr, &a, multishot)
     {
         return Op::fail(Error::InvalidArgs);
@@ -845,6 +862,20 @@ pub fn ring_op(
             };
             match crate::ring::arm_notify(origin, n.obj.id, multishot) {
                 Ok(()) => Op::Wait(0),
+                Err(e) => Op::fail(e),
+            }
+        }
+        // Срок ожидания пакета (x1) — срок заявки.
+        sys::PORT_WAIT => {
+            if a[2..6].iter().any(|&x| x != 0) {
+                return Op::fail(Error::InvalidArgs);
+            }
+            let p = match lookup(pid, a[0], ObjKind::Port, Rights::WAIT) {
+                Ok(c) => c,
+                Err(e) => return Op::fail(e),
+            };
+            match crate::ring::arm_port(origin, p.obj.id, multishot) {
+                Ok(()) => Op::Wait(a[1]),
                 Err(e) => Op::fail(e),
             }
         }
@@ -1018,6 +1049,7 @@ fn ring_msg(pid: u32, va: u64) -> Result<ipc::Msg, Error> {
 fn waits_in_ring(nr: u64, a: &[u64; 8], multishot: bool) -> bool {
     match nr {
         sys::NOTIFY_WAIT
+        | sys::PORT_WAIT
         | sys::WAIT_ADDR
         | sys::IPC_SEND
         | sys::IPC_CALL
@@ -1070,6 +1102,7 @@ fn call_undo(pid: u32, nr: u64, a: [u64; 8]) -> Result<([u64; 4], Undo), Error> 
         | sys::CHANNEL_CREATE
         | sys::TIMER_CREATE
         | sys::REVOKER_CREATE
+        | sys::PORT_CREATE
         | sys::SCHEDCTX_CREATE
         | sys::RING_CREATE
         | sys::PROCESS_CREATE
@@ -1192,6 +1225,7 @@ fn waiting_call(nr: u64) -> bool {
             | sys::CHANNEL_READ
             | sys::RING_ENTER
             | sys::CLOCK_SLEEP
+            | sys::PORT_WAIT
     )
 }
 
@@ -1236,6 +1270,10 @@ fn waiting(tid: u32, pid: u32, nr: u64, x8: u64, a: [u64; 8]) -> Result<Flow, Er
         sys::NOTIFY_WAIT => {
             let cap = lookup(pid, a[0], ObjKind::Notification, Rights::WAIT)?;
             notify::wait_bits(cap.obj.id, tid)
+        }
+        sys::PORT_WAIT => {
+            let cap = lookup(pid, a[0], ObjKind::Port, Rights::WAIT)?;
+            port::wait(cap.obj.id, tid, a[1])
         }
         sys::WAIT_ADDR => {
             let expected = u32::try_from(a[1]).map_err(|_| Error::InvalidArgs)?;
@@ -1460,6 +1498,59 @@ fn handle_inspect(pid: u32, h: u64) -> Result<[u64; 4], Error> {
     let mut cs = cspace(pid).lock();
     let (kind, rights) = cs.inspect(h, &mut *OBJECTS.lock()).map_err(cap::to_abi)?;
     Ok([u64::from(kind.code()), u64::from(rights.bits()), 0, 0])
+}
+
+/// `PORT_BIND`: события объекта `a[1]` — наблюдателю порта `a[0]` с ключом `a[2]`; порт 0 —
+/// снять привязку. Прежняя цель объекта (уведомление или порт) отпускается.
+fn port_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let port = match a[0] {
+        0 => None,
+        h => Some(lookup(pid, h, ObjKind::Port, Rights::MANAGE)?),
+    };
+    let kind = {
+        let h = handle(a[1])?;
+        let mut cs = cspace(pid).lock();
+        cs.inspect(h, &mut *OBJECTS.lock()).map_err(cap::to_abi)?.0
+    };
+    let need = match kind {
+        ObjKind::Channel => Rights::READ,
+        ObjKind::Timer | ObjKind::Interrupt | ObjKind::DmaDomain => Rights::MANAGE,
+        ObjKind::Thread | ObjKind::Process => Rights::INSPECT,
+        _ => return Err(Error::WrongType),
+    };
+    let obj = lookup(pid, a[1], kind, need)?;
+    // Прерывание без цели не бывает: снимает привязку только закрытие.
+    if port.is_none() && kind == ObjKind::Interrupt {
+        return Err(Error::InvalidArgs);
+    }
+    // Наблюдатель держит ссылку на порт; любой отказ ниже его отпускает.
+    let to = match &port {
+        Some(p) => Some(Target::Port(port::attach(p.obj.id, a[2])?)),
+        None => None,
+    };
+    let id = obj.obj.id;
+    let old = match kind {
+        ObjKind::Channel => return bind_channel(id, to),
+        ObjKind::DmaDomain => return bind_dma(id, to),
+        ObjKind::Interrupt => return bind_irq(id, to.ok_or(Error::Internal)?),
+        ObjKind::Timer => crate::ktimer::rebind(id, to),
+        ObjKind::Thread => crate::thread::watch_exit(id, to),
+        _ => process::watch_exit(id, to),
+    };
+    match old {
+        Ok(old) => {
+            if let Some(t) = old {
+                t.release();
+            }
+            Ok([0; 4])
+        }
+        Err(e) => {
+            if let Some(t) = to {
+                t.release();
+            }
+            Err(e)
+        }
+    }
 }
 
 fn revoker_create(pid: u32) -> Result<[u64; 4], Error> {
@@ -2132,8 +2223,8 @@ fn channel_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     if pushed.pump {
         crate::channel::pump(end.id ^ 1);
     }
-    if let Some((n, bits)) = pushed.bind {
-        let _ = notify::signal(n, bits);
+    if let Some(t) = pushed.bind {
+        t.fire(aid_abi::port::READABLE, len as u64);
     }
     Ok([0; 4])
 }
@@ -2141,41 +2232,59 @@ fn channel_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
 /// Привязать конец канала к уведомлению (привязка держит ссылку на уведомление).
 fn channel_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     let end = lookup(pid, a[0], ObjKind::Channel, Rights::READ)?;
-    let notif = match a[1] {
+    let to = match a[1] {
         0 => None,
-        h => Some(lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?),
+        h => {
+            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?
+                .obj
+                .id;
+            notify::retain(n);
+            Some(Target::Notify { id: n, bits: a[2] })
+        }
     };
-    let to = notif.as_ref().map(|n| (n.obj.id, a[2]));
-    if let Some((n, _)) = to {
-        notify::retain(n);
-    }
-    let (old, pending) = match crate::channel::bind(end.obj.id, to) {
+    bind_channel(end.obj.id, to)
+}
+
+/// Конец канала `end` — к цели `to` (её ссылку вызывающий уже взял); уже верные сигналы —
+/// новой цели сразу, прежняя привязка отпускается.
+fn bind_channel(end: u32, to: Option<Target>) -> Result<[u64; 4], Error> {
+    let (old, now) = match crate::channel::bind(end, to) {
         Ok(v) => v,
         Err(e) => {
-            if let Some((n, _)) = to {
-                notify::release(n);
+            if let Some(t) = to {
+                t.release();
             }
             return Err(e);
         }
     };
-    if let Some((n, _)) = old {
-        notify::release(n);
+    if let Some(t) = old {
+        t.release();
     }
-    if let (Some((n, bits)), true) = (to, pending) {
-        let _ = notify::signal(n, bits);
+    if let Some(t) = to.filter(|_| now != 0) {
+        t.fire(now, 0);
     }
     Ok([0; 4])
 }
 
 /// Таймер, привязанный к уведомлению.
 fn timer_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
-    let notif = lookup(pid, a[0], ObjKind::Notification, Rights::SIGNAL)?;
-    let n = notif.obj.id;
-    notify::retain(n);
-    match crate::ktimer::create(n, a[1]) {
+    // Без уведомления — таймер без цели: её даст `PORT_BIND`.
+    let target = match a[0] {
+        0 => None,
+        h => {
+            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?
+                .obj
+                .id;
+            notify::retain(n);
+            Some(Target::Notify { id: n, bits: a[1] })
+        }
+    };
+    match crate::ktimer::create(target) {
         Ok(id) => grant_new(pid, ObjKind::Timer, Some(id), TIMER_RIGHTS),
         Err(e) => {
-            notify::release(n);
+            if let Some(t) = target {
+                t.release();
+            }
             Err(e)
         }
     }
@@ -2261,10 +2370,15 @@ fn ring_create(pid: u32, mo: u64, entries: u64) -> Result<[u64; 4], Error> {
 
 /// Взять устройство: capability на его регистры, на его прерывание и — у устройства за
 /// SMMU — на его домен DMA.
-fn device_claim(pid: u32, devs: u64, index: u64) -> Result<[u64; 4], Error> {
+fn device_claim(pid: u32, devs: u64, index: u64, dma: u64) -> Result<[u64; 4], Error> {
     lookup(pid, devs, ObjKind::Devices, Rights::MANAGE)?;
+    // Право доверенного DMA — явное решение политики для функции PCI мимо SMMU.
+    let trusted = dma != 0;
+    if trusted {
+        lookup(pid, dma, ObjKind::Dma, Rights::MANAGE)?;
+    }
     let i = u32::try_from(index).map_err(|_| Error::NotFound)?;
-    let domain = crate::dev::claim(i)?.map(|id| ObjRef {
+    let domain = crate::dev::claim(i, trusted)?.map(|id| ObjRef {
         kind: ObjKind::DmaDomain,
         id,
     });
@@ -2314,19 +2428,24 @@ fn dma_bind(pid: u32, dom_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], E
                 .obj
                 .id;
             notify::retain(n);
-            Some((n, bits))
+            Some(Target::Notify { id: n, bits })
         }
     };
-    match crate::dma::bind(dom.obj.id, target) {
+    bind_dma(dom.obj.id, target)
+}
+
+/// Домен DMA `dom` — к цели `to` (её ссылку вызывающий уже взял); прежняя отпускается.
+fn bind_dma(dom: u32, to: Option<Target>) -> Result<[u64; 4], Error> {
+    match crate::dma::bind(dom, to) {
         Ok(old) => {
-            if let Some(o) = old {
-                notify::release(o);
+            if let Some(t) = old {
+                t.release();
             }
             Ok([0; 4])
         }
         Err(e) => {
-            if let Some((n, _)) = target {
-                notify::release(n);
+            if let Some(t) = to {
+                t.release();
             }
             Err(e)
         }
@@ -2335,6 +2454,12 @@ fn dma_bind(pid: u32, dom_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], E
 
 /// Отобразить объект памяти в домен DMA: права устройства не шире прав capability объекта.
 fn dma_map(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let fault = match a[6] {
+        0 => 0,
+        _ if !cfg!(debug_assertions) => return Err(Error::NotSupported),
+        f @ aid_abi::dma_fault::ROLLBACK => f,
+        _ => return Err(Error::InvalidArgs),
+    };
     let domain = lookup(pid, a[0], ObjKind::DmaDomain, Rights::MAP)?;
     let prot = a[5];
     let (read, write) = (aid_abi::vm::PROT_READ, aid_abi::vm::PROT_WRITE);
@@ -2353,6 +2478,7 @@ fn dma_map(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         a[3],
         a[4],
         prot & write != 0,
+        fault,
     )?;
     Ok([0; 4])
 }
@@ -2363,15 +2489,21 @@ fn irq_bind(pid: u32, irq_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], E
     let notif = lookup(pid, notif_h, ObjKind::Notification, Rights::SIGNAL)?;
     let n = notif.obj.id;
     notify::retain(n);
-    match crate::dev::irq_bind(dev.obj.id, n, bits) {
+    bind_irq(dev.obj.id, Target::Notify { id: n, bits })
+}
+
+/// Прерывание устройства `dev` — к цели `to` (её ссылку вызывающий уже взял); прежняя
+/// отпускается.
+fn bind_irq(dev: u32, to: Target) -> Result<[u64; 4], Error> {
+    match crate::dev::irq_bind(dev, to) {
         Ok(old) => {
-            if let Some(o) = old {
-                notify::release(o);
+            if let Some(t) = old {
+                t.release();
             }
             Ok([0; 4])
         }
         Err(e) => {
-            notify::release(n);
+            to.release();
             Err(e)
         }
     }

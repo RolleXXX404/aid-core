@@ -176,7 +176,7 @@ pub mod sys {
     /// сообщение и когда другой конец закрыт.
     pub const CHANNEL_BIND: u64 = 46;
     /// Таймер (13.2), привязанный к уведомлению: x0 — `Notification` (SIGNAL), x1 —
-    /// биты. x1 ← дескриптор `Timer`.
+    /// биты; x0 = 0 — таймер без цели (её даст `PORT_BIND`). x1 ← дескриптор `Timer`.
     pub const TIMER_CREATE: u64 = 47;
     /// Взвести таймер: x0 — `Timer` (MANAGE), x1 — через сколько, нс (0 — снять),
     /// x2 — период, нс (0 — однократный; иначе не меньше `timer::PERIOD_MIN_NS`, короче —
@@ -187,9 +187,12 @@ pub mod sys {
     /// `device::PCI` в старших — производитель и устройство: `vendor | device << 16`). Нет
     /// такого — `NOT_FOUND`.
     pub const DEVICE_INFO: u64 = 49;
-    /// Взять устройство: x0 — `Devices` (MANAGE), x1 — номер. x1 ← `Mmio` (регистры
-    /// ровно этого устройства), x2 ← `Interrupt`, x3 ← `DmaDomain`, если устройство за SMMU
-    /// (его DMA идёт только через домен, 12.5), иначе 0. Уже взято — `BUSY`.
+    /// Взять устройство: x0 — `Devices` (MANAGE), x1 — номер, x2 — `Dma` (MANAGE) или 0.
+    /// x1 ← `Mmio` (регистры ровно этого устройства), x2 ← `Interrupt`, x3 ← `DmaDomain`,
+    /// если устройство за SMMU (его DMA идёт только через домен, 12.5), иначе 0. DMA функции
+    /// PCIe мимо SMMU (и её MSI) разрешается только с правом доверенного DMA в x2 — без него
+    /// функции разрешена одна память. Функция за SMMU, которую ядро не ведёт (не запустилась,
+    /// выключена), — `NOT_SUPPORTED`. Уже взято — `BUSY`.
     pub const DEVICE_CLAIM: u64 = 50;
     /// Прочитать регистр: x0 — `Mmio` (READ), x1 — смещение (в старших битах — номер
     /// области, `device::REGION_SHIFT`: у функции PCIe — номер BAR), x2 — ширина (1, 2, 4,
@@ -259,9 +262,11 @@ pub mod sys {
     pub const RING_POLL: u64 = 63;
     /// Отобразить объект памяти в домен DMA (12.5): x0 — `DmaDomain` (MAP), x1 — `MemObj`
     /// (MAP и READ, для записи устройством — ещё WRITE), x2 — IOVA, x3 — смещение в объекте,
-    /// x4 — длина (всё кратно `vm::ALIGN`), x5 — `vm::PROT_READ`/`PROT_WRITE`. Страницы
-    /// выделяются сразу; объект живёт, пока отображён. IOVA — ниже 2^`dma::IOVA_BITS`;
-    /// пересечение с отображённым — `ALREADY_EXISTS`.
+    /// x4 — длина (всё кратно `vm::ALIGN`), x5 — `vm::PROT_READ`/`PROT_WRITE`, x6 —
+    /// заказанный отказ (`dma_fault`, 0 — нет). Страницы выделяются сразу; объект живёт,
+    /// пока отображён. IOVA — ниже 2^`dma::IOVA_BITS`; пересечение с отображённым —
+    /// `ALREADY_EXISTS`. Сбой, после которого SMMU не подтвердила снятие частичного
+    /// отображения: объект остаётся за доменом до его разбора, новые отображения — `BAD_STATE`.
     pub const DMA_MAP: u64 = 64;
     /// Снять отображение из домена целиком: x0 — `DmaDomain` (MAP), x1 — IOVA, x2 — длина.
     /// После возврата устройство страниц не видит (TLB SMMU сброшен).
@@ -287,6 +292,63 @@ pub mod sys {
     /// Область регистров устройства: x0 — `Mmio` (INSPECT), x1 — номер области. x1 ← база
     /// (физический адрес), x2 ← размер (0 — области нет).
     pub const MMIO_REGION: u64 = 70;
+    /// Новый порт (11.3, ADR 038): x1 ← дескриптор `Port`.
+    pub const PORT_CREATE: u64 = 71;
+    /// Привязать события объекта к порту: x0 — `Port` (MANAGE) или 0 (снять привязку), x1 —
+    /// объект, x2 — ключ (его вернёт каждый пакет). Объекты и их сигналы (`port::*`): конец
+    /// канала (READ) — `READABLE`, `PEER_CLOSED`; таймер (MANAGE) — `TIMER`; прерывание
+    /// (MANAGE) — `IRQ`; домен DMA (MANAGE) — `DMA_FAULT`; поток и процесс (INSPECT) —
+    /// `TERMINATED` (значение — код завершения). У объекта одна цель событий: привязка к
+    /// порту заменяет прежнюю (и уведомление). Уже случившееся (сообщения в очереди,
+    /// закрытый другой конец, завершение) приходит пакетом сразу. Наблюдателей в порту нет —
+    /// `NO_RESOURCES`.
+    pub const PORT_BIND: u64 = 72;
+    /// Взять пакет порта, а если его нет — ждать: x0 — `Port` (WAIT), x1 — срок, нс (0 — без
+    /// срока; истёк — `TIMED_OUT`). x1 ← ключ, x2 ← слово пакета (`port::info`). В кольце —
+    /// ждущая заявка (`MULTISHOT` — пакет на завершение), значения завершения — те же.
+    pub const PORT_WAIT: u64 = 73;
+    /// Пакет программы: x0 — `Port` (SIGNAL), x1 — ключ, x2 — значение (32 бита, сигнал
+    /// `port::USER`). Свободного наблюдателя нет — `NO_RESOURCES`.
+    pub const PORT_QUEUE: u64 = 74;
+}
+
+/// Порты (11.3, ADR 038): сигналы пакетов и слово пакета.
+pub mod port {
+    /// Наблюдателей (привязок и невыданных пакетов программы) в одном порту.
+    pub const OBSERVERS: usize = 32;
+    /// Конец канала: пришли сообщения (счётчик — сколько).
+    pub const READABLE: u16 = 1 << 0;
+    /// Конец канала: другой конец закрыт.
+    pub const PEER_CLOSED: u16 = 1 << 1;
+    /// Таймер сработал (счётчик — сколько раз).
+    pub const TIMER: u16 = 1 << 2;
+    /// Прерывание устройства.
+    pub const IRQ: u16 = 1 << 3;
+    /// Отказ трансляции в домене DMA (значение — младшие 32 бита IOVA).
+    pub const DMA_FAULT: u16 = 1 << 4;
+    /// Поток или процесс завершился (значение — младшие 32 бита кода).
+    pub const TERMINATED: u16 = 1 << 5;
+    /// Пакет программы (`PORT_QUEUE`).
+    pub const USER: u16 = 1 << 6;
+
+    /// Слово пакета: `[значение : 32 | счётчик : 16 | сигналы : 16]`. Пока пакет ждёт
+    /// выдачи, события источника сливаются в него: сигналы — по OR, счётчик — до 0xffff,
+    /// значение — последнее.
+    pub const fn info(signals: u16, count: u16, value: u32) -> u64 {
+        ((value as u64) << 32) | ((count as u64) << 16) | signals as u64
+    }
+
+    pub const fn signals(info: u64) -> u16 {
+        info as u16
+    }
+
+    pub const fn count(info: u64) -> u16 {
+        (info >> 16) as u16
+    }
+
+    pub const fn value(info: u64) -> u32 {
+        (info >> 32) as u32
+    }
 }
 
 /// Виды устройств в `DEVICE_INFO`.
@@ -319,6 +381,38 @@ pub mod pci {
     pub const WINDOW64: u64 = 1;
     /// Номера шин моста.
     pub const BUSES: u64 = 2;
+    /// BAR у конечной функции (заголовок типа 0).
+    pub const BARS: usize = 6;
+
+    /// BAR памяти функции по замеру: размер (0 — BAR нет, ввода-вывода или вторая половина
+    /// 64-битного) и 64-битный ли он.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Bar {
+        pub size: u64,
+        pub wide: bool,
+    }
+
+    /// Разместить BAR функции в окне `[next, end)` по порядку, каждый — выровненным на свой
+    /// размер. Ответ — адреса BAR (0 у пустых) и новое начало свободного места; `None` —
+    /// не помещаются, размер не степень двойки или переполнение. Только расчёт: применять
+    /// его вызывающий может целиком или никак.
+    pub fn place_bars(bars: &[Bar; BARS], next: u64, end: u64) -> Option<([u64; BARS], u64)> {
+        let mut at = [0u64; BARS];
+        let mut cur = next;
+        for (i, b) in bars.iter().enumerate() {
+            if b.size == 0 {
+                continue;
+            }
+            if !b.size.is_power_of_two() || b.wide && i + 1 >= BARS {
+                return None;
+            }
+            let addr = cur.checked_next_multiple_of(b.size)?;
+            let top = addr.checked_add(b.size).filter(|&top| top <= end)?;
+            at[i] = addr;
+            cur = top;
+        }
+        Some((at, cur))
+    }
 }
 
 /// Домены DMA (раздел 12.5).
@@ -339,6 +433,136 @@ pub mod channel {
     pub const QUEUE: usize = 16;
     /// Флаг `CHANNEL_READ`: ждать сообщения.
     pub const WAIT: u64 = 1;
+}
+
+/// Протокол блочного устройства `aid.block.Device` (20.3) — соглашение пространства
+/// пользователя, ядро его не знает. До AID IDL (11.7) — запросы и ответы фиксированной
+/// раскладки в сообщениях клиентского канала драйвера. Данные лежат в окне клиента — объекте
+/// памяти, отданном драйверу `ATTACH`: устройство читает и пишет его само (DMA), без копий.
+pub mod blk {
+    /// Сектор протокола — 512 байт (как у virtio-blk), независимо от блока устройства.
+    pub const SECTOR: u64 = 512;
+    /// Наибольший запрос, байт.
+    pub const MAX_BYTES: u64 = 64 << 10;
+    /// Запросов без ответа у клиента — не больше: тогда ни запросы, ни ответы не упираются
+    /// в очередь канала. Больше — ответы могут теряться (вредит это только самому клиенту).
+    pub const MAX_INFLIGHT: usize = 16;
+    const _: () = assert!(MAX_INFLIGHT <= super::channel::QUEUE);
+
+    /// Окно: capability объекта памяти (MAP, READ, WRITE — права адреса DMA; INSPECT) — в
+    /// сообщении, `offset` — размер окна. Барьер: окно меняется, когда завершены все прежние запросы (устройство
+    /// больше не трогает старое), и запросы после `ATTACH` идут уже в новое.
+    pub const ATTACH: u32 = 1;
+    /// Сведения: `a` — ёмкость в секторах, `b` — блок устройства | флаги `F_*` << 32.
+    pub const INFO: u32 = 2;
+    /// Прочитать `count` секторов с `sector` в окно со смещения `offset`.
+    pub const READ: u32 = 3;
+    /// Записать `count` секторов из окна.
+    pub const WRITE: u32 = 4;
+    /// Сброс кэша устройства: ответ — когда всё записанное до него долговечно.
+    pub const FLUSH: u32 = 5;
+
+    /// Устройство только для чтения.
+    pub const F_RO: u64 = 1;
+    /// Устройство умеет сброс кэша (`FLUSH`); без него долговечность записи не гарантирована.
+    pub const F_FLUSH: u64 = 2;
+
+    /// Запрос (32 байта, little-endian): операция, метка, сектор, секторов, смещение в окне.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Request {
+        pub op: u32,
+        pub tag: u32,
+        pub sector: u64,
+        pub count: u32,
+        pub offset: u64,
+    }
+
+    impl Request {
+        pub const BYTES: usize = 32;
+
+        pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+            let mut b = [0u8; Self::BYTES];
+            b[0..4].copy_from_slice(&self.op.to_le_bytes());
+            b[4..8].copy_from_slice(&self.tag.to_le_bytes());
+            b[8..16].copy_from_slice(&self.sector.to_le_bytes());
+            b[16..20].copy_from_slice(&self.count.to_le_bytes());
+            b[24..32].copy_from_slice(&self.offset.to_le_bytes());
+            b
+        }
+
+        /// Ровно `BYTES` байт, резерв — нули; иначе `None`.
+        pub fn from_bytes(b: &[u8]) -> Option<Request> {
+            if b.len() != Self::BYTES || b[20..24] != [0; 4] {
+                return None;
+            }
+            let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+            let u64_at = |i: usize| {
+                let mut w = [0u8; 8];
+                w.copy_from_slice(&b[i..i + 8]);
+                u64::from_le_bytes(w)
+            };
+            Some(Request {
+                op: u32_at(0),
+                tag: u32_at(4),
+                sector: u64_at(8),
+                count: u32_at(16),
+                offset: u64_at(24),
+            })
+        }
+    }
+
+    /// Ответ (24 байта): метка запроса, статус (как x0: 0 или код `Error`), два значения.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Reply {
+        pub tag: u32,
+        pub status: i32,
+        pub a: u64,
+        pub b: u64,
+    }
+
+    impl Reply {
+        pub const BYTES: usize = 24;
+
+        pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+            let mut b = [0u8; Self::BYTES];
+            b[0..4].copy_from_slice(&self.tag.to_le_bytes());
+            b[4..8].copy_from_slice(&self.status.to_le_bytes());
+            b[8..16].copy_from_slice(&self.a.to_le_bytes());
+            b[16..24].copy_from_slice(&self.b.to_le_bytes());
+            b
+        }
+
+        pub fn from_bytes(b: &[u8]) -> Option<Reply> {
+            if b.len() != Self::BYTES {
+                return None;
+            }
+            let mut w = [0u8; 8];
+            w.copy_from_slice(&b[8..16]);
+            let a = u64::from_le_bytes(w);
+            w.copy_from_slice(&b[16..24]);
+            Some(Reply {
+                tag: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                status: i32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                a,
+                b: u64::from_le_bytes(w),
+            })
+        }
+    }
+
+    /// Проверочный диск (`aidctl` создаёт образ, init читает и пишет, `aidctl` сверяет):
+    /// размер, сектор с узором `PROBE_SEED` от aidctl и место записи init с узором
+    /// `WRITE_SEED`.
+    pub const TEST_SECTORS: u64 = 2048;
+    pub const PROBE_SECTOR: u64 = 0;
+    pub const PROBE_SEED: u8 = 0x5a;
+    pub const WRITE_SECTOR: u64 = 64;
+    pub const WRITE_COUNT: u32 = 8;
+    pub const WRITE_SEED: u8 = 0xc3;
+
+    /// Байт `i` узора с зерном `seed` (не повторяется в пределах 256 байт и сектора).
+    pub const fn pattern(seed: u8, i: usize) -> u8 {
+        (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 8) as u8
+    }
 }
 
 /// Объекты памяти и адресные пространства (разделы 7.3, 7.4).
@@ -362,6 +586,14 @@ pub mod spawn_fault {
     pub const START_INFO: u64 = 1;
     /// Запуск главного потока.
     pub const START: u64 = 2;
+}
+
+/// Заказанный отказ `DMA_MAP` (x6) — проверка отката. Только отладочная сборка ядра;
+/// release-ядро на ненулевой x6 отвечает `NOT_SUPPORTED`.
+pub mod dma_fault {
+    /// Вторая страница не отображается, и снятие уже отображённых SMMU не подтверждает:
+    /// объект памяти остаётся за доменом, домен больше не отображает (`BAD_STATE`).
+    pub const ROLLBACK: u64 = 1;
 }
 
 /// Состояния процесса в `PROCESS_INFO`.
@@ -487,6 +719,8 @@ pub mod obj {
     pub const RING: u16 = 19;
     /// Домен DMA устройства за SMMU: его пространство IOVA (12.5).
     pub const DMA_DOMAIN: u16 = 20;
+    /// Порт: мультиплексор ожидания с пакетами (11.3).
+    pub const PORT: u16 = 21;
 }
 
 /// Состояния потока в `THREAD_INFO`.
@@ -578,6 +812,8 @@ pub mod features {
     pub const PCI_BUS: u64 = 1 << 23;
     /// Передача capabilities через IPC: `MsgInfo::caps` у вызовов и операций кольца.
     pub const IPC_CAPS: u64 = 1 << 24;
+    /// Порты: `PORT_CREATE`, `PORT_BIND`, `PORT_WAIT` (и в кольце), `PORT_QUEUE`.
+    pub const PORTS: u64 = 1 << 25;
 }
 
 /// Кольца AID (раздел 11.4): заявки (SQ) и завершения (CQ) в объекте памяти, общем для
@@ -1108,5 +1344,81 @@ mod tests {
     fn rights_fit_below_same() {
         assert_eq!(rights::ALL & rights::SAME, 0);
         assert_eq!(rights::ALL.count_ones(), 11);
+    }
+
+    #[test]
+    fn blk_messages_roundtrip() {
+        let q = blk::Request {
+            op: blk::READ,
+            tag: 7,
+            sector: 1 << 40,
+            count: 8,
+            offset: 4096,
+        };
+        assert_eq!(blk::Request::from_bytes(&q.to_bytes()), Some(q));
+        let mut bad = q.to_bytes();
+        bad[21] = 1;
+        assert_eq!(blk::Request::from_bytes(&bad), None, "резерв — нули");
+        assert_eq!(blk::Request::from_bytes(&bad[..31]), None);
+        let a = blk::Reply {
+            tag: 7,
+            status: -3,
+            a: u64::MAX,
+            b: 512 | (blk::F_FLUSH << 32),
+        };
+        assert_eq!(blk::Reply::from_bytes(&a.to_bytes()), Some(a));
+        // Узор различает соседние байты и секторы.
+        assert_ne!(blk::pattern(1, 0), blk::pattern(1, 1));
+        assert_ne!(blk::pattern(1, 0), blk::pattern(1, 512));
+    }
+
+    #[test]
+    fn bars_placed_in_order_aligned() {
+        use pci::{BARS, Bar, place_bars};
+        let mut bars = [Bar::default(); BARS];
+        bars[0] = Bar {
+            size: 0x1000,
+            wide: false,
+        };
+        // 64-битный BAR 2 (BAR 3 — его старшая половина) на 1 МиБ.
+        bars[2] = Bar {
+            size: 0x10_0000,
+            wide: true,
+        };
+        let (at, next) = place_bars(&bars, 0x1000_0800, 0x2000_0000).unwrap();
+        assert_eq!(at[0], 0x1000_1000);
+        assert_eq!(at[2], 0x1010_0000);
+        assert_eq!((at[1], at[3]), (0, 0));
+        assert_eq!(next, 0x1020_0000);
+    }
+
+    #[test]
+    fn bars_all_or_nothing() {
+        use pci::{BARS, Bar, place_bars};
+        let mut bars = [Bar::default(); BARS];
+        bars[0] = Bar {
+            size: 0x1000,
+            wide: false,
+        };
+        bars[1] = Bar {
+            size: 0x10_0000,
+            wide: false,
+        };
+        // Первый помещается, второй — нет: расчёта нет вовсе.
+        assert_eq!(place_bars(&bars, 0x1000_0000, 0x1008_0000), None);
+        // Переполнение при выравнивании и в конце окна.
+        assert_eq!(place_bars(&bars, u64::MAX - 0x10, u64::MAX), None);
+        // Размер не степень двойки; 64-битный BAR в последнем регистре.
+        bars[1].size = 0x3000;
+        assert_eq!(place_bars(&bars, 0x1000_0000, 0x2000_0000), None);
+        let mut last = [Bar::default(); BARS];
+        last[BARS - 1] = Bar {
+            size: 0x1000,
+            wide: true,
+        };
+        assert_eq!(place_bars(&last, 0x1000_0000, 0x2000_0000), None);
+        // Пустая функция: ничего не занято.
+        let empty = [Bar::default(); BARS];
+        assert_eq!(place_bars(&empty, 5, 5), Some(([0; BARS], 5)));
     }
 }
