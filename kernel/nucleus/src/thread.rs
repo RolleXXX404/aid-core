@@ -337,6 +337,11 @@ pub fn release(id: u32) {
         // До освобождения слота: свободный слот может сразу занять другой поток. Поток, так
         // и не запущенный, событий не шлёт — цель просто отпускается.
         crate::schedctx::unbind_thread(id);
+        // Обработчик исключений, поставленный потоку, так и не запущенному (у снятого его уже
+        // забыл `finish_thread`): иначе ссылка на точку входа потеряется с затиранием слота.
+        // `excmsg::set` с этим не гонится: вызов держит ссылку на поток (`Held`), и эта не
+        // последняя.
+        crate::excmsg::forget_thread(id);
         let watch = t.exit_watch.lock().take();
         if let Some(w) = watch {
             w.release();
@@ -412,9 +417,20 @@ pub fn exited(id: u32, code: i64) {
 
 /// `Runnable/Blocked → Dead` с кодом завершения. Ссылку потока на себя отпускает
 /// вызывающий (`release`) — после того как перестал трогать поток.
+///
+/// Код пишется до публикации `Dead` (Release в CAS): кто увидел `Dead` (`THREAD_INFO`,
+/// `watch_exit`), видит и код (ADR 042). В `Dead` поток переводит только его домашнее
+/// ЦП-ядро (`sched::retire`, по одному), так что после проверки состояния завершить его
+/// некому — код уже завершённого потока (повторное снятие) не перезаписывается. Сначала
+/// `Blocked`: чужое ЦП-ядро может только разбудить ждущий поток (`Blocked → Runnable`), а
+/// обратно его переводит лишь это ЦП-ядро — так живой поток не промахнётся мимо обоих CAS.
 pub fn mark_dead(id: u32, code: i64) -> bool {
     let t = tcb(id);
-    for from in [State::Runnable, State::Blocked] {
+    if !matches!(t.state(), State::Runnable | State::Blocked) {
+        return false;
+    }
+    t.exit_code.store(code, Ordering::Relaxed);
+    for from in [State::Blocked, State::Runnable] {
         if t.state
             .compare_exchange(
                 from as u32,
@@ -424,7 +440,6 @@ pub fn mark_dead(id: u32, code: i64) -> bool {
             )
             .is_ok()
         {
-            t.exit_code.store(code, Ordering::Relaxed);
             return true;
         }
     }

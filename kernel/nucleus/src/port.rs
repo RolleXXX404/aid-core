@@ -19,6 +19,17 @@
 //! постановки, как у уведомлений; ждущий получает один пакет. Пакет: ключ и слово
 //! `[значение : 32 | счётчик : 16 | сигналы : 16]` (`aid_abi::port`).
 //!
+//! У наблюдателя не больше одного пакета в выдаче: пока заявке кольца отдаётся его пакет,
+//! новые события копятся в наблюдателе, а в очередь готовых он встаёт по исходу выдачи
+//! (ADR 041). Исход сверяется с поколением слота: чужого наблюдателя запоздалый исход не
+//! тронет.
+//!
+//! Закрытие (последняя ссылка): порт сначала «закрывается» — новых ожиданий и событий нет,
+//! ждущим `PEER_CLOSED`; поток, которого уже забрал другой (срок, снятие), остаётся в
+//! очереди, пока забравший его не уберёт (`remove`), — и только опустевшая очередь
+//! освобождает слот. Выдача заявке кольца, начатая до закрытия, сверяет эпоху порта: в
+//! пересозданный порт она не вернётся.
+//!
 //! Порядок блокировок: блокировка привязки источника (таймер, таблица прерываний, домен
 //! DMA, поток, процесс) → порт; блокировки порта и кольца не вкладываются.
 #![forbid(unsafe_code)]
@@ -41,6 +52,8 @@ const RING_WAITERS: usize = 8;
 
 const FREE: u32 = 0;
 const LIVE: u32 = 1;
+/// Последняя ссылка ушла, но в очереди ещё поток, забранный другим: слот не свободен.
+const CLOSING: u32 = 2;
 
 /// Наблюдатель порта: порт, слот и поколение слота при занятии.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +67,13 @@ pub struct Watch {
 /// цель держит привязка.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    Notify { id: u32, bits: u64 },
+    /// Уведомление `id` с поколением слота при привязке (событие в пересозданное в том же
+    /// слоте уведомление не попадёт).
+    Notify {
+        id: u32,
+        bits: u64,
+        generation: u32,
+    },
     Port(Watch),
 }
 
@@ -63,9 +82,11 @@ impl Target {
     /// (сливаются с невыданным пакетом).
     pub fn fire(self, signals: u16, value: u64) {
         match self {
-            Target::Notify { id, bits } => {
-                let _ = notify::signal(id, bits);
-            }
+            Target::Notify {
+                id,
+                bits,
+                generation,
+            } => notify::signal_gen(id, generation, bits),
             Target::Port(w) => post(w, signals, value),
         }
     }
@@ -135,6 +156,8 @@ impl Observer {
 #[derive(Clone, Copy)]
 struct Packet {
     slot: usize,
+    /// Поколение слота при выдаче: исход — только тому же наблюдателю.
+    generation: u32,
     key: u64,
     signals: u16,
     count: u16,
@@ -173,12 +196,14 @@ struct Inner {
     waiters: WaitList,
     rings: [RingWait; RING_WAITERS],
     ticket: u32,
+    /// Эпоха: растёт с каждым созданием порта в слоте.
+    epoch: u32,
 }
 
-/// Кто взял пакет.
+/// Кто взял пакет (у заявки кольца — с эпохой порта при выдаче).
 enum Woken {
     Thread(wait::Claimed, Packet),
-    Ring(Origin, Packet),
+    Ring(Origin, Packet, u32),
 }
 
 /// `a` встал в очередь раньше `b` (номера идут по кругу).
@@ -214,9 +239,11 @@ impl Inner {
         let slot = usize::from(self.ready[self.head]);
         self.head = (self.head + 1) % OBSERVERS;
         self.len -= 1;
+        let generation = self.generations[slot];
         let o = &mut self.obs[slot];
         let p = Packet {
             slot,
+            generation,
             key: o.key,
             signals: o.signals,
             count: o.count,
@@ -261,24 +288,45 @@ impl Inner {
         let i = ring?;
         let r = core::mem::replace(&mut self.rings[i], RingWait::EMPTY);
         let p = self.pop(true)?;
-        Some(Woken::Ring(r.origin, p))
+        Some(Woken::Ring(r.origin, p, self.epoch))
     }
 
-    /// Исход выдачи заявке кольца: дошёл — отвязанный слот свободен; заявки уже нет —
-    /// пакет обратно (сливается с тем, что пришло за это время).
+    /// Событие наблюдателю `slot`: слить в его пакет. В очередь готовых — если пакет не там
+    /// и не в выдаче: у наблюдателя одна выдача, пришедшее за время неё встанет в очередь по
+    /// её исходу (`settle`).
+    fn merge(&mut self, slot: usize, signals: u16, value: u64) {
+        let o = &mut self.obs[slot];
+        o.signals |= signals;
+        o.count = o.count.saturating_add(1);
+        o.value = value;
+        if !o.queued && !o.inflight {
+            self.push_ready(slot);
+        }
+    }
+
+    /// Исход выдачи заявке кольца: заявки уже нет — пакет обратно (слит с пришедшим за это
+    /// время: значение — последнее). Пришло что-то за время выдачи — в очередь готовых;
+    /// иначе отвязанный слот свободен. Наблюдатель — тот же, что при выдаче (поколение), иначе
+    /// исход ничего не меняет.
     fn settle(&mut self, p: &Packet, delivered: bool) {
+        if !(self.obs[p.slot].used && self.generations[p.slot] == p.generation) {
+            return;
+        }
         let o = &mut self.obs[p.slot];
         o.inflight = false;
         if !delivered {
+            if o.count == 0 {
+                o.value = p.value;
+            }
             o.signals |= p.signals;
             o.count = o.count.saturating_add(p.count);
-            if !o.queued {
-                o.value = p.value;
-                self.push_ready(p.slot);
-            }
+        }
+        if o.queued {
             return;
         }
-        if o.detached && !o.queued {
+        if o.count != 0 {
+            self.push_ready(p.slot);
+        } else if o.detached {
             *o = Observer::EMPTY;
         }
     }
@@ -304,6 +352,7 @@ impl Port {
                 waiters: WaitList::new(),
                 rings: [RingWait::EMPTY; RING_WAITERS],
                 ticket: 0,
+                epoch: 0,
             }),
         }
     }
@@ -326,10 +375,14 @@ pub fn create() -> Option<u32> {
         {
             {
                 let mut g = p.inner.lock();
+                // Свободный слот — с пустой очередью ждущих (её опустошение и освобождает).
+                debug_assert!(g.waiters.is_empty());
+                g.waiters = WaitList::new();
                 g.obs = [Observer::EMPTY; OBSERVERS];
                 g.head = 0;
                 g.len = 0;
                 g.rings = [RingWait::EMPTY; RING_WAITERS];
+                g.epoch = g.epoch.wrapping_add(1);
             }
             p.refs.store(1, Ordering::Release);
             return Some(id as u32);
@@ -345,7 +398,8 @@ pub fn retain(id: u32) {
 }
 
 /// Последняя ссылка (capability и привязки источников — у каждой своя): ждущим —
-/// `PEER_CLOSED`, невыданные пакеты пропадают вместе с портом.
+/// `PEER_CLOSED`, невыданные пакеты пропадают вместе с портом. Слот свободен, когда пуста
+/// очередь ждущих: поток, забранный другим, уберёт забравший (`remove`).
 pub fn release(id: u32) {
     let Some(p) = get(id) else {
         return;
@@ -353,6 +407,8 @@ pub fn release(id: u32) {
     if p.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
+    // Закрывается: `get` больше не находит порт — ни новых ожиданий, ни событий.
+    p.state.store(CLOSING, Ordering::Release);
     loop {
         let waiter = p
             .inner
@@ -378,7 +434,18 @@ pub fn release(id: u32) {
         };
         ring::end(r.origin, Error::PeerClosed);
     }
-    p.state.store(FREE, Ordering::Release);
+    let g = p.inner.lock();
+    free_if_drained(p, &g);
+}
+
+/// Закрытый порт с пустой очередью ждущих — свободен (под блокировкой порта: освобождает
+/// ровно один — `release` или последний `remove`).
+fn free_if_drained(p: &Port, g: &Inner) {
+    if g.waiters.is_empty() {
+        let _ = p
+            .state
+            .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Relaxed);
+    }
 }
 
 /// Занять наблюдатель с ключом `key` для источника: ссылку на порт берёт он же (её держит
@@ -438,13 +505,7 @@ pub fn post(w: Watch, signals: u16, value: u64) {
         let Some(s) = slot_of(&g, w) else {
             return;
         };
-        let o = &mut g.obs[s];
-        o.signals |= signals;
-        o.count = o.count.saturating_add(1);
-        o.value = value;
-        if !o.queued {
-            g.push_ready(s);
-        }
+        g.merge(s, signals, value);
         g.take_waiter()
     };
     if let Some(woken) = woken {
@@ -491,12 +552,20 @@ fn hand_out(id: u32, mut woken: Woken) {
                 wait::finish(c);
                 return;
             }
-            Woken::Ring(o, pk) => {
+            Woken::Ring(o, pk, epoch) => {
                 let outcome = ring::deliver(o, 0, 0, [pk.key, pk.info()]);
                 let Some(p) = TABLE.get(id as usize) else {
                     return;
                 };
                 let mut g = p.inner.lock();
+                // Порт закрыли, пока шла выдача: исход некому, многократной заявке — конец.
+                if g.epoch != epoch || p.state.load(Ordering::Acquire) != LIVE {
+                    drop(g);
+                    if outcome == Outcome::Rearm {
+                        ring::end(o, Error::PeerClosed);
+                    }
+                    return;
+                }
                 g.settle(&pk, outcome != Outcome::Gone);
                 // Многократная заявка встаёт в очередь снова — в конец.
                 if outcome == Outcome::Rearm
@@ -606,17 +675,114 @@ pub fn cancel_ring(id: u32, ring: u32, version: u32) {
     }
 }
 
-/// Снятие потока: убрать из очереди ждущих.
+/// Снятие потока (срок, снятие с ЦП-ядра): убрать из очереди ждущих. Закрытый порт, чья
+/// очередь так опустела, — свободен.
 pub fn remove(id: u32, tid: u32) {
     if let Some(p) = TABLE.get(id as usize) {
-        p.inner.lock().waiters.remove(tid);
+        let mut g = p.inner.lock();
+        g.waiters.remove(tid);
+        free_if_drained(p, &g);
     }
 }
 
-/// Живых портов (сверка в конце работы init).
+/// Занятых портов — живых и закрытых, но ещё не свободных (сверка в конце работы init).
 pub fn live() -> usize {
     TABLE
         .iter()
-        .filter(|p| p.state.load(Ordering::Acquire) == LIVE)
+        .filter(|p| p.state.load(Ordering::Acquire) != FREE)
         .count()
+}
+
+/// Самопроверка `ports` (ADR 041): закрытие порта, чей поток уже забран другим, и одна
+/// выдача на наблюдателя. Зовётся до init: таблица портов пуста.
+pub fn selftest() -> Result<(), &'static str> {
+    closing_check()?;
+    inflight_check()?;
+    crate::notify::selftest()
+}
+
+/// Поток в очереди, забранный другим (номер без потока: `wait::claim` его не заберёт, как
+/// забранного), — закрытие не освобождает слот, пока его не уберут.
+fn closing_check() -> Result<(), &'static str> {
+    const STRAY: u32 = u32::MAX - 1;
+    let id = create().ok_or("порт не создан")?;
+    let p = &TABLE[id as usize];
+    p.inner.lock().waiters.push_back(STRAY);
+    release(id);
+    if p.state.load(Ordering::Acquire) != CLOSING || get(id).is_some() {
+        return Err("закрытый порт с забранным потоком в очереди освобождён или виден");
+    }
+    let other = create().ok_or("второй порт не создан")?;
+    release(other);
+    if other == id {
+        return Err("слот закрытого порта занят новым, пока в очереди забранный поток");
+    }
+    remove(id, STRAY);
+    if p.state.load(Ordering::Acquire) != FREE {
+        return Err("слот не освободился, когда забранный поток убран");
+    }
+    let again = create().ok_or("порт не пересоздан")?;
+    let clean = again == id && p.inner.lock().waiters.is_empty();
+    release(again);
+    if !clean {
+        return Err("пересозданный порт — не в том слоте или с чужой очередью");
+    }
+    Ok(())
+}
+
+/// Пакет в выдаче: события копятся, вторая выдача того же наблюдателя невозможна; исход —
+/// с поколением: отвязанный слот освобождается по нему, а запоздалый исход не трогает нового
+/// наблюдателя в том же слоте.
+fn inflight_check() -> Result<(), &'static str> {
+    use aid_abi::port::{READABLE, USER};
+    let id = create().ok_or("порт не создан")?;
+    let r = (|| {
+        let w = attach(id, 7)?;
+        let s = w.slot as usize;
+        let p = &TABLE[id as usize];
+        let mut g = p.inner.lock();
+        g.merge(s, READABLE, 1);
+        let first = g.pop(true).ok_or(Error::Internal)?;
+        g.merge(s, USER, 2);
+        if g.len != 0 || g.pop(true).is_some() {
+            return Err(Error::BadState);
+        }
+        drop(g);
+        // Источник отпустил наблюдатель (как `Target::release`): слот жив, пока пакет в выдаче.
+        detach(w);
+        release(id);
+        let mut g = p.inner.lock();
+        if !g.obs[s].used {
+            return Err(Error::BadState);
+        }
+        // Заявки не стало: пакет обратно, слит с пришедшим, значение — последнее.
+        g.settle(&first, false);
+        let again = g.pop(true).ok_or(Error::Internal)?;
+        if again.signals != READABLE | USER || again.count != 2 || again.value != 2 {
+            return Err(Error::BadState);
+        }
+        g.settle(&again, true);
+        if g.obs[s].used {
+            return Err(Error::BadState);
+        }
+        drop(g);
+        // Новый наблюдатель в том же слоте; запоздалый исход старого его не трогает.
+        let w2 = attach(id, 8)?;
+        let mut g = p.inner.lock();
+        g.settle(&again, false);
+        let untouched = w2.slot == w.slot && g.len == 0 && g.obs[s].count == 0;
+        drop(g);
+        detach(w2);
+        release(id);
+        if untouched {
+            Ok(())
+        } else {
+            Err(Error::BadState)
+        }
+    })();
+    release(id);
+    r.map_err(|e| match e {
+        Error::BadState => "пакет наблюдателя выдан дважды или исход тронул чужой слот",
+        _ => "наблюдатель не занят или пакет не выдан",
+    })
 }

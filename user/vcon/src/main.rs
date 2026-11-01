@@ -11,6 +11,12 @@
 //! пока к консоли не подключён потребитель (иначе его съел бы драйвер без клиента).
 //! Команда `fault-test` — проверочная для супервизора: точка останова, исключение уходит
 //! обработчику процесса, и тот решает судьбу драйвера.
+//!
+//! Устройство недоверенное (ADR 041): номера used-колец проверяются (в пределах очереди, у
+//! устройства), нарушение — устройство останавливается, выход с кодом 95. Клиент ушёл —
+//! сначала сброс (буферы приёма у устройства: без сброса оно писало бы в память, которую
+//! супервизор освободит), и только подтверждённый сброс разрешает выход; не подтвердился —
+//! драйвер не выходит и сообщает супервизору `reset-failed`.
 #![no_std]
 #![no_main]
 
@@ -76,7 +82,18 @@ struct Dev {
     /// Буферы приёма уже у устройства (`rx-on` — один раз: индекс доступного кольца
     /// только растёт).
     rx_enabled: bool,
+    /// Буфер приёма у устройства (его вернёт used-кольцо приёма).
+    rx_posted: [bool; N as usize],
+    /// Адреса для устройства страниц буферов приёма и передачи (каждая — 4 КиБ, целиком
+    /// в одной странице объекта).
+    rx_pa: u64,
+    tx_pa: u64,
 }
+
+/// Устройство нарушило протокол очереди: остановлено, выход с этим кодом.
+const EXIT_CORRUPT: u64 = 95;
+/// Чтений STATUS в ожидании сброса (уступка ЦП-ядра через 64).
+const RESET_POLLS: u32 = 100_000;
 
 fn r32(d: &Dev, off: u64) -> u64 {
     syscall(sys::MMIO_READ, [d.mmio, off, 4, 0])[1]
@@ -92,8 +109,25 @@ fn barrier() {
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
-fn pa(d: &Dev, off: u64) -> u64 {
-    syscall(sys::DMA_ADDR, [d.dma, d.mo, off, 0])[1]
+/// Адрес для этого устройства: байт `off` объекта памяти. Некогерентному устройству ядро
+/// адресов не даёт (ADR 041) — тогда и драйвер не работает.
+fn pa(d: &Dev, off: u64) -> Option<u64> {
+    let r = syscall(sys::DMA_ADDR, [d.dma, d.mo, off, d.mmio]);
+    ok(r).then_some(r[1])
+}
+
+/// Сброс устройства: подтверждён — оно больше не трогает очереди и буферы (3.1.1).
+fn reset(d: &Dev) -> bool {
+    w32(d, STATUS, 0);
+    for i in 0..RESET_POLLS {
+        if r32(d, STATUS) == 0 {
+            return true;
+        }
+        if i % 64 == 63 {
+            call1(sys::THREAD_YIELD, 0);
+        }
+    }
+    false
 }
 
 fn put16(d: &Dev, off: u64, v: u16) {
@@ -144,7 +178,9 @@ fn setup_queue(d: &Dev, q: u64, desc_off: u64, avail_off: u64, used_off: u64) ->
         (QUEUE_DRIVER, avail_off),
         (QUEUE_DEVICE, used_off),
     ] {
-        let a = pa(d, off);
+        let Some(a) = pa(d, off) else {
+            return false;
+        };
         w32(d, reg, a & 0xffff_ffff);
         w32(d, reg + 4, a >> 32);
     }
@@ -153,11 +189,14 @@ fn setup_queue(d: &Dev, q: u64, desc_off: u64, avail_off: u64, used_off: u64) ->
 }
 
 /// Инициализация по спецификации (3.1.1): сброс, ACK, DRIVER, функции, очереди, DRIVER_OK.
-fn init_device(d: &Dev) -> bool {
-    w32(d, STATUS, 0);
-    while r32(d, STATUS) != 0 {
-        core::hint::spin_loop();
+fn init_device(d: &mut Dev) -> bool {
+    if !reset(d) {
+        return false;
     }
+    let (Some(rx), Some(tx)) = (pa(d, RX_BUFS), pa(d, TX_BUFS)) else {
+        return false;
+    };
+    (d.rx_pa, d.tx_pa) = (rx, tx);
     w32(d, STATUS, ACKNOWLEDGE);
     w32(d, STATUS, ACKNOWLEDGE | DRIVER);
     w32(d, DEV_FEAT_SEL, 1);
@@ -189,7 +228,8 @@ fn rx_on(d: &mut Dev) {
         return;
     }
     d.rx_enabled = true;
-    let rx = pa(d, RX_BUFS);
+    let rx = d.rx_pa;
+    d.rx_posted = [true; N as usize];
     for i in 0..N {
         desc(
             d,
@@ -214,16 +254,27 @@ fn ch_write(end: u64, data: &[u8]) -> [u64; 4] {
     )
 }
 
-/// Принятое устройством — клиенту; буферы — обратно устройству.
-fn drain_rx(d: &mut Dev) {
+/// Номер из used-кольца (его пишет устройство): в пределах очереди и у устройства, иначе
+/// `None` — протокол нарушен.
+fn used_id(raw: u32, at_device: &[bool; N as usize]) -> Option<u16> {
+    u16::try_from(raw)
+        .ok()
+        .filter(|&i| i < N && at_device[usize::from(i)])
+}
+
+/// Принятое устройством — клиенту; буферы — обратно устройству. `false` — протокол нарушен.
+fn drain_rx(d: &mut Dev) -> bool {
     loop {
         let used = get16(d, RX_USED + 2);
         barrier();
         if used == d.rx_seen {
-            break;
+            return true;
         }
         let e = RX_USED + 4 + 8 * u64::from(d.rx_seen % N);
-        let id = (get32(d, e) as u16) % N;
+        let Some(id) = used_id(get32(d, e), &d.rx_posted) else {
+            return false;
+        };
+        d.rx_posted[usize::from(id)] = false;
         let len = (get32(d, e + 4) as u64).min(BUF);
         // SAFETY: буфер приёма `id` — внутри объекта памяти, len ≤ BUF.
         let data = unsafe {
@@ -240,30 +291,36 @@ fn drain_rx(d: &mut Dev) {
             call1(sys::THREAD_YIELD, 0);
         }
         d.rx_seen = d.rx_seen.wrapping_add(1);
+        d.rx_posted[usize::from(id)] = true;
         offer(d, RX_AVAIL, 0, id);
     }
 }
 
-/// Освободить буферы передачи, которые устройство уже отправило.
-fn drain_tx(d: &mut Dev) {
+/// Освободить буферы передачи, которые устройство уже отправило. `false` — протокол нарушен.
+fn drain_tx(d: &mut Dev) -> bool {
     loop {
         let used = get16(d, TX_USED + 2);
         barrier();
         if used == d.tx_seen {
-            break;
+            return true;
         }
-        let id = (get32(d, TX_USED + 4 + 8 * u64::from(d.tx_seen % N)) as u16) % N;
-        d.tx_free[id as usize] = true;
+        let busy = d.tx_free.map(|f| !f);
+        let Some(id) = used_id(get32(d, TX_USED + 4 + 8 * u64::from(d.tx_seen % N)), &busy) else {
+            return false;
+        };
+        d.tx_free[usize::from(id)] = true;
         d.tx_seen = d.tx_seen.wrapping_add(1);
     }
 }
 
-/// Отправить байты клиента устройству кусками по `BUF`.
-fn transmit(d: &mut Dev, mut data: &[u8]) {
+/// Отправить байты клиента устройству кусками по `BUF`. `false` — протокол нарушен.
+fn transmit(d: &mut Dev, mut data: &[u8]) -> bool {
     while !data.is_empty() {
         let n = data.len().min(BUF as usize);
         let slot = loop {
-            drain_tx(d);
+            if !drain_tx(d) {
+                return false;
+            }
             let start = d.tx_next;
             if let Some(i) = (0..N)
                 .map(|k| (start + k) % N)
@@ -278,10 +335,72 @@ fn transmit(d: &mut Dev, mut data: &[u8]) {
         let off = TX_BUFS + BUF * u64::from(slot);
         // SAFETY: буфер передачи `slot` — внутри объекта памяти, n ≤ BUF.
         unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (d.va + off) as *mut u8, n) };
-        let addr = pa(d, off);
+        let addr = d.tx_pa + BUF * u64::from(slot);
         desc(d, TX_DESC, slot, addr, n as u32, 0);
         offer(d, TX_AVAIL, 1, slot);
         data = &data[n..];
+    }
+    true
+}
+
+/// Устройство нарушило протокол очереди: остановить; остановилось — выход.
+fn corrupt(d: &Dev, n: u64, ctl: u64, log: u64) -> ! {
+    write(
+        log,
+        "vcon: в used-кольце чужой номер — устройство остановлено",
+    );
+    if reset(d) {
+        exit(EXIT_CORRUPT)
+    }
+    park(n, ctl, log)
+}
+
+/// Сброс не подтвердился: не выходить (память буферов ещё может писать устройство),
+/// супервизору — `reset-failed`; его команды по-прежнему исполняются.
+fn park(n: u64, ctl: u64, log: u64) -> ! {
+    write(
+        log,
+        "vcon: устройство не подтвердило сброс — память DMA удерживается, драйвер ждёт супервизора",
+    );
+    ch_write(ctl, b"reset-failed");
+    loop {
+        let bits = call1(sys::NOTIFY_WAIT, n)[1];
+        if bits & CONTROL_BIT != 0 {
+            park_control(ctl, log);
+        }
+    }
+}
+
+/// Команды супервизора драйверу, не подтвердившему сброс: только проверочная остановка.
+fn park_control(ctl: u64, log: u64) {
+    let mut buf = [0u8; 16];
+    let mut none = [0u32; 1];
+    loop {
+        let r = syscall8(
+            sys::CHANNEL_READ,
+            [
+                ctl,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                none.as_mut_ptr() as u64,
+                1,
+                0,
+                0,
+                0,
+            ],
+        );
+        if r[0] != 0 {
+            return;
+        }
+        if &buf[..r[1] as usize] == b"fault-test" {
+            write(
+                log,
+                "vcon: проверочная точка останова по команде супервизора",
+            );
+            // SAFETY: точка останова лишь передаёт управление обработчику исключений
+            // процесса; память и регистры она не меняет.
+            unsafe { asm!("brk #0x7c", options(nomem, nostack)) };
+        }
     }
 }
 
@@ -330,6 +449,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         tx_next: 0,
         tx_free: [true; N as usize],
         rx_enabled: false,
+        rx_posted: [false; N as usize],
+        rx_pa: 0,
+        tx_pa: 0,
     };
     // Прерывание — до инициализации устройства: линия в DT — фронт, и фронт, пришедший
     // до включения линии, не повторился бы.
@@ -338,7 +460,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         write(log, "vcon: прерывание не привязано");
         exit(94);
     }
-    if !init_device(&d) {
+    if !init_device(&mut d) {
         write(log, "vcon: устройство не приняло инициализацию");
         exit(93);
     }
@@ -355,8 +477,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             w32(&d, INT_ACK, isr);
             syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
         }
-        drain_rx(&mut d);
-        drain_tx(&mut d);
+        if !drain_rx(&mut d) || !drain_tx(&mut d) {
+            corrupt(&d, n, ctl, log);
+        }
         loop {
             let r = syscall8(
                 sys::CHANNEL_READ,
@@ -373,13 +496,22 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             );
             if r[0] != 0 {
                 if r[0] as i64 == Error::PeerClosed.status() {
-                    write(log, "vcon: клиент закрыл канал — драйвер завершается");
+                    // Буферы приёма у устройства: выход — только после подтверждённого сброса.
+                    if !reset(&d) {
+                        park(n, ctl, log);
+                    }
+                    write(
+                        log,
+                        "vcon: клиент закрыл канал — устройство сброшено, драйвер завершается",
+                    );
                     exit(0);
                 }
                 break;
             }
             let len = r[1] as usize;
-            transmit(&mut d, &buf[..len]);
+            if !transmit(&mut d, &buf[..len]) {
+                corrupt(&d, n, ctl, log);
+            }
         }
         // Команды — после данных клиента: всё, что клиент успел отдать, уйдёт в устройство
         // раньше, чем команда (например, проверочная точка останова) изменит состояние.

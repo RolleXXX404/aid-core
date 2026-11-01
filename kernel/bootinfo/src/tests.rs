@@ -107,3 +107,49 @@ fn unknown_kind_is_reserved_and_no_space_reported() {
     assert_eq!(b.set_cmdline("longer than four"), Err(Error::NoSpace));
     assert!(Builder::new(&mut [0u8; 8], 0).is_err());
 }
+
+#[test]
+fn log_region_round_trip_and_limits() {
+    let mut buf = [0u8; 512];
+    let mut b = Builder::new(&mut buf, 0x4000_0000).unwrap();
+    b.set_log(0x8000_0000, 1 << 20);
+    b.set_regions(core::iter::empty()).unwrap();
+    b.finish();
+    let info = BootInfo::parse(&buf).unwrap();
+    assert_eq!(info.log(), Some((0x8000_0000, 1 << 20)));
+    // Без буфера, с буфером меньше заголовка и с переполнением адреса — нет журнала.
+    for (base, size) in [
+        (0, 1 << 20),
+        (0x1000, memlog::HEADER as u64),
+        (u64::MAX - 8, 4096),
+        (0x1004, 4096),
+    ] {
+        let mut buf = [0u8; 512];
+        let mut b = Builder::new(&mut buf, 0).unwrap();
+        b.set_log(base, size);
+        b.set_regions(core::iter::empty()).unwrap();
+        b.finish();
+        assert_eq!(BootInfo::parse(&buf).unwrap().log(), None, "{base:#x} {size:#x}");
+    }
+}
+
+#[test]
+fn memlog_header_parse_and_sum() {
+    let h = memlog::header(100);
+    let f = memlog::parse(&h, 100).unwrap();
+    assert_eq!((f.len, f.cap, f.sum, f.state), (0, 100, memlog::SUM_INIT, memlog::STATE_RUNNING));
+    // Места меньше, чем заявлено, длина больше места, чужая магия — не журнал.
+    assert_eq!(memlog::parse(&h, 99), None);
+    let mut long = h;
+    long[memlog::OFF_LEN..memlog::OFF_LEN + 4].copy_from_slice(&101u32.to_le_bytes());
+    assert_eq!(memlog::parse(&long, 100), None);
+    let mut bad = h;
+    bad[0] = b'X';
+    assert_eq!(memlog::parse(&bad, 100), None);
+    // FNV-1a: известное значение и дописывание по частям.
+    assert_eq!(memlog::sum(memlog::SUM_INIT, b"a"), 0xe40c_292c);
+    assert_eq!(
+        memlog::sum(memlog::sum(memlog::SUM_INIT, b"ab"), b"c"),
+        memlog::sum(memlog::SUM_INIT, b"abc")
+    );
+}

@@ -151,12 +151,22 @@ fn walk(mut fp: usize, first: usize) {
     }
 }
 
-/// Итог загрузки и выключение машины (если не задан `aid.halt=1`).
+/// Итог загрузки и выключение машины (если не задан `aid.halt=1`). С буфером журнала
+/// (`aid.log=esp`) — тёплая перезагрузка вместо выключения: журнал переживёт её в ОЗУ, а
+/// `aid-boot` при следующем запуске сохранит его в файл и выключит машину сам.
 pub fn finish(ok: bool) -> ! {
     kprintln!("@aid:done status={}", if ok { "ok" } else { "panic" });
+    let log = crate::console::memlog_active();
     if bootargs::halt_after_boot() {
         kprintln!("aid.halt=1: ЦП-ядро остановлено, машина не выключается.");
         arch::halt();
+    }
+    if log {
+        kprintln!("Журнал — в ОЗУ: тёплая перезагрузка, aid-boot сохранит его в \\AID\\LOG.TXT.");
+        use aid_bootinfo::memlog::{STATE_DONE, STATE_PANIC};
+        crate::console::memlog_finish(if ok { STATE_DONE } else { STATE_PANIC });
+        let ret = psci::system_reset_warm();
+        kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
     }
     let ret = psci::system_off();
     kprintln!("PSCI SYSTEM_OFF не сработал: {}", psci::error_name(ret));

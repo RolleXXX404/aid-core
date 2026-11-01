@@ -8,7 +8,9 @@
 //! Заголовок: `magic: [u8; 8]`, `version: u32`, `size: u32` (весь блок), `flags: u64`,
 //! `dtb: u64`, `acpi_rsdp: u64` (физические адреса, 0 — нет), `mem_offset: u32`,
 //! `mem_count: u32`, `bundle: u64`, `bundle_size: u64`, `cmdline_offset: u32`,
-//! `cmdline_len: u32`, `rng_seed: [u8; 32]`, `entry_el: u32`, резерв до `HEADER` (нули).
+//! `cmdline_len: u32`, `rng_seed: [u8; 32]`, `entry_el: u32`, резерв `u32`, `log: u64`,
+//! `log_size: u64` (буфер журнала ядра, `memlog`; 0 — нет). Новые поля — в бывшем резерве:
+//! старый загрузчик оставляет там нули, версия не меняется.
 //! Запись карты памяти: `base: u64`, `size: u64`, `kind: u32`, резерв `u32`.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -31,6 +33,7 @@ const OFF_BUNDLE: usize = 48;
 const OFF_CMDLINE: usize = 64;
 const OFF_SEED: usize = 72;
 const OFF_EL: usize = 104;
+const OFF_LOG: usize = 112;
 
 /// Вид области памяти.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +204,19 @@ impl<'a> BootInfo<'a> {
         u32_at(self.bytes, OFF_EL)
     }
 
+    /// Буфер журнала ядра (`memlog`): физический адрес и размер вместе с заголовком; `None` —
+    /// его нет, он не выровнен на 8 (слова заголовка на памяти Device — только выровненные) или
+    /// не вмещает заголовок и хотя бы байт данных.
+    pub fn log(&self) -> Option<(u64, u64)> {
+        let base = self.addr(OFF_LOG)?;
+        let size = u64_at(self.bytes, OFF_LOG + 8);
+        let fits = base.is_multiple_of(8)
+            && size > memlog::HEADER as u64
+            && size - memlog::HEADER as u64 <= u64::from(u32::MAX)
+            && base.checked_add(size).is_some();
+        fits.then_some((base, size))
+    }
+
     /// Карта памяти.
     pub fn regions(&self) -> impl Iterator<Item = MemRegion> + 'a {
         let bytes = self.bytes;
@@ -298,6 +314,12 @@ impl<'a> Builder<'a> {
         self.put32(OFF_EL, el);
     }
 
+    /// Буфер журнала ядра: `base` — физический адрес, `size` — вместе с заголовком `memlog`.
+    pub fn set_log(&mut self, base: u64, size: u64) {
+        self.put64(OFF_LOG, base);
+        self.put64(OFF_LOG + 8, size);
+    }
+
     /// Карта памяти — после всех вложений; повторный вызов переписывает её на том же месте.
     pub fn set_regions(&mut self, regions: impl Iterator<Item = MemRegion>) -> Result<(), Error> {
         let at = (if self.mem_count == 0 {
@@ -336,6 +358,73 @@ impl<'a> Builder<'a> {
         let size = self.cursor;
         self.put32(OFF_SIZE, size as u32);
         size
+    }
+}
+
+/// Журнал ядра в ОЗУ (`aid.log=esp`): ядро дописывает в буфер свой вывод, а при следующем
+/// запуске `aid-boot` сохраняет его в файл на томе загрузки — тёплая перезагрузка ОЗУ не
+/// стирает. Заголовок `HEADER` байт: `magic: [u8; 8]`, `len: u32` (записано данных), `cap: u32`
+/// (места под данные), `sum: u32` (FNV-1a записанного), `state: u32` (`STATE_*`), `flags: u32`
+/// (`FLAG_*`), резерв `u32`; за ним данные.
+pub mod memlog {
+    pub const MAGIC: [u8; 8] = *b"AIDLOG01";
+    pub const HEADER: usize = 32;
+    pub const OFF_LEN: usize = 8;
+    pub const OFF_CAP: usize = 12;
+    pub const OFF_SUM: usize = 16;
+    pub const OFF_STATE: usize = 20;
+    pub const OFF_FLAGS: usize = 24;
+    /// Ядро ещё работает (или зависло, не дойдя до итога).
+    pub const STATE_RUNNING: u32 = 0;
+    /// Ядро дошло до итога (`@aid:done status=ok`).
+    pub const STATE_DONE: u32 = 1;
+    /// Ядро паниковало.
+    pub const STATE_PANIC: u32 = 2;
+    /// Места не хватило: дальше вывод не записан.
+    pub const FLAG_TRUNCATED: u32 = 1;
+    /// Начало контрольной суммы FNV-1a (32 бита).
+    pub const SUM_INIT: u32 = 0x811c_9dc5;
+
+    /// Дописать байты `data` к контрольной сумме `acc`.
+    pub fn sum(acc: u32, data: &[u8]) -> u32 {
+        data.iter()
+            .fold(acc, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+    }
+
+    /// Пустой заголовок для буфера с `cap` байтами данных.
+    pub fn header(cap: u32) -> [u8; HEADER] {
+        let mut h = [0u8; HEADER];
+        h[..8].copy_from_slice(&MAGIC);
+        h[OFF_CAP..OFF_CAP + 4].copy_from_slice(&cap.to_le_bytes());
+        h[OFF_SUM..OFF_SUM + 4].copy_from_slice(&SUM_INIT.to_le_bytes());
+        h
+    }
+
+    /// Заголовок буфера, найденного после перезагрузки.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Found {
+        pub len: u32,
+        pub cap: u32,
+        pub sum: u32,
+        pub state: u32,
+        pub flags: u32,
+    }
+
+    /// Разобрать заголовок (недоверенный ввод: память могла затереть прошивка). `room` —
+    /// сколько байт данных реально выделено под буфер.
+    pub fn parse(h: &[u8], room: u32) -> Option<Found> {
+        if h.len() < HEADER || h[..8] != MAGIC {
+            return None;
+        }
+        let word = |off: usize| u32::from_le_bytes([h[off], h[off + 1], h[off + 2], h[off + 3]]);
+        let f = Found {
+            len: word(OFF_LEN),
+            cap: word(OFF_CAP),
+            sum: word(OFF_SUM),
+            state: word(OFF_STATE),
+            flags: word(OFF_FLAGS),
+        };
+        (f.cap <= room && f.len <= f.cap).then_some(f)
     }
 }
 

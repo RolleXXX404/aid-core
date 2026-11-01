@@ -61,6 +61,13 @@ pub struct Machine {
     /// SMMUv3 (`iommu=smmuv3`, переводит только PCIe) и устройство `edu` на PCIe — для
     /// самопроверки `smmu` (раздел 12.5).
     pub smmu: bool,
+    /// С `smmu`: вместо одной edu — две функции edu в слоте 5 (05.0 и 05.1) с маской RID
+    /// `0xfff8` (`aid.pci_rid_mask`, отладочное ядро): общий StreamID и DeviceID, как у функций
+    /// одного устройства при `iommu-map-mask` (ADR 042).
+    pub edu_pair: bool,
+    /// Перезагрузка гостя — не конец прогона (без `-no-reboot`): журнал на ESP
+    /// (`aid.log=esp`) сохраняет загрузчик при следующем запуске, после тёплой перезагрузки.
+    pub reboot: bool,
 }
 
 /// Загрузка через UEFI: прошивка EDK2 и каталог, который QEMU отдаёт ей как диск FAT.
@@ -121,6 +128,8 @@ impl Default for Machine {
             disk: None,
             uefi: None,
             smmu: false,
+            edu_pair: false,
+            reboot: false,
         }
     }
 }
@@ -167,11 +176,13 @@ impl Machine {
             // Сеть ядру не нужна, а NIC по умолчанию тянет ROM efi-virtio.rom.
             "-nic",
             "none",
-            "-no-reboot",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
+        if !self.reboot {
+            args.push("-no-reboot".into());
+        }
         if let Some(uefi) = &self.uefi {
             // Ядро, пакет и параметры — на ESP; их грузит aid-boot.
             args.push("-bios".into());
@@ -227,14 +238,32 @@ impl Machine {
             args.push("-global".into());
             args.push("virtio-mmio.force-legacy=false".into());
         }
-        if self.smmu {
+        if self.smmu && self.edu_pair {
+            args.push("-device".into());
+            args.push("edu,addr=5.0,multifunction=on".into());
+            args.push("-device".into());
+            args.push("edu,addr=5.1".into());
+        } else if self.smmu {
             // PCI-устройство с DMA за SMMU: самопроверка `smmu` гоняет через него домен.
             args.push("-device".into());
             args.push("edu".into());
         }
-        if !self.append.is_empty() && self.uefi.is_none() {
+        if self.smmu {
+            // Мост PCI–PCI (заголовок типа 1) на корневой шине: после регистрации функций
+            // фильтр конфигурации не даёт переписать его шины и окна (ADR 042, MDI-04).
+            args.push("-device".into());
+            args.push("pcie-root-port,id=rp0,chassis=1,addr=6.0".into());
+        }
+        let append = if self.smmu && self.edu_pair {
+            format!("{} aid.pci_rid_mask=0xfff8", self.append)
+                .trim()
+                .to_string()
+        } else {
+            self.append.clone()
+        };
+        if !append.is_empty() && self.uefi.is_none() {
             args.push("-append".into());
-            args.push(self.append.clone());
+            args.push(append);
         }
         args
     }
@@ -435,7 +464,10 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                     }
                     break;
                 }
-                let grace_over = done_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
+                // С перезагрузкой гостя итог ядра — не конец: дальше загрузчик сохраняет
+                // журнал и выключает машину сам.
+                let grace_over = !machine.reboot
+                    && done_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
                 if Instant::now() > deadline || grace_over {
                     out.timed_out = done_at.is_none();
                     let _ = child.kill();
@@ -499,5 +531,15 @@ mod tests {
         .args(Path::new("/x/aid.img"))
         .join(" ");
         assert!(smmu.contains(",iommu=smmuv3") && smmu.contains("-device edu"));
+        assert!(smmu.contains("-device pcie-root-port,id=rp0,chassis=1,addr=6.0"));
+        let pair = Machine {
+            smmu: true,
+            edu_pair: true,
+            ..Machine::default()
+        }
+        .args(Path::new("/x/aid.img"))
+        .join(" ");
+        assert!(pair.contains("-device edu,addr=5.0,multifunction=on -device edu,addr=5.1"));
+        assert!(pair.ends_with("aid.pci_rid_mask=0xfff8"));
     }
 }

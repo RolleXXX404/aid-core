@@ -18,7 +18,7 @@ use aid_mm::{Attrs, Mapper};
 use crate::arch::exception::Vector;
 use crate::arch::{self, TrapFrame};
 use crate::cap::{self, AUDIT, OBJECTS};
-use crate::console::Quoted;
+use crate::console::{Escaped, Quoted};
 use crate::ipc::{self, Flow};
 use crate::mm::{self, FrameStore};
 use crate::port::{self, Target};
@@ -562,13 +562,14 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         percore::total(|c| &c.ipc_slow)
     );
     kprintln!(
-        "@aid:objs channels={} timers={} rings={} sleeps={} polls={} dma_domains={} ports={}",
+        "@aid:objs channels={} timers={} rings={} sleeps={} polls={} dma_domains={} dma_held={} ports={}",
         crate::channel::live(),
         crate::ktimer::live(),
         crate::ring::live(),
         crate::ring::sleep_timers(),
         crate::ring::polled(),
         crate::dma::live(),
+        crate::dma::held().0 + crate::dma::held().1 as usize,
         port::live()
     );
     kprintln!(
@@ -703,10 +704,16 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|c| crate::ktimer::set(c.obj.id, a[1], a[2], a[3]))
             .map(|_| [0; 4]),
         sys::DEVICE_INFO => lookup(pid, a[0], ObjKind::Devices, Rights::INSPECT).and_then(|_| {
-            let e = u32::try_from(a[1])
-                .ok()
-                .and_then(crate::dev::info)
-                .ok_or(Error::NotFound)?;
+            let i = u32::try_from(a[1]).map_err(|_| Error::NotFound)?;
+            match a[2] {
+                0 => {}
+                aid_abi::device::INFO_FLAGS => {
+                    let f = crate::dev::flags(i).ok_or(Error::NotFound)?;
+                    return Ok([f, 0, 0, 0]);
+                }
+                _ => return Err(Error::InvalidArgs),
+            }
+            let e = crate::dev::info(i).ok_or(Error::NotFound)?;
             let ids = e.pci.map_or(0, |p| p.ids);
             Ok([
                 e.dev.kind,
@@ -726,9 +733,12 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::IRQ_ACK => lookup(pid, a[0], ObjKind::Interrupt, Rights::MANAGE)
             .and_then(|c| crate::dev::irq_ack(c.obj.id))
             .map(|_| [0; 4]),
-        // Устройство и читает, и пишет: права DMA не шире прав объекта (10.2, 12.5).
+        // Устройство и читает, и пишет: права DMA не шире прав объекта (10.2, 12.5). Адрес —
+        // для названного устройства: только когерентного и мимо SMMU (ADR 041).
         sys::DMA_ADDR => lookup(pid, a[0], ObjKind::Dma, Rights::MANAGE)
-            .and_then(|_| lookup(pid, a[1], ObjKind::MemObj, DMA_RIGHTS))
+            .and_then(|_| lookup(pid, a[3], ObjKind::Mmio, Rights::READ))
+            .and_then(|d| crate::dev::dma_direct(d.obj.id))
+            .and_then(|()| lookup(pid, a[1], ObjKind::MemObj, DMA_RIGHTS))
             .and_then(|c| crate::vm::dma_addr(c.obj.id, a[2]))
             .map(|pa| [pa, 0, 0, 0]),
         sys::DMA_MAP => dma_map(pid, a),
@@ -745,7 +755,13 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::PCI_ATTACH => {
             let host = lookup(pid, a[0], ObjKind::Mmio, Rights::MANAGE)?;
             let rid = u32::try_from(a[1]).map_err(|_| Error::OutOfRange)?;
-            crate::dev::pci_attach(host.obj.id, rid).map(|i| [u64::from(i), 0, 0, 0])
+            // Заказанный отказ (x2) — только отладочное ядро.
+            let fault = match a[2] {
+                0 => false,
+                aid_abi::pci::ATTACH_FAULT if cfg!(debug_assertions) => true,
+                _ => return Err(Error::NotSupported),
+            };
+            crate::dev::pci_attach(host.obj.id, rid, fault).map(|i| [u64::from(i), 0, 0, 0])
         }
         sys::MMIO_REGION => lookup(pid, a[0], ObjKind::Mmio, Rights::INSPECT)
             .and_then(|c| crate::dev::region(c.obj.id, a[1]))
@@ -760,10 +776,10 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .map(|(size, committed)| [size, committed, 0, 0]),
         sys::ASPACE_MAP => aspace_map(pid, a, false).map(|(v, _)| v),
         sys::ASPACE_UNMAP => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
-            .and_then(|c| crate::vm::unmap(c.obj.id, a[1], a[2]))
+            .and_then(|c| pinned(c.obj.id, || crate::vm::unmap(c.obj.id, a[1], a[2])))
             .map(|_| [0; 4]),
         sys::ASPACE_PROTECT => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
-            .and_then(|c| crate::vm::protect(c.obj.id, a[1], a[2], a[3]))
+            .and_then(|c| pinned(c.obj.id, || crate::vm::protect(c.obj.id, a[1], a[2], a[3])))
             .map(|_| [0; 4]),
         sys::PROCESS_INFO => lookup(pid, a[0], ObjKind::Process, Rights::INSPECT).map(|c| {
             let (state, code, threads) = process::info(c.obj.id);
@@ -799,7 +815,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|r| crate::ring::set_buffers(r.obj.id, pid, a[1], a[2], a[3], a[4]))
             .map(|()| [0; 4]),
         sys::RING_BUF_RETURN => lookup(pid, a[0], ObjKind::Ring, Rights::WRITE)
-            .and_then(|r| crate::ring::return_buffers(r.obj.id, a[1], a[2]))
+            .and_then(|r| crate::ring::return_buffers(r.obj.id, pid, a[1], a[2]))
             .map(|()| [0; 4]),
         sys::RING_REGISTER => ring_register(pid, a[0], a[1], a[2]),
         sys::RING_POLL => ring_poll(pid, a),
@@ -1174,7 +1190,8 @@ pub fn settle(u: Undo, commit: bool) {
             version,
         } => {
             if !commit {
-                let _ = crate::vm::unmap_exact(pid, va, len, version);
+                // Процесс уже разбирается — его регионы снимет разбор.
+                let _ = pinned(pid, || crate::vm::unmap_exact(pid, va, len, version));
             }
             process::release(pid);
         }
@@ -1644,7 +1661,9 @@ fn debug_write(pid: u32, h: u64, va: u64, len: u64) -> Result<[u64; 4], Error> {
     let text = core::str::from_utf8(&buf[..len]).map_err(|_| Error::InvalidArgs)?;
     let (name, n) = process::name(pid);
     let name = core::str::from_utf8(&name[..n]).unwrap_or("?");
-    kprintln!("[{name}] {text}");
+    // Текст программы — с экранированными управляющими символами: новую строку журнала (и
+    // поддельную машинную строку `@aid:`) он не начнёт.
+    kprintln!("[{name}] {}", Escaped(text));
     kprintln!("@aid:user name={name} text={}", Quoted(text));
     Ok([len as u64, 0, 0, 0])
 }
@@ -1945,7 +1964,9 @@ fn aspace_map(pid: u32, a: [u64; 8], undo: bool) -> Result<([u64; 4], Option<Und
             max |= prot;
         }
     }
-    let version = crate::vm::map(t, mo.obj.id, a[2], a[3], a[4], a[5], max)?;
+    let version = pinned(t, || {
+        crate::vm::map(t, mo.obj.id, a[2], a[3], a[4], a[5], max)
+    })?;
     let undo = undo.then(|| {
         process::retain(t);
         Undo::Mapped {
@@ -1956,6 +1977,20 @@ fn aspace_map(pid: u32, a: [u64; 8], undo: bool) -> Result<([u64; 4], Option<Und
         }
     });
     Ok(([0; 4], undo))
+}
+
+/// Изменить регионы процесса `pid` — с закреплённым адресным пространством. Ссылка на
+/// процесс держит его слот, но не жизнь: без закрепления разбор (`vm::release_process`,
+/// `free_aspace`) шёл бы одновременно, регион, добавленный после снятия регионов, достался
+/// бы новому процессу в том же слоте, а страницы ложились бы в освобождаемые таблицы.
+/// Процесс уже разбирается — `BAD_STATE`.
+fn pinned<R>(pid: u32, f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    if !process::pin_aspace(pid) {
+        return Err(Error::BadState);
+    }
+    let r = f();
+    process::unpin_aspace(pid);
+    r
 }
 
 /// Имя для журнала из памяти программы (1..=16 байт UTF-8).
@@ -2229,17 +2264,28 @@ fn channel_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     Ok([0; 4])
 }
 
+/// Цель «уведомление `n`, биты `bits`» со своей ссылкой и поколением уведомления (ADR 042):
+/// событие по устаревшей цели не попадёт в новое уведомление в том же слоте. Вызывающий
+/// держит уведомление (`Held`), пока она создаётся.
+fn notify_target(n: u32, bits: u64) -> Target {
+    notify::retain(n);
+    Target::Notify {
+        id: n,
+        bits,
+        generation: notify::generation(n),
+    }
+}
+
 /// Привязать конец канала к уведомлению (привязка держит ссылку на уведомление).
 fn channel_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     let end = lookup(pid, a[0], ObjKind::Channel, Rights::READ)?;
     let to = match a[1] {
         0 => None,
         h => {
-            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?
-                .obj
-                .id;
-            notify::retain(n);
-            Some(Target::Notify { id: n, bits: a[2] })
+            // Ссылку привязки — пока держим свою (`Held`): иначе закрытие дескриптора другим
+            // потоком освободило бы уведомление до `retain`.
+            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?;
+            Some(notify_target(n.obj.id, a[2]))
         }
     };
     bind_channel(end.obj.id, to)
@@ -2272,11 +2318,8 @@ fn timer_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     let target = match a[0] {
         0 => None,
         h => {
-            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?
-                .obj
-                .id;
-            notify::retain(n);
-            Some(Target::Notify { id: n, bits: a[1] })
+            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?;
+            Some(notify_target(n.obj.id, a[1]))
         }
     };
     match crate::ktimer::create(target) {
@@ -2424,11 +2467,8 @@ fn dma_bind(pid: u32, dom_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], E
     let target = match notif_h {
         0 => None,
         h => {
-            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?
-                .obj
-                .id;
-            notify::retain(n);
-            Some(Target::Notify { id: n, bits })
+            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?;
+            Some(notify_target(n.obj.id, bits))
         }
     };
     bind_dma(dom.obj.id, target)
@@ -2487,9 +2527,7 @@ fn dma_map(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
 fn irq_bind(pid: u32, irq_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], Error> {
     let dev = lookup(pid, irq_h, ObjKind::Interrupt, Rights::MANAGE)?;
     let notif = lookup(pid, notif_h, ObjKind::Notification, Rights::SIGNAL)?;
-    let n = notif.obj.id;
-    notify::retain(n);
-    bind_irq(dev.obj.id, Target::Notify { id: n, bits })
+    bind_irq(dev.obj.id, notify_target(notif.obj.id, bits))
 }
 
 /// Прерывание устройства `dev` — к цели `to` (её ссылку вызывающий уже взял); прежняя

@@ -7,7 +7,9 @@
 //! - `SHARED_A` — подготовить общее кольцо (группа буферов в своей памяти, слот `FIXED`,
 //!   ждущий `IPC_RECV`) и завершиться;
 //! - `SHARED_B` — второй процесс на том же кольце (занявший слот первого): память на месте
-//!   буферов первого и его слот ему не достаются (`process::Ident`, ADR 036).
+//!   буферов первого и его слот ему не достаются (`process::Ident`, ADR 036);
+//! - `POLL` — поставить режим опроса общего кольца на ЦП-ядро, названное init, и завершиться,
+//!   пока init подаёт заявки в то же кольцо (ADR 042).
 //!
 //! Итог — сообщением init (`REPORT`: пройдено, провалено) и кодом завершения (провалы).
 #![no_std]
@@ -28,6 +30,12 @@ const REPORT: u32 = 4;
 const CHECK: u32 = 1;
 const SHARED_A: u32 = 2;
 const SHARED_B: u32 = 3;
+/// Общее кольцо с живым владельцем чужой группы буферов (ADR 042).
+const FOREIGN: u32 = 4;
+/// Владелец опроса общего кольца завершается под подачей (ADR 042).
+const POLL: u32 = 5;
+/// Метка заявки чтения канала в проверке чужой группы.
+const F_READ: u64 = 0xf0ed;
 /// Метка ждущего `IPC_RECV` первого процесса общего кольца.
 const A_RECV: u64 = 0xa5ec;
 /// Узор памяти второго процесса на месте буферов первого.
@@ -310,6 +318,71 @@ fn shared_b(t: &mut Checks, r: &mut Ring, bufs: u64, ctl: u64) {
     );
 }
 
+/// Чужая группа буферов общего кольца (ADR 042): группу 0 и слот `FIXED` 0 завёл init, он
+/// жив. Заменить его группу, вернуть её буферы, перезаписать его слот этот процесс не может;
+/// свои — заводит. Заявка на своей группе, которую сняли и завёл init, кончается
+/// `BAD_STATE`: сообщение в буферы нового владельца не ложится.
+fn foreign(t: &mut Checks, r: &mut Ring, bufs: u64, clock: u64, ch: u64, ctl: u64) {
+    let denied = |st: u64| st as i64 == Error::AccessDenied.status();
+    t.check(
+        "общее кольцо: чужую группу буферов не заменить",
+        denied(r.buffers(0, bufs, BUF, BUFS)[0]),
+    );
+    t.check(
+        "общее кольцо: буферы чужой группы не вернуть",
+        denied(r.buf_return(0, u64::MAX)[0]),
+    );
+    t.check(
+        "общее кольцо: свою группу завести можно",
+        ok(r.buffers(1, bufs, BUF, BUFS)),
+    );
+    t.check(
+        "общее кольцо: чужой слот FIXED не перезаписать",
+        denied(r.register(0, clock)[0]),
+    );
+    t.check(
+        "общее кольцо: свой слот FIXED — можно",
+        ok(r.register(2, clock)),
+    );
+    r.push(&sqe(
+        sys::CHANNEL_READ,
+        ring::MULTISHOT,
+        F_READ,
+        [ch, 1, 0, 0, 0, 0],
+    ));
+    let armed = ok(r.enter(1, 0, 0)) && r.pop().is_none();
+    let removed = ok(r.buffers(1, 0, 0, 0));
+    // init заводит группу 1 у себя и пишет в канал.
+    let go = ipc(
+        sys::IPC_CALL,
+        ctl,
+        ARMED,
+        1,
+        [u64::from(armed && removed), 0, 0, 0, 0, 0, 0],
+    );
+    r.enter(0, 1, 1_000_000_000);
+    t.check(
+        "общее кольцо: заявка не кладёт сообщение в группу нового владельца",
+        go.status == 0 && armed && removed && next_is(r, F_READ, Error::BadState.status()),
+    );
+}
+
+/// Владелец опроса: режим опроса кольца — на ЦП-ядро из ответа init на `READY` (`sc` —
+/// `SchedControl`), затем `ARMED`; ответ на него — завершиться. Код — 0, если режим встал.
+/// SQ пишет только init (мест в кольце больше `RC_ENTRIES`): обёртке нужен лишь дескриптор.
+fn poll_owner(r: &Ring, sc: u64, ctl: u64) -> u64 {
+    let go = ipc(sys::IPC_CALL, ctl, READY, 0, [0; 7]);
+    let armed = go.status == 0 && ok(r.poll(sc, go.w[0], 0));
+    ipc(
+        sys::IPC_CALL,
+        ctl,
+        ARMED,
+        1,
+        [u64::from(armed), 0, 0, 0, 0, 0, 0],
+    );
+    u64::from(!armed)
+}
+
 /// Точка входа: ядро передаёт в x0 адрес стартового сообщения.
 ///
 /// # Safety
@@ -339,7 +412,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     // SAFETY: init отобразил объект кольца по этому адресу (чтение и запись); других обёрток
     // кольца в программе нет, прежнему процессу общего кольца оно уже не нужно.
     let mut r = unsafe {
-        if mode == SHARED_B {
+        if mode == SHARED_B || mode == FOREIGN || mode == POLL {
             Ring::attach(rh, base, entries)
         } else {
             Ring::new(rh, base, entries)
@@ -354,6 +427,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         CHECK => check(&mut t, &mut r, clock, bufs),
         SHARED_A => exit(shared_a(&mut r, bufs, set.w[4], clock, ctl)),
         SHARED_B => shared_b(&mut t, &mut r, bufs, ctl),
+        FOREIGN => foreign(&mut t, &mut r, bufs, clock, set.w[4], ctl),
+        POLL => exit(poll_owner(&r, set.w[4], ctl)),
         _ => exit(93),
     }
     ipc(

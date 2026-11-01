@@ -22,6 +22,11 @@ pub struct Case {
     pub uefi: bool,
     /// SMMUv3 и устройство edu на PCIe (`Machine::smmu`).
     pub smmu: bool,
+    /// Две функции edu с общим StreamID и DeviceID (`Machine::edu_pair`).
+    pub edu_pair: bool,
+    /// Журнал на ESP (`aid.log=esp`, путь UEFI): перезагрузка гостя — не конец, после
+    /// прогона сверяется `AID/LOG.TXT` (`run::check_esp_log`).
+    pub esp_log: bool,
 }
 
 type Expect = (&'static str, &'static str, &'static str);
@@ -73,6 +78,7 @@ const SLEEPS_CLEAN: Expect = ("objs", "sleeps", "0");
 const POLLS_CLEAN: Expect = ("objs", "polls", "0");
 /// Домены DMA разобраны вместе с последними capabilities на них.
 const DMA_CLEAN: Expect = ("objs", "dma_domains", "0");
+const DMA_HELD_CLEAN: Expect = ("objs", "dma_held", "0");
 /// Устройства, взятые драйверами, возвращены вместе с последними capabilities.
 const DEVICES_CLEAN: Expect = ("devices", "claimed", "0");
 /// Таймер ядра: физический EL1 (режимы K, E) или EL2 (режим H).
@@ -88,12 +94,14 @@ const BASE: Case = Case {
     gic: 3,
     el2: true,
     level: None,
-    selftest: "brk,frames,irq,timers,smp",
+    selftest: "brk,frames,irq,timers,smp,ports",
     append: "",
     expect: &[],
     crash_symbol: None,
     uefi: false,
     smmu: false,
+    edu_pair: false,
+    esp_log: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -402,9 +410,14 @@ pub const CASES: &[Case] = &[
     Case {
         name: "smmu-edu",
         smp: 2,
-        selftest: "brk,frames,irq,timers,smp,smmu",
+        selftest: "brk,frames,irq,timers,smp,ports,smmu",
         smmu: true,
         expect: &[
+            (
+                "user",
+                "text",
+                "pcid: ядро не приняло функцию — BAR и окно восстановлены",
+            ),
             SMMU_TEST,
             ("smmu", "two_level", "1"),
             DMA_TESTED,
@@ -418,6 +431,43 @@ pub const CASES: &[Case] = &[
             MEMOBJS_CLEAN,
             PORTS_CLEAN,
             DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    // Две функции edu в одном слоте с общим StreamID и DeviceID (маска RID 0xfff8, ADR 042):
+    // пока одна взята, другая — BUSY; STE и таблица трансляции ITS одни на номер. Маску знает
+    // только учёт ядра (`aid.pci_rid_mask` отладочного ядра; в release кейс пропускается):
+    // QEMU транслирует по настоящему RID, так что проверяется учёт номеров, а не перезапись
+    // STE/ITT в железе.
+    Case {
+        name: "smmu-shared-sid",
+        smp: 2,
+        selftest: "brk,frames,irq,timers,smp,ports,smmu",
+        smmu: true,
+        edu_pair: true,
+        expect: &[
+            (
+                "user",
+                "text",
+                "общий StreamID: вторая функция edu взята только после первой",
+            ),
+            SMMU_TEST,
+            DMA_TESTED,
+            MMU_ON,
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            PORTS_CLEAN,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -429,7 +479,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "smmu-off",
         smp: 2,
-        selftest: "brk,frames,irq,timers,smp",
+        selftest: "brk,frames,irq,timers,smp,ports",
         smmu: true,
         append: "aid.smmu=off",
         expect: &[
@@ -448,6 +498,46 @@ pub const CASES: &[Case] = &[
             MEMOBJS_CLEAN,
             PORTS_CLEAN,
             DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    // Некогерентная платформа (aid.coherent=off, ADR 041): DMA устройствам не разрешается —
+    // DMA_ADDR отказывает, драйверы консоли и диска не запускаются, образ не тронут.
+    Case {
+        name: "dma-noncoherent",
+        smp: 2,
+        append: "aid.coherent=off",
+        expect: &[
+            (
+                "user",
+                "text",
+                "устройства: DMA некогерентных устройств запрещён",
+            ),
+            (
+                "user",
+                "text",
+                "консоль: DMA некогерентного устройства запрещён — драйвер не запущен",
+            ),
+            (
+                "user",
+                "text",
+                "блочное устройство: DMA некогерентного устройства запрещён — драйвер не запущен",
+            ),
+            MMU_ON,
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            MEMOBJS_CLEAN,
+            PORTS_CLEAN,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
             OK,
@@ -480,6 +570,29 @@ pub const CASES: &[Case] = &[
             SLEEPS_CLEAN,
             POLLS_CLEAN,
             DEVICES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    // Тот же путь платы с журналом на томе загрузки (`aid.log=esp`): ядро пишет вывод в ОЗУ и
+    // делает тёплую перезагрузку, aid-boot при следующем запуске сохраняет его в AID/LOG.TXT
+    // и выключает машину — так снимается журнал с платы без последовательного порта.
+    Case {
+        name: "uefi-log",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        uefi: true,
+        esp_log: true,
+        append: "aid.log=esp",
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            MMU_ON,
+            INIT_OK,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
             BRK_OK,
             OK,
         ],

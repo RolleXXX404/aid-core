@@ -129,6 +129,11 @@ static CLAIMS: [SpinLock<Claim>; MAX] = [const {
         msi: None,
     })
 }; MAX];
+/// Взятые функции PCI, занявшие свои StreamID и DeviceID (ADR 042). У разных функций номера
+/// бывают общими (`iommu-map-mask`, `msi-map-mask`), а STE у SMMU и таблица трансляции у ITS
+/// — одни на номер: функция с номером, занятым другой взятой, не берётся (`BUSY`). Номера
+/// заняты от взятия до освобождения целиком (`on_free`), блокировка — внутри `CLAIMS[i]`.
+static ID_OWNERS: SpinLock<[bool; MAX]> = SpinLock::new([false; MAX]);
 static HOSTS: InitCell<[Option<Host>; MAX_PCI_HOSTS]> = InitCell::new();
 /// Блокировки мостов: регистрация функций и запись конфигурации сервисом шины.
 static HOST_LOCKS: [SpinLock<()>; MAX_PCI_HOSTS] = [const { SpinLock::new(()) }; MAX_PCI_HOSTS];
@@ -242,7 +247,7 @@ pub fn pci_host_info(i: u32, what: u64) -> Result<(u64, u64), Error> {
 /// Зарегистрировать функцию `rid` моста устройства `i` (`PCI_ATTACH`): BAR ядро меряет само,
 /// области памяти — в 32-битном окне моста и без пересечений с другими функциями;
 /// декодирование, DMA и MSI функции выключены до её взятия. Номер устройства — в ответе.
-pub fn pci_attach(i: u32, rid: u32) -> Result<u32, Error> {
+pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
     let h = info(i).and_then(|e| e.bridge).ok_or(Error::InvalidArgs)?;
     let host = host(h).ok_or(Error::NotSupported)?;
     let _g = HOST_LOCKS[h as usize].lock();
@@ -303,11 +308,16 @@ pub fn pci_attach(i: u32, rid: u32) -> Result<u32, Error> {
             return Err(Error::Busy);
         }
     }
+    // Заказанный отказ (отладочное ядро): все проверки пройдены, функция не регистрируется.
+    if fault {
+        return Err(Error::NoResources);
+    }
     let e = Entry {
         dev: Device {
             kind: PCI,
             base: regions[0].base,
             size: regions[0].size,
+            coherent: host.host.coherent,
             ..Device::EMPTY
         },
         pci: Some(Pci {
@@ -333,6 +343,34 @@ pub fn region(i: u32, r: u64) -> Result<(u64, u64), Error> {
     Ok((reg.base, reg.size))
 }
 
+/// DMA устройства когерентен с кэшами ЦП: только такой ядро и разрешает — обслуживания кэшей
+/// для DMA нет (ADR 041). `aid.coherent=off` считает некогерентными все.
+pub fn coherent(e: &Entry) -> bool {
+    e.dev.coherent && !crate::bootargs::coherent_off()
+}
+
+/// Признаки устройства для `DEVICE_INFO` (`aid_abi::device::DMA_*`).
+pub fn flags(i: u32) -> Option<u64> {
+    info(i).map(|e| {
+        if coherent(&e) {
+            aid_abi::device::DMA_COHERENT
+        } else {
+            0
+        }
+    })
+}
+
+/// Физические адреса (`DMA_ADDR`) — для устройства `i`: когерентного, не моста и не функции
+/// за SMMU (её DMA — только через домен).
+pub fn dma_direct(i: u32) -> Result<(), Error> {
+    let e = info(i).ok_or(Error::NotFound)?;
+    let behind_smmu = e.pci.is_some_and(|p| p.stream.is_some());
+    if e.bridge.is_some() || behind_smmu || !coherent(&e) {
+        return Err(Error::NotSupported);
+    }
+    Ok(())
+}
+
 /// Взять устройство: capability Mmio и Interrupt — по ссылке, а у устройства за SMMU — ещё
 /// домен DMA (его номер в ответе): поток устройства привязан к пустому домену раньше, чем
 /// функции PCI разрешён DMA. DMA функции PCI — только явный: через домен запущенной SMMU,
@@ -350,13 +388,23 @@ pub fn claim(i: u32, trusted: bool) -> Result<Option<u32>, Error> {
     if !c.free() {
         return Err(Error::Busy);
     }
-    let (domain, master) = match e.pci.map(|p| p.stream) {
-        Some(Some((owner, sid))) if Some(owner) == smmu::phandle() => {
-            (Some(dma::create(i, sid)?), true)
-        }
+    // Некогерентной функции DMA не разрешается вовсе: ни домена, ни права DMA (ADR 041).
+    let incoherent = !coherent(&e);
+    let (sid, master) = match e.pci.map(|p| p.stream) {
+        Some(Some(_)) if incoherent => return Err(Error::NotSupported),
+        Some(Some((owner, sid))) if Some(owner) == smmu::phandle() => (Some(sid), true),
         Some(Some(_)) => return Err(Error::NotSupported),
+        Some(None) if trusted && incoherent => return Err(Error::NotSupported),
         Some(None) => (None, trusted),
         None => (None, false),
+    };
+    take_ids(i, &e)?;
+    let domain = match sid.map(|sid| dma::create(i, sid)).transpose() {
+        Ok(d) => d,
+        Err(err) => {
+            drop_ids(i);
+            return Err(err);
+        }
     };
     c.mmio_refs = 1;
     c.irq_refs = 1;
@@ -366,11 +414,41 @@ pub fn claim(i: u32, trusted: bool) -> Result<Option<u32>, Error> {
     Ok(domain)
 }
 
-/// Устройство освободилось целиком: функции PCI — запретить память и DMA.
+/// Устройство освободилось целиком: функции PCI — запретить память и DMA, отпустить номера.
 fn on_free(i: u32, c: &Claim) {
     if c.free() {
         pci_enable(i, false, false);
+        drop_ids(i);
     }
+}
+
+/// Номера функции `e` (StreamID, DeviceID) — общие с функцией `other`.
+fn shares_ids(e: &Entry, other: &Entry) -> bool {
+    let (Some(a), Some(b)) = (e.pci, other.pci) else {
+        return false;
+    };
+    (a.stream.is_some() && a.stream == b.stream) || (a.devid.is_some() && a.devid == b.devid)
+}
+
+/// Занять номера функции `i` (`e`) под блокировкой её взятия; занятые другой взятой — `BUSY`.
+fn take_ids(i: u32, e: &Entry) -> Result<(), Error> {
+    if e.pci.is_none() {
+        return Ok(());
+    }
+    let mut owners = ID_OWNERS.lock();
+    let busy = (0..count() as u32)
+        .filter(|&j| j != i && owners[j as usize])
+        .filter_map(info)
+        .any(|other| shares_ids(e, &other));
+    if busy {
+        return Err(Error::Busy);
+    }
+    owners[i as usize] = true;
+    Ok(())
+}
+
+fn drop_ids(i: u32) {
+    ID_OWNERS.lock()[i as usize] = false;
 }
 
 pub fn retain_mmio(i: u32) {
@@ -408,31 +486,30 @@ pub fn release_irq(i: u32) {
     let (Some(c), Some(e)) = (CLAIMS.get(i as usize), info(i)) else {
         return;
     };
-    let (target, msi) = {
+    let target = {
         let mut c = c.lock();
         c.irq_refs = c.irq_refs.saturating_sub(1);
         if c.irq_refs != 0 {
             return;
         }
         let target = c.target.take();
-        let msi = c.msi.take();
-        if let Some(v) = &msi {
+        if let Some(v) = c.msi.take() {
             if let Some(pci) = e.pci
                 && let Some(h) = host(pci.host)
             {
                 h.ecam.msi_disable(Bdf::from_rid(pci.rid));
             }
             irq::lpi_unbind(v.lpi);
+            // Под блокировкой взятия, как и заведение (`irq_bind`): DeviceID может быть общим
+            // с другой функцией, и её вектор заводится, только когда номер отпущен (`on_free`).
+            its::unmap_vector(v);
         } else if e.dev.intid >= 32 {
             // Линии нет (INTID 0 у функции PCI и моста) — снимать нечего: 0 — это SGI.
             irq::user_unbind(e.dev.intid);
         }
         on_free(i, &c);
-        (target, msi)
+        target
     };
-    if let Some(v) = msi {
-        its::unmap_vector(v);
-    }
     // Ссылку цели — уже после снятия: обработчик прерывания её больше не увидит.
     if let Some(t) = target {
         t.release();
@@ -516,8 +593,25 @@ fn config_write(e: &Entry, off: u64, width: u64, value: u64) -> Result<(), Error
     if off & 0xfff == pcie::COMMAND && value as u32 & (pcie::CMD_MEMORY | pcie::CMD_MASTER) != 0 {
         return Err(Error::AccessDenied);
     }
+    // Функция не с заголовком типа 0 — мост PCI–PCI (тип 1), CardBus (тип 2, тоже с номерами
+    // шин) или ничего не ответило (все единицы) — только до первой регистрации функции за этим
+    // мостом к хосту (ADR 042): номера шин, окна, BAR, сброс вторичной шины и управление
+    // линком моста задают путь к зарегистрированным функциям. Смена номеров шин сменила бы их
+    // RID (StreamID и DeviceID — а `attached` выше узнаёт функцию по адресу), окно перекрыло бы
+    // чужие области, сброс стёр бы их BAR. Мосты сервис шины настраивает до регистрации.
+    let header = (host.ecam.read32(Bdf::from_rid(rid), pcie::HEADER) >> 16) & 0x7f;
+    if header != 0 && registered(h) {
+        return Err(Error::AccessDenied);
+    }
     host.ecam.write_off(off, value as u32);
     Ok(())
+}
+
+/// У моста к хосту `h` есть зарегистрированная функция.
+fn registered(h: u8) -> bool {
+    (0..count() as u32)
+        .filter_map(|i| info(i).and_then(|e| e.pci))
+        .any(|p| p.host == h)
 }
 
 /// Привязать прерывание устройства к цели (её ссылку привязка уже держит); прежняя цель —

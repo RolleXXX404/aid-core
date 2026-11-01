@@ -37,6 +37,7 @@ impl Expected {
     }
 }
 
+#[derive(Clone)]
 pub struct RunOptions {
     pub machine: Machine,
     pub level: Option<IsaLevel>,
@@ -46,6 +47,9 @@ pub struct RunOptions {
     pub echo: bool,
     /// Загрузка через EDK2 и aid-boot (раздел 5.1).
     pub uefi: bool,
+    /// Журнал на ESP (`aid.log=esp`, путь UEFI): ядро пишет вывод в ОЗУ и перезагружается,
+    /// загрузчик сохраняет его в `AID/LOG.TXT`; после прогона файл сверяется.
+    pub esp_log: bool,
 }
 
 /// Каталог ESP для настоящей платы (раздел 5.1): загрузчик по пути съёмного носителя,
@@ -152,6 +156,10 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     };
     let mut machine = opts.machine.clone();
     machine.append = bootargs(opts.selftest.as_deref(), opts.halt, &machine.append);
+    if opts.esp_log {
+        machine.append = format!("{} aid.log=esp", machine.append).trim().to_string();
+        machine.reboot = true;
+    }
     machine.initrd = Some(built.package.clone());
     machine.console = console_files(root);
     machine.disk = disk_file(root);
@@ -163,9 +171,16 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         }
     }
     let outcome = qemu::run(&machine, &built.image, &[], opts.echo);
+    if opts.esp_log {
+        check_esp_log(&root.join("target").join("aidctl").join("esp"), &mut r);
+    }
     if outcome.event("init").is_some() {
-        check_console(root, &machine.console, &mut r);
-        check_disk(root, &machine, &mut r);
+        if dma_allowed(&machine) {
+            check_console(root, &machine.console, &mut r);
+            check_disk(root, &machine, &mut r);
+        } else {
+            check_no_dma(root, &machine, &mut r);
+        }
     }
     let expected = Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""));
     let data = analyze(root, &built.elf, &outcome, expected, &mut r);
@@ -173,6 +188,64 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         .with("image", built.to_json(root))
         .with("qemu", machine.args(&built.image).join(" "));
     r
+}
+
+/// Файл каталога `dir` без учёта регистра: FAT регистр имён не хранит (vvfat QEMU отдаёт
+/// хосту созданные гостем файлы строчными).
+fn find_ci(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+}
+
+/// Журнал ядра, который `aid-boot` сохранил на ESP после тёплой перезагрузки
+/// (`aid.log=esp`): итог ядра «done», контрольная сумма сошлась, копия DT платы записана;
+/// `PENDING.TXT` удалён — или его метка уже в первой строке `LOG.TXT` (vvfat QEMU удаления
+/// гостя на хост не переносит) (`AID-TST-0009`).
+pub fn check_esp_log(esp: &Path, r: &mut Report) {
+    let aid = esp.join("AID");
+    let read = |name: &str| {
+        find_ci(&aid, name)
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let log = read("LOG.TXT").unwrap_or_default();
+    let head = log.lines().next().unwrap_or("");
+    let mut problems = Vec::new();
+    if log.is_empty() {
+        problems.push("нет AID/LOG.TXT".to_string());
+    } else {
+        if !head.contains("state=done") || !head.contains("checksum=ok") {
+            problems.push(format!("заголовок: {head}"));
+        }
+        if !log.contains("@aid:done status=ok") {
+            problems.push("в журнале нет @aid:done status=ok".to_string());
+        }
+    }
+    if let Some(pending) = read("PENDING.TXT") {
+        let id = pending.split_whitespace().nth(2).unwrap_or("?");
+        if !head.contains(&format!("id={id} ")) {
+            problems.push(format!("AID/PENDING.TXT (метка {id}) остался без сохранённого журнала"));
+        }
+    }
+    if find_ci(&aid, "BOARD.DTB").is_none() {
+        problems.push("нет AID/BOARD.DTB".to_string());
+    }
+    if problems.is_empty() {
+        r.ok(
+            "журнал на ESP",
+            format!("AID/LOG.TXT — {} байт: {head}", log.len()),
+        );
+    } else {
+        r.error("AID-TST-0009", "журнал ядра на ESP не сохранён как надо")
+            .details = problems;
+    }
 }
 
 fn event_json(e: &Event) -> Json {
@@ -203,6 +276,14 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
         if let Some(e) = out.event(name) {
             data.set(name, event_json(e));
         }
+    }
+    // Машинные строки пишет только ядро: программа, сумевшая начать строку журнала, могла бы
+    // подделать любой итог (init пишет попытку — `@aid:forged`).
+    if out.events_named("forged").next().is_some() {
+        r.error(
+            "AID-RUN-0007",
+            "программа EL0 подделала машинную строку журнала (@aid:forged)",
+        );
     }
     data.set(
         "cpus",
@@ -432,6 +513,54 @@ pub fn check_disk(root: &Path, machine: &Machine, r: &mut Report) {
                 "в образе {} нет записанного init (секторы с {})",
                 crate::util::rel(root, path),
                 blk::WRITE_SECTOR
+            ),
+        );
+    }
+}
+
+/// Запуск с `aid.coherent=off` (ADR 041): DMA устройств запрещён — драйверы консоли и диска
+/// не запускаются.
+pub fn dma_allowed(machine: &Machine) -> bool {
+    !machine
+        .append
+        .split_whitespace()
+        .any(|t| t == "aid.coherent=off")
+}
+
+/// DMA запрещён: в консоль ничего не выведено, образ диска не тронут.
+pub fn check_no_dma(root: &Path, machine: &Machine, r: &mut Report) {
+    use aid_abi::blk;
+    let printed = machine.console.as_ref().is_some_and(|(_, out)| {
+        std::fs::read_to_string(out)
+            .unwrap_or_default()
+            .contains("AID: консоль")
+    });
+    let disk = machine.disk.as_ref().filter(|_| machine.uefi.is_none());
+    let written = disk.is_some_and(|path| {
+        let img = std::fs::read(path).unwrap_or_default();
+        let at = (blk::WRITE_SECTOR * blk::SECTOR) as usize;
+        let len = blk::WRITE_COUNT as usize * blk::SECTOR as usize;
+        img.get(at..at + len)
+            .is_none_or(|w| w.iter().any(|&b| b != 0))
+    });
+    if !printed && !written {
+        r.ok(
+            "DMA запрещён",
+            format!(
+                "некогерентные устройства: консоль пуста, образ {} не тронут",
+                disk.map_or("—".to_string(), |p| crate::util::rel(root, p))
+            ),
+        );
+    } else {
+        r.error(
+            "AID-TST-0006",
+            format!(
+                "DMA некогерентного устройства прошёл: {}",
+                if printed {
+                    "вывод в консоль"
+                } else {
+                    "запись в образ диска"
+                }
             ),
         );
     }

@@ -125,6 +125,23 @@ pub fn run() {
             }
         }
     }
+    if tests & bootargs::SELFTEST_PORTS != 0 {
+        match crate::port::selftest().and_then(|()| crate::process::selftest()) {
+            Ok(()) => {
+                kprintln!(
+                    "Самопроверка ports: закрытие с забранным потоком в очереди не отдаёт слот; у наблюдателя одна выдача, исход — по поколению; цель-уведомление — с поколением; пересоздание процесса не теряет закрепления его памяти"
+                );
+                kprintln!("@aid:selftest name=ports result=ok");
+            }
+            Err(why) => {
+                kprintln!("Самопроверка ports: ОШИБКА — {why}");
+                kprintln!(
+                    "@aid:selftest name=ports result=fail reason={}",
+                    Quoted(why)
+                );
+            }
+        }
+    }
     if tests & bootargs::SELFTEST_SMMU != 0 {
         match smmu_check() {
             Ok(r) => {
@@ -387,6 +404,7 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
     #[cfg(debug_assertions)]
     if result.is_ok() {
         smmu_fault_paths(sid)?;
+        crate::dma::held_selftest(sid)?;
     }
     result.map(|faults| SmmuReport {
         sid,

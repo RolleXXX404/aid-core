@@ -6,19 +6,50 @@
 //!
 //! Сообщения — ASCII: консоль прошивки (в том числе последовательная) кириллицу показывает
 //! не всегда. После выхода из Boot Services сообщить некуда — до него проверяется всё.
+//!
+//! Журнал на томе загрузки (`aid.log=esp` в параметрах, для плат без последовательного
+//! порта): копия DT платы — в `\AID\BOARD.DTB`; буфер журнала ядра в ОЗУ
+//! (`aid_bootinfo::memlog`, свой вид памяти — для ядра это резерв) и его адрес — в
+//! `\AID\PENDING.TXT` (с меткой запуска). Ядро в конце делает тёплую перезагрузку; при
+//! следующем запуске загрузчик видит `PENDING.TXT`, сохраняет буфер в `\AID\LOG.TXT` (первая
+//! строка — с той же меткой), удаляет `PENDING.TXT` и выключает машину — ядро второй раз не
+//! запускается (перезагрузка не зациклится). Не удалился `PENDING.TXT` — метка в `LOG.TXT`
+//! скажет, что журнал уже сохранён, и сохранённое не затрётся.
 #![no_std]
 #![no_main]
 
 mod uefi;
 
-use aid_bootinfo::{Builder, FLAG_UEFI, HEADER, MemKind, MemRegion, REGION};
+use aid_bootinfo::{Builder, FLAG_UEFI, HEADER, MemKind, MemRegion, REGION, memlog};
 use uefi::{Efi, Handle, LOAD_ERROR, NOT_FOUND, PAGE, Status, SystemTable};
 
 const KERNEL: &str = "\\AID\\AID.IMG";
 const BUNDLE: &str = "\\AID\\BOOT.PKG";
 const CMDLINE: &str = "\\AID\\CMDLINE.TXT";
+/// Журнал на томе загрузки (`aid.log=esp`).
+const LOG_FLAG: &str = "aid.log=esp";
+const PENDING: &str = "\\AID\\PENDING.TXT";
+const LOG: &str = "\\AID\\LOG.TXT";
+const BOARD_DTB: &str = "\\AID\\BOARD.DTB";
+/// DT платы с тома — если прошивка своего не дала (режим ACPI): например, DTB из образа ОС
+/// производителя платы.
+const DT_FILE: &str = "\\AID\\DT.DTB";
+/// Сколько показывать сообщение об отказе, прежде чем выключить машину.
+const FAIL_PAUSE_US: usize = 30_000_000;
+/// Буфер журнала ядра вместе с заголовком.
+const LOG_SIZE: usize = 1 << 20;
+/// Вид памяти буфера журнала — из диапазона загрузчиков ОС (0x8000_0000 и выше): в карте
+/// памяти для ядра он «резерв».
+const LOG_MEMTYPE: u32 = 0x8000_4149;
+/// Границы буфера журнала — кратны наибольшей грануле страниц: соседние участки ядро не урежет.
+const LOG_ALIGN: usize = 64 << 10;
 /// Образ ядра — с границы 2 МиБ (протокол arm64 Image).
 const KERNEL_ALIGN: usize = 2 << 20;
+/// Загрузочный пакет — с границы и длиной, кратными наибольшей грануле страниц (64 КиБ):
+/// ядро отображает ОЗУ участками, урезанными до гранулы, и пакет должен лечь в урезанное
+/// целиком (иначе «загрузочный пакет вне ОЗУ» — так было при 16 КиБ, когда буфер журнала
+/// сдвинул раскладку памяти).
+const BUNDLE_ALIGN: usize = 64 << 10;
 /// Место под карту памяти в блоке BootInfo: записей.
 const MAP_ROOM: usize = 512;
 /// Запас буфера карты памяти UEFI сверх текущего размера, байт.
@@ -32,7 +63,12 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
     match prepare(&efi) {
         Ok(ready) => ready.start(efi),
         Err(status) => {
-            efi.print("aid-boot: boot failed, returning to firmware\n");
+            // Не возвращаться в прошивку: иная (CIX P1) тогда перезагружает машину и снова
+            // запускает загрузчик — отказ по кругу. Сообщение — прочесть, машину — выключить.
+            efi.print("aid-boot: boot failed; powering off in 30 seconds\n");
+            efi.stall(FAIL_PAUSE_US);
+            let _ = efi.shutdown();
+            efi.print("aid-boot: the firmware did not power off - returning to it\n");
             status
         }
     }
@@ -42,6 +78,8 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
 struct Ready {
     kernel: (u64, usize),
     bundle: (u64, usize),
+    /// Заголовок буфера журнала (если он есть) — очистить из кэшей вместе с остальным.
+    memlog: Option<u64>,
     block: u64,
     builder: Builder<'static>,
     map: &'static mut [u8],
@@ -50,6 +88,15 @@ struct Ready {
 fn prepare(efi: &Efi) -> Result<Ready, Status> {
     efi.disable_watchdog();
     let root = efi.boot_volume()?;
+    let cmd = root.read(efi, CMDLINE, PAGE, 0).ok();
+    let cmdline = cmd
+        .as_ref()
+        .and_then(|(_, b, n)| core::str::from_utf8(&b[..*n]).ok())
+        .map_or("", str::trim);
+    let mut log_mode = cmdline.split_ascii_whitespace().any(|t| t == LOG_FLAG);
+    if log_mode && root.exists(PENDING) {
+        log_mode = settle_pending(efi, &root)?;
+    }
     let (mut kbase, mut kbuf, klen) = root.read(efi, KERNEL, KERNEL_ALIGN, 0)?;
     let image_size = arm64_image_size(&kbuf[..klen]).ok_or(LOAD_ERROR)?;
     if image_size > kbuf.len() {
@@ -57,15 +104,28 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
         // памятью загрузчика — после выхода из Boot Services она свободна.
         (kbase, kbuf, _) = root.read(efi, KERNEL, KERNEL_ALIGN, image_size)?;
     }
-    let (pbase, _, plen) = root.read(efi, BUNDLE, PAGE, 0)?;
-    let cmd = root.read(efi, CMDLINE, PAGE, 0).ok();
-    let cmdline = cmd
-        .as_ref()
-        .and_then(|(_, b, n)| core::str::from_utf8(&b[..*n]).ok())
-        .map_or("", str::trim);
-    let Some(dtb) = efi.dtb() else {
-        efi.print("aid-boot: no device tree from firmware (ACPI-only boot is not supported yet)\n");
+    let (pbase, _, plen) = root.read(efi, BUNDLE, BUNDLE_ALIGN, 0)?;
+    let from_file = root.read(efi, DT_FILE, PAGE, 0).ok().and_then(|(_, b, n)| {
+        let b: &'static [u8] = b;
+        fdt_blob(&b[..n])
+    });
+    let Some(dtb) = efi.dtb().or(from_file) else {
+        efi.print("aid-boot: no device tree from firmware and no \\AID\\DT.DTB on the volume\n");
+        efi.print("aid-boot: select Device Tree in the firmware setup (System Table Selection),\n");
+        efi.print("aid-boot: or put the board DTB as \\AID\\DT.DTB (ACPI-only boot is not supported yet)\n");
+        if log_mode {
+            let note: &[u8] = b"aid-boot: no device tree from firmware and no \\AID\\DT.DTB on the volume - select Device Tree in the firmware setup (System Table Selection), or put the board DTB as \\AID\\DT.DTB; ACPI-only boot is not supported yet\n";
+            let _ = root.write(LOG, &[note]);
+        }
         return Err(NOT_FOUND);
+    };
+    if efi.dtb().is_none() {
+        efi.print("aid-boot: the firmware gave no device tree - using \\AID\\DT.DTB\n");
+    }
+    let memlog = if log_mode {
+        start_log(efi, &root, dtb)
+    } else {
+        None
     };
     let len = HEADER + dtb.len() + cmdline.len() + 16 + MAP_ROOM * REGION;
     let (bbase, block) = efi.allocate(len, PAGE)?;
@@ -82,11 +142,15 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     }
     b.set_flags(FLAG_UEFI);
     b.set_entry_el(uefi::current_el());
+    if let Some(addr) = memlog {
+        b.set_log(addr, LOG_SIZE as u64);
+    }
     let (_, map) = efi.allocate(efi.memory_map_size() + MAP_SLACK, PAGE)?;
     efi.print("aid-boot: kernel, boot package and device tree loaded; starting the kernel\n");
     Ok(Ready {
         kernel: (kbase, kbuf.len()),
         bundle: (pbase, plen),
+        memlog,
         block: bbase,
         builder: b,
         map,
@@ -98,6 +162,7 @@ impl Ready {
         let Ready {
             kernel,
             bundle,
+            memlog,
             block,
             mut builder,
             map,
@@ -121,10 +186,230 @@ impl Ready {
         uefi::flush_range(kernel.0, kernel.1);
         uefi::flush_range(block, size);
         uefi::flush_range(bundle.0, bundle.1);
+        if let Some(addr) = memlog {
+            // Весь буфер, а не только заголовок: обнулён он через кэш, и грязные строки,
+            // вытесненные позже, легли бы поверх того, что ядро пишет мимо кэша.
+            uefi::flush_range(addr, LOG_SIZE);
+        }
         // SAFETY: Boot Services закрыты, образ ядра, BootInfo и пакет очищены из кэшей, код
         // загрузчика — в тождественной карте UEFI.
         unsafe { uefi::enter(kernel.0, block) }
     }
+}
+
+/// Журнал на томе загрузки: копия DT платы, буфер журнала ядра с пустым заголовком и его
+/// адрес в `PENDING.TXT`. `None` — записать на том не вышло: ядро запустится без журнала
+/// (и выключит машину, как обычно, а не перезагрузит её).
+fn start_log(efi: &Efi, root: &uefi::Dir, dtb: &[u8]) -> Option<u64> {
+    if root.write(BOARD_DTB, &[dtb]).is_err() {
+        efi.print("aid-boot: cannot write \\AID\\BOARD.DTB\n");
+    }
+    let (addr, buf) = efi.allocate_aligned(LOG_SIZE, LOG_ALIGN, LOG_MEMTYPE).ok()?;
+    buf[..memlog::HEADER].copy_from_slice(&memlog::header((LOG_SIZE - memlog::HEADER) as u32));
+    // Метка запуска — следующая за последней известной (в `LOG.TXT` и `PENDING.TXT`): метки не
+    // повторяются, даже если буфер снова лёг по тому же адресу, — иначе новый журнал сочли
+    // бы уже сохранённым, и ядро перезагружалось бы по кругу.
+    let id = last_id(efi, root).wrapping_add(1).max(1);
+    let mut line = Line::new();
+    line.hex(addr)
+        .text(" ")
+        .hex(LOG_SIZE as u64)
+        .text(" ")
+        .hex(id)
+        .text("\n");
+    // Записанное — перечитать: журнал включается, только если `PENDING.TXT` точно на томе
+    // (иначе ядро перезагрузится, а сохранять будет нечего).
+    let written = root.write(PENDING, &[line.bytes()]).is_ok()
+        && root
+            .read(efi, PENDING, PAGE, 0)
+            .is_ok_and(|(_, b, n)| b[..n] == *line.bytes());
+    if !written {
+        let _ = root.delete(PENDING);
+        efi.print("aid-boot: cannot write \\AID\\PENDING.TXT - kernel log disabled\n");
+        return None;
+    }
+    efi.print("aid-boot: kernel log goes to RAM; after a warm reset it is saved to \\AID\\LOG.TXT\n");
+    Some(addr)
+}
+
+/// Последняя метка запуска: из первой строки `LOG.TXT` (`id=0x…`) и из `PENDING.TXT` (третье
+/// слово) — бо́льшая; нет ни той, ни другой — 0.
+fn last_id(efi: &Efi, root: &uefi::Dir) -> u64 {
+    let read = |path: &str| root.read(efi, path, PAGE, 0).ok();
+    let from_log = read(LOG).and_then(|(_, b, n)| log_id(&b[..n]));
+    let from_pending = read(PENDING).and_then(|(_, b, n)| parse_pending(&b[..n]).map(|p| p.2));
+    from_log.unwrap_or(0).max(from_pending.unwrap_or(0))
+}
+
+/// Метка запуска из первой строки `LOG.TXT` (`id=0x…`).
+fn log_id(log: &[u8]) -> Option<u64> {
+    let first = log.split(|&c| c == b'\n').next()?;
+    let text = core::str::from_utf8(first).ok()?;
+    parse_hex(text.split_ascii_whitespace().find_map(|w| w.strip_prefix("id="))?)
+}
+
+/// `PENDING.TXT`: адрес буфера, его размер и метка запуска.
+fn parse_pending(file: &[u8]) -> Option<(u64, usize, u64)> {
+    let text = core::str::from_utf8(file).ok()?;
+    let mut words = text.split_ascii_whitespace();
+    let addr = parse_hex(words.next()?)?;
+    let size = usize::try_from(parse_hex(words.next()?)?).ok()?;
+    let id = parse_hex(words.next()?)?;
+    (size > memlog::HEADER && size <= LOG_SIZE).then_some((addr, size, id))
+}
+
+/// Прошлый запуск оставил `PENDING.TXT`. Его журнал ещё не сохранён — сохранить в `LOG.TXT`
+/// и выключить машину (ядро второй раз не запускается). Иначе — убрать `PENDING.TXT`; ответ —
+/// можно ли снова вести журнал (`false` — том не даёт убрать файл: ядро пойдёт без журнала и
+/// без перезагрузки, а не будет каждый раз сохранять одно и то же). `Err` — машина не
+/// выключилась: вернуться в прошивку.
+fn settle_pending(efi: &Efi, root: &uefi::Dir) -> Result<bool, Status> {
+    let file = root.read(efi, PENDING, PAGE, 0).ok();
+    let Some((addr, size, id)) = file.as_ref().and_then(|(_, b, n)| parse_pending(&b[..*n]))
+    else {
+        // Испорчен: `LOG.TXT` (может быть, сохранённый) не трогаем.
+        efi.print("aid-boot: \\AID\\PENDING.TXT is unreadable - removing it\n");
+        return Ok(root.delete(PENDING).is_ok());
+    };
+    // Старый буфер — занять сразу, до любых своих выделений (чтение `LOG.TXT` в том числе):
+    // прошивка выделяет сверху вниз и могла бы положить файл на него.
+    let old = efi.claim_old(addr, size);
+    let saved = root
+        .read(efi, LOG, PAGE, 0)
+        .is_ok_and(|(_, b, n)| log_id(&b[..n]) == Some(id));
+    if saved {
+        return Ok(root.delete(PENDING).is_ok());
+    }
+    let mut head = Line::new();
+    head.text("aid-boot: id=").hex(id).text(" ");
+    let mut data: &[u8] = &[];
+    let room = (size - memlog::HEADER) as u32;
+    match old.as_ref().map(|o| o.bytes()) {
+        Some(bytes) => match memlog::parse(&bytes[..memlog::HEADER], room) {
+            Some(f) => {
+                data = &bytes[memlog::HEADER..memlog::HEADER + f.len as usize];
+                let sum_ok = memlog::sum(memlog::SUM_INIT, data) == f.sum;
+                head.text("kernel log of the previous boot: state=")
+                    .text(match f.state {
+                        memlog::STATE_DONE => "done",
+                        memlog::STATE_PANIC => "panic",
+                        _ => "running (hang or reset before the end)",
+                    })
+                    .text(", bytes=")
+                    .dec(u64::from(f.len))
+                    .text(", checksum=")
+                    .text(if sum_ok {
+                        "ok"
+                    } else {
+                        "MISMATCH (part of it may be overwritten)"
+                    })
+                    .text(if f.flags & memlog::FLAG_TRUNCATED != 0 {
+                        ", truncated"
+                    } else {
+                        ""
+                    })
+                    .text(", region ")
+                    .hex(addr)
+                    .text("\n\n");
+            }
+            None => {
+                head.text("no kernel log at ")
+                    .hex(addr)
+                    .text(": RAM did not survive the reset, or the kernel never started\n");
+            }
+        },
+        None => {
+            head.text("kernel log region ")
+                .hex(addr)
+                .text(" is in use by the firmware after the reset - not read\n");
+        }
+    }
+    if root.write(LOG, &[head.bytes(), data]).is_err() {
+        efi.print("aid-boot: could not write \\AID\\LOG.TXT - booting without the kernel log\n");
+        let _ = root.delete(PENDING);
+        return Ok(false);
+    }
+    // Не удалился — не страшно: метка в `LOG.TXT` скажет следующему запуску, что сохранено.
+    let _ = root.delete(PENDING);
+    efi.print("aid-boot: kernel log saved to \\AID\\LOG.TXT; powering off\n");
+    efi.stall(3_000_000);
+    let status = efi.shutdown();
+    efi.print("aid-boot: the firmware did not power off - returning to it\n");
+    Err(status)
+}
+
+/// Строка до 512 байт без выделения памяти: текст и числа.
+struct Line {
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl Line {
+    fn new() -> Line {
+        Line {
+            buf: [0; 512],
+            len: 0,
+        }
+    }
+
+    fn text(&mut self, s: &str) -> &mut Line {
+        for &b in s.as_bytes() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        self
+    }
+
+    fn hex(&mut self, v: u64) -> &mut Line {
+        self.text("0x");
+        let digits = b"0123456789abcdef";
+        let mut started = false;
+        for shift in (0..16).rev() {
+            let d = ((v >> (shift * 4)) & 0xf) as usize;
+            if d != 0 || started || shift == 0 {
+                started = true;
+                let c = [digits[d]];
+                self.text(core::str::from_utf8(&c).unwrap_or("?"));
+            }
+        }
+        self
+    }
+
+    fn dec(&mut self, mut v: u64) -> &mut Line {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        loop {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.text(core::str::from_utf8(&tmp[i..]).unwrap_or("?"))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// Блоб FDT из файла: магия и длина из заголовка (не больше файла и 16 МиБ).
+fn fdt_blob(file: &'static [u8]) -> Option<&'static [u8]> {
+    if file.len() < 40 || file[..4] != [0xd0, 0x0d, 0xfe, 0xed] {
+        return None;
+    }
+    let total = u32::from_be_bytes([file[4], file[5], file[6], file[7]]) as usize;
+    (40..=(16 << 20).min(file.len()))
+        .contains(&total)
+        .then(|| &file[..total])
+}
+
+/// `0x…` → число.
+fn parse_hex(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.strip_prefix("0x")?, 16).ok()
 }
 
 /// Длина образа в памяти из заголовка arm64 Image (`image_size`, с .bss); 0 — длина файла.

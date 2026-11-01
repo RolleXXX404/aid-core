@@ -7,6 +7,12 @@
 //! устройства, RID и идентификаторы (по 4 байта); последняя запись — номер `END` и число
 //! функций. Включить функции память или DMA сервис не может: это делает ядро, когда функцию
 //! берёт драйвер.
+//!
+//! Назначение и регистрация функции — целиком или никак (ADR 041): ядро не приняло функцию
+//! — её BAR получают прежние значения, окно — прежнее начало свободного места, а
+//! декодирование остаётся выключенным. Проверочная команда супервизора `attach-fault` (первым
+//! сообщением в канал) заказывает у отладочного ядра отказ первой регистрации — после отката
+//! функция регистрируется заново и ложится туда же, куда легла бы без отказа.
 #![no_std]
 #![no_main]
 
@@ -82,24 +88,38 @@ fn size_bars(host: u64, off: u64) -> [Bar; BARS] {
 /// Назначить BAR памяти функции (её конфигурация — с `off`) в окне `[*next, end)`, каждый —
 /// выровненный на свой размер. Целиком или никак: сначала замер (значения BAR тут же
 /// восстанавливаются), затем расчёт, и только он удался — запись адресов и сдвиг `next`.
-/// `false` — не поместились: BAR и `next` прежние. Декодирование функции остаётся
-/// выключенным — его включает ядро, когда функцию берёт драйвер.
-fn assign(host: u64, off: u64, next: &mut u64, end: u64) -> bool {
+/// Ответ — прежние значения BAR (для отката); `None` — не поместились или запись
+/// конфигурации отказала: BAR и `next` прежние. Декодирование функции остаётся выключенным —
+/// его включает ядро, когда функцию берёт драйвер.
+fn assign(host: u64, off: u64, next: &mut u64, end: u64) -> Option<[u32; BARS]> {
     let cmd = read(host, off + COMMAND) & 0xffff;
-    put(host, off + COMMAND, cmd & !CMD_DECODE);
+    if !put(host, off + COMMAND, cmd & !CMD_DECODE) {
+        return None;
+    }
+    let saved: [u32; BARS] = core::array::from_fn(|i| read(host, off + BAR0 + 4 * i as u64));
     let bars = size_bars(host, off);
-    let Some((at, top)) = place_bars(&bars, *next, end) else {
-        return false;
-    };
+    let (at, top) = place_bars(&bars, *next, end)?;
+    let mut written = true;
     for (i, b) in bars.iter().enumerate().filter(|(_, b)| b.size != 0) {
         let reg = off + BAR0 + 4 * i as u64;
-        put(host, reg, at[i] as u32);
+        written &= put(host, reg, at[i] as u32);
         if b.wide {
-            put(host, reg + 4, (at[i] >> 32) as u32);
+            written &= put(host, reg + 4, (at[i] >> 32) as u32);
         }
     }
+    if !written {
+        restore(host, off, &saved);
+        return None;
+    }
     *next = top;
-    true
+    Some(saved)
+}
+
+/// Вернуть BAR функции прежние значения (декодирование выключено — адреса ничему не мешают).
+fn restore(host: u64, off: u64, saved: &[u32; BARS]) {
+    for (i, &v) in saved.iter().enumerate() {
+        put(host, off + BAR0 + 4 * i as u64, v);
+    }
 }
 
 /// Точка входа: ядро передаёт в x0 адрес стартового сообщения.
@@ -128,6 +148,13 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     }
     let (mut next, end) = (base, base + size);
     let mut found = 0u32;
+    // Проверочная команда супервизора — первым сообщением, если есть.
+    let mut cmd = [0u8; 16];
+    let r = syscall8(
+        sys::CHANNEL_READ,
+        [ch, cmd.as_mut_ptr() as u64, cmd.len() as u64, 0, 0, 0, 0, 0],
+    );
+    let mut fault_once = ok(r) && &cmd[..r[1] as usize] == b"attach-fault";
     for dev in 0..32u64 {
         for func in 0..8u64 {
             let off = (dev << 15) | (func << 12);
@@ -144,15 +171,33 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 write(log, "pcid: мост — шины за ним пока не обходятся");
             } else if class != CLASS_HOST_BRIDGE {
                 let rid = ((bus as u32) << 8) | ((dev as u32) << 3) | func as u32;
-                if !assign(host, off, &mut next, end) {
-                    write(log, "pcid: BAR функции не поместились в 32-битное окно");
-                } else {
-                    let r = syscall(sys::PCI_ATTACH, [host, u64::from(rid), 0, 0]);
+                loop {
+                    let before = next;
+                    let Some(saved) = assign(host, off, &mut next, end) else {
+                        write(log, "pcid: BAR функции не поместились в 32-битное окно");
+                        break;
+                    };
+                    let fault = if core::mem::take(&mut fault_once) {
+                        pci::ATTACH_FAULT
+                    } else {
+                        0
+                    };
+                    let r = syscall(sys::PCI_ATTACH, [host, u64::from(rid), fault, 0]);
                     if ok(r) {
                         report(ch, r[1] as u32, rid, ids);
                         found += 1;
-                    } else {
-                        write(log, "pcid: ядро не приняло функцию");
+                        break;
+                    }
+                    // Ядро не приняло: BAR и окно — как до назначения.
+                    restore(host, off, &saved);
+                    next = before;
+                    write(
+                        log,
+                        "pcid: ядро не приняло функцию — BAR и окно восстановлены",
+                    );
+                    // Повтор — только после заказанного отказа.
+                    if fault == 0 {
+                        break;
                     }
                 }
             }

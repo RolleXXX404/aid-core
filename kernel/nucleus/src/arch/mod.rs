@@ -705,6 +705,13 @@ pub fn dcache_clean(start: usize, end: usize) {
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
+/// Все записи завершены во всей системе (DSB SY) — например, до перезагрузки, после
+/// которой их прочтёт загрузчик.
+pub fn dsb_sy() {
+    // SAFETY: только барьер.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
 /// Записи в память видны другим ЦП-ядрам раньше последующего сигнала (DSB ISHST).
 pub fn dsb_ishst() {
     // SAFETY: только барьер.

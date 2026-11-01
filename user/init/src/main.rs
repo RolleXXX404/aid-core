@@ -16,7 +16,7 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use aid_abi::{
     ABI_VERSION, ANY_CORE, Error, blk, channel, exception, features, obj, port, process_state,
@@ -362,6 +362,11 @@ fn sleep_ns(clock: u64, ns: u64) {
 
 /// Дождаться завершения потоков (не дольше 10 с).
 fn wait_dead(clock: u64, handles: &[u64]) -> bool {
+    wait_dead_bounded(clock, handles, 10_000_000_000)
+}
+
+/// `wait_dead` с явным сроком: для фаззера он зависит от его бюджета (прогон длиннее 10 с).
+fn wait_dead_bounded(clock: u64, handles: &[u64], bound_ns: u64) -> bool {
     let t0 = now(clock);
     loop {
         if handles
@@ -370,7 +375,7 @@ fn wait_dead(clock: u64, handles: &[u64]) -> bool {
         {
             return true;
         }
-        if now(clock).saturating_sub(t0) > 10_000_000_000 {
+        if now(clock).saturating_sub(t0) > bound_ns {
             return false;
         }
         call1(sys::THREAD_YIELD, 0);
@@ -1548,6 +1553,50 @@ fn process_code(clock: u64, proc_h: u64, th: u64) -> Option<i64> {
     }
 }
 
+/// Обработчик исключений у потока и процесса, так и не запущенных (ADR 042): их освобождение
+/// отпускает и ссылку на точку входа обработчика. Кругов больше, чем точек входа в таблице
+/// ядра (128): утечка её исчерпала бы.
+fn exc_handler_leak_test(t: &mut Checks, proc_h: u64) {
+    // Повторов больше, чем точек входа в таблице: утечка по кругу её исчерпает.
+    const ROUNDS: usize = 130;
+    let mut released = true;
+    for _ in 0..ROUNDS {
+        let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+        let th = new_handle(syscall(
+            sys::THREAD_CREATE,
+            [proc_h, 0x10_0000, 0x20_0000, 0],
+        ));
+        released = ep != 0 && th != 0 && ok(syscall(sys::EXCEPTION_SET, [th, ep, 0, 0]));
+        close(th);
+        close(ep);
+        if !released {
+            break;
+        }
+    }
+    t.check(
+        "обработчик исключений не запущенного потока отпускается вместе с ним",
+        released,
+    );
+    let name = b"exc-leak";
+    for _ in 0..ROUNDS {
+        let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+        let child = new_handle(syscall(
+            sys::PROCESS_CREATE,
+            [proc_h, name.as_ptr() as u64, name.len() as u64, 0],
+        ));
+        released = ep != 0 && child != 0 && ok(syscall(sys::EXCEPTION_SET, [child, ep, 0, 0]));
+        close(child);
+        close(ep);
+        if !released {
+            break;
+        }
+    }
+    t.check(
+        "обработчик исключений не запущенного процесса отпускается вместе с ним",
+        released,
+    );
+}
+
 /// Исключения как сообщения (8.4): точка останова в процессе probe приходит обработчику
 /// init сообщением; обработчик продолжает поток или завершает процесс. Без обработчика
 /// процесс завершает ядро. init при этом продолжает работу.
@@ -1574,6 +1623,16 @@ fn exception_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
                 ok(syscall(sys::EXCEPTION_SET, [proc_h, handler, 0, 0])),
             );
         }
+        // Поток, созданный, но не запущенный: после смерти процесса его запуск — отказ, процесс
+        // его не учитывает (ADR 042).
+        let spare = if mode == 2 {
+            new_handle(syscall(
+                sys::THREAD_CREATE,
+                [proc_h, 0x10_0000, 0x20_0000, 0],
+            ))
+        } else {
+            0
+        };
         if mode == 3 {
             // probe получает capability на себя и заводит поток, который ждёт вечно.
             let gift = new_handle(dup(proc_h, rights::MANAGE | rights::TRANSFER));
@@ -1613,6 +1672,25 @@ fn exception_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
                         "продолженный процесс завершился сам (код 0)",
                         process_code(clock, proc_h, th) == Some(0),
                     );
+                    // Адресное пространство завершённого процесса не меняется (ADR 042):
+                    // ссылка держит слот, а не жизнь, и регион, добавленный после разбора,
+                    // достался бы новому процессу в том же слоте.
+                    let mo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+                    let rw = vm::PROT_READ | vm::PROT_WRITE;
+                    t.check(
+                        "ASPACE_MAP/UNMAP/PROTECT в завершённый процесс — BAD_STATE",
+                        failed_with(
+                            aspace_map(proc_h, mo, vm::MAP_BASE, 0, vm::ALIGN, rw),
+                            Error::BadState,
+                        ) && failed_with(
+                            aspace_unmap(proc_h, vm::MAP_BASE, vm::ALIGN),
+                            Error::BadState,
+                        ) && failed_with(
+                            aspace_protect(proc_h, vm::MAP_BASE, vm::ALIGN, vm::PROT_READ),
+                            Error::BadState,
+                        ),
+                    );
+                    close(mo);
                 } else {
                     ipc(
                         sys::IPC_REPLY,
@@ -1627,10 +1705,21 @@ fn exception_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
                     );
                 }
             }
-            2 => t.check(
-                "без обработчика процесс завершает ядро (код −11)",
-                process_code(clock, proc_h, th) == Some(-11),
-            ),
+            2 => {
+                t.check(
+                    "без обработчика процесс завершает ядро (код −11)",
+                    process_code(clock, proc_h, th) == Some(-11),
+                );
+                t.check(
+                    "запуск потока завершённого процесса — BAD_STATE",
+                    spare != 0
+                        && failed_with(
+                            syscall(sys::THREAD_START, [spare, 0, 0, 0]),
+                            Error::BadState,
+                        ),
+                );
+                close(spare);
+            }
             _ => t.check(
                 "завершение процесса снимает и ждущие потоки",
                 process_code(clock, proc_h, th) == Some(-11),
@@ -1969,12 +2058,33 @@ fn channel_cycle_test(t: &mut Checks, proc_h: u64) {
     ring_drop(proc_h, base, 16, rh, mo);
 }
 
-/// Фаззер (раздел 21.4): случайные вызовы без ожидания над своими объектами. Ядро не падает
-/// и отвечает только статусами из `Error`; что объекты не потерялись, сверяют счётчики в
-/// конце работы init.
+/// Бюджет фаззера, мс: та же переменная сборки, что читает сама программа (`user/fuzz`), —
+/// init ждёт её ровно столько же плюс запас. По умолчанию (без переменной) — 2 с.
+fn fuzz_budget_ms() -> u64 {
+    match option_env!("AID_FUZZ_BUDGET_MS") {
+        Some(t) => t
+            .bytes()
+            .try_fold(0u64, |v, b| {
+                b.is_ascii_digit()
+                    .then(|| v.wrapping_mul(10).wrapping_add(u64::from(b - b'0')))
+            })
+            .filter(|&v| v != 0)
+            .unwrap_or(2_000),
+        None => 2_000,
+    }
+}
+
+/// Фаззер (раздел 21.4): стресс системных вызовов над своими объектами. Ядро не падает и
+/// отвечает только статусами из `Error`; что объекты не потерялись, сверяют счётчики в конце
+/// работы init. init передаёт фаззеру capability на него самого — с ней фаззер отображает
+/// память (кольца, регионы), создаёт потоки и процессы, то есть покрывает почти весь ABI.
 fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
     let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
-    let child_clock = new_handle(dup(clock, rights::READ | rights::TRANSFER));
+    // Часы — с DUPLICATE: фаззер кладёт их копию в пул (вечный объект, копии ничего не держат).
+    let child_clock = new_handle(dup(
+        clock,
+        rights::READ | rights::TRANSFER | rights::DUPLICATE,
+    ));
     let [st, proc_h, th, _] = spawn(pkg, "fuzz", &[child_log as u32, child_clock as u32], 0);
     if st != 0 {
         close(child_log);
@@ -1982,9 +2092,27 @@ fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
         t.check("фаззер запущен", false);
         return;
     }
+    // Копия capability на процесс фаззера — ему самому (процесс уже запущен, цикла нет):
+    // так фаззер получает MANAGE на себя для отображений, потоков и процессов.
+    let self_dup = new_handle(dup(
+        proc_h,
+        rights::MANAGE | rights::DUPLICATE | rights::INSPECT | rights::TRANSFER,
+    ));
+    t.check(
+        "фаззеру передан его процесс",
+        self_dup != 0 && ok(syscall(sys::HANDLE_GIVE, [proc_h, self_dup, 0, 0])),
+    );
+    // Ждать весь бюджет фаззера плюс запас на разбор (его прогон идёт, пока init ждёт): под
+    // многими ЦП-ядрами и рабочими потоками закрытие объектов и реап процессов не мгновенны.
+    let bound = fuzz_budget_ms()
+        .saturating_mul(1_000_000)
+        .saturating_add(25_000_000_000);
+    // Итог — код *процесса* после его разбора, а не код главного потока: процесс разобран,
+    // только когда ушли и рабочие потоки фаззера. (До F11 код потока ещё и мог читаться как 0
+    // — `Dead` публиковался раньше кода, — и нарушение проскочило бы как успех.)
     t.check(
         "фаззер отработал и вышел сам",
-        wait_dead(clock, &[th]) && thread_code(th) == 0,
+        wait_dead_bounded(clock, &[th], bound) && process_code(clock, proc_h, th) == Some(0),
     );
     close(th);
     close(proc_h);
@@ -3422,6 +3550,8 @@ const RC_REPORT: u32 = 4;
 const RC_CHECK: u32 = 1;
 const RC_SHARED_A: u32 = 2;
 const RC_SHARED_B: u32 = 3;
+const RC_FOREIGN: u32 = 4;
+const RC_POLL: u32 = 5;
 /// Заявок в кольце ringcheck и где у неё кольцо и буферы.
 const RC_ENTRIES: u32 = 16;
 const RC_RING_VA: u64 = vm::MAP_BASE;
@@ -3557,9 +3687,441 @@ fn ringcheck_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
             && report.is_some_and(|(passed, failed)| passed == 3 && failed == 0)
             && process_code(clock, b, bth) == Some(0),
     );
-    for h in [b, bth, ring_b, bufs_b, cap, ep, rh2, mo2, ctl] {
+    for h in [b, bth, ring_b, bufs_b, cap, ep, rh2, mo2] {
         close(h);
     }
+
+    // Чужая группа (ADR 042): init — живой владелец группы 0 общего кольца (буферы — в его
+    // адресах); второй процесс кольца не может ни заменить её, ни вернуть её буферы.
+    let mo3 = new_handle(call1(sys::MEMOBJ_CREATE, size));
+    let rh3 = new_handle(syscall(
+        sys::RING_CREATE,
+        [mo3, u64::from(RC_ENTRIES), 0, 0],
+    ));
+    let init_bufs = vm::MAP_BASE + (20 << 30);
+    let own = ok(syscall8(
+        sys::RING_BUFFERS,
+        [rh3, 0, init_bufs, 128, 4, 0, 0, 0],
+    )) && ok(syscall(sys::RING_REGISTER, [rh3, 0, clock, 0]));
+    let [_, ch_a, ch_b, _] = call1(sys::CHANNEL_CREATE, 0);
+    let (f, fth) = spawn_ringcheck(pkg, log, ctl, clock);
+    let bufs_f = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let ring_f = new_handle(dup(rh3, rights::SAME));
+    let set_f = f != 0 && ringcheck_setup(ctl, f, RC_FOREIGN, mo3, bufs_f, ring_f, ch_b);
+    // Заявка ребёнка поставлена, его группа 1 снята: init заводит группу 1 у себя и пишет в
+    // канал — сообщение не должно лечь в буферы init.
+    let swapped = set_f && {
+        let m = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+        let ready = m.status == 0 && m.label() == RC_ARMED && m.w[0] == 1;
+        let taken = ready
+            && ok(syscall8(
+                sys::RING_BUFFERS,
+                [rh3, 1, init_bufs + 0x1000, 128, 4, 0, 0, 0],
+            ))
+            && ok(ch_write(ch_a, b"foreign", &[]));
+        ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+        taken
+    };
+    let report = if set_f { ringcheck_report(ctl) } else { None };
+    t.check(
+        "ringcheck: чужие группа буферов и слот общего кольца — ни замены, ни возврата, ни доставки",
+        own && swapped
+            && report.is_some_and(|(passed, failed)| passed == 6 && failed == 0)
+            && process_code(clock, f, fth) == Some(0),
+    );
+    for h in [f, fth, ring_f, bufs_f, ch_a, rh3, mo3, ctl] {
+        close(h);
+    }
+}
+
+/// Кольцо проверки опроса от имени ringcheck (init — второй процесс кольца).
+const POLL_RING_VA: u64 = vm::MAP_BASE + (21 << 30);
+const POLL_RING_ENTRIES: u32 = ring::ENTRIES_MAX;
+/// Подающему потоку — остановиться.
+static POLL_STOP: AtomicBool = AtomicBool::new(false);
+/// Что подающий поток кладёт в SQ, кроме заявок, которые сразу кончаются.
+const FEED_PLAIN: u32 = 0;
+/// Первое место — сон 1 мс с меткой `POLL_MARK`.
+const FEED_SLEEP: u32 = 1;
+/// Последнее место — голова цепочки `HANDLE_DUP` часов (`LINK | UNDO`, метка `POLL_MARK`),
+/// первое — её конец `HANDLE_CLOSE` результата головы: голова — последняя заявка прохода.
+const FEED_CHAIN: u32 = 2;
+static POLL_MODE: AtomicU32 = AtomicU32::new(FEED_PLAIN);
+/// Метка, часы для заявок; пришло ли завершение с меткой со статусом 0 и (в `FEED_CHAIN`) с
+/// другим статусом.
+static POLL_MARK: AtomicU64 = AtomicU64::new(0);
+static POLL_CLOCK: AtomicU64 = AtomicU64::new(0);
+static POLL_SEEN: AtomicBool = AtomicBool::new(false);
+static POLL_BAD: AtomicBool = AtomicBool::new(false);
+
+/// Слово заголовка кольца проверки опроса.
+fn poll_word(offset: usize) -> &'static AtomicU32 {
+    // SAFETY: кольцо отображено по `POLL_RING_VA` (чтение и запись), пока идёт проверка;
+    // слова заголовка выровнены на 4, ядро пишет их одновременно — доступ только атомарный.
+    unsafe { AtomicU32::from_ptr((POLL_RING_VA as usize + offset) as *mut u32) }
+}
+
+/// Голова SQ кольца проверки опроса — сколько заявок взяло ядро.
+fn poll_sq_head() -> u32 {
+    poll_word(ring::SQ_HEAD).load(Ordering::Acquire)
+}
+
+/// Подающий поток: SQ кольца проверки опроса всё время полна заявок, которые сразу
+/// кончаются (`RING_POLL` в кольце — `NOT_SUPPORTED`), CQ всё время пуста — до `POLL_STOP`.
+/// Все места SQ заполнены, поэтому подача — только сдвиг хвоста SQ, а разбор CQ — сдвиг её
+/// головы: опрос не застаёт SQ пустой. Особые заявки — по `POLL_MODE` (на каждом круге SQ);
+/// завершения с меткой отмечаются в `POLL_SEEN` и `POLL_BAD`.
+extern "C" fn poll_feeder(rh: u64) -> ! {
+    // SAFETY: кольцо отображено по `POLL_RING_VA`; основной поток init его не трогает, пока
+    // этот поток жив.
+    let mut r = unsafe { Ring::attach(rh, POLL_RING_VA as *mut u8, POLL_RING_ENTRIES) };
+    let mode = POLL_MODE.load(Ordering::Acquire);
+    let mark = if mode == FEED_PLAIN { 0 } else { POLL_MARK.load(Ordering::Acquire) };
+    let clock = POLL_CLOCK.load(Ordering::Relaxed);
+    match mode {
+        FEED_SLEEP => r.push(&sqe(sys::CLOCK_SLEEP, 0, mark, [clock, 1_000_000, 0, 0, 0, 0])),
+        FEED_CHAIN => r.push(&sqe(
+            sys::HANDLE_CLOSE,
+            0,
+            mark + 1,
+            [ring::result(0, 0), 0, 0, 0, 0, 0],
+        )),
+        _ => true,
+    };
+    let op = sqe(sys::RING_POLL, 0, 0x9f, [0; 6]);
+    let keep = u32::from(mode == FEED_CHAIN);
+    while r.sq_space() > keep && r.push(&op) {}
+    if mode == FEED_CHAIN {
+        let dup = [clock, u64::from(rights::SAME), 0, 0, 0, 0];
+        r.push(&sqe(sys::HANDLE_DUP, ring::LINK | ring::UNDO, mark, dup));
+    }
+    let (sq_tail, cq_head) = (poll_word(ring::SQ_TAIL), poll_word(ring::CQ_HEAD));
+    let cq_tail = poll_word(ring::CQ_TAIL);
+    while !POLL_STOP.load(Ordering::Acquire) {
+        let tail = cq_tail.load(Ordering::Acquire);
+        let mut i = cq_head.load(Ordering::Relaxed);
+        while mark != 0 && i != tail {
+            let at = ring::cq_offset(POLL_RING_ENTRIES, i & (2 * POLL_RING_ENTRIES - 1));
+            let cqe = (POLL_RING_VA as usize + at) as *const u64;
+            // SAFETY: завершение — внутри отображения кольца, выровнено на 32; ядро его не
+            // трогает, пока голова CQ не сдвинута, а хвост прочитан с Acquire.
+            let (ud, st) = unsafe { (cqe.read_volatile(), cqe.add(1).read_volatile()) };
+            if ud == mark && st as u32 == 0 {
+                POLL_SEEN.store(true, Ordering::Release);
+            } else if ud == mark && mode == FEED_CHAIN {
+                POLL_BAD.store(true, Ordering::Release);
+            }
+            i = i.wrapping_add(1);
+        }
+        cq_head.store(tail, Ordering::Release);
+        sq_tail.store(
+            poll_sq_head().wrapping_add(POLL_RING_ENTRIES),
+            Ordering::Release,
+        );
+        r.kick();
+    }
+    exit(0)
+}
+
+/// Опрос от имени завершающегося процесса (ADR 042, MDI-05): ringcheck ставит режим опроса
+/// общего кольца, init держит его SQ полной с другого ЦП-ядра, и ringcheck завершается.
+/// Проход опроса не держит адресное пространство владельца без предела: разбор кончается,
+/// а с ним и опрос от его имени (голова SQ стоит). Подающий поток и опрос — на ЦП-ядрах,
+/// где нет ни init, ни ringcheck (разбор идёт на ЦП-ядре его потока): нужно до четырёх.
+#[allow(clippy::too_many_arguments)]
+fn ring_poll_owner_test(
+    t: &mut Checks,
+    log: u64,
+    clock: u64,
+    proc_h: u64,
+    ctl_h: u64,
+    pkg: u64,
+    online: u64,
+    main_core: u64,
+) {
+    const MS: u64 = 1_000_000;
+    if online < 3 {
+        return;
+    }
+    let Some((rh, mo, _)) = ring_at(proc_h, POLL_RING_VA, POLL_RING_ENTRIES) else {
+        t.check("опрос владельца: кольцо создано", false);
+        return;
+    };
+    let ctl = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let (child, th) = spawn_ringcheck(pkg, log, ctl, clock);
+    let child_core = ipc_raw(sys::THREAD_INFO, th, [0; 7]).w[3];
+    let mut free = (0..online).filter(|&c| c != main_core && c != child_core);
+    let (Some(feeder_core), Some(poll_core)) = (free.next(), free.next()) else {
+        // Свободных ЦП-ядер мало: отказ на `SETUP` — ringcheck завершается сам (его копия
+        // точки входа держит её, так что просто закрыть свою нельзя: он ждал бы вечно).
+        if child != 0 {
+            ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+            ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+            process_code(clock, child, th);
+        }
+        for h in [child, th, ctl] {
+            close(h);
+        }
+        ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
+        return;
+    };
+    let bufs = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let ring_c = new_handle(dup(rh, rights::SAME));
+    let sc_c = new_handle(dup(ctl_h, rights::MANAGE | rights::TRANSFER));
+    let set = child != 0
+        && sc_c != 0
+        && ringcheck_setup(ctl, child, RC_POLL, mo, bufs, ring_c, sc_c);
+    let asked = set && {
+        let m = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+        m.status == 0 && m.label() == RC_READY
+    };
+    if asked {
+        ipc(sys::IPC_REPLY, 0, 0, 1, [poll_core, 0, 0, 0, 0, 0, 0]);
+    }
+    let armed = asked && {
+        let m = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+        m.status == 0 && m.label() == RC_ARMED && m.w[0] == 1
+    };
+    POLL_STOP.store(false, Ordering::Release);
+    POLL_MODE.store(FEED_PLAIN, Ordering::Release);
+    let head0 = poll_sq_head();
+    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+    let (feeder, fed) = if armed {
+        start_feeder(proc_h, ctl_h, rh, sc, feeder_core)
+    } else {
+        (0, false)
+    };
+    // Опрос берёт заявки от имени ringcheck: взятых — заметно больше, чем мест в SQ.
+    let t0 = now(clock);
+    let busy = fed
+        && loop {
+            if poll_sq_head().wrapping_sub(head0) > 4 * POLL_RING_ENTRIES {
+                break true;
+            }
+            if now(clock).saturating_sub(t0) > 5_000_000_000 {
+                break false;
+            }
+            call1(sys::THREAD_YIELD, 0);
+        };
+    // Ответ на `ARMED` — ringcheck завершается, пока SQ полна.
+    if armed {
+        ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+    }
+    let code = if set { process_code(clock, child, th) } else { None };
+    let head = poll_sq_head();
+    sleep_ns(clock, 10 * MS);
+    let stopped = poll_sq_head() == head;
+    POLL_STOP.store(true, Ordering::Release);
+    let feeder_done = feeder != 0 && fed && wait_dead(clock, &[feeder]);
+    t.check(
+        "опрос от имени завершившегося процесса: разбор не ждёт подачу, опрос кончается",
+        busy && code == Some(0) && stopped && feeder_done,
+    );
+    for h in [feeder, sc, child, th, ring_c, sc_c, bufs, ctl] {
+        close(h);
+    }
+    ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
+}
+
+/// Окно для прерываний на опрашивающем ЦП-ядре (ADR 042, MDI-05): init — владелец опроса,
+/// подающий поток держит SQ полной с другого ЦП-ядра. Срок сна, взведённый опросом на своём
+/// ЦП-ядре, всё равно наступает: проход опроса ограничен местами SQ, и между проходами цикл
+/// простоя открывает окно для прерываний.
+fn ring_poll_window_test(
+    t: &mut Checks,
+    clock: u64,
+    proc_h: u64,
+    ctl_h: u64,
+    online: u64,
+    main_core: u64,
+) {
+    const MARK: u64 = 0x5ee9;
+    let mut free = (0..online).filter(|&c| c != main_core);
+    let (Some(feeder_core), Some(poll_core)) = (free.next(), free.next()) else {
+        return;
+    };
+    let Some((rh, mo, r)) = ring_at(proc_h, POLL_RING_VA, POLL_RING_ENTRIES) else {
+        t.check("окно опроса: кольцо создано", false);
+        return;
+    };
+    POLL_STOP.store(false, Ordering::Release);
+    POLL_SEEN.store(false, Ordering::Release);
+    POLL_CLOCK.store(clock, Ordering::Relaxed);
+    POLL_MARK.store(MARK, Ordering::Relaxed);
+    POLL_MODE.store(FEED_SLEEP, Ordering::Release);
+    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+    let (feeder, fed) = start_feeder(proc_h, ctl_h, rh, sc, feeder_core);
+    let polled = fed && ok(r.poll(ctl_h, poll_core, 0));
+    let t0 = now(clock);
+    let seen = polled
+        && loop {
+            if POLL_SEEN.load(Ordering::Acquire) {
+                break true;
+            }
+            if now(clock).saturating_sub(t0) > 5_000_000_000 {
+                break false;
+            }
+            call1(sys::THREAD_YIELD, 0);
+        };
+    POLL_STOP.store(true, Ordering::Release);
+    let feeder_done = fed && wait_dead(clock, &[feeder]);
+    let off = ok(r.poll(ctl_h, ANY_CORE, 0));
+    POLL_MODE.store(FEED_PLAIN, Ordering::Release);
+    t.check(
+        "опрос под непрерывной подачей: срок на опрашивающем ЦП-ядре наступает",
+        seen && feeder_done && off,
+    );
+    close(feeder);
+    close(sc);
+    ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
+}
+
+/// Вход в кольцо проверки опроса «сколько угодно заявок»: код — сколько взято.
+extern "C" fn poll_enterer(rh: u64) -> ! {
+    let r = syscall(sys::RING_ENTER, [rh, u64::MAX, 0, 0]);
+    exit(if ok(r) { r[1] } else { u64::MAX })
+}
+
+/// Подающий поток со стеком 4 на ЦП-ядре `core` (контекст `sc`); `true` — запущен.
+fn start_feeder(proc_h: u64, ctl_h: u64, rh: u64, sc: u64, core: u64) -> (u64, bool) {
+    let top = STACKS[4].0.get() as u64 + WORKER_STACK as u64;
+    let th = new_handle(syscall(
+        sys::THREAD_CREATE,
+        [proc_h, poll_feeder as *const () as u64, top, rh],
+    ));
+    let started = th != 0
+        && ok(configure(ctl_h, sc, 1024, 3_000_000, 0, 0, core))
+        && ok(syscall(sys::SCHEDCTX_BIND, [sc, th, 0, 0]))
+        && ok(call1(sys::THREAD_START, th));
+    (th, started)
+}
+
+/// SQ кольца проверки опроса полна (подающий поток всё положил), `false` — не за 5 с.
+fn poll_sq_full(clock: u64) -> bool {
+    let t0 = now(clock);
+    while poll_word(ring::SQ_TAIL)
+        .load(Ordering::Acquire)
+        .wrapping_sub(poll_sq_head())
+        != POLL_RING_ENTRIES
+    {
+        if now(clock).saturating_sub(t0) > 5_000_000_000 {
+            return false;
+        }
+        call1(sys::THREAD_YIELD, 0);
+    }
+    true
+}
+
+/// Предел подачи (ADR 042, MDI-05), пока SQ всё время пополняет подающий поток с другого
+/// ЦП-ядра: вход в кольцо с «сколько угодно» берёт не больше мест в SQ и возвращается;
+/// опрос, у которого голова цепочки с `UNDO` пришлась на последнюю заявку прохода, цепочку
+/// дорабатывает, а не откатывает (её конец уже в SQ).
+fn ring_submit_bound_test(
+    t: &mut Checks,
+    clock: u64,
+    proc_h: u64,
+    ctl_h: u64,
+    online: u64,
+    main_core: u64,
+) {
+    const MARK: u64 = 0xc4a1;
+    let mut free = (0..online).filter(|&c| c != main_core);
+    let (Some(feeder_core), Some(other_core)) = (free.next(), free.next()) else {
+        return;
+    };
+    POLL_CLOCK.store(clock, Ordering::Relaxed);
+
+    // Вход: подающий поток держит SQ полной, вход идёт с третьего ЦП-ядра.
+    if let Some((rh, mo, _)) = ring_at(proc_h, POLL_RING_VA, POLL_RING_ENTRIES) {
+        POLL_STOP.store(false, Ordering::Release);
+        POLL_MODE.store(FEED_PLAIN, Ordering::Release);
+        let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+        let (feeder, fed) = start_feeder(proc_h, ctl_h, rh, sc, feeder_core);
+        let full = fed && poll_sq_full(clock);
+        let sc2 = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+        let top = STACKS[5].0.get() as u64 + WORKER_STACK as u64;
+        let enterer = new_handle(syscall(
+            sys::THREAD_CREATE,
+            [proc_h, poll_enterer as *const () as u64, top, rh],
+        ));
+        let entered = full
+            && ok(configure(ctl_h, sc2, 1024, 3_000_000, 0, 0, other_core))
+            && ok(syscall(sys::SCHEDCTX_BIND, [sc2, enterer, 0, 0]))
+            && ok(call1(sys::THREAD_START, enterer));
+        // Срок по реальному времени: без предела вход не вернулся бы, пока SQ пополняют.
+        let t0 = now(clock);
+        let returned = entered
+            && loop {
+                if call1(sys::THREAD_INFO, enterer)[1] == thread_state::DEAD {
+                    break true;
+                }
+                if now(clock).saturating_sub(t0) > 2_000_000_000 {
+                    break false;
+                }
+                call1(sys::THREAD_YIELD, 0);
+            };
+        POLL_STOP.store(true, Ordering::Release);
+        let done = fed && wait_dead(clock, &[feeder]) && (!entered || wait_dead(clock, &[enterer]));
+        let took = thread_code(enterer);
+        t.check(
+            "RING_ENTER под непрерывной подачей: не больше мест в SQ, вход возвращается",
+            returned && done && took != 0 && took <= u64::from(POLL_RING_ENTRIES),
+        );
+        for h in [feeder, sc, enterer, sc2] {
+            close(h);
+        }
+        ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
+    } else {
+        t.check("предел подачи: кольцо создано", false);
+    }
+
+    // Опрос: одна заявка подана входом (голова SQ — 1), так что голова цепочки в последнем
+    // месте SQ — последняя, 256-я, заявка первого прохода, а её конец — уже следующая.
+    let Some((rh, mo, mut r)) = ring_at(proc_h, POLL_RING_VA, POLL_RING_ENTRIES) else {
+        t.check("предел подачи: кольцо создано", false);
+        return;
+    };
+    r.push(&sqe(sys::RING_POLL, 0, 0x9e, [0; 6]));
+    let first = r.enter(1, 1, 0);
+    let popped = r.pop().is_some();
+    POLL_STOP.store(false, Ordering::Release);
+    POLL_SEEN.store(false, Ordering::Release);
+    POLL_BAD.store(false, Ordering::Release);
+    POLL_MARK.store(MARK, Ordering::Relaxed);
+    POLL_MODE.store(FEED_CHAIN, Ordering::Release);
+    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+    let (feeder, fed) = start_feeder(proc_h, ctl_h, rh, sc, feeder_core);
+    let head0 = poll_sq_head();
+    let polled = fed && poll_sq_full(clock) && ok(r.poll(ctl_h, other_core, 0));
+    // Несколько кругов SQ: исход цепочки приходит на первом.
+    let t0 = now(clock);
+    let laps = polled
+        && loop {
+            if poll_sq_head().wrapping_sub(head0) > 4 * POLL_RING_ENTRIES {
+                break true;
+            }
+            if now(clock).saturating_sub(t0) > 5_000_000_000 {
+                break false;
+            }
+            call1(sys::THREAD_YIELD, 0);
+        };
+    POLL_STOP.store(true, Ordering::Release);
+    let feeder_done = fed && wait_dead(clock, &[feeder]);
+    let off = ok(r.poll(ctl_h, ANY_CORE, 0));
+    POLL_MODE.store(FEED_PLAIN, Ordering::Release);
+    t.check(
+        "опрос: цепочка с UNDO на границе прохода дорабатывается, а не откатывается",
+        ok(first)
+            && popped
+            && laps
+            && POLL_SEEN.load(Ordering::Acquire)
+            && !POLL_BAD.load(Ordering::Acquire)
+            && feeder_done
+            && off,
+    );
+    close(feeder);
+    close(sc);
+    ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
 }
 
 /// Поток, который сразу завершается с кодом из аргумента.
@@ -4997,6 +5559,38 @@ fn edu_dma(clock: u64, m: u64, src: u64, dst: u64, len: u64, to_ram: bool, irq: 
     true
 }
 
+/// Мост PCI–PCI на корневой шине (заголовок типа 1; в QEMU — `pcie-root-port`, aidctl
+/// ставит его в машину со SMMU) после регистрации функций (ADR 042, MDI-04): его номера шин
+/// (0x18) и окно памяти (0x20) сервис шины не переписывает — иначе функции за мостом сменили
+/// бы RID (StreamID и DeviceID, фильтр по адресу их бы не узнал), а окно перекрыло бы чужие
+/// области. `keep` — копия capability моста к хосту с правом записи; мост — на корневой шине.
+fn bridge_filter_test(t: &mut Checks, keep: u64) {
+    let read = |off: u64| syscall(sys::MMIO_READ, [keep, off, 4, 0])[1] as u32;
+    let found = (0..32u64).map(|dev| dev << 15).find(|&off| {
+        read(off) & 0xffff != 0xffff && (read(off + 0x0c) >> 16) & 0x7f == 1
+    });
+    // aidctl ставит мост в каждую машину с edu (`Machine::smmu`): его нет — проверять нечего,
+    // и это провал, а не пропуск.
+    t.check("мост PCI–PCI на корневой шине найден", found.is_some());
+    let Some(off) = found else {
+        return;
+    };
+    let (buses, window) = (read(off + 0x18), read(off + 0x20));
+    let denied = |reg: u64, value: u64| {
+        failed_with(
+            syscall(sys::MMIO_WRITE, [keep, off + reg, 4, value]),
+            Error::AccessDenied,
+        )
+    };
+    t.check(
+        "мост PCI–PCI после регистрации функций: шины и окна не переписать",
+        denied(0x18, 0x0005_0500)
+            && denied(0x20, 0x1000_1000)
+            && read(off + 0x18) == buses
+            && read(off + 0x20) == window,
+    );
+}
+
 /// Сервис шины PCI (12.6, ADR 035): init берёт мост PCIe и отдаёт его pcid. Тот назначает
 /// функциям BAR и регистрирует их (`PCI_ATTACH`) — они появляются в списке устройств. Дальше
 /// конфигурацию зарегистрированной функции сервис не пишет, а биты «память» и «DMA» не
@@ -5023,6 +5617,9 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
     let keep = new_handle(dup(mmio, rights::READ | rights::WRITE | rights::MANAGE));
     close(irq);
     let [_, a, b, _] = call1(sys::CHANNEL_CREATE, 0);
+    // Проверка отката (ADR 041): первая регистрация отказывает по заказу — сервис шины
+    // возвращает BAR и окно и регистрирует функцию заново.
+    ch_write(a, b"attach-fault", &[]);
     let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
     let r = spawn(pkg, "pcid", &[child_log as u32, mmio as u32, b as u32], 0);
     if !ok(r) {
@@ -5083,6 +5680,15 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
                 syscall(sys::PCI_ATTACH, [keep, u64::from(rid), 0, 0]),
                 Error::AlreadyExists,
             ),
+        );
+        bridge_filter_test(t, keep);
+        // edu — первая функция с BAR (1 МиБ): после отката первой регистрации она легла в
+        // начало окна, как без отказа.
+        let [_, base, _, _] = syscall(sys::PCI_HOST_INFO, [keep, aid_abi::pci::WINDOW32, 0, 0]);
+        let bar0 = syscall(sys::MMIO_READ, [keep, off + 0x10, 4, 0])[1] & !0xf;
+        t.check(
+            "отказ PCI_ATTACH: BAR и окно восстановлены — функция в начале окна",
+            bar0 == base.next_multiple_of(1 << 20),
         );
     }
     // DMA функции — только явный: за запущенной SMMU — домен; за SMMU, которую ядро не ведёт,
@@ -5160,6 +5766,53 @@ fn wait_bits(n: u64, tm: u64, want: u64) -> u64 {
     }
     syscall(sys::TIMER_SET, [tm, 0, 0, 0]);
     got
+}
+
+/// Взять устройство `i` (`DEVICE_CLAIM`) и сразу отпустить всё взятое: (ответ, взято ли).
+fn claim_and_drop(devs: u64, i: u64) -> ([u64; 4], bool) {
+    let r = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
+    if ok(r) {
+        for h in [r[1], r[2], r[3]] {
+            if h != 0 {
+                close(h);
+            }
+        }
+    }
+    (r, ok(r))
+}
+
+/// Общий StreamID и DeviceID у функций PCI (ADR 042, MDI-03): две функции edu в слоте 5 с
+/// маской RID 0xfff8 (кейс `smmu-shared-sid`) делят STE у SMMU и таблицу трансляции у ITS.
+/// Пока одна взята, другая — `BUSY` (иначе её домен заменил бы домен первой); освободилась
+/// — другую взять можно. Без пары функций edu — пропуск.
+fn shared_sid_test(t: &mut Checks, log: u64, devs: u64) {
+    let mut edus = (0..64)
+        .map_while(|i| {
+            let r = ipc_raw(sys::DEVICE_INFO, devs, [i, 0, 0, 0, 0, 0, 0]);
+            (r.status == 0).then_some((i, r.w))
+        })
+        .filter(|(_, w)| w[0] == aid_abi::device::PCI && w[3] >> 32 == EDU_IDS)
+        .map(|(i, _)| i);
+    let (Some(a), Some(b)) = (edus.next(), edus.next()) else {
+        return;
+    };
+    let first = syscall(sys::DEVICE_CLAIM, [devs, a, 0, 0]);
+    let (second, taken) = claim_and_drop(devs, b);
+    let busy = failed_with(second, Error::Busy);
+    if ok(first) {
+        for h in [first[1], first[2], first[3]] {
+            close(h);
+        }
+    }
+    let (_, after) = claim_and_drop(devs, b);
+    let passed = ok(first) && first[3] != 0 && busy && !taken && after;
+    t.check(
+        "общий StreamID/DeviceID: вторая функция edu — BUSY, пока взята первая",
+        passed,
+    );
+    if passed {
+        write(log, "общий StreamID: вторая функция edu взята только после первой");
+    }
 }
 
 /// Домены DMA за SMMU (12.5): функция PCIe edu берётся вместе с доменом, и её DMA видит
@@ -5387,11 +6040,20 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
     );
 }
 
+/// Признак когерентного DMA устройства `i` (`DEVICE_INFO`, признаки; ADR 041).
+fn dma_coherent(devs: u64, i: u64) -> bool {
+    let [st, f, _, _] = syscall(sys::DEVICE_INFO, [devs, i, aid_abi::device::INFO_FLAGS, 0]);
+    st == 0 && f & aid_abi::device::DMA_COHERENT != 0
+}
+
 /// Устройства для драйверов EL0 (12): обойти список, взять каждое устройство и прочитать
-/// его регистры; DMA-адрес страницы объекта памяти.
+/// его регистры; DMA-адрес страницы объекта памяти — для названного устройства и только
+/// когерентного (ADR 041).
 fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
     t.check("capability на устройства и DMA", devs != 0 && dma != 0);
     let (mut seen, mut virtio, mut consoles, mut modern) = (0u64, 0u64, 0u64, 0u64);
+    let mut coherent = 0u64;
+    let mut first = None;
     for i in 0..64 {
         let [st, kind, _, _] = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
         if st != 0 {
@@ -5402,6 +6064,7 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
             continue;
         }
         seen += 1;
+        coherent += u64::from(dma_coherent(devs, i));
         let [st, m, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
         if st != 0 {
             continue;
@@ -5423,6 +6086,9 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
                     Error::OutOfRange,
                 ) && failed_with(syscall(sys::MMIO_READ, [m, 0x02, 4, 0]), Error::InvalidArgs),
             );
+            // Это устройство — для проверок DMA_ADDR ниже.
+            first = Some((m, irq));
+            continue;
         }
         close(m);
         close(irq);
@@ -5430,25 +6096,52 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
     t.check("устройства найдены", seen > 0 && virtio == seen);
     t.check("virtio 1.x (не устаревший интерфейс)", modern == virtio);
     t.check("одна консоль virtio", consoles == 1);
+    t.check(
+        "DEVICE_INFO: неизвестный запрос — INVALID_ARGS",
+        failed_with(
+            syscall(sys::DEVICE_INFO, [devs, 0, 7, 0]),
+            Error::InvalidArgs,
+        ),
+    );
+    // QEMU virt: `dma-coherent` у всех virtio-mmio; `aid.coherent=off` — ни у кого.
+    let all = coherent == seen;
+    t.check(
+        "признак когерентного DMA — у всех устройств или ни у кого",
+        all || coherent == 0,
+    );
+    let Some((m, irq)) = first else {
+        return;
+    };
     let mo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
-    let [st, pa, _, _] = syscall(sys::DMA_ADDR, [dma, mo, 0, 0]);
-    let [_, pa2, _, _] = syscall(sys::DMA_ADDR, [dma, mo, 0x123, 0]);
-    t.check(
-        "DMA_ADDR: адрес страницы объекта",
-        st == 0 && pa != 0 && pa.is_multiple_of(4096) && pa2 == pa + 0x123,
-    );
-    t.check(
-        "DMA_ADDR без capability Dma",
-        failed_with(syscall(sys::DMA_ADDR, [mo, mo, 0, 0]), Error::WrongType),
-    );
-    // Устройство пишет в память: без WRITE на объект адреса DMA нет.
-    let ro = new_handle(dup(mo, rights::MAP | rights::READ));
-    t.check(
-        "DMA_ADDR без WRITE на объект",
-        failed_with(syscall(sys::DMA_ADDR, [dma, ro, 0, 0]), Error::AccessDenied),
-    );
-    close(ro);
+    if all {
+        let [st, pa, _, _] = syscall(sys::DMA_ADDR, [dma, mo, 0, m]);
+        let [_, pa2, _, _] = syscall(sys::DMA_ADDR, [dma, mo, 0x123, m]);
+        t.check(
+            "DMA_ADDR: адрес страницы объекта",
+            st == 0 && pa != 0 && pa.is_multiple_of(4096) && pa2 == pa + 0x123,
+        );
+        t.check(
+            "DMA_ADDR без capability Dma или без устройства",
+            failed_with(syscall(sys::DMA_ADDR, [mo, mo, 0, m]), Error::WrongType)
+                && failed_with(syscall(sys::DMA_ADDR, [dma, mo, 0, mo]), Error::WrongType),
+        );
+        // Устройство пишет в память: без WRITE на объект адреса DMA нет.
+        let ro = new_handle(dup(mo, rights::MAP | rights::READ));
+        t.check(
+            "DMA_ADDR без WRITE на объект",
+            failed_with(syscall(sys::DMA_ADDR, [dma, ro, 0, m]), Error::AccessDenied),
+        );
+        close(ro);
+    } else {
+        t.check(
+            "некогерентное устройство: DMA_ADDR — NOT_SUPPORTED",
+            failed_with(syscall(sys::DMA_ADDR, [dma, mo, 0, m]), Error::NotSupported),
+        );
+        write(log, "устройства: DMA некогерентных устройств запрещён");
+    }
     close(mo);
+    close(m);
+    close(irq);
     let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
     write_parts(
         log,
@@ -5477,8 +6170,9 @@ struct Driver {
     memory: u64,
 }
 
-/// Взять устройство virtio-mmio с идентификатором `id`: регистры и прерывание.
-fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64)> {
+/// Взять устройство virtio-mmio с идентификатором `id`: регистры, прерывание и признак
+/// когерентного DMA.
+fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64, bool)> {
     let mut device = None;
     for i in 0..32 {
         let [st, m, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
@@ -5486,7 +6180,7 @@ fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64)> {
             continue;
         }
         if device.is_none() && mmio_read(m, 0x08) == id {
-            device = Some((m, irq));
+            device = Some((m, irq, dma_coherent(devs, i)));
         } else {
             close(m);
             close(irq);
@@ -5512,6 +6206,9 @@ fn start_driver(
     let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
     let r = spawn(pkg, name, &[child_log as u32, ctl_b as u32], 0);
     if !ok(r) {
+        for h in [mmio, irq, memory, control, ctl_b, client, cli_b, child_log] {
+            close(h);
+        }
         return None;
     }
     let (process, thread) = (r[1], r[2]);
@@ -5536,7 +6233,14 @@ fn start_driver(
     let mut buf = [0u8; 16];
     let mut caps = [0u32; 1];
     let [st, len, _, _] = ch_read(control, &mut buf, &mut caps, channel::WAIT);
-    (st == 0 && &buf[..len as usize] == b"ready").then_some(Driver {
+    if st != 0 || &buf[..len as usize] != b"ready" {
+        // Драйвер вышел, не настроив очередь: очереди устройство без DRIVER_OK не читает.
+        for h in [process, thread, control, client, memory] {
+            close(h);
+        }
+        return None;
+    }
+    Some(Driver {
         process,
         thread,
         control,
@@ -5561,9 +6265,27 @@ fn console_service_test(
     let handler = new_handle(mint(sup, rights::WRITE, SUPERVISOR_BADGE, 0));
     let start = || {
         claim_virtio(devs, VIRTIO_CONSOLE)
-            .and_then(|dev| start_driver(log, dma, pkg, "vcon", dev, handler))
+            .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vcon", (m, irq), handler))
     };
-    let Some(first) = start() else {
+    let Some((m, irq, coherent)) = claim_virtio(devs, VIRTIO_CONSOLE) else {
+        t.check("драйвер консоли запущен", false);
+        return;
+    };
+    // DMA некогерентного устройства запрещён (ADR 041): адресов очередей драйвер не получит.
+    if !coherent {
+        t.check(
+            "некогерентная консоль: драйвер не запустился (DMA запрещён)",
+            start_driver(log, dma, pkg, "vcon", (m, irq), handler).is_none(),
+        );
+        close(handler);
+        close(sup);
+        write(
+            log,
+            "консоль: DMA некогерентного устройства запрещён — драйвер не запущен",
+        );
+        return;
+    }
+    let Some(first) = start_driver(log, dma, pkg, "vcon", (m, irq), handler) else {
         t.check("драйвер консоли запущен", false);
         return;
     };
@@ -5646,6 +6368,205 @@ fn console_service_test(
         log,
         "консоль: падение и перезапуск драйвера, оболочка на virtio-console проверены",
     );
+}
+
+/// Сообщение из конца `end` за `BLK_WAIT_NS` (порт `p` получает его события): длина или
+/// `None`.
+fn read_within(p: u64, end: u64, buf: &mut [u8]) -> Option<usize> {
+    loop {
+        let [st, len, _, _] = ch_read(end, buf, &mut [], 0);
+        if st == 0 {
+            return Some(len as usize);
+        }
+        if st as i64 != Error::WouldBlock.status() || port_wait(p, BLK_WAIT_NS).0 != 0 {
+            return None;
+        }
+    }
+}
+
+/// Секторы проверки забора: вне узоров aidctl (секторы 0 и 64–71).
+const FENCE_SECTOR: u64 = 512;
+
+/// Смена клиента — забор (ADR 041): прежний клиент пишет узор и уходит, не дождавшись
+/// ответа; новый клиент — после `ready` следующего драйвера — пишет в те же секторы другой
+/// узор и сбрасывает кэш. На диске — узор нового: запись прежнего не завершилась после
+/// готовности нового драйвера (её отменил или довёл до конца сброс).
+#[allow(clippy::too_many_arguments)]
+fn fence_test(
+    t: &mut Checks,
+    clock: u64,
+    log: u64,
+    devs: u64,
+    dma: u64,
+    pkg: u64,
+    window: u64,
+    full: u32,
+) {
+    const SEED_OLD: u8 = 0x11;
+    const SEED_NEW: u8 = 0x22;
+    let max = (blk::MAX_BYTES / blk::SECTOR) as u32;
+    let len = blk::MAX_BYTES as usize;
+    let start = || {
+        claim_virtio(devs, VIRTIO_BLOCK)
+            .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vblk", (m, irq), 0))
+    };
+    let attach = |d: &Driver, p: u64| {
+        let gift = new_handle(dup(window, full)) as u32;
+        blk_done(blk_call(
+            p,
+            d.client,
+            blk_rq(blk::ATTACH, 1, 0, 0, BLK_WINDOW),
+            &[gift],
+        ))
+    };
+    let Some(old) = start() else {
+        t.check("забор: драйвер прежнего клиента запущен", false);
+        return;
+    };
+    let p = new_handle(call1(sys::PORT_CREATE, 0));
+    syscall(sys::PORT_BIND, [p, old.client, 1, 0]);
+    fill(BLK_VA, len, |i| blk::pattern(SEED_OLD, i));
+    let sent =
+        attach(&old, p) && blk_send(old.client, blk_rq(blk::WRITE, 2, FENCE_SECTOR, max, 0), &[]);
+    // Ушёл, не дождавшись ответа: драйвер сбрасывает устройство и выходит.
+    close(old.client);
+    let gone = process_code(clock, old.process, old.thread) == Some(0);
+    for h in [old.process, old.thread, old.control, old.memory, p] {
+        close(h);
+    }
+    let Some(new) = start() else {
+        t.check("забор: драйвер нового клиента запущен", false);
+        return;
+    };
+    let p = new_handle(call1(sys::PORT_CREATE, 0));
+    syscall(sys::PORT_BIND, [p, new.client, 1, 0]);
+    let c = new.client;
+    let half = blk::MAX_BYTES;
+    fill(BLK_VA + half, len, |i| blk::pattern(SEED_NEW, i));
+    let written = attach(&new, p)
+        && blk_done(blk_call(
+            p,
+            c,
+            blk_rq(blk::WRITE, 3, FENCE_SECTOR, max, half),
+            &[],
+        ))
+        && blk_done(blk_call(p, c, blk_rq(blk::FLUSH, 4, 0, 0, 0), &[]));
+    fill(BLK_VA, len, |_| 0);
+    let landed = blk_done(blk_call(
+        p,
+        c,
+        blk_rq(blk::READ, 5, FENCE_SECTOR, max, 0),
+        &[],
+    )) && holds(BLK_VA, len, |i| blk::pattern(SEED_NEW, i));
+    close(c);
+    let exited = process_code(clock, new.process, new.thread) == Some(0);
+    for h in [new.process, new.thread, new.control, new.memory, p] {
+        close(h);
+    }
+    t.check(
+        "смена клиента — забор: запись прежнего не пришла после готовности нового драйвера",
+        sent && gone && written && landed && exited,
+    );
+}
+
+/// Сброс не подтвердился (заказ `reset-stall`): драйвер не выходит — выход отпустил бы окно
+/// клиента и память очередей, куда устройство, может быть, ещё пишет, — и сообщает
+/// супервизору `reset-failed`. Завершает его супервизор (исключение по `fault-test`), а
+/// устройство сбрасывает следующий драйвер; только после этого память прежних свободна.
+#[allow(clippy::too_many_arguments)]
+fn stalled_reset_test(
+    t: &mut Checks,
+    log: u64,
+    clock: u64,
+    devs: u64,
+    dma: u64,
+    pkg: u64,
+    window: u64,
+    full: u32,
+) {
+    let sup = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let handler = new_handle(mint(sup, rights::WRITE, SUPERVISOR_BADGE, 0));
+    let stuck = claim_virtio(devs, VIRTIO_BLOCK)
+        .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vblk", (m, irq), handler));
+    t.check("драйвер virtio-blk перезапущен", stuck.is_some());
+    let Some(stuck) = stuck else {
+        close(handler);
+        close(sup);
+        return;
+    };
+    let p = new_handle(call1(sys::PORT_CREATE, 0));
+    syscall(sys::PORT_BIND, [p, stuck.client, 1, 0]);
+    syscall(sys::PORT_BIND, [p, stuck.control, 2, 0]);
+    let gift = new_handle(dup(window, full)) as u32;
+    let attached = blk_done(blk_call(
+        p,
+        stuck.client,
+        blk_rq(blk::ATTACH, 1, 0, 0, BLK_WINDOW),
+        &[gift],
+    ));
+    ch_write(stuck.control, b"reset-stall", &[]);
+    // Заказ разобран раньше следующего запроса: пакеты порта — по порядку событий.
+    let served = blk_done(blk_call(
+        p,
+        stuck.client,
+        blk_rq(blk::READ, 2, blk::PROBE_SECTOR, 1, 0),
+        &[],
+    ));
+    close(stuck.client);
+    let mut buf = [0u8; 16];
+    let failed =
+        read_within(p, stuck.control, &mut buf).is_some_and(|n| &buf[..n] == b"reset-failed");
+    let alive = call1(sys::PROCESS_INFO, stuck.process)[1] == process_state::ALIVE;
+    t.check(
+        "сброс не подтвердился: драйвер не вышел, супервизору — reset-failed",
+        attached && served && failed && alive,
+    );
+    // Драйвер уже вышел (провал выше) — исключения не будет: не ждать его.
+    let (caught, killed) = if alive {
+        ch_write(stuck.control, b"fault-test", &[]);
+        let e = ipc(sys::IPC_RECV, sup, 0, 0, [0; 7]);
+        let caught =
+            e.status == 0 && exception::is_exception(e.label()) && e.badge == SUPERVISOR_BADGE;
+        ipc(
+            sys::IPC_REPLY,
+            0,
+            exception::TERMINATE,
+            1,
+            [77, 0, 0, 0, 0, 0, 0],
+        );
+        (
+            caught,
+            process_code(clock, stuck.process, stuck.thread) == Some(77),
+        )
+    } else {
+        (false, false)
+    };
+    // Устройство сбрасывает следующий драйвер — до этого память зависшего не освобождается.
+    let next = claim_virtio(devs, VIRTIO_BLOCK)
+        .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vblk", (m, irq), 0));
+    let reset = next.is_some_and(|n| {
+        close(n.client);
+        let code = process_code(clock, n.process, n.thread);
+        for h in [n.process, n.thread, n.control, n.memory] {
+            close(h);
+        }
+        code == Some(0)
+    });
+    t.check(
+        "супервизор завершил зависший драйвер, следующий сбросил устройство",
+        caught && killed && reset,
+    );
+    for h in [
+        stuck.process,
+        stuck.thread,
+        stuck.control,
+        stuck.memory,
+        p,
+        handler,
+        sup,
+    ] {
+        close(h);
+    }
 }
 
 /// Окна клиента блочного устройства у init: два наибольших запроса; второе — для барьера
@@ -5740,11 +6661,25 @@ fn block_service_test(
     pkg: u64,
     proc_h: u64,
 ) {
-    let Some(dev) = claim_virtio(devs, VIRTIO_BLOCK) else {
+    let Some((m, irq, coherent)) = claim_virtio(devs, VIRTIO_BLOCK) else {
         write(log, "блочное устройство: virtio-blk нет — пропуск");
         return;
     };
-    let drv = start_driver(log, dma, pkg, "vblk", dev, 0);
+    // DMA некогерентного устройства запрещён (ADR 041): драйвер не запустится.
+    if !coherent {
+        t.check(
+            "некогерентный диск: драйвер не запустился (DMA запрещён)",
+            start_driver(log, dma, pkg, "vblk", (m, irq), 0).is_none(),
+        );
+        write(
+            log,
+            "блочное устройство: DMA некогерентного устройства запрещён — драйвер не запущен",
+        );
+        return;
+    }
+    // Копия регистров устройства — для `DMA_ADDR` в проверке ниже (адрес — для устройства).
+    let probe = new_handle(dup(m, rights::READ));
+    let drv = start_driver(log, dma, pkg, "vblk", (m, irq), 0);
     t.check("драйвер virtio-blk запущен", drv.is_some());
     let Some(drv) = drv else {
         return;
@@ -5822,7 +6757,7 @@ fn block_service_test(
     );
     // Обратно — в другое место окна: смещение нечётное, данные пересекают границу страниц,
     // несмежных в памяти (адреса — `DMA_ADDR`), — драйвер обязан разбить их на куски.
-    let pa = |off: u64| syscall(sys::DMA_ADDR, [dma, window, off, 0])[1];
+    let pa = |off: u64| syscall(sys::DMA_ADDR, [dma, window, off, probe])[1];
     let edge = (1..BLK_WINDOW / 4096)
         .map(|k| k * 4096)
         .find(|&e| pa(e) != pa(e - 1) + 1)
@@ -5934,18 +6869,14 @@ fn block_service_test(
         "драйвер завершился за клиентом",
         process_code(clock, drv.process, drv.thread) == Some(0),
     );
-    aspace_unmap(proc_h, BLK_VA, 2 * BLK_WINDOW);
-    for h in [
-        drv.process,
-        drv.thread,
-        drv.control,
-        drv.memory,
-        p,
-        window,
-        second,
-    ] {
+    for h in [drv.process, drv.thread, drv.control, drv.memory, p, probe] {
         close(h);
     }
+    fence_test(t, clock, log, devs, dma, pkg, window, full);
+    stalled_reset_test(t, log, clock, devs, dma, pkg, window, full);
+    aspace_unmap(proc_h, BLK_VA, 2 * BLK_WINDOW);
+    close(window);
+    close(second);
     write(
         log,
         "блочное устройство: virtio-blk — чтение, запись со сбросом кэша, запросы в полёте, обратное давление, барьер ATTACH и отказы проверены",
@@ -5983,6 +6914,12 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             log,
             "привет из EL0: init запущен, capabilities получены",
         )),
+    );
+    // Перевод строки в тексте программы не начинает строку журнала (ADR 042): машинную строку
+    // не подделать — aidctl проверяет, что события `@aid:forged` нет.
+    t.check(
+        "журнал: перевод строки и управляющие символы экранированы",
+        ok(write(log, "проверка журнала:\n@aid:forged by=init\x1b[2J")),
     );
 
     // Сведения о ядре и топология.
@@ -6209,6 +7146,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ipc_caps_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, main_core);
     spawn_rollback_test(&mut t, log, clock, proc_h, pkg_h);
     exception_test(&mut t, log, clock, pkg_h);
+    exc_handler_leak_test(&mut t, proc_h);
     vm_test(&mut t, log, clock, proc_h, pkg_h);
     launch_test(&mut t, log, clock, proc_h, pkg_h);
     channel_test(&mut t, log, clock, proc_h, pkg_h);
@@ -6225,6 +7163,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ring_wait_test(&mut t, clock, proc_h);
     ring_ipc_test(&mut t, log, clock, proc_h, ctl_h, main_core, pkg_h);
     ringcheck_test(&mut t, log, clock, pkg_h);
+    ring_poll_owner_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, online, main_core);
+    ring_poll_window_test(&mut t, clock, proc_h, ctl_h, online, main_core);
+    ring_submit_bound_test(&mut t, clock, proc_h, ctl_h, online, main_core);
     port_test(&mut t, proc_h, pkg_h);
     channel_cycle_test(&mut t, proc_h);
     unstarted_nest_test(&mut t, proc_h);
@@ -6233,6 +7174,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     device_test(&mut t, log, devs_h, dma_h);
     pci_bus_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     dma_domain_test(&mut t, log, clock, proc_h, devs_h);
+    shared_sid_test(&mut t, log, devs_h);
     console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
     block_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, proc_h);
     fuzz_test(&mut t, clock, log, pkg_h);

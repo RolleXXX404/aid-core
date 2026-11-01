@@ -15,14 +15,22 @@ use aid_abi::exception::{LABEL, RESUME};
 use aid_abi::ipc::MsgInfo;
 
 use crate::ipc::{self, Msg};
+use crate::lock::SpinLock;
 use crate::{mm, process, sched, thread, wait};
+
+/// Пара «точка входа обработчика, бэдж» меняется (`set`, `forget_*`) и читается со взятием
+/// ссылки (`handler_of`) под этой блокировкой: обработчик исключения не возьмёт ни точку
+/// входа, чью последнюю ссылку уже отпустили (её слот занял бы чужой сервер), ни бэдж от
+/// другой точки входа. Отпускают точки входа — вне неё. Лист: под ней ничего не берётся.
+static LOCK: SpinLock<()> = SpinLock::new(());
 
 /// Код завершения процесса, чьё исключение никто не обработал.
 pub const UNHANDLED: i64 = -11;
 
 /// Поставить обработчик потока или процесса (`ep` — `None` снимает). Ссылка на точку
 /// входа держится, пока обработчик стоит. Завершённому потоку или процессу обработчик не
-/// остаётся: его уже забыли (`forget_*`), и ссылка бы потерялась.
+/// остаётся: его уже забыли (`forget_*`), и ссылка бы потерялась. Поток и процесс, так и не
+/// запущенные, забывают обработчик при освобождении (`thread::release`, `process::discard`).
 pub fn set(target: Target, ep: Option<(u32, u64)>) {
     let (new_ep, new_badge) = ep.unwrap_or((thread::NONE, 0));
     let slot = match target {
@@ -32,25 +40,31 @@ pub fn set(target: Target, ep: Option<(u32, u64)>) {
     let Some((slot, badge)) = slot else {
         return;
     };
+    // Ссылку на новую точку входа держит вызов (`Held`), так что её можно взять здесь.
     if new_ep != thread::NONE {
         ipc::retain(new_ep);
     }
-    badge.store(new_badge, Ordering::Relaxed);
-    let old = slot.swap(new_ep, Ordering::AcqRel);
-    if old != thread::NONE {
-        ipc::release(old);
-    }
-    // Уже забыт — забрать поставленное обратно. Каждая перестановка забирает ровно то
-    // значение, которое получила, поэтому двойного освобождения нет.
-    let gone = match target {
-        Target::Thread(tid) => thread::get(tid)
-            .is_none_or(|t| matches!(t.state(), thread::State::Dead | thread::State::Free)),
-        Target::Process(pid) => !process::get(pid).is_some_and(process::Process::accepts_caps),
+    let (old, cur) = {
+        let _g = LOCK.lock();
+        badge.store(new_badge, Ordering::Relaxed);
+        let old = slot.swap(new_ep, Ordering::AcqRel);
+        // Уже забыт — забрать поставленное обратно: каждая перестановка забирает ровно то
+        // значение, которое получила, поэтому двойного освобождения нет.
+        let gone = match target {
+            Target::Thread(tid) => thread::get(tid)
+                .is_none_or(|t| matches!(t.state(), thread::State::Dead | thread::State::Free)),
+            Target::Process(pid) => !process::get(pid).is_some_and(process::Process::accepts_caps),
+        };
+        let cur = if gone {
+            slot.swap(thread::NONE, Ordering::AcqRel)
+        } else {
+            thread::NONE
+        };
+        (old, cur)
     };
-    if gone {
-        let cur = slot.swap(thread::NONE, Ordering::AcqRel);
-        if cur != thread::NONE {
-            ipc::release(cur);
+    for ep in [old, cur] {
+        if ep != thread::NONE {
+            ipc::release(ep);
         }
     }
 }
@@ -61,19 +75,26 @@ pub enum Target {
     Process(u32),
 }
 
-/// Обработчик для исключения потока: его собственный, иначе процесса.
+/// Обработчик для исключения потока: его собственный, иначе процесса — со своей ссылкой
+/// на точку входа (отпускает вызывающий). Номер из слота сверяется после взятия ссылки:
+/// перестановка (`set`) могла отпустить прежнюю точку входа, и её слот занял бы новый
+/// хозяин — сообщение об исключении (и право ответить `RESUME`) ушло бы чужому серверу.
 fn handler_of(tid: u32, pid: u32) -> Option<(u32, u64)> {
     let t = thread::get(tid)?;
-    match t.exc_ep.load(Ordering::Acquire) {
-        thread::NONE => {
-            let p = process::get(pid)?;
-            match p.exc_ep.load(Ordering::Acquire) {
-                thread::NONE => None,
-                ep => Some((ep, p.exc_badge.load(Ordering::Relaxed))),
-            }
-        }
-        ep => Some((ep, t.exc_badge.load(Ordering::Relaxed))),
+    let p = process::get(pid)?;
+    let _g = LOCK.lock();
+    let (slot, badge) = match t.exc_ep.load(Ordering::Acquire) {
+        thread::NONE => (&p.exc_ep, &p.exc_badge),
+        _ => (&t.exc_ep, &t.exc_badge),
+    };
+    let ep = slot.load(Ordering::Acquire);
+    if ep == thread::NONE {
+        return None;
     }
+    // Слот держит ссылку на точку входа, а отпустить её можно только переставив слот под этой
+    // же блокировкой: точка входа жива, и своя ссылка берётся просто.
+    ipc::retain(ep);
+    Some((ep, badge.load(Ordering::Relaxed)))
 }
 
 /// Регистры исключения потока для сообщения обработчику (их снимает вход в ядро).
@@ -101,7 +122,10 @@ pub fn deliver(tid: u32, pid: u32, regs: Regs, ec: u64) -> bool {
         t.in_exception.store(true, Ordering::Release);
     }
     let msg = Msg { info, words };
-    match ipc::send_from_kernel(ep, badge, tid, msg) {
+    let sent = ipc::send_from_kernel(ep, badge, tid, msg);
+    // Поток уже в очереди точки входа (или нет): дальше её закрытие само его отпустит.
+    ipc::release(ep);
+    match sent {
         Ok(()) => true,
         Err(_) => {
             if let Some(t) = thread::get(tid) {
@@ -177,7 +201,10 @@ fn terminate(c: wait::Claimed, pid: u32, code: i64) {
 /// Поток ушёл: его обработчик больше не нужен.
 pub fn forget_thread(tid: u32) {
     if let Some(t) = thread::get(tid) {
-        let ep = t.exc_ep.swap(thread::NONE, Ordering::AcqRel);
+        let ep = {
+            let _g = LOCK.lock();
+            t.exc_ep.swap(thread::NONE, Ordering::AcqRel)
+        };
         if ep != thread::NONE {
             ipc::release(ep);
         }
@@ -187,7 +214,10 @@ pub fn forget_thread(tid: u32) {
 /// Процесс разобран: его обработчик больше не нужен.
 pub fn forget_process(pid: u32) {
     if let Some(p) = process::get(pid) {
-        let ep = p.exc_ep.swap(thread::NONE, Ordering::AcqRel);
+        let ep = {
+            let _g = LOCK.lock();
+            p.exc_ep.swap(thread::NONE, Ordering::AcqRel)
+        };
         if ep != thread::NONE {
             ipc::release(ep);
         }

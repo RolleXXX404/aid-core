@@ -201,8 +201,10 @@ struct Pending {
     timer: Option<(u16, TimerId)>,
     /// Запись таймера срока заявки (`Sqe::deadline_us`) — так же.
     deadline: Option<(u16, TimerId)>,
-    /// Группа буферов (многократное чтение канала).
+    /// Группа буферов (многократное чтение канала, приём и ответ IPC) и её владелец на момент
+    /// постановки: группу сняли и завёл другой процесс — его буферы заявке не достаются.
     group: u8,
+    group_owner: Ident,
     /// Идёт доставка в буфер: отмена откладывается до её конца.
     busy: bool,
     /// Отмену попросили во время доставки.
@@ -224,6 +226,7 @@ impl Pending {
         timer: None,
         deadline: None,
         group: 0,
+        group_owner: Ident::NONE,
         busy: false,
         cancelled: false,
         link: None,
@@ -772,6 +775,7 @@ impl Inner {
         if let Some(slot) = p.buffer
             && let Some(grp) = self.groups.get_mut(usize::from(p.group))
             && slot < grp.count
+            && grp.owner == p.group_owner
         {
             grp.free |= 1u64 << slot;
         }
@@ -1113,8 +1117,11 @@ pub fn enter(
 /// осталось места под новое завершение, на барьере `DRAIN` или на ждущем звене. Итог заявки
 /// кладётся в CQ под той же блокировкой, под которой берётся следующая. Исход придержанной
 /// цепочки (откат или фиксация) — без блокировки кольца, до следующей заявки; подача,
-/// кончившаяся посреди такой цепочки, её откатывает. `poll` — подачу ведёт опрос этого
-/// ЦП-ядра: кольцо отвязали — подача кончается на границе заявки.
+/// кончившаяся посреди такой цепочки, её откатывает. За раз — не больше `to_submit` и не
+/// больше мест в SQ, даже если SQ всё время пополняют (общее кольцо, ADR 042): ядро не
+/// подаёт без предела с замаскированными прерываниями. Цепочку, придержанную на границе мест
+/// SQ, подача дорабатывает (не больше `CHAIN` звеньев: дальше — `NO_RESOURCES`). `poll` —
+/// подачу ведёт опрос этого ЦП-ядра: кольцо отвязали — подача кончается на границе заявки.
 fn submit(r: &Ring, id: u32, pid: u32, to_submit: u64, poll: Option<usize>) -> Result<u32, Error> {
     let version = {
         let mut g = r.inner.lock();
@@ -1141,7 +1148,9 @@ fn submit(r: &Ring, id: u32, pid: u32, to_submit: u64, poll: Option<usize>) -> R
             let mut next = None;
             if resolve.is_none() {
                 let detached = poll.is_some_and(|c| g.poll.map(|p| usize::from(p.core)) != Some(c));
-                if u64::from(submitted) < to_submit && g.cq_room() && !detached {
+                let room = u64::from(submitted) < to_submit
+                    && (submitted < g.entries || g.holding);
+                if room && g.cq_room() && !detached {
                     match g.peek() {
                         // Барьер или ждущее звено: заявка остаётся в SQ, подача кончается.
                         Ok(Some(words)) if !g.may_take((words[0] >> 16) as u16) => {}
@@ -1291,7 +1300,16 @@ fn on_timeout(timer: TimerId, arg: u64) {
 
 /// Завести ждущую заявку из подаваемой `base`: номер — в ответе. Место в CQ под её
 /// завершение уже проверено подачей.
-fn add(base: Origin, wait: Wait, on: u32, group: u8, multishot: bool) -> Result<Origin, Error> {
+/// Заявка без группы буферов.
+const NO_GROUP: (u8, Ident) = (0, Ident::NONE);
+
+fn add(
+    base: Origin,
+    wait: Wait,
+    on: u32,
+    (group, group_owner): (u8, Ident),
+    multishot: bool,
+) -> Result<Origin, Error> {
     let r = get(base.ring).ok_or(Error::BadState)?;
     let mut g = r.inner.lock();
     if r.version.load(Ordering::Relaxed) != base.version {
@@ -1320,6 +1338,7 @@ fn add(base: Origin, wait: Wait, on: u32, group: u8, multishot: bool) -> Result<
         timer: None,
         deadline: None,
         group,
+        group_owner,
         busy: false,
         cancelled: false,
         link: g.exec_link.then_some(g.exec_pos),
@@ -1359,6 +1378,11 @@ pub fn register(id: u32, pid: u32, slot: usize, cap: Option<Cap>) -> Result<(), 
     }
     let f = g.fixed.get_mut(slot).ok_or(Error::InvalidArgs)?;
     let owner = Ident::of(pid);
+    // Слот другого, ещё живого процесса общего кольца не трогать (ADR 042); слот ушедшего
+    // процесса свободен для любого.
+    if !f.cap.is_null() && f.owner != owner && f.owner.current() {
+        return Err(Error::AccessDenied);
+    }
     let old = core::mem::replace(f, cap.map_or(Fixed::EMPTY, |cap| Fixed { cap, owner }));
     if !old.cap.is_null() {
         cap::defer_release(old.cap.obj);
@@ -1462,7 +1486,7 @@ fn granted(cap: &Cap, kind: ObjKind, need: Rights) -> Result<Granted, Error> {
 /// `NOTIFY_WAIT` из кольца: заявка встаёт ждать уведомление `n` (биты, уже ждущие там, —
 /// сразу завершением). `Ok` — заявка принята, её завершения положит доставка.
 pub fn arm_notify(base: Origin, n: u32, multishot: bool) -> Result<(), Error> {
-    let o = add(base, Wait::Notify, n, 0, multishot)?;
+    let o = add(base, Wait::Notify, n, NO_GROUP, multishot)?;
     let r = notify::arm_ring(n, o);
     if r.is_err() {
         discard(o);
@@ -1473,7 +1497,7 @@ pub fn arm_notify(base: Origin, n: u32, multishot: bool) -> Result<(), Error> {
 /// `PORT_WAIT` из кольца: заявка ждёт пакет порта `port` (`MULTISHOT` — пакет на
 /// завершение); пакеты, уже ждущие, — сразу.
 pub fn arm_port(base: Origin, port: u32, multishot: bool) -> Result<(), Error> {
-    let o = add(base, Wait::Port, port, 0, multishot)?;
+    let o = add(base, Wait::Port, port, NO_GROUP, multishot)?;
     let r = crate::port::arm_ring(port, o);
     if r.is_err() {
         discard(o);
@@ -1485,7 +1509,7 @@ pub fn arm_port(base: Origin, port: u32, multishot: bool) -> Result<(), Error> {
 /// нему — завершение 0. Квота таймеров ЦП-ядра исчерпана — `NO_RESOURCES`.
 pub fn arm_sleep(base: Origin, ns: u64) -> Result<(), Error> {
     let core = percore::current_index().ok_or(Error::Internal)?;
-    let o = add(base, Wait::Sleep, 0, 0, false)?;
+    let o = add(base, Wait::Sleep, 0, NO_GROUP, false)?;
     let Some(tm) = timer::add_class(timer::Class::User, ns, ns / 64, 0, on_sleep, sleep_arg(o))
     else {
         discard(o);
@@ -1604,13 +1628,21 @@ pub fn poll(core: usize) -> bool {
     busy
 }
 
-/// Ссылка на ещё живое кольцо: последнюю (разбор уже идёт) не воскрешает.
+/// Ссылка на ещё живое кольцо: последнюю (разбор уже идёт) не воскрешает. Цикл CAS, а не
+/// `fetch_update` (устарел в rustc 1.99) или `try_update` (стабилен с 1.95, моложе
+/// rust-version 1.88).
 fn try_retain(r: &Ring) -> bool {
-    r.refs
-        .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-            (n > 0).then(|| n + 1)
-        })
-        .is_ok()
+    let mut n = r.refs.load(Ordering::Relaxed);
+    while n > 0 {
+        match r
+            .refs
+            .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) => return true,
+            Err(cur) => n = cur,
+        }
+    }
+    false
 }
 
 /// Шаг опроса кольца `id`: подать всё, что подача может взять. Подать нечего (SQ пуст,
@@ -1618,7 +1650,9 @@ fn try_retain(r: &Ring) -> bool {
 /// проверить ещё раз (программа могла подать заявку, не увидев флага: пара — барьер в
 /// `aid_sys::Ring::need_wakeup`). Всё это — под блокировкой кольца, под которой и
 /// завершение ждущей заявки снимает барьер: оно либо видно здесь, либо будит уснувшего
-/// (`wake_poll`). `true` — опрос занят.
+/// (`wake_poll`). Проход ограничен местами SQ (`submit`), даже если SQ всё время пополняют:
+/// адресное пространство владельца закреплено только на проход (разбор его ждёт), а между
+/// проходами цикл простоя открывает окно для прерываний. `true` — опрос занят.
 fn poll_ring(id: u32, core: usize) -> bool {
     let Some(r) = get(id) else {
         return false;
@@ -1880,7 +1914,13 @@ fn timer_alive(arg: u64, deadline: bool) -> bool {
 /// `WAIT_ADDR` из кольца: заявка ждёт на `addr` процесса `pid`, пока там `expected`;
 /// завершение 0 кладёт `WAKE_ADDR`. Значение другое — `WOULD_BLOCK` сразу, как у вызова.
 pub fn arm_addr(base: Origin, pid: u32, addr: u64, expected: u32) -> Result<(), Error> {
-    let o = add(base, Wait::Addr, waitaddr::bucket_of(pid, addr), 0, false)?;
+    let o = add(
+        base,
+        Wait::Addr,
+        waitaddr::bucket_of(pid, addr),
+        NO_GROUP,
+        false,
+    )?;
     let r = waitaddr::arm_ring(pid, addr, expected, o);
     if r.is_err() {
         discard(o);
@@ -1897,7 +1937,7 @@ pub fn arm_channel_once(
     args: channel::ReadArgs,
     pid: u32,
 ) -> Result<(), Error> {
-    let o = add(base, Wait::Channel, end, 0, false)?;
+    let o = add(base, Wait::Channel, end, NO_GROUP, false)?;
     let r = channel::arm_ring(end, o, Some((args, Ident::of(pid))));
     if r.is_err() {
         discard(o);
@@ -1942,7 +1982,7 @@ pub fn arm_channel(base: Origin, end: u32, group: u64, pid: u32) -> Result<(), E
             return Err(Error::BadState);
         }
     }
-    let o = add(base, Wait::Channel, end, group, true)?;
+    let o = add(base, Wait::Channel, end, (group, Ident::of(pid)), true)?;
     let r = channel::arm_ring(end, o, None);
     if r.is_err() {
         discard(o);
@@ -2025,9 +2065,10 @@ pub fn take_buffer(o: Origin) -> Result<Buffer, NoBuffer> {
         return Err(NoBuffer::Gone);
     }
     let i = g.find(o.req).ok_or(NoBuffer::Gone)?;
-    let group = usize::from(g.pending[i].group);
+    let (group, owner) = (usize::from(g.pending[i].group), g.pending[i].group_owner);
     let grp = &mut g.groups[group];
-    if grp.count == 0 {
+    // Группу сняли (или её завёл уже другой процесс): буферы чужие — заявке некуда класть.
+    if grp.count == 0 || grp.owner != owner {
         return Err(NoBuffer::Fail(Error::BadState));
     }
     if grp.free == 0 {
@@ -2170,6 +2211,11 @@ pub fn set_buffers(
     let r = get(id).ok_or(Error::BadState)?;
     let mut g = r.inner.lock();
     let grp = &mut g.groups[group];
+    // Заведённую группу меняет только её владелец (ADR 042): кольцо бывает общим, а буферы и
+    // capabilities сообщений уходят владельцу группы.
+    if grp.count != 0 && grp.owner != Ident::of(pid) {
+        return Err(Error::AccessDenied);
+    }
     if grp.free != grp.all() {
         return Err(Error::Busy);
     }
@@ -2184,8 +2230,9 @@ pub fn set_buffers(
     Ok(())
 }
 
-/// `RING_BUF_RETURN`: буферы группы `group` с маской `mask` снова свободны.
-pub fn return_buffers(id: u32, group: u64, mask: u64) -> Result<(), Error> {
+/// `RING_BUF_RETURN`: буферы группы `group` с маской `mask` снова свободны. Только владелец
+/// группы (процесс `pid`): иначе ядро писало бы в буферы, которые владелец ещё читает.
+pub fn return_buffers(id: u32, pid: u32, group: u64, mask: u64) -> Result<(), Error> {
     let group = usize::try_from(group)
         .ok()
         .filter(|&g| g < GROUPS)
@@ -2195,6 +2242,9 @@ pub fn return_buffers(id: u32, group: u64, mask: u64) -> Result<(), Error> {
     let grp = &mut g.groups[group];
     if grp.count == 0 {
         return Err(Error::BadState);
+    }
+    if grp.owner != Ident::of(pid) {
+        return Err(Error::AccessDenied);
     }
     grp.free |= mask & grp.all();
     Ok(())
@@ -2230,7 +2280,7 @@ pub fn arm_send(
     msg: &crate::ipc::Msg,
     reply: Option<u64>,
 ) -> Result<(), Error> {
-    let o = add(base, Wait::Endpoint, ep, 0, false)?;
+    let o = add(base, Wait::Endpoint, ep, NO_GROUP, false)?;
     if let Some(group) = reply
         && let Err(e) = reserve_buffer(o, group, pid)
     {
@@ -2257,6 +2307,7 @@ fn reserve_buffer(o: Origin, group: u64, pid: u32) -> Result<(), Error> {
     let slot = grp.free.trailing_zeros();
     grp.free &= !(1u64 << slot);
     g.pending[i].group = gi;
+    g.pending[i].group_owner = Ident::of(pid);
     g.pending[i].buffer = Some(slot);
     Ok(())
 }
@@ -2269,7 +2320,7 @@ pub fn arm_recv(base: Origin, ep: u32, group: u64, pid: u32, multishot: bool) ->
         let r = get(base.ring).ok_or(Error::BadState)?;
         msg_group(&r.inner.lock(), group, pid)?
     };
-    let o = add(base, Wait::Endpoint, ep, gi, multishot)?;
+    let o = add(base, Wait::Endpoint, ep, (gi, Ident::of(pid)), multishot)?;
     let r = crate::ipc::arm_ring_recv(ep, o);
     if r.is_err() {
         discard(o);
@@ -2288,16 +2339,22 @@ pub fn msg_buffer(o: Origin) -> Result<Buffer, NoBuffer> {
         }
         let i = g.find(o.req).ok_or(NoBuffer::Gone)?;
         let p = g.pending[i];
-        p.buffer.map(|slot| {
-            g.pending[i].busy = true;
-            let grp = &g.groups[usize::from(p.group)];
-            Buffer {
-                slot,
-                va: grp.base + u64::from(slot) * grp.size,
-                size: grp.size,
-                owner: grp.owner,
+        match p.buffer {
+            None => None,
+            Some(_) if g.groups[usize::from(p.group)].owner != p.group_owner => {
+                return Err(NoBuffer::Fail(Error::BadState));
             }
-        })
+            Some(slot) => {
+                g.pending[i].busy = true;
+                let grp = &g.groups[usize::from(p.group)];
+                Some(Buffer {
+                    slot,
+                    va: grp.base + u64::from(slot) * grp.size,
+                    size: grp.size,
+                    owner: grp.owner,
+                })
+            }
+        }
     };
     match reserved {
         Some(b) => Ok(b),

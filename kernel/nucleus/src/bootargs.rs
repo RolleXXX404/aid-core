@@ -3,7 +3,9 @@
 //! `brk,frames,irq,timers,smp`), `aid.halt=1`,
 //! `aid.kaslr=0`, `aid.granule=4k|16k`, `aid.errata=spec-unpriv` (обход эрраты
 //! спекулятивной непривилегированной загрузки на всех ЦП-ядрах — проверить его в QEMU, где
-//! нет затронутых моделей). Чужие параметры (например, для Linux) пропускаются.
+//! нет затронутых моделей), `aid.pci_rid_mask=0x…` (только отладочное ядро: маска RID поверх
+//! `iommu-map-mask` и `msi-map-mask` из DT — функции PCI с общим StreamID и DeviceID в QEMU).
+//! Чужие параметры (например, для Linux) пропускаются.
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -27,6 +29,8 @@ pub const SELFTEST_STACKEND: u32 = 1 << 9;
 pub const SELFTEST_SMMU: u32 = 1 << 10;
 /// Запись под стеком ЦП-ядра — в защитную страницу: обязан быть отчёт о переполнении.
 pub const SELFTEST_STACKGUARD: u32 = 1 << 11;
+/// Порты: закрытие с забранным потоком в очереди, одна выдача на наблюдателя (ADR 041).
+pub const SELFTEST_PORTS: u32 = 1 << 12;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -38,10 +42,13 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_SMP
     | SELFTEST_STACKEND
     | SELFTEST_SMMU
-    | SELFTEST_STACKGUARD;
+    | SELFTEST_STACKGUARD
+    | SELFTEST_PORTS;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 =
-    SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP;
+    SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP | SELFTEST_PORTS;
+/// `aid.coherent=off`: считать DMA всех устройств некогерентным (проверка запрета, ADR 041).
+const COHERENT_OFF: u32 = 1 << 25;
 const SMMU_OFF: u32 = 1 << 26;
 const ERRATA_SPEC_UNPRIV: u32 = 1 << 27;
 const GRANULE_4K: u32 = 1 << 28;
@@ -50,6 +57,8 @@ const KASLR_OFF: u32 = 1 << 30;
 const HALT: u32 = 1 << 31;
 
 static FLAGS: AtomicU32 = AtomicU32::new(SELFTEST_DEFAULT);
+/// `aid.pci_rid_mask` (0 — не задан).
+static PCI_RID_MASK: AtomicU32 = AtomicU32::new(0);
 
 pub fn parse(args: &str) {
     let mut flags = SELFTEST_DEFAULT;
@@ -72,6 +81,7 @@ pub fn parse(args: &str) {
                         "stackend" => SELFTEST_STACKEND,
                         "smmu" => SELFTEST_SMMU,
                         "stackguard" => SELFTEST_STACKGUARD,
+                        "ports" => SELFTEST_PORTS,
                         "none" | "" => 0,
                         other => {
                             kprintln!("Предупреждение: неизвестная самопроверка «{other}»");
@@ -84,6 +94,8 @@ pub fn parse(args: &str) {
             "aid.halt" => flags &= !HALT,
             "aid.smmu" if value == "off" => flags |= SMMU_OFF,
             "aid.smmu" => flags &= !SMMU_OFF,
+            "aid.coherent" if value == "off" => flags |= COHERENT_OFF,
+            "aid.coherent" => flags &= !COHERENT_OFF,
             "aid.kaslr" if value == "0" => flags |= KASLR_OFF,
             "aid.kaslr" => flags &= !KASLR_OFF,
             "aid.errata" => {
@@ -94,6 +106,13 @@ pub fn parse(args: &str) {
                         "none" | "" => {}
                         other => kprintln!("Предупреждение: неизвестная эррата «{other}»"),
                     }
+                }
+            }
+            "aid.pci_rid_mask" if cfg!(debug_assertions) => {
+                let hex = value.trim_start_matches("0x");
+                match u32::from_str_radix(hex, 16) {
+                    Ok(mask) => PCI_RID_MASK.store(mask, Ordering::Relaxed),
+                    Err(_) => kprintln!("Предупреждение: маска RID «{value}» не шестнадцатеричная"),
                 }
             }
             "aid.granule" => {
@@ -124,6 +143,17 @@ pub fn force_spec_unpriv() -> bool {
 /// запуска (проверка: функции за ней ни DMA, ни захвата).
 pub fn smmu_off() -> bool {
     FLAGS.load(Ordering::Relaxed) & SMMU_OFF != 0
+}
+
+/// `aid.coherent=off`: DMA устройств (и обход таблиц SMMU) — как на некогерентной платформе:
+/// ядро его не разрешает (ADR 041). Только ужесточает — годится и для release.
+pub fn coherent_off() -> bool {
+    FLAGS.load(Ordering::Relaxed) & COHERENT_OFF != 0
+}
+
+/// `aid.pci_rid_mask` (отладочное ядро): маска RID поверх масок карт RID из DT.
+pub fn pci_rid_mask() -> Option<u32> {
+    Some(PCI_RID_MASK.load(Ordering::Relaxed)).filter(|&m| m != 0)
 }
 
 /// `aid.halt=1`: после загрузки не выключать машину (для отладки в gdb).

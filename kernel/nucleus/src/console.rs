@@ -1,4 +1,6 @@
-//! Ранняя консоль: PL011 из `/chosen/stdout-path` (раздел 5.4, этап S7).
+//! Ранняя консоль: PL011 из `/chosen/stdout-path` (раздел 5.4, этап S7) и, если загрузчик
+//! дал буфер (`aid.log=esp`, `aid_bootinfo::memlog`), копия вывода в ОЗУ — её сохранит в
+//! файл `aid-boot` при следующем запуске.
 //!
 //! До включения MMU печатает одно ЦП-ядро и блокировки нет: атомарные RMW над
 //! памятью Device на реальном железе не гарантированы. После MMU включается
@@ -9,6 +11,8 @@ use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use aid_bootinfo::memlog;
+
 use crate::arch;
 
 const UARTDR: usize = 0x000;
@@ -18,6 +22,10 @@ const FR_TXFF: u32 = 1 << 5;
 const SPIN_LIMIT: u32 = 1_000_000;
 
 static PL011_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Буфер журнала (заголовок `memlog`): до MMU — физический адрес, после — окно ядра; 0 — нет.
+static MEMLOG: AtomicUsize = AtomicUsize::new(0);
+/// Места под данные буфера — проверенное при подключении (заголовок в памяти не перечитывается).
+static MEMLOG_CAP: AtomicUsize = AtomicUsize::new(0);
 static LOCK: AtomicBool = AtomicBool::new(false);
 static LOCK_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Сколько раз ждать блокировку, прежде чем печатать без неё.
@@ -27,6 +35,71 @@ const LOCK_SPINS: u32 = 10_000_000;
 /// поэтому делитель и формат кадра не трогаем.
 pub fn init_pl011(base: usize) {
     PL011_BASE.store(base, Ordering::Relaxed);
+}
+
+/// Подключить буфер журнала по адресу `base` (0 — отключить). Заголовок положил загрузчик;
+/// не похож на свой (`memlog::parse`) — буфер не берётся. `room` — байт данных за заголовком.
+pub fn init_memlog(base: usize, room: u32) {
+    if base == 0 {
+        MEMLOG.store(0, Ordering::Relaxed);
+        return;
+    }
+    let mut h = [0u8; memlog::HEADER];
+    for (i, b) in h.iter_mut().enumerate() {
+        // SAFETY: base — буфер журнала из BootInfo (до MMU — физический адрес, после — окно
+        // ядра на весь буфер); заголовок — в его начале.
+        *b = unsafe { read_volatile((base + i) as *const u8) };
+    }
+    let found = memlog::parse(&h, room);
+    MEMLOG_CAP.store(found.map_or(0, |f| f.cap as usize), Ordering::Relaxed);
+    MEMLOG.store(if found.is_some() { base } else { 0 }, Ordering::Relaxed);
+}
+
+/// Буфер журнала подключён.
+pub fn memlog_active() -> bool {
+    MEMLOG.load(Ordering::Relaxed) != 0
+}
+
+/// Слово заголовка буфера журнала.
+fn memlog_word(base: usize, off: usize) -> u32 {
+    // SAFETY: base — подключённый буфер журнала (`init_memlog`), слово заголовка выровнено.
+    unsafe { read_volatile((base + off) as *const u32) }
+}
+
+fn set_memlog_word(base: usize, off: usize, value: u32) {
+    // SAFETY: как у `memlog_word`; буфер — наш, пока работает ядро.
+    unsafe { write_volatile((base + off) as *mut u32, value) }
+}
+
+/// Дописать `s` в буфер журнала (под блокировкой консоли, если она включена).
+fn memlog_append(base: usize, s: &str) {
+    let len = memlog_word(base, memlog::OFF_LEN) as usize;
+    let cap = MEMLOG_CAP.load(Ordering::Relaxed);
+    let room = cap.saturating_sub(len);
+    let n = s.len().min(room);
+    let data = &s.as_bytes()[..n];
+    for (i, &b) in data.iter().enumerate() {
+        // SAFETY: запись внутри данных буфера: `len + i < cap`, а `cap` проверен при
+        // подключении (не больше выделенного) и с тех пор не перечитывается.
+        unsafe { write_volatile((base + memlog::HEADER + len + i) as *mut u8, b) };
+    }
+    let sum = memlog::sum(memlog_word(base, memlog::OFF_SUM), data);
+    set_memlog_word(base, memlog::OFF_SUM, sum);
+    set_memlog_word(base, memlog::OFF_LEN, (len + n) as u32);
+    if n < s.len() {
+        let flags = memlog_word(base, memlog::OFF_FLAGS);
+        set_memlog_word(base, memlog::OFF_FLAGS, flags | memlog::FLAG_TRUNCATED);
+    }
+}
+
+/// Итог в заголовок буфера журнала (`memlog::STATE_*`) и барьер: записи дошли до ОЗУ до
+/// перезагрузки.
+pub fn memlog_finish(state: u32) {
+    let base = MEMLOG.load(Ordering::Relaxed);
+    if base != 0 {
+        set_memlog_word(base, memlog::OFF_STATE, state);
+        arch::dsb_sy();
+    }
 }
 
 fn putc(base: usize, byte: u8) {
@@ -81,6 +154,10 @@ pub struct Console;
 
 impl Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        let log = MEMLOG.load(Ordering::Relaxed);
+        if log != 0 {
+            memlog_append(log, s);
+        }
         let base = PL011_BASE.load(Ordering::Relaxed);
         if base == 0 {
             return Ok(());
@@ -123,6 +200,17 @@ impl<T: fmt::Display> fmt::Display for Quoted<T> {
     }
 }
 
+/// Текст программы как есть, но с экранированными управляющими символами: перевод строки
+/// не начнёт новую строку журнала (машинные строки `@aid:` читает aidctl, их не подделать), а
+/// терминалу не уйдут управляющие последовательности.
+pub struct Escaped<T>(pub T);
+
+impl<T: fmt::Display> fmt::Display for Escaped<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(Escaper(f), "{}", self.0)
+    }
+}
+
 struct Escaper<'a, 'b>(&'a mut fmt::Formatter<'b>);
 
 impl Write for Escaper<'_, '_> {
@@ -132,7 +220,8 @@ impl Write for Escaper<'_, '_> {
                 '"' => self.0.write_str("\\\"")?,
                 '\\' => self.0.write_str("\\\\")?,
                 '\n' => self.0.write_str("\\n")?,
-                '\r' => {}
+                '\r' => self.0.write_str("\\r")?,
+                c if c.is_control() => write!(self.0, "\\u{{{:x}}}", u32::from(c))?,
                 c => self.0.write_char(c)?,
             }
         }

@@ -14,6 +14,17 @@
 //!
 //! Клиент ушёл — запросы без ответа отменяются: устройство сбрасывается, его DMA остановлен,
 //! и окно клиента можно освобождать (доверенный DMA, 12.5). Затем драйвер завершается.
+//!
+//! Устройство недоверенное (ADR 041): цепочки дескрипторов учитываются тенью (`aid_virtq`),
+//! от устройства берутся только номера голов из used-кольца и они проверяются. Нарушение
+//! протокола — устройство останавливается, запросы в полёте получают `INTERNAL`, драйвер
+//! выходит с кодом 95. Сброс ждётся ограниченно; не подтвердился — DMA устройства не
+//! доказанно остановлен, и драйвер не выходит (выход отпустил бы окно клиента и память
+//! очередей): он отвечает `BAD_STATE` и сообщает супервизору `reset-failed`.
+//!
+//! Команды супервизора по управляющему каналу (проверочные): `reset-stall` — считать, что
+//! устройство не подтверждает сброс; `fault-test` — точка останова (исключение уходит
+//! обработчику процесса).
 #![no_std]
 #![no_main]
 
@@ -23,6 +34,7 @@ use core::panic::PanicInfo;
 use aid_abi::blk::{self, Reply, Request};
 use aid_abi::{Error, channel, obj, port, sys};
 use aid_sys::{call1, exit, new_handle, ok, start_info, syscall, syscall8, write};
+use aid_virtq::{Chains, Corrupt};
 
 /// Регистры virtio-mmio (virtio 1.x, 4.2.2).
 const DEV_FEAT: u64 = 0x010;
@@ -83,6 +95,10 @@ const HDRS: u64 = 0x3000;
 const KEY_IRQ: u64 = 1;
 const KEY_CLIENT: u64 = 2;
 const KEY_CONTROL: u64 = 3;
+/// Чтений STATUS в ожидании сброса (каждое — вызов ядра; уступка ЦП-ядра через 64).
+const RESET_POLLS: u32 = 100_000;
+/// Код выхода: устройство нарушило протокол очереди (остановлено).
+const EXIT_CORRUPT: u64 = 95;
 
 /// Место запроса в полёте.
 #[derive(Clone, Copy)]
@@ -107,12 +123,14 @@ struct Dev {
     window: Option<(u64, u64)>,
     /// `ATTACH`, ждущий завершения запросов в полёте: метка, объект, размер.
     pending: Option<(u32, u64, u64)>,
-    free: [u16; N as usize],
-    nfree: usize,
+    /// Дескрипторы: свободные и цепочки у устройства (тень — в памяти драйвера).
+    chains: Chains<{ N as usize }>,
     slots: [Slot; SLOTS],
     /// Место запроса по голове его цепочки.
     slot_of: [u8; N as usize],
     used_seen: u16,
+    /// Заказ супервизора: устройство «не подтверждает» сброс.
+    stall_reset: bool,
 }
 
 fn r32(d: &Dev, off: u64) -> u64 {
@@ -154,9 +172,10 @@ fn get8(d: &Dev, off: u64) -> u8 {
     unsafe { ((d.va + off) as *const u8).read_volatile() }
 }
 
-/// Адрес для устройства: байт `off` объекта памяти `mo` (страница закрепляется).
+/// Адрес для этого устройства: байт `off` объекта памяти `mo` (страница закрепляется).
+/// Некогерентному устройству ядро адреса не даёт (ADR 041).
 fn dma_addr(d: &Dev, mo: u64, off: u64) -> Option<u64> {
-    let r = syscall(sys::DMA_ADDR, [d.dma, mo, off, 0]);
+    let r = syscall(sys::DMA_ADDR, [d.dma, mo, off, d.mmio]);
     ok(r).then_some(r[1])
 }
 
@@ -185,7 +204,9 @@ fn config64(d: &Dev, off: u64) -> u64 {
 
 /// Инициализация по спецификации (3.1.1): сброс, ACK, DRIVER, функции, очередь, DRIVER_OK.
 fn init_device(d: &mut Dev) -> bool {
-    reset(d);
+    if !reset(d) {
+        return false;
+    }
     w32(d, STATUS, ACKNOWLEDGE);
     w32(d, STATUS, ACKNOWLEDGE | DRIVER);
     w32(d, DEV_FEAT_SEL, 1);
@@ -232,12 +253,22 @@ fn init_device(d: &mut Dev) -> bool {
     true
 }
 
-/// Сброс устройства: после него оно не трогает очередь и буферы (3.1.1).
-fn reset(d: &Dev) {
+/// Сброс устройства: подтверждён — оно больше не трогает очередь и буферы (3.1.1). Не
+/// подтвердился за `RESET_POLLS` чтений — `false`: DMA устройства не доказанно остановлен.
+fn reset(d: &Dev) -> bool {
     w32(d, STATUS, 0);
-    while r32(d, STATUS) != 0 {
-        core::hint::spin_loop();
+    if d.stall_reset {
+        return false;
     }
+    for i in 0..RESET_POLLS {
+        if r32(d, STATUS) == 0 {
+            return true;
+        }
+        if i % 64 == 63 {
+            call1(sys::THREAD_YIELD, 0);
+        }
+    }
+    false
 }
 
 fn reply(d: &Dev, tag: u32, status: i64, a: u64, b: u64) {
@@ -257,7 +288,7 @@ fn reply(d: &Dev, tag: u32, status: i64, a: u64, b: u64) {
 /// Читать ли канал: не ждёт `ATTACH` и хватит места на самый длинный запрос — дескрипторов
 /// и свободного места запроса.
 fn has_room(d: &Dev) -> bool {
-    d.pending.is_none() && d.nfree >= MAX_CHAIN && d.slots.iter().any(|s| !s.used)
+    d.pending.is_none() && d.chains.available() >= MAX_CHAIN && d.slots.iter().any(|s| !s.used)
 }
 
 /// Поставить цепочку `chain` (её дескрипторы уже заполнены) в доступное кольцо.
@@ -329,7 +360,7 @@ fn submit(d: &mut Dev, q: &Request) -> Result<(), Error> {
         .iter()
         .position(|s| !s.used)
         .ok_or(Error::NoResources)?;
-    if d.nfree < n + 2 {
+    if d.chains.available() < n + 2 {
         return Err(Error::NoResources);
     }
     // Заголовок запроса и байт статуса — в месте `s`.
@@ -343,12 +374,11 @@ fn submit(d: &mut Dev, q: &Request) -> Result<(), Error> {
     else {
         return Err(Error::Internal);
     };
-    // Дескрипторы цепочки — с вершины стека свободных.
+    // Дескрипторы цепочки; её связи запоминает и тень.
     let mut ids = [0u16; MAX_CHAIN];
-    for id in ids.iter_mut().take(n + 2) {
-        d.nfree -= 1;
-        *id = d.free[d.nfree];
-    }
+    d.chains
+        .issue(&mut ids[..n + 2])
+        .ok_or(Error::NoResources)?;
     let data_flags = if kind == T_IN { DESC_WRITE } else { 0 };
     desc(d, ids[0], hdr_pa, 16, DESC_NEXT, ids[1]);
     for (k, &(addr, len)) in parts[..n].iter().enumerate() {
@@ -366,37 +396,142 @@ fn submit(d: &mut Dev, q: &Request) -> Result<(), Error> {
 }
 
 /// Завершённые устройством запросы — ответы клиенту; дескрипторы и места — обратно.
-fn complete(d: &mut Dev) {
-    loop {
-        let used = get16(d, USED + 2);
-        barrier();
-        if used == d.used_seen {
-            return;
-        }
-        let head = (get32(d, USED + 4 + 8 * u64::from(d.used_seen % N)) as u16) % N;
+/// Индекс и номера used-кольца пишет устройство: индекс не убегает дальше выданного, номер —
+/// голова выданной цепочки (`aid_virtq`), иначе `Corrupt`.
+fn complete(d: &mut Dev) -> Result<(), Corrupt> {
+    let idx = get16(d, USED + 2);
+    barrier();
+    let fresh = d.chains.fresh(d.used_seen, idx)?;
+    for _ in 0..fresh {
+        let id = get32(d, USED + 4 + 8 * u64::from(d.used_seen % N));
         d.used_seen = d.used_seen.wrapping_add(1);
+        let (head, _) = d.chains.complete(id)?;
+        // Место по голове — память драйвера: у выданной цепочки оно всегда есть.
         let s = usize::from(d.slot_of[usize::from(head)]);
-        let Some(slot) = d.slots.get(s).copied().filter(|x| x.used && x.head == head) else {
-            continue;
-        };
+        let slot = d
+            .slots
+            .get(s)
+            .copied()
+            .filter(|x| x.used && x.head == head)
+            .ok_or(Corrupt::NotHead)?;
         let status = match get8(d, HDRS + 32 * s as u64 + 16) {
             S_OK => 0,
             S_UNSUPP => Error::NotSupported.status(),
             _ => Error::Internal.status(),
         };
-        // Цепочку — в стек свободных, по полю «следующий».
-        let mut i = head;
-        loop {
-            let flags = get16(d, DESC + 16 * u64::from(i) + 12);
-            d.free[d.nfree] = i;
-            d.nfree += 1;
-            if flags & DESC_NEXT == 0 {
-                break;
-            }
-            i = get16(d, DESC + 16 * u64::from(i) + 14) % N;
-        }
         d.slots[s].used = false;
         reply(d, slot.tag, status, 0, 0);
+    }
+    Ok(())
+}
+
+/// Устройство нарушило протокол очереди: остановить его, запросам в полёте — `INTERNAL`.
+/// Остановилось — выход (супервизор перезапустит); нет — ждать супервизора, не отпуская
+/// память DMA.
+fn fail(d: &mut Dev, port: u64, ctl: u64, log: u64, why: Corrupt) -> ! {
+    write(
+        log,
+        match why {
+            Corrupt::Id => "vblk: номер в used-кольце — за очередью; устройство остановлено",
+            Corrupt::NotHead => {
+                "vblk: в used-кольце не голова выданной цепочки; устройство остановлено"
+            }
+            Corrupt::Index => "vblk: used-кольцо убежало дальше выданного; устройство остановлено",
+        },
+    );
+    let stopped = reset(d);
+    for s in 0..SLOTS {
+        if d.slots[s].used {
+            d.slots[s].used = false;
+            reply(d, d.slots[s].tag, Error::Internal.status(), 0, 0);
+        }
+    }
+    if stopped {
+        exit(EXIT_CORRUPT)
+    }
+    park(d, port, ctl, log)
+}
+
+/// Сброс не подтвердился: не выходить. Запросы клиента — отказ `BAD_STATE`, супервизору —
+/// `reset-failed`; его команды по-прежнему исполняются.
+fn park(d: &mut Dev, port: u64, ctl: u64, log: u64) -> ! {
+    write(
+        log,
+        "vblk: устройство не подтвердило сброс — память DMA удерживается, драйвер ждёт супервизора",
+    );
+    syscall8(
+        sys::CHANNEL_WRITE,
+        [ctl, b"reset-failed".as_ptr() as u64, 12, 0, 0, 0, 0, 0],
+    );
+    let mut buf = [0u8; channel::DATA_MAX];
+    let mut caps = [0u32; channel::CAPS_MAX];
+    loop {
+        let [_, key, _, _] = syscall(sys::PORT_WAIT, [port, 0, 0, 0]);
+        match key {
+            KEY_IRQ => {
+                syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
+            }
+            KEY_CONTROL => control(d, ctl, log),
+            _ => loop {
+                let r = syscall8(
+                    sys::CHANNEL_READ,
+                    [
+                        d.client,
+                        buf.as_mut_ptr() as u64,
+                        buf.len() as u64,
+                        caps.as_mut_ptr() as u64,
+                        caps.len() as u64,
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+                if r[0] != 0 {
+                    break;
+                }
+                for &h in &caps[..r[2] as usize] {
+                    call1(sys::HANDLE_CLOSE, u64::from(h));
+                }
+                let tag = Request::from_bytes(&buf[..r[1] as usize]).map_or(0, |q| q.tag);
+                reply(d, tag, Error::BadState.status(), 0, 0);
+            },
+        }
+    }
+}
+
+/// Команды супервизора по управляющему каналу (проверочные).
+fn control(d: &mut Dev, ctl: u64, log: u64) {
+    let mut buf = [0u8; 32];
+    loop {
+        let r = syscall8(
+            sys::CHANNEL_READ,
+            [
+                ctl,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        if r[0] != 0 {
+            return;
+        }
+        match &buf[..r[1] as usize] {
+            b"reset-stall" => d.stall_reset = true,
+            b"fault-test" => {
+                write(
+                    log,
+                    "vblk: проверочная точка останова по команде супервизора",
+                );
+                // SAFETY: точка останова лишь передаёт управление обработчику исключений
+                // процесса; память и регистры она не меняет.
+                unsafe { asm!("brk #0x7c", options(nomem, nostack)) };
+            }
+            _ => {}
+        }
     }
 }
 
@@ -537,8 +672,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         flags: 0,
         window: None,
         pending: None,
-        free: core::array::from_fn(|i| i as u16),
-        nfree: N as usize,
+        chains: Chains::new(),
         slots: [Slot {
             used: false,
             tag: 0,
@@ -546,6 +680,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         }; SLOTS],
         slot_of: [u8::MAX; N as usize],
         used_seen: 0,
+        stall_reset: false,
     };
     // Прерывание — до инициализации устройства: линия в DT — фронт, и фронт, пришедший
     // до включения линии, не повторился бы.
@@ -574,18 +709,25 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             w32(&d, INT_ACK, isr);
             syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
         }
+        if key == KEY_CONTROL {
+            control(&mut d, ctl, log);
+        }
         // Клиент ушёл — его запросы без ответа никому не нужны.
         if key == KEY_CLIENT && port::signals(info) & port::PEER_CLOSED != 0 {
             break;
         }
-        complete(&mut d);
+        if let Err(why) = complete(&mut d) {
+            fail(&mut d, port, ctl, log, why);
+        }
         switch_window(&mut d);
         if !serve(&mut d) {
             break;
         }
     }
     // Сначала остановить DMA устройства — в окно клиента, — затем выйти.
-    reset(&d);
+    if !reset(&d) {
+        park(&mut d, port, ctl, log);
+    }
     write(
         log,
         "vblk: клиент закрыл канал — устройство сброшено, драйвер завершается",

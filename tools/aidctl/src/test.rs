@@ -14,7 +14,7 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
-pub const HOST_CRATES: [&str; 11] = [
+pub const HOST_CRATES: [&str; 12] = [
     "aid-abi",
     "aid-bootpkg",
     "aid-cap",
@@ -25,6 +25,7 @@ pub const HOST_CRATES: [&str; 11] = [
     "aid-mm",
     "aid-time",
     "aid-sync",
+    "aid-virtq",
     "aidctl",
 ];
 
@@ -115,6 +116,14 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             results.push(Json::obj().with("case", case.name).with("skipped", true));
             continue;
         }
+        if release && case.edu_pair {
+            r.warn(
+                "AID-TST-0007",
+                format!("{}: aid.pci_rid_mask — только у отладочного ядра", case.name),
+            );
+            results.push(Json::obj().with("case", case.name).with("skipped", true));
+            continue;
+        }
         let level = case.level.unwrap_or_else(|| run::auto_level(case.cpu));
         let (elf, image, package) = match images.get(&level) {
             Some(paths) => paths.clone(),
@@ -142,14 +151,16 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
                 run::disk_file(root)
             },
             smmu: case.smmu,
+            edu_pair: case.edu_pair,
+            reboot: case.esp_log,
             ..Machine::default()
         };
-        if case.uefi {
-            let esp = root
-                .join("target")
-                .join("aidctl")
-                .join(format!("esp-{}", case.name));
-            if !run::setup_uefi(
+        let esp = root
+            .join("target")
+            .join("aidctl")
+            .join(format!("esp-{}", case.name));
+        if case.uefi
+            && !run::setup_uefi(
                 root,
                 &mut machine,
                 (&image, &package),
@@ -157,10 +168,10 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
                 &esp,
                 true,
                 &mut r,
-            ) {
-                results.push(Json::obj().with("case", case.name).with("skipped", true));
-                continue;
-            }
+            )
+        {
+            results.push(Json::obj().with("case", case.name).with("skipped", true));
+            continue;
         }
         if echo {
             println!(
@@ -183,8 +194,15 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             &mut sub,
         );
         if outcome.event("init").is_some() {
-            run::check_console(root, &machine.console, &mut sub);
-            run::check_disk(root, &machine, &mut sub);
+            if run::dma_allowed(&machine) {
+                run::check_console(root, &machine.console, &mut sub);
+                run::check_disk(root, &machine, &mut sub);
+            } else {
+                run::check_no_dma(root, &machine, &mut sub);
+            }
+        }
+        if case.esp_log {
+            run::check_esp_log(&esp, &mut sub);
         }
         let mut failures = Vec::new();
         for f in sub

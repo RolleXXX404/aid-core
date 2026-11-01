@@ -483,6 +483,12 @@ pub fn fault(pid: u32, far: u64, write: bool, exec: bool) -> bool {
     install(pid, &process::mapper(pid), &r, va).is_ok()
 }
 
+/// У процесса `pid` нет регионов (новый процесс в слоте: регионы прежнего снял разбор, а
+/// после разбора их не добавить — `user::pinned`).
+pub fn regions_empty(pid: u32) -> bool {
+    regions(pid).is_ok_and(|l| l.lock().iter().all(|r| !r.used))
+}
+
 /// Процесс разбирается: снять все регионы (кадры остаются у объектов). Звать до
 /// разбора дерева таблиц — иначе оно освободило бы кадры объектов как свои.
 pub fn release_process(pid: u32) {

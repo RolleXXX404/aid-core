@@ -27,6 +27,7 @@ members = [
     "user/pcid",
     "user/ringcheck",
     "user/vblk",
+    "user/virtq",
     "tools/aidctl",
 ]
 # Ядро (nucleus) собирается только под aarch64-unknown-none-softfloat через aidctl;
@@ -43,6 +44,7 @@ default-members = [
     "kernel/sched",
     "kernel/bootpkg",
     "kernel/bootinfo",
+    "user/virtq",
     "tools/aidctl",
 ]
 

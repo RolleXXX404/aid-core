@@ -35,7 +35,7 @@ pub struct Process {
     /// Корень таблиц TTBR0 (физический адрес).
     root: AtomicU64,
     asid: AtomicU32,
-    /// Запущенных и ещё живых потоков.
+    /// Учтённых потоков: запускаемых (между `add_thread` и исполняемостью), готовых и ждущих.
     threads: AtomicU32,
     /// Поток запущен: дальше CSpace держат потоки — она разбирается с последним из них,
     /// а не с последней ссылкой (`unstarted`).
@@ -59,6 +59,10 @@ pub struct Process {
     /// Цель события о завершении (`PORT_BIND`); её ссылку держит процесс. Под этой же
     /// блокировкой сверяется `DEAD`: событие приходит ровно один раз.
     exit_watch: SpinLock<Option<Target>>,
+    /// Учёт потоков (`threads`), переход `ALIVE → EXITING` и решение о разборе (последний
+    /// поток ушёл → `TEARDOWN`) — под этой блокировкой, одним шагом. Лист: под ней только
+    /// атомики.
+    life: SpinLock<()>,
     /// Поколение слота: растёт со смертью процесса — в начале разбора, до очистки CSpace и
     /// задолго до того, как слот достанется другому. Кто запомнил процесс надолго, держит
     /// его `Ident` и сверяет поколение.
@@ -126,6 +130,7 @@ impl Process {
             exc_badge: AtomicU64::new(0),
             cspace: SpinLock::new(KCSpace::new()),
             exit_watch: SpinLock::new(None),
+            life: SpinLock::new(()),
             generation: AtomicU32::new(0),
         }
     }
@@ -232,18 +237,23 @@ pub fn name(pid: u32) -> ([u8; NAME_MAX], usize) {
 /// пути; `false` — процесс уже разбирается. Отпускать — `unpin_aspace`.
 pub fn pin_aspace(pid: u32) -> bool {
     let p = proc(pid);
-    // Пара с `wait_aspace_users`: SeqCst с обеих сторон — либо мы видим разбор, либо
-    // разбор видит нас и ждёт.
+    // Пара с `wait_aspace_users`: SeqCst с обеих сторон (и прибавка, и чтение состояния) —
+    // либо мы видим разбор, либо разбор видит нас и ждёт.
     p.aspace_users.fetch_add(1, Ordering::SeqCst);
-    if p.accepts_caps() {
+    if matches!(p.state.load(Ordering::SeqCst), ALIVE | EXITING) {
         return true;
     }
-    p.aspace_users.fetch_sub(1, Ordering::Release);
+    unpin(p);
     false
 }
 
 pub fn unpin_aspace(pid: u32) {
-    proc(pid).aspace_users.fetch_sub(1, Ordering::Release);
+    unpin(proc(pid));
+}
+
+fn unpin(p: &Process) {
+    let was = p.aspace_users.fetch_sub(1, Ordering::Release);
+    debug_assert_ne!(was, 0, "снятие закрепления адресного пространства без пары");
 }
 
 /// Разбор адресного пространства ждёт, пока чужие обращения к нему закончатся: они
@@ -270,13 +280,16 @@ pub fn create(root: u64, asid: u16) -> Option<u32> {
             .compare_exchange(FREE, ALIVE, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            debug_assert!(crate::vm::regions_empty(pid as u32));
             p.root.store(root, Ordering::Relaxed);
             p.asid.store(u32::from(asid), Ordering::Relaxed);
             p.threads.store(0, Ordering::Relaxed);
             p.started.store(false, Ordering::Relaxed);
             p.exit_code.store(0, Ordering::Relaxed);
             p.pages.store(0, Ordering::Relaxed);
-            p.aspace_users.store(0, Ordering::Relaxed);
+            // `aspace_users` не обнуляется: свободным слот стал, когда разбор дождался нуля,
+            // а закрепления парны — в счёте только прибавка держателя устаревшего `Ident`
+            // между прибавкой и отказом; обнуление увело бы счёт ниже нуля.
             p.exc_ep.store(thread::NONE, Ordering::Relaxed);
             p.exc_badge.store(0, Ordering::Relaxed);
             // Ссылок пока нет: их добавят capabilities и первый поток.
@@ -353,23 +366,36 @@ pub fn reap() {
     }
 }
 
-/// Учесть запуск потока; `false` — процесс уже завершается.
+/// Учесть поток, который сейчас запустят; `false` — процесс уже завершается или
+/// разбирается. Звать до того, как поток станет исполняемым (`sched::start`): снятие
+/// процесса и разбор считают только учтённые потоки.
 pub fn add_thread(pid: u32) -> bool {
     let p = proc(pid);
+    let _g = p.life.lock();
+    if !p.is_alive() {
+        return false;
+    }
     if p.threads.fetch_add(1, Ordering::AcqRel) == 0 {
         // Первый поток: живой процесс держит ссылку на себя до разбора.
         p.refs.fetch_add(1, Ordering::AcqRel);
     }
-    if p.is_alive() {
-        // Поток учтён живому процессу: теперь процесс либо работает, либо его разберёт
-        // выход последнего потока.
-        p.started.store(true, Ordering::Release);
-        return true;
-    }
-    if p.threads.fetch_sub(1, Ordering::AcqRel) == 1 {
-        release(pid);
-    }
-    false
+    p.started.store(true, Ordering::Release);
+    true
+}
+
+/// Учтённый поток так и не запустился (`sched::start` проиграл запуск): снять учёт.
+pub fn drop_thread(pid: u32) {
+    leave(pid, None);
+}
+
+/// Процесс всё ещё живой — ответ упорядочен со снятием (`kill` меняет состояние под той же
+/// блокировкой): после того как поток стал исполняемым, либо видно `EXITING`, либо перебор
+/// потоков в `kill` уже видит этот поток. Просто `is_alive` здесь мало: Acquire-загрузка
+/// (LDAPR при `+rcpc`) может обогнать предыдущую запись состояния потока.
+pub fn alive_after_start(pid: u32) -> bool {
+    let p = proc(pid);
+    let _g = p.life.lock();
+    p.is_alive()
 }
 
 /// CSpace процесса держат ссылки на него, а не потоки: поток ему ещё ни разу не запустили
@@ -380,11 +406,29 @@ pub fn unstarted(pid: u32) -> bool {
 
 /// Поток процесса завершился. С последним — процесс тоже.
 pub fn thread_exited(pid: u32, code: i64) {
+    leave(pid, Some(code));
+}
+
+/// Снять учёт потока; последний — решение о разборе принимается под той же блокировкой, что
+/// учёт нового потока, так что между ними поток не запустится. `code` = `None` (проигранный
+/// запуск) — код не трогается: последний уход разбирает процесс с кодом, который оставил ранее
+/// вышедший поток.
+fn leave(pid: u32, code: Option<i64>) {
     let p = proc(pid);
-    if p.is_alive() {
-        p.exit_code.store(code, Ordering::Relaxed);
-    }
-    if p.threads.fetch_sub(1, Ordering::AcqRel) == 1 {
+    let last = {
+        let _g = p.life.lock();
+        if let Some(code) = code
+            && p.is_alive()
+        {
+            p.exit_code.store(code, Ordering::Relaxed);
+        }
+        let last = p.threads.fetch_sub(1, Ordering::AcqRel) == 1;
+        if last {
+            p.state.store(TEARDOWN, Ordering::SeqCst);
+        }
+        last
+    };
+    if last {
         teardown(pid);
     }
 }
@@ -393,13 +437,22 @@ pub fn thread_exited(pid: u32, code: i64) {
 /// готовые, и ждущие — снимаются на своих ЦП-ядрах.
 pub fn kill(pid: u32, code: i64) {
     let p = proc(pid);
-    if p.state
-        .compare_exchange(ALIVE, EXITING, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
     {
-        return;
+        let _g = p.life.lock();
+        if !p.is_alive() {
+            return;
+        }
+        // Код — до публикации `EXITING` (как у потока, F11): `info` читает его без блокировки.
+        p.exit_code.store(code, Ordering::Relaxed);
+        if p.state
+            .compare_exchange(ALIVE, EXITING, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
     }
-    p.exit_code.store(code, Ordering::Relaxed);
+    // Поток, учтённый до перехода, но ещё не исполняемый, перебор не застанет — его снимет
+    // сам `sched::start`, увидев, что процесс уже не живой.
     for tid in thread::live_of(pid) {
         sched::kill(tid);
     }
@@ -409,6 +462,8 @@ pub fn kill(pid: u32, code: i64) {
 /// пространство и сообщить о завершении.
 fn teardown(pid: u32) {
     let p = proc(pid);
+    // `TEARDOWN` уже записал `leave` под `Process::life`; повтор — на случай будущих
+    // вызывающих, разбору он не вредит.
     p.state.store(TEARDOWN, Ordering::SeqCst);
     p.generation.fetch_add(1, Ordering::Release);
     let closed = p.cspace.lock().clear(&mut *OBJECTS.lock());
@@ -489,12 +544,50 @@ pub fn discard(pid: u32) {
     p.state.store(TEARDOWN, Ordering::SeqCst);
     p.generation.fetch_add(1, Ordering::Release);
     p.cspace.lock().clear(&mut *OBJECTS.lock());
+    // Обработчик исключений процесса, так и не запущенного, — как в `teardown`.
+    crate::excmsg::forget_process(pid);
     wait_aspace_users(p);
     crate::vm::release_process(pid);
     free_aspace(pid);
     exited(p, 0);
     p.refs.store(0, Ordering::Relaxed);
     p.state.store(FREE, Ordering::Release);
+}
+
+/// Самопроверка (группа `ports`): держатель устаревшего `Ident` прибавил `aspace_users` в
+/// `Ident::pin_aspace` до того, как слот занял новый процесс, а отказался после, — счёт
+/// возвращается к нулю (иначе разбор нового процесса упёрся бы в срок `wait_aspace_users`).
+/// Зовётся до init: таблица процессов пуста, адресное пространство не нужно — при корне 0
+/// `free_aspace` ничего не освобождает и ASID 0 (не из карты `ASIDS`) не возвращает.
+pub fn selftest() -> Result<(), &'static str> {
+    if live() != 0 {
+        return Err("таблица процессов не пуста");
+    }
+    let old = create(0, 0).ok_or("процесс не создан")?;
+    let stale = Ident::of(old);
+    discard(old);
+    let p = proc(old);
+    // Запоздалый держатель: прибавка — до пересоздания слота…
+    p.aspace_users.fetch_add(1, Ordering::SeqCst);
+    let new = create(0, 0);
+    // …проверка — после: процесс в слоте жив, но поколение уже чужое — отказ.
+    let refused = p.accepts_caps() && !stale.current();
+    unpin_aspace(old);
+    // При ошибке счёт чинится здесь же: иначе `discard` ниже ждал бы его до паники.
+    let users = p.aspace_users.swap(0, Ordering::SeqCst);
+    if let Some(new) = new {
+        discard(new);
+    }
+    if new != Some(old) {
+        return Err("слот процесса не пересоздан");
+    }
+    if !refused {
+        return Err("устаревший Ident принят пересозданным процессом");
+    }
+    if users != 0 {
+        return Err("пересоздание процесса потеряло закрепление его адресного пространства");
+    }
+    Ok(())
 }
 
 /// Процесс `p` кончился: событие его цели — с кодом `code`.

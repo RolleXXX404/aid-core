@@ -102,6 +102,11 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
     let Ok(handoff) = handoff::detect(x0) else {
         arch::halt();
     };
+    // Буфер журнала (`aid.log=esp`) — сразу, до разбора DT: паника в нём тоже попадёт в
+    // журнал. MMU выключен, адрес физический.
+    if let Some((base, size)) = handoff.info.as_ref().and_then(|i| i.log()) {
+        console::init_memlog(base as usize, memlog_room(size));
+    }
     let dtb = handoff.dtb;
     if dtb == 0 {
         arch::halt();
@@ -209,6 +214,25 @@ extern "C" fn kmain_el1(_arg: usize) -> ! {
     kmain()
 }
 
+/// Срок сторожа журнала: init на настоящей плате с запасом укладывается в него.
+const MEMLOG_WATCHDOG_NS: u64 = 180_000_000_000;
+
+/// Сторож журнала сработал: ядро не дошло до итога за `MEMLOG_WATCHDOG_NS` — тёплая
+/// перезагрузка (журнал сохранит `aid-boot`; итог в нём — «running»).
+fn memlog_watchdog(_: aid_time::TimerId, _: u64) {
+    kprintln!("@aid:watchdog reason=memlog after_s={}", MEMLOG_WATCHDOG_NS / 1_000_000_000);
+    kprintln!("Сторож журнала: ядро не дошло до итога — тёплая перезагрузка.");
+    console::memlog_finish(aid_bootinfo::memlog::STATE_RUNNING);
+    let ret = psci::system_reset_warm();
+    kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
+}
+
+/// Байт данных в буфере журнала размера `size` (с заголовком; `BootInfo::log` проверил, что
+/// они помещаются в u32).
+fn memlog_room(size: u64) -> u32 {
+    u32::try_from(size.saturating_sub(aid_bootinfo::memlog::HEADER as u64)).unwrap_or(0)
+}
+
 fn boot_state() -> &'static mut BootState {
     // SAFETY: STATE записан в aid_boot_main до перехода сюда; дальше его правит
     // только загрузочное ЦП-ядро.
@@ -249,6 +273,8 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     let mm = mm::state();
     // Консоль — первой: UART больше не доступен по физическому адресу.
     console::init_pl011(mm.uart_va);
+    let room = boot_state().platform.memlog.map_or(0, |(_, size)| memlog_room(size));
+    console::init_memlog(mm.memlog_va, room);
     // Указатели в данных (vtable, GOT) пока физические: их видно через TTBR0.
     // SAFETY: образ отображён по kva_base, .rodata ещё доступна на запись.
     if !unsafe { arch::relocate(mm.kaslr_offset) } {
@@ -379,6 +405,13 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     );
     selftest::run();
     summary::stage("selftests");
+    // Журнал на томе загрузки (`aid.log=esp`): зависшее ядро не дождётся выключения питания
+    // — по сторожу оно само перезагрузится, и журнал сохранится. После самопроверок: `timers`
+    // сверяет пустую очередь таймеров (а зависание в самопроверках кончается паникой по
+    // сроку — `selftest::wait_irq`).
+    if console::memlog_active() && timer::add(MEMLOG_WATCHDOG_NS, 0, 0, memlog_watchdog).is_none() {
+        kprintln!("Сторож журнала не взведён: таймеров нет.");
+    }
     user::run_init(state.platform.initrd, after_init)
 }
 

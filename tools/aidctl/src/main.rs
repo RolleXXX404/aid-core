@@ -44,6 +44,9 @@ const USAGE: &str = "\
                             ESP для настоящей платы (UEFI, раздел 5.1): aid-boot, ядро и
                             пакет — скопировать на раздел FAT32 (карта, флешка, NVMe)
   run all [--release]       doctor + check + сборка всех уровней + матрица QEMU
+  fuzz [--seed N] [--time СЕК] [--iters M] [--threads T] [параметры машины]
+                            прогнать фаззер системных вызовов (user/fuzz) дольше и по
+                            зерну из строки @fuzz: пересобирает его с AID_FUZZ_* и запускает
   test [unit|integ]         модульные тесты хоста и/или интеграционная матрица
   gdb [параметры машины]    QEMU на паузе и gdb с символами ядра
   symbolize <адрес>… [--level L] [--release] [--exact]
@@ -62,6 +65,9 @@ const USAGE: &str = "\
   --release   --selftest brk,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (60)
   --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
   --smmu (SMMUv3 и устройство edu на PCIe; с --selftest …,smmu — проверка DMA через домен)
+  --edu-pair (SMMUv3 и две функции edu с общим StreamID и DeviceID: aid.pci_rid_mask=0xfff8)
+  --esp-log (путь UEFI с aid.log=esp: журнал ядра в ОЗУ, тёплая перезагрузка, aid-boot
+            сохраняет его в AID/LOG.TXT на ESP — проверка записи журнала для настоящей платы)
   --append \"параметры ядра\"
 
 Коды выхода: 0 — порядок, 1 — есть ошибки, 2 — ошибка использования, 3 — сбой aidctl.";
@@ -132,6 +138,9 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         g @ (2 | 3) => g as u8,
         g => return Err(format!("--gic: {g} (бывает 2 или 3)")),
     };
+    // Флаги читаются один раз: разбор забирает аргументы.
+    let edu_pair = args.flag("--edu-pair");
+    let esp_log = args.flag("--esp-log");
     let machine = qemu::Machine {
         cpu: args.value("--cpu")?.unwrap_or(defaults.cpu),
         smp: args.number("--smp", defaults.smp)?,
@@ -146,7 +155,9 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         console: None,
         disk: None,
         uefi: None,
-        smmu: args.flag("--smmu"),
+        smmu: args.flag("--smmu") || edu_pair,
+        edu_pair,
+        reboot: false,
     };
     if machine.smp == 0 || machine.smp > 512 {
         return Err(format!("--smp: {} (1..512)", machine.smp));
@@ -160,7 +171,8 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         selftest: args.value("--selftest")?,
         halt: args.flag("--halt"),
         echo,
-        uefi: args.flag("--uefi"),
+        uefi: args.flag("--uefi") || esp_log,
+        esp_log,
         machine,
     })
 }
@@ -224,6 +236,15 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             let opts = run_options(&mut args, !json)?;
             args.finish()?;
             run::run(root, &opts)
+        }
+        "fuzz" => {
+            let seed = args.value("--seed")?;
+            let time = args.value("--time")?;
+            let iters = args.value("--iters")?;
+            let threads = args.value("--threads")?;
+            let opts = run_options(&mut args, !json)?;
+            args.finish()?;
+            fuzz_cmd(root, &opts, seed, time, iters, threads)?
         }
         "test" => {
             let release = args.flag("--release");
@@ -322,6 +343,8 @@ fn clippy(root: &Path) -> Report {
                 "-p",
                 "aid-sync",
                 "-p",
+                "aid-virtq",
+                "-p",
                 "aid-abi",
                 "-p",
                 "aid-elf",
@@ -394,6 +417,133 @@ fn clippy(root: &Path) -> Report {
         }
     }
     r
+}
+
+/// `aidctl fuzz`: прогнать фаззер системных вызовов (`user/fuzz`) по заданному зерну, дольше
+/// и с рабочими потоками. Параметры доходят до программы переменными сборки (`AID_FUZZ_*`,
+/// их читает `option_env!` в `user/fuzz` и `user/init`): их смена пересобирает обе программы.
+/// Повтор падения — `aidctl fuzz --seed <зерно из строки @fuzz>`.
+fn fuzz_cmd(
+    root: &Path,
+    base: &RunOptions,
+    seed: Option<String>,
+    time: Option<String>,
+    iters: Option<String>,
+    threads: Option<String>,
+) -> Result<Report, String> {
+    let secs = match &time {
+        Some(t) => t
+            .parse::<u64>()
+            .map_err(|_| format!("--time: ожидается число секунд, получено «{t}»"))?,
+        None => 2,
+    };
+    let budget_ms = secs.saturating_mul(1000).to_string();
+    // SAFETY: aidctl однопоточен до сборки и запуска QEMU; переменные среды задаются процессу
+    // до запуска дочернего cargo, других потоков, читающих среду, нет.
+    unsafe {
+        if let Some(s) = &seed {
+            std::env::set_var("AID_FUZZ_SEED", s);
+        }
+        if time.is_some() {
+            std::env::set_var("AID_FUZZ_BUDGET_MS", &budget_ms);
+        }
+        if let Some(i) = &iters {
+            std::env::set_var("AID_FUZZ_ITERS", i);
+        }
+        if let Some(n) = &threads {
+            std::env::set_var("AID_FUZZ_THREADS", n);
+        }
+    }
+    let mut opts = base.clone();
+    // init гоняет свои проверки (~10 с), затем фаззер — его бюджет; плюс запас загрузки.
+    opts.machine.timeout = opts
+        .machine
+        .timeout
+        .max(Duration::from_secs(secs.saturating_add(90)));
+    let mut r = run::run(root, &opts);
+    check_fuzz(&mut r);
+    Ok(r)
+}
+
+/// Итог фаззера по журналу прогона: строка `@fuzz` без нарушений и — после выхода init —
+/// нулевые счётчики объектов ядра (как в матрице: `run` их сам не сверяет).
+fn check_fuzz(r: &mut Report) {
+    let events: Vec<qemu::Event> = match r.data.get("log") {
+        Some(Json::Arr(lines)) => lines
+            .iter()
+            .filter_map(|l| match l {
+                Json::Str(s) => Some(qemu::Event::parse_all(s)),
+                _ => None,
+            })
+            .flatten()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let find = |name: &str, key: &str| {
+        events
+            .iter()
+            .rev()
+            .filter(|e| e.name == name)
+            .find_map(|e| e.get(key).map(str::to_string))
+    };
+    let Some(seed) = find("fuzz", "seed") else {
+        r.error("AID-TST-0008", "нет строки @fuzz: фаззер не дошёл до итога");
+        return;
+    };
+    let num = |key: &str| find("fuzz", key).unwrap_or_else(|| "?".to_string());
+    let mut problems = Vec::new();
+    for key in ["odd", "bug"] {
+        if num(key) != "0" {
+            problems.push(format!("@fuzz {key}={}", num(key)));
+        }
+    }
+    // Зонд кода выхода потока (F11): расхождения — код ещё не записан, а `Dead` уже виден.
+    if let Some(m) = find("fuzz-race", "mismatches").filter(|m| m != "0") {
+        let probes = find("fuzz-race", "probes").unwrap_or_else(|| "?".to_string());
+        problems.push(format!(
+            "гонка кода выхода потока: {m} из {probes} (THREAD_INFO: DEAD раньше кода — thread::mark_dead)"
+        ));
+    }
+    if find("init", "exit").is_some() {
+        for (name, key) in [
+            ("caps", "revokers"),
+            ("sched", "live_threads"),
+            ("proc", "live"),
+            ("proc", "leaked_pages"),
+            ("vm", "memobjs"),
+            ("objs", "channels"),
+            ("objs", "timers"),
+            ("objs", "rings"),
+            ("objs", "sleeps"),
+            ("objs", "polls"),
+            ("objs", "ports"),
+        ] {
+            match find(name, key) {
+                Some(v) if v == "0" => {}
+                v => problems.push(format!(
+                    "{name}.{key}={}",
+                    v.unwrap_or_else(|| "—".to_string())
+                )),
+            }
+        }
+    }
+    let summary = format!(
+        "зерно {seed}, вызовов {}, потоков {}",
+        num("calls"),
+        num("threads")
+    );
+    if problems.is_empty() {
+        r.ok(
+            "фаззер",
+            format!("{summary}: нарушений нет, счётчики объектов чистые"),
+        );
+    } else {
+        r.error(
+            "AID-TST-0008",
+            format!("фаззер ({summary}): нарушения или утечки"),
+        )
+        .details = problems;
+    }
 }
 
 fn run_all(root: &Path, release: bool, echo: bool) -> Report {

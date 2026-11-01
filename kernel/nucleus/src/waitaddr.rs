@@ -16,6 +16,7 @@ use aid_time::TimerId;
 
 use crate::ipc::Flow;
 use crate::lock::SpinLock;
+use crate::process::Ident;
 use crate::ring::{self, Origin, Outcome};
 use crate::wait::{self, WaitList};
 use crate::{sched, thread};
@@ -28,7 +29,9 @@ const RING_WAITERS: usize = 4;
 struct RingWait {
     used: bool,
     ticket: u32,
-    pid: u32,
+    /// Процесс, на чьём адресе ждёт заявка, — с поколением слота: заявку, пережившую свой
+    /// процесс (кольцо держит другой), не разбудит новый процесс в том же слоте.
+    owner: Ident,
     addr: u64,
     origin: Origin,
 }
@@ -37,7 +40,7 @@ impl RingWait {
     const EMPTY: RingWait = RingWait {
         used: false,
         ticket: 0,
-        pid: 0,
+        owner: Ident::NONE,
         addr: 0,
         origin: Origin::NONE,
     };
@@ -65,12 +68,12 @@ impl Bucket {
         t
     }
 
-    /// Самая ранняя заявка кольца, ждущая на `addr` процесса `pid`.
-    fn first_ring(&self, pid: u32, addr: u64) -> Option<usize> {
+    /// Самая ранняя заявка кольца, ждущая на `addr` процесса `owner`.
+    fn first_ring(&self, owner: Ident, addr: u64) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (i, r) in self.rings.iter().enumerate() {
             if r.used
-                && r.pid == pid
+                && r.owner == owner
                 && r.addr == addr
                 && best.is_none_or(|b| before(r.ticket, self.rings[b].ticket))
             {
@@ -164,7 +167,7 @@ pub fn arm_ring(pid: u32, addr: u64, expected: u32, o: Origin) -> Result<(), Err
     q.rings[i] = RingWait {
         used: true,
         ticket,
-        pid,
+        owner: Ident::of(pid),
         addr,
         origin: o,
     };
@@ -198,11 +201,12 @@ enum Woken {
 /// разбужено. Заявка, которой уже нет (отменили, кольцо разобрано), не в счёт.
 pub fn wake(pid: u32, addr: u64, count: u64) -> u64 {
     let b = bucket(pid, addr);
+    let me = Ident::of(pid);
     let mut woken = 0u64;
     while woken < count {
         let next = {
             let mut q = TABLE[b].lock();
-            let ring = q.first_ring(pid, addr);
+            let ring = q.first_ring(me, addr);
             let thread = q.threads.find(|t| key_matches(t, pid, addr));
             let ring_first = match (ring, thread) {
                 (Some(i), Some(t)) => before(q.rings[i].ticket, ticket_of(t)),

@@ -70,7 +70,7 @@ pub struct SystemTable {
     con_out: *mut TextOutput,
     standard_error_handle: Handle,
     std_err: *mut TextOutput,
-    runtime_services: *mut c_void,
+    runtime_services: *mut RuntimeServices,
     boot_services: *mut BootServices,
     number_of_table_entries: usize,
     configuration_table: *const ConfigurationTable,
@@ -88,6 +88,26 @@ struct TextOutput {
     output_string: extern "efiapi" fn(*mut TextOutput, *const u16) -> Status,
 }
 
+/// Таблица Runtime Services: нужен только `ResetSystem`.
+#[repr(C)]
+struct RuntimeServices {
+    hdr: TableHeader,
+    get_time: usize,
+    set_time: usize,
+    get_wakeup_time: usize,
+    set_wakeup_time: usize,
+    set_virtual_address_map: usize,
+    convert_pointer: usize,
+    get_variable: usize,
+    get_next_variable_name: usize,
+    set_variable: usize,
+    get_next_high_monotonic_count: usize,
+    reset_system: extern "efiapi" fn(u32, Status, usize, *const c_void) -> Status,
+}
+
+/// Вид `ResetSystem`: выключение.
+const RESET_SHUTDOWN: u32 = 2;
+
 /// Таблица Boot Services: неиспользуемые входы — `usize`, порядок — по спецификации.
 #[repr(C)]
 struct BootServices {
@@ -95,7 +115,7 @@ struct BootServices {
     raise_tpl: usize,
     restore_tpl: usize,
     allocate_pages: extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
-    free_pages: usize,
+    free_pages: extern "efiapi" fn(u64, usize) -> Status,
     get_memory_map:
         extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status,
     allocate_pool: usize,
@@ -121,7 +141,7 @@ struct BootServices {
     unload_image: usize,
     exit_boot_services: extern "efiapi" fn(Handle, usize) -> Status,
     get_next_monotonic_count: usize,
-    stall: usize,
+    stall: extern "efiapi" fn(usize) -> Status,
     set_watchdog_timer: extern "efiapi" fn(usize, u64, usize, *const u16) -> Status,
     connect_controller: usize,
     disconnect_controller: usize,
@@ -158,12 +178,20 @@ struct FileProtocol {
         u64,
     ) -> Status,
     close: extern "efiapi" fn(*mut FileProtocol) -> Status,
-    delete: usize,
+    delete: extern "efiapi" fn(*mut FileProtocol) -> Status,
     read: extern "efiapi" fn(*mut FileProtocol, *mut usize, *mut u8) -> Status,
-    write: usize,
+    write: extern "efiapi" fn(*mut FileProtocol, *mut usize, *const u8) -> Status,
     get_position: extern "efiapi" fn(*mut FileProtocol, *mut u64) -> Status,
     set_position: extern "efiapi" fn(*mut FileProtocol, u64) -> Status,
+    get_info: usize,
+    set_info: usize,
+    flush: extern "efiapi" fn(*mut FileProtocol) -> Status,
 }
+
+/// Режимы открытия файла.
+const MODE_READ: u64 = 1;
+const MODE_WRITE: u64 = 2;
+const MODE_CREATE: u64 = 1 << 63;
 
 #[repr(C)]
 struct RngProtocol {
@@ -232,6 +260,82 @@ impl Efi {
         }
     }
 
+    /// Подождать `us` микросекунд (чтобы сообщение успели прочесть).
+    pub fn stall(&self, us: usize) {
+        let _ = (self.bs.stall)(us);
+    }
+
+    /// Выключить машину (`ResetSystem`). Возвращается только при отказе прошивки.
+    pub fn shutdown(&self) -> Status {
+        // SAFETY: таблица Runtime Services — из системной таблицы прошивки.
+        unsafe { ((*self.st.runtime_services).reset_system)(RESET_SHUTDOWN, SUCCESS, 0, ptr::null()) }
+    }
+
+    /// Страницы вида `memtype` с границами, кратными `align` (степень двойки, не меньше
+    /// страницы; `bytes` — кратно странице): у участка в карте памяти — те же границы, и
+    /// соседние участки ядро не урежет при грануле до `align`. Свободный кусок с запасом
+    /// находится выделением, отдаётся и занимается снова — по выровненному адресу.
+    pub fn allocate_aligned(
+        &self,
+        bytes: usize,
+        align: usize,
+        memtype: u32,
+    ) -> Result<(u64, &'static mut [u8]), Status> {
+        let pages = bytes / PAGE;
+        let slack = pages + align / PAGE;
+        let mut raw = 0u64;
+        // 0 — AllocateAnyPages, 2 — EfiLoaderData.
+        check((self.bs.allocate_pages)(0, 2, slack, &mut raw))?;
+        check((self.bs.free_pages)(raw, slack))?;
+        let mut aligned = raw.next_multiple_of(align as u64);
+        // 2 — AllocateAddress: кусок только что был свободен.
+        check((self.bs.allocate_pages)(2, memtype, pages, &mut aligned))?;
+        // SAFETY: прошивка выдала `pages` страниц с `aligned`; карта тождественная.
+        let slice = unsafe { core::slice::from_raw_parts_mut(aligned as *mut u8, bytes) };
+        slice.fill(0);
+        Ok((aligned, slice))
+    }
+
+    /// Занять участок ОЗУ `[addr, addr + len)` прошлого запуска (журнал ядра), пока его не
+    /// взяли ни прошивка, ни мы сами: целиком в ОЗУ по карте памяти UEFI и свободен. `None` —
+    /// нет (читать его нельзя: память прошивки может менять DMA, а страницы-сторожа её кучи —
+    /// не отображены).
+    pub fn claim_old(&self, addr: u64, len: usize) -> Option<OldRam> {
+        let end = addr.checked_add(len as u64)?;
+        let size = self.memory_map_size() + 4096;
+        let (_, map) = self.allocate(size, PAGE).ok()?;
+        let mut got = map.len();
+        let (mut key, mut stride, mut version) = (0usize, 0usize, 0u32);
+        check((self.bs.get_memory_map)(
+            &mut got,
+            map.as_mut_ptr(),
+            &mut key,
+            &mut stride,
+            &mut version,
+        ))
+        .ok()?;
+        if stride < 40 {
+            return None;
+        }
+        // ОЗУ — всё, кроме резерва (0), неисправной (8), MMIO (11, 12) и вида за пределами
+        // спецификации; участок — внутри одной записи (соседние записи прошивка не сливает,
+        // но журнал выделялся одним куском и обычно в одну и попадает).
+        let inside = map[..got.min(map.len())].chunks_exact(stride).any(|d| {
+            let kind = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+            let base = u64::from_le_bytes(d[8..16].try_into().unwrap_or([0; 8]));
+            let pages = u64::from_le_bytes(d[24..32].try_into().unwrap_or([0; 8]));
+            let ram = matches!(kind, 1..=7 | 9 | 10 | 14);
+            ram && base <= addr && pages.saturating_mul(PAGE as u64).saturating_add(base) >= end
+        });
+        if !inside || !addr.is_multiple_of(PAGE as u64) {
+            return None;
+        }
+        // 2 — AllocateAddress, 2 — EfiLoaderData: свободен — теперь наш.
+        let mut at = addr;
+        let pages = len.div_ceil(PAGE);
+        ((self.bs.allocate_pages)(2, 2, pages, &mut at) == SUCCESS).then_some(OldRam { addr, len })
+    }
+
     /// Сторож прошивки (5 минут) не перезагрузит машину посреди загрузки.
     pub fn disable_watchdog(&self) {
         let _ = (self.bs.set_watchdog_timer)(0, 0, 0, ptr::null());
@@ -240,6 +344,17 @@ impl Efi {
     /// Страницы памяти загрузчика (EfiLoaderData), выровненные на `align` (степень двойки,
     /// не меньше страницы): физический адрес и срез.
     pub fn allocate(&self, bytes: usize, align: usize) -> Result<(u64, &'static mut [u8]), Status> {
+        self.allocate_typed(bytes, align, 2)
+    }
+
+    /// Как `allocate`, но с видом памяти UEFI `memtype` (например, своим из диапазона ОС
+    /// `0x7000_0000..`: в карте памяти для ядра он станет «резервом»).
+    pub fn allocate_typed(
+        &self,
+        bytes: usize,
+        align: usize,
+        memtype: u32,
+    ) -> Result<(u64, &'static mut [u8]), Status> {
         let extra = align.saturating_sub(PAGE);
         let pages = bytes
             .checked_add(extra)
@@ -247,8 +362,8 @@ impl Efi {
             .ok_or(LOAD_ERROR)?
             / PAGE;
         let mut addr = 0u64;
-        // 0 — AllocateAnyPages, 2 — EfiLoaderData.
-        check((self.bs.allocate_pages)(0, 2, pages, &mut addr))?;
+        // 0 — AllocateAnyPages.
+        check((self.bs.allocate_pages)(0, memtype, pages, &mut addr))?;
         let aligned = addr.next_multiple_of(align as u64);
         // SAFETY: прошивка выдала `pages` страниц с `addr`; выровненный кусок `bytes` в них
         // помещается (запас `extra`); память наша, пока ядро её не возьмёт. Карта памяти
@@ -364,13 +479,95 @@ impl Efi {
     }
 }
 
+/// Участок ОЗУ прошлого запуска, занятый `Efi::claim_old`: теперь он наш.
+pub struct OldRam {
+    addr: u64,
+    len: usize,
+}
+
+impl OldRam {
+    pub fn bytes(&self) -> &'static [u8] {
+        // SAFETY: участок — в ОЗУ по карте памяти UEFI и занят нами (`claim_old`): никто, кроме
+        // нас, его не меняет; карта тождественная.
+        unsafe { core::slice::from_raw_parts(self.addr as *const u8, self.len) }
+    }
+}
+
 /// Каталог (открытый файл-каталог UEFI).
 pub struct Dir(*mut FileProtocol);
 
 impl Dir {
+    fn open(&self, path: &str, mode: u64) -> Result<*mut FileProtocol, Status> {
+        let name = ucs2::<128>(path);
+        let mut file: *mut FileProtocol = ptr::null_mut();
+        // SAFETY: каталог открыт прошивкой; имя — строка UCS-2 с нулём.
+        check(unsafe { ((*self.0).open)(self.0, &mut file, name.as_ptr(), mode, 0) })?;
+        Ok(file)
+    }
+
+    /// Файл `path` есть.
+    pub fn exists(&self, path: &str) -> bool {
+        match self.open(path, MODE_READ) {
+            Ok(file) => {
+                // SAFETY: файл открыт выше.
+                let _ = unsafe { ((*file).close)(file) };
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Удалить файл `path` (его нет — тоже успех; прочие отказы открытия — отказ).
+    pub fn delete(&self, path: &str) -> Result<(), Status> {
+        let file = match self.open(path, MODE_READ | MODE_WRITE) {
+            Ok(file) => file,
+            Err(NOT_FOUND) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // SAFETY: файл открыт на запись; `Delete` закрывает его в любом случае.
+        check(unsafe { ((*file).delete)(file) })
+    }
+
+    /// Записать файл `path` заново из частей `parts` (прежний — удаляется). Удалить прежний
+    /// не вышло (файл не пуст после создания) — отказ: дописанное поверх оставило бы его хвост.
+    pub fn write(&self, path: &str, parts: &[&[u8]]) -> Result<(), Status> {
+        self.delete(path)?;
+        let file = self.open(path, MODE_READ | MODE_WRITE | MODE_CREATE)?;
+        let mut old = 0u64;
+        // SAFETY: файл открыт выше; позиция u64::MAX — конец файла.
+        let sized = unsafe {
+            check(((*file).set_position)(file, u64::MAX))
+                .and_then(|()| check(((*file).get_position)(file, &mut old)))
+                .and_then(|()| check(((*file).set_position)(file, 0)))
+        };
+        if sized.is_err() || old != 0 {
+            // SAFETY: файл открыт выше.
+            let _ = unsafe { ((*file).close)(file) };
+            return Err(LOAD_ERROR);
+        }
+        let result = parts.iter().try_for_each(|part| {
+            let mut done = 0;
+            while done < part.len() {
+                let mut n = part.len() - done;
+                // SAFETY: файл открыт на запись; пишем из своего среза, не дальше его конца.
+                check(unsafe { ((*file).write)(file, &mut n, part[done..].as_ptr()) })?;
+                if n == 0 {
+                    return Err(LOAD_ERROR);
+                }
+                done += n;
+            }
+            Ok(())
+        });
+        // SAFETY: файл открыт выше; `Flush` — до закрытия, чтобы данные дошли до носителя.
+        let flushed = unsafe { check(((*file).flush)(file)) };
+        // SAFETY: файл открыт выше и больше не нужен.
+        let closed = unsafe { check(((*file).close)(file)) };
+        result.and(flushed).and(closed)
+    }
+
     /// Прочитать файл `path` (ASCII, разделитель `\`) в новые страницы с выравниванием
-    /// `align`; `room` — сколько байт выделить сверх файла (под .bss ядра). Ответ — адрес,
-    /// срез под весь выделенный участок и длина файла.
+    /// `align`; `room` — сколько байт выделить, если файла меньше (под .bss ядра); участок —
+    /// длиной, кратной `align`. Ответ — адрес, срез под весь выделенный участок и длина файла.
     pub fn read(
         &self,
         efi: &Efi,
@@ -391,7 +588,10 @@ impl Dir {
                 check(((*file).set_position)(file, 0))?;
             }
             let len = usize::try_from(len).map_err(|_| LOAD_ERROR)?;
-            let total = len.max(room);
+            let total = len
+                .max(room)
+                .checked_next_multiple_of(align)
+                .ok_or(LOAD_ERROR)?;
             let (addr, buf) = efi.allocate(total, align)?;
             let mut done = 0;
             while done < len {

@@ -202,6 +202,10 @@ pub fn create() -> Option<u32> {
                 let mut q = e.q.lock();
                 q.ring_sends = 0;
                 q.ring_recvs = [RingRecv::FREE; RING_RECEIVERS];
+                // Записи потоков, забранных при закрытии прежней точки входа другим (снятие),
+                // уберут забравшие (`cancel_wait`); новой точке входа они не нужны.
+                q.senders = WaitList::new();
+                q.receivers = WaitList::new();
             }
             e.refs.store(1, Ordering::Release);
             return Some(id as u32);

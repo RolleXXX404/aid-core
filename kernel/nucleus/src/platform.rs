@@ -88,11 +88,14 @@ pub struct PciHost {
     pub msi_mask: u32,
     pub msi_map: [IommuMap; MAX_IOMMU_MAP],
     pub msi_count: usize,
+    /// `dma-coherent`: DMA функций за мостом когерентен с кэшами ЦП.
+    pub coherent: bool,
 }
 
 /// Запись карты RID (`iommu-map`, `msi-map`) для `rid`: (`phandle` контроллера, номер).
+/// Поверх маски из DT — `aid.pci_rid_mask` отладочного ядра.
 fn map_rid(map: &[IommuMap], mask: u32, rid: u32) -> Option<(u32, u32)> {
-    let rid = rid & mask;
+    let rid = rid & mask & crate::bootargs::pci_rid_mask().unwrap_or(u32::MAX);
     map.iter()
         .find(|m| rid.wrapping_sub(m.rid_base) < m.len)
         .map(|m| (m.smmu, m.sid_base.wrapping_add(rid - m.rid_base)))
@@ -146,6 +149,8 @@ pub struct Device {
     /// INTID (SPI) и тип срабатывания.
     pub intid: u32,
     pub edge: bool,
+    /// DMA когерентен с кэшами ЦП (`dma-coherent`; у функции PCIe — у моста).
+    pub coherent: bool,
 }
 
 impl Device {
@@ -155,6 +160,7 @@ impl Device {
         size: 0,
         intid: 0,
         edge: false,
+        coherent: false,
     };
 }
 
@@ -172,6 +178,9 @@ pub struct Platform {
     /// Загрузочный пакет, принесённый загрузчиком: `[start, end)` физически
     /// (`/chosen/linux,initrd-start/end`).
     pub initrd: Option<(u64, u64)>,
+    /// Буфер журнала ядра от загрузчика (`aid.log=esp`): физический адрес и размер с
+    /// заголовком `aid_bootinfo::memlog`.
+    pub memlog: Option<(u64, u64)>,
     pub devices: [Device; MAX_DEVICES],
     pub device_count: usize,
 }
@@ -246,6 +255,7 @@ impl Platform {
         if let Some(bundle) = info.bundle() {
             self.initrd = Some(bundle);
         }
+        self.memlog = info.log();
         if !info.cmdline().is_empty() {
             self.bootargs = info.cmdline();
         }
@@ -319,6 +329,7 @@ pub fn discover(fdt: &Fdt<'static>) -> Platform {
             let end = c.property("linux,initrd-end")?.as_u64()?;
             (end > start).then_some((start, end))
         }),
+        memlog: None,
         devices,
         device_count,
     }
@@ -396,6 +407,7 @@ fn find_pci_hosts(fdt: &Fdt<'static>) -> ([PciHost; MAX_PCI_HOSTS], usize) {
             ecam,
             iommu_mask: u32::MAX,
             msi_mask: u32::MAX,
+            coherent: node.property("dma-coherent").is_some(),
             ..PciHost::default()
         };
         // Шин не больше, чем покрывает окно ECAM (1 МиБ на шину).
@@ -479,6 +491,7 @@ fn find_devices(fdt: &Fdt<'static>) -> ([Device; MAX_DEVICES], usize) {
             intid,
             // DT: 1 — фронт вверх, 4 — высокий уровень.
             edge: flags & 0xf == 1,
+            coherent: node.property("dma-coherent").is_some(),
         };
         n += 1;
     }

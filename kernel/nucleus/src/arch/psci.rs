@@ -10,6 +10,9 @@ pub const CPU_OFF: u32 = 0x8400_0002;
 pub const CPU_ON: u32 = 0xc400_0003;
 pub const AFFINITY_INFO: u32 = 0xc400_0004;
 pub const SYSTEM_OFF: u32 = 0x8400_0008;
+pub const SYSTEM_RESET: u32 = 0x8400_0009;
+pub const PSCI_FEATURES: u32 = 0x8400_000a;
+pub const SYSTEM_RESET2: u32 = 0xc400_0012;
 
 pub const SUCCESS: i64 = 0;
 pub const NOT_SUPPORTED: i64 = -1;
@@ -103,6 +106,16 @@ pub fn affinity_info(mpidr: Mpidr) -> i64 {
 /// Выключить машину. Возвращается только при ошибке.
 pub fn system_off() -> i64 {
     call(SYSTEM_OFF, 0, 0, 0)
+}
+
+/// Тёплая перезагрузка — ОЗУ не теряет питания (журнал ядра в ней переживёт её): PSCI 1.1
+/// `SYSTEM_RESET2` с видом 0 (`SYSTEM_WARM_RESET`), если прошивка его знает, иначе
+/// `SYSTEM_RESET` (вид перезагрузки выбирает прошивка). Возвращается только при ошибке.
+pub fn system_reset_warm() -> i64 {
+    if call(PSCI_FEATURES, u64::from(SYSTEM_RESET2), 0, 0) >= 0 {
+        let _ = call(SYSTEM_RESET2, 0, 0, 0);
+    }
+    call(SYSTEM_RESET, 0, 0, 0)
 }
 
 pub const fn error_name(code: i64) -> &'static str {

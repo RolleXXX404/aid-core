@@ -238,7 +238,7 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
     if (idr0 >> 21) & 0b11 == 0b11 {
         return Err("SMMU только с таблицами big-endian");
     }
-    if idr0 & (1 << 4) == 0 || !desc.coherent {
+    if idr0 & (1 << 4) == 0 || !desc.coherent || crate::bootargs::coherent_off() {
         return Err("SMMU без когерентного доступа к таблицам — пока не поддерживается");
     }
     if idr1 & (0b11 << 29) != 0 {
@@ -526,6 +526,11 @@ pub fn phandle() -> Option<u32> {
 #[cfg(debug_assertions)]
 pub fn asid_used(asid: u16) -> bool {
     with(|s| Ok(s.asids[asid as usize / 64] & (1 << (asid % 64)) != 0)).unwrap_or(false)
+}
+
+/// Занятых ASID — по ним видно, что удержанные домены не множатся.
+pub fn asids_in_use() -> usize {
+    with(|s| Ok(s.asids.iter().map(|w| w.count_ones() as usize).sum())).unwrap_or(0)
 }
 
 /// Событий, потерянных при переполнении очереди (сколько раз она переполнялась).

@@ -1,0 +1,10 @@
+[package]
+name = "aid-virtq"
+description = "AID: учёт дескрипторов virtqueue для драйверов EL0 — теневые цепочки, строгий разбор завершений (ADR 041)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

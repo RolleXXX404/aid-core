@@ -168,6 +168,7 @@ version = "0.1.0"
 dependencies = [
  "aid-abi",
  "aid-sys",
+ "aid-virtq",
 ]
 
 [[package]]
@@ -177,6 +178,10 @@ dependencies = [
  "aid-abi",
  "aid-sys",
 ]
+
+[[package]]
+name = "aid-virtq"
+version = "0.1.0"
 
 [[package]]
 name = "aidctl"

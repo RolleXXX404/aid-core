@@ -8,6 +8,11 @@
 //! Многократная заявка, забрав слово, встаёт в очередь снова — в конец. Биты, которые
 //! забрала заявка, которой уже нет (отменили, кольцо разобрано), не теряются: их получает
 //! следующий ждущий.
+//!
+//! Поколение слота растёт с каждым созданием (ADR 042): источник события шлёт его по копии
+//! цели (`Target::Notify` с поколением), и событие, опоздавшее к уже пересозданному в том же
+//! слоте уведомлению, никуда не попадает; многократная заявка встаёт в очередь снова только
+//! к тому же уведомлению, у которого забрала слово.
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -48,12 +53,14 @@ struct Word {
     rings: [RingWait; RING_WAITERS],
     /// Номер следующего ждущего.
     ticket: u32,
+    /// Поколение слота: растёт с каждым созданием уведомления в нём.
+    generation: u32,
 }
 
-/// Кто забрал слово.
+/// Кто забрал слово (заявка кольца — с поколением уведомления).
 enum Woken {
     Thread(wait::Claimed, u64),
-    Ring(Origin, u64),
+    Ring(Origin, u64, u32),
 }
 
 /// `a` встал в очередь раньше `b` (номера идут по кругу).
@@ -96,7 +103,11 @@ impl Word {
         }
         let i = ring?;
         let r = core::mem::replace(&mut self.rings[i], RingWait::EMPTY);
-        Some(Woken::Ring(r.origin, core::mem::take(&mut self.bits)))
+        Some(Woken::Ring(
+            r.origin,
+            core::mem::take(&mut self.bits),
+            self.generation,
+        ))
     }
 }
 
@@ -104,12 +115,12 @@ impl Word {
 /// уведомления). Многократная (её знает кольцо: `Rearm`) встаёт в очередь снова, а если
 /// биты уже накопились — забирает их следующим завершением. Ответ — биты, которые заявке
 /// не понадобились (её уже нет): их получит следующий ждущий.
-fn deliver_ring(id: u32, o: Origin, mut bits: u64) -> Option<u64> {
+fn deliver_ring(id: u32, generation: u32, o: Origin, mut bits: u64) -> Option<u64> {
     loop {
         match ring::deliver(o, 0, 0, [bits, 0]) {
             Outcome::Gone => return Some(bits),
             Outcome::Done => return None,
-            Outcome::Rearm => match wait_ring(id, o) {
+            Outcome::Rearm => match wait_ring(id, Some(generation), o) {
                 Ok(Some(more)) => bits = more,
                 Ok(None) => return None,
                 Err(e) => {
@@ -137,6 +148,7 @@ impl Notification {
                 waiters: WaitList::new(),
                 rings: [RingWait::EMPTY; RING_WAITERS],
                 ticket: 0,
+                generation: 0,
             }),
         }
     }
@@ -161,6 +173,10 @@ pub fn create() -> Option<u32> {
                 let mut w = n.w.lock();
                 w.bits = 0;
                 w.rings = [RingWait::EMPTY; RING_WAITERS];
+                // Запись потока, забранного при закрытии прежнего уведомления другим (срок,
+                // снятие), уберёт забравший; новому уведомлению она не нужна.
+                w.waiters = WaitList::new();
+                w.generation = w.generation.wrapping_add(1);
             }
             n.refs.store(1, Ordering::Release);
             return Some(id as u32);
@@ -210,13 +226,31 @@ pub fn release(id: u32) {
     n.state.store(FREE, Ordering::Release);
 }
 
+/// Поколение уведомления `id` (для цели события, `Target::Notify`).
+pub fn generation(id: u32) -> u32 {
+    get(id).map_or(0, |n| n.w.lock().generation)
+}
+
 /// Выставить биты; первый ждущий (если есть) забирает слово целиком.
 pub fn signal(id: u32, bits: u64) -> Result<(), Error> {
+    signal_as(id, None, bits)
+}
+
+/// Событие источника по цели с поколением `generation`: уведомление в слоте уже другое —
+/// событие никуда не попадает.
+pub fn signal_gen(id: u32, generation: u32, bits: u64) {
+    let _ = signal_as(id, Some(generation), bits);
+}
+
+fn signal_as(id: u32, generation: Option<u32>, bits: u64) -> Result<(), Error> {
     let n = get(id).ok_or(Error::PeerClosed)?;
     let mut bits = bits;
     loop {
         let woken = {
             let mut w = n.w.lock();
+            if generation.is_some_and(|g| g != w.generation) {
+                return Err(Error::PeerClosed);
+            }
             w.bits |= bits;
             w.take_waiter()
         };
@@ -227,7 +261,8 @@ pub fn signal(id: u32, bits: u64) -> Result<(), Error> {
                 wait::finish(c);
                 return Ok(());
             }
-            Some(Woken::Ring(o, value)) => match deliver_ring(id, o, value) {
+            Some(Woken::Ring(o, value, generation)) => match deliver_ring(id, generation, o, value)
+            {
                 // Заявки уже нет: слово — обратно, следующему ждущему.
                 Some(back) => bits = back,
                 None => return Ok(()),
@@ -257,10 +292,14 @@ pub fn wait_bits(id: u32, me: u32) -> Result<Flow, Error> {
 }
 
 /// Заявка кольца ждёт биты: есть — сразу `Some(слово)`; нет — встаёт в очередь
-/// (`None`), и завершение положит в кольцо тот, кто выставит биты.
-fn wait_ring(id: u32, origin: Origin) -> Result<Option<u64>, Error> {
+/// (`None`), и завершение положит в кольцо тот, кто выставит биты. `generation` — заявка
+/// возвращается в очередь после доставки: только к тому же уведомлению.
+fn wait_ring(id: u32, generation: Option<u32>, origin: Origin) -> Result<Option<u64>, Error> {
     let n = get(id).ok_or(Error::PeerClosed)?;
     let mut w = n.w.lock();
+    if generation.is_some_and(|g| g != w.generation) {
+        return Err(Error::PeerClosed);
+    }
     if w.bits != 0 {
         return Ok(Some(core::mem::take(&mut w.bits)));
     }
@@ -282,8 +321,10 @@ fn wait_ring(id: u32, origin: Origin) -> Result<Option<u64>, Error> {
 /// завершением. `Err` — встать не вышло (уведомления нет, мест для заявок нет), завершений
 /// не было.
 pub fn arm_ring(id: u32, o: Origin) -> Result<(), Error> {
-    if let Some(bits) = wait_ring(id, o)?
-        && let Some(back) = deliver_ring(id, o, bits)
+    // Уведомление держит вызов (`Held`): поколение — его.
+    let generation = generation(id);
+    if let Some(bits) = wait_ring(id, Some(generation), o)?
+        && let Some(back) = deliver_ring(id, generation, o, bits)
     {
         // Заявку успели отменить — её биты получит следующий ждущий.
         let _ = signal(id, back);
@@ -311,6 +352,37 @@ pub fn cancel_ring(id: u32, ring: u32, version: u32) {
             }
         }
     }
+}
+
+/// Самопроверка поколения (ADR 042, часть самопроверки `ports`): уведомление пересоздано в
+/// том же слоте — событие по цели с прежним поколением в него не попадает, а многократная
+/// заявка с прежним поколением к нему не встаёт. Зовётся до init: таблица пуста.
+pub fn selftest() -> Result<(), &'static str> {
+    let id = create().ok_or("уведомление не создано")?;
+    let old = generation(id);
+    release(id);
+    let again = create().ok_or("уведомление не пересоздано")?;
+    let n = &TABLE[again as usize];
+    let r = if again != id {
+        Err("пересозданное уведомление — в другом слоте")
+    } else {
+        signal_gen(id, old, 1);
+        let stale = n.w.lock().bits;
+        signal_gen(id, generation(id), 2);
+        let fresh = n.w.lock().bits;
+        let rearm = wait_ring(id, Some(old), Origin::NONE);
+        if stale != 0 {
+            Err("событие по устаревшей цели попало в пересозданное уведомление")
+        } else if fresh != 2 {
+            Err("событие по действующей цели не дошло")
+        } else if rearm.is_ok() || n.w.lock().rings.iter().any(|r| r.used) {
+            Err("заявка с прежним поколением встала к пересозданному уведомлению")
+        } else {
+            Ok(())
+        }
+    };
+    release(again);
+    r
 }
 
 /// Снятие потока: убрать из очереди ждущих.

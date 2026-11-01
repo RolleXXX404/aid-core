@@ -557,7 +557,8 @@ fn place() -> usize {
     best.map_or(me, |(_, _, i)| i)
 }
 
-/// Запустить новый поток; `false` — он уже запущен или его процесс завершается.
+/// Запустить новый поток; `false` — он уже запущен или его процесс завершается. Звать без
+/// блокировок: проигравший запуск снимает учёт и может разобрать процесс.
 pub fn start(id: u32) -> bool {
     let Some(t) = thread::get(id) else {
         return false;
@@ -571,18 +572,24 @@ pub fn start(id: u32) -> bool {
     let Some((_, kstack)) = percore::get(home).and_then(|c| c.stack()) else {
         return false;
     };
-    if !thread::mark_started(id, home, kstack as u64) {
+    // Сначала учёт в процессе, потом исполняемость: снятие процесса (перебор потоков) и
+    // разбор (последний поток) видят только учтённые потоки.
+    if !process::add_thread(pid) {
         return false;
     }
-    if !process::add_thread(pid) {
-        thread::mark_dead(id, KILLED);
-        thread::release(id);
+    if !thread::mark_started(id, home, kstack as u64) {
+        process::drop_thread(pid);
         return false;
     }
     if let Some(core) = percore::get(home) {
         core.load.fetch_add(1, Ordering::Relaxed);
     }
     wake(id);
+    // Процесс начали снимать, пока поток запускался: перебор его мог не застать. Проверка —
+    // под блокировкой процесса, упорядоченно со снятием.
+    if !process::alive_after_start(pid) {
+        kill(id);
+    }
     true
 }
 

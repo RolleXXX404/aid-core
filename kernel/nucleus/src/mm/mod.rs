@@ -44,6 +44,8 @@ pub struct MmState {
     pub tcr: u64,
     pub kaslr: KaslrSource,
     pub uart_va: usize,
+    /// Окно буфера журнала ядра (`aid.log=esp`); 0 — буфера нет.
+    pub memlog_va: usize,
     pub mmio_next: u64,
     pub tables: usize,
 }
@@ -184,6 +186,11 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
     if let Some((start, size)) = boot.handoff {
         add(&mut reserved, range(start, size));
     }
+    // Буфер журнала ядра (`aid.log=esp`): в карте UEFI он «резерв», но и свободным его не
+    // отдавать, если загрузчик пометил иначе.
+    if let Some((start, size)) = boot.platform.memlog {
+        add(&mut reserved, range(start, size));
+    }
     if let Some(node) = fdt.find_node("/reserved-memory") {
         for child in node.children() {
             for (addr, size) in child.reg() {
@@ -302,6 +309,25 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
         uart_va = (mmio_next + (uart - page)) as usize;
         mmio_next += gsize;
     }
+    // Буфер журнала (путь UEFI, `aid.log=esp`) — тоже окном ядра и тождественно, мимо кэша:
+    // перезагрузка не обязана сбросить кэш в ОЗУ, а журнал должен её пережить.
+    let mut memlog_va = 0;
+    if let Some((base, size)) = boot.platform.memlog {
+        let page = align_down(base, gsize);
+        let len = checked_align_up(base + size, gsize).map_or(0, |end| end - page);
+        if len != 0 && mmio_next + len <= MMIO_BASE + MMIO_SIZE {
+            check(
+                kernel.map(&mut store, mmio_next, page, len, Attrs::DEVICE),
+                "журнал",
+            );
+            check(
+                idmap.map(&mut store, page, page, len, Attrs::DEVICE),
+                "журнал тождественно",
+            );
+            memlog_va = (mmio_next + (base - page)) as usize;
+            mmio_next += len;
+        }
+    }
     let (lo, hi, tables) = (store.lo, store.hi, store.count);
 
     let boot_regs = arch::read_id_regs();
@@ -329,6 +355,7 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             tcr: regs.tcr,
             kaslr,
             uart_va,
+            memlog_va,
             mmio_next,
             tables,
         })
