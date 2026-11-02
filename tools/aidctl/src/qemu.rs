@@ -162,6 +162,13 @@ impl Machine {
             self.smp.to_string()
         };
         let serial = self.serial.as_deref().unwrap_or("stdio");
+        // Отладка: `AIDCTL_QEMU_MONITOR=<сокет>` — монитор QEMU на unix-сокете (например, снимок
+        // экрана `screendump` при проверке консоли на кадровом буфере). Только для одной машины:
+        // параллельные QEMU матрицы делили бы один сокет.
+        let monitor = std::env::var("AIDCTL_QEMU_MONITOR").map_or_else(
+            |_| "none".to_string(),
+            |p| format!("unix:{},server=on,wait=off", p.replace(',', ",,")),
+        );
         let mut args: Vec<String> = [
             "-machine",
             &machine,
@@ -176,7 +183,7 @@ impl Machine {
             "-serial",
             serial,
             "-monitor",
-            "none",
+            &monitor,
             // Сеть ядру не нужна, а NIC по умолчанию тянет ROM efi-virtio.rom.
             "-nic",
             "none",
@@ -241,6 +248,12 @@ impl Machine {
             // Устройства virtio-mmio — только virtio 1.x (драйверы не знают устаревший интерфейс).
             args.push("-global".into());
             args.push("virtio-mmio.force-legacy=false".into());
+        }
+        if self.uefi.is_some() {
+            // Кадровый буфер в ОЗУ: EDK2 отдаёт его как GOP (как плата) — ядро пишет журнал и
+            // на экран (ADR 046).
+            args.push("-device".into());
+            args.push("ramfb".into());
         }
         if self.smmu && self.edu_pair {
             args.push("-device".into());

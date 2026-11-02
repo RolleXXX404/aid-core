@@ -36,6 +36,8 @@ pub struct Case {
 type Expect = (&'static str, &'static str, &'static str);
 
 const OK: Expect = ("done", "status", "ok");
+/// Консоль на кадровом буфере GOP (`ramfb` в машинах UEFI, ADR 046).
+const FB_ON: Expect = ("fb", "console", "on");
 const BRK_OK: Expect = ("selftest", "result", "ok");
 const MMU_ON: Expect = ("mm", "mmu", "on");
 const G4K: Expect = ("mm", "granule", "4K");
@@ -560,6 +562,7 @@ pub const CASES: &[Case] = &[
         uefi: true,
         expect: &[
             ("handoff", "kind", "uefi"),
+            FB_ON,
             MMU_ON,
             KASLR_ON,
             SMP_TEST,
@@ -593,6 +596,7 @@ pub const CASES: &[Case] = &[
         acpi: true,
         expect: &[
             ("handoff", "kind", "uefi"),
+            FB_ON,
             // Дерево — из моста ACPI → DT (OEM таблиц QEMU), а не от прошивки.
             ("platform", "model", "ACPI: BOCHS BXPC"),
             MMU_ON,
@@ -616,6 +620,7 @@ pub const CASES: &[Case] = &[
         append: "aid.log=esp",
         expect: &[
             ("handoff", "kind", "uefi"),
+            FB_ON,
             MMU_ON,
             INIT_OK,
             CAPS_CLEAN,

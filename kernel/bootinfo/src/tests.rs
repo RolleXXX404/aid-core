@@ -214,3 +214,40 @@ fn pack_ram_empty_keep_protects_nothing() {
     assert_eq!(pack_ram(map.iter().copied(), &mut out, &[(0, 0)]), (1, 1));
     assert_eq!(out[0], (0x10_0000, 0x10_0000));
 }
+
+/// Кадровый буфер GOP: годный читается как записан, испорченные поля — `None`.
+#[test]
+fn framebuffer_roundtrip_and_validation() {
+    let fb = Framebuffer {
+        base: 0x8480_0000,
+        size: 1920 * 1080 * 4,
+        width: 1920,
+        height: 1080,
+        stride: 1920,
+        format: FB_BGRX,
+    };
+    let check = |f: Framebuffer| {
+        let mut buf = [0u8; 4096];
+        let mut b = Builder::new(&mut buf, 0x4000_0000).unwrap();
+        b.set_framebuffer(f);
+        let n = b.finish();
+        BootInfo::parse(&buf[..n]).unwrap().framebuffer()
+    };
+    assert_eq!(check(fb), Some(fb));
+    assert_eq!(check(Framebuffer { format: 3, ..fb }), None, "формат не 32 бита RGB");
+    assert_eq!(check(Framebuffer { stride: 100, ..fb }), None, "строка короче ширины");
+    assert_eq!(check(Framebuffer { size: 4096, ..fb }), None, "буфер меньше кадра");
+    assert_eq!(
+        check(Framebuffer { base: !0xfff, ..fb }),
+        None,
+        "переполнение адреса"
+    );
+    assert_eq!(check(Framebuffer { base: 0, ..fb }), None);
+    assert_eq!(check(Framebuffer { base: fb.base + 2, ..fb }), None, "не выровнен на 4");
+    assert_eq!(check(Framebuffer { width: 0, ..fb }), None);
+    assert_eq!(check(Framebuffer { height: 0, ..fb }), None);
+    assert_eq!(check(Framebuffer { size: 2 << 30, ..fb }), None, "больше 1 ГиБ");
+    // stride × height × 4 переполнил бы u64 без предела сторон.
+    let huge = Framebuffer { width: 0x8000_0000, height: 0x8000_0000, stride: 0x8000_0000, ..fb };
+    assert_eq!(check(huge), None, "стороны больше предела");
+}

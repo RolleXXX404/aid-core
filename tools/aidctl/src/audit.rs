@@ -7,13 +7,14 @@ use crate::report::Report;
 use crate::util;
 
 /// Крейты ядра; `false` — unsafe запрещён.
-const CRATES: [(&str, bool); 14] = [
+const CRATES: [(&str, bool); 15] = [
     ("kernel/nucleus", true),
     ("kernel/fdt", true),
     // Привязки UEFI и переход в ядро — весь unsafe загрузчика в его модуле `uefi`.
     ("boot/aid-boot", true),
     ("kernel/bootinfo", false),
     ("boot/aid-acpidt", false),
+    ("kernel/fbcon", false),
     ("kernel/hwgraph", false),
     ("kernel/mm", false),
     ("kernel/time", false),

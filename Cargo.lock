@@ -57,6 +57,10 @@ name = "aid-elf"
 version = "0.1.0"
 
 [[package]]
+name = "aid-fbcon"
+version = "0.1.0"
+
+[[package]]
 name = "aid-fdt"
 version = "0.1.0"
 
@@ -103,6 +107,7 @@ dependencies = [
  "aid-bootpkg",
  "aid-cap",
  "aid-elf",
+ "aid-fbcon",
  "aid-fdt",
  "aid-hwgraph",
  "aid-mm",

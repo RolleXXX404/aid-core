@@ -14,9 +14,10 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
-pub const HOST_CRATES: [&str; 14] = [
+pub const HOST_CRATES: [&str; 15] = [
     "aid-abi",
     "aid-bootinfo",
+    "aid-fbcon",
     "aid-acpidt",
     "aid-bootpkg",
     "aid-cap",

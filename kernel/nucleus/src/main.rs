@@ -107,12 +107,19 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
     if let Some((base, size)) = handoff.info.as_ref().and_then(|i| i.log()) {
         console::init_memlog(base as usize, memlog_room(size));
     }
+    // Кадровый буфер GOP (ADR 046) — тоже сразу: журнал виден на экране и без UART.
+    if let Some(fb) = handoff.info.as_ref().and_then(|i| i.framebuffer()) {
+        console::init_fb(&fb);
+    }
+    // Без DT ядро не знает ни UART, ни PSCI: сказать можно только в журнал и на экран.
     let dtb = handoff.dtb;
     if dtb == 0 {
+        kprintln!("AID: в BootInfo нет DT — ядро остановлено");
         arch::halt();
     }
     // SAFETY: адрес DTB — из x0 или из BootInfo; MMU выключен, блоб неизменен.
     let Ok(fdt) = (unsafe { Fdt::from_raw(dtb as *const u8) }) else {
+        kprintln!("AID: DT не разбирается — ядро остановлено");
         arch::halt();
     };
     let mut platform = platform::discover(&fdt);
@@ -140,6 +147,12 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
             "@aid:handoff kind=uefi regions={} dropped={dropped}",
             platform.memory().len()
         );
+        if let (Some(fb), Some((cols, rows))) = (platform.fb, console::fb_screen()) {
+            kprintln!(
+                "@aid:fb console=on width={} height={} stride={} cols={cols} rows={rows} base={:#x}",
+                fb.width, fb.height, fb.stride, fb.base
+            );
+        }
     }
     bootargs::parse(platform.bootargs);
     psci::set_conduit(platform.psci);
@@ -283,6 +296,7 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     console::init_pl011(mm.uart_va);
     let room = boot_state().platform.memlog.map_or(0, |(_, size)| memlog_room(size));
     console::init_memlog(mm.memlog_va, room);
+    console::move_fb(mm.fb_va);
     // Указатели в данных (vtable, GOT) пока физические: их видно через TTBR0.
     // SAFETY: образ отображён по kva_base, .rodata ещё доступна на запись.
     if !unsafe { arch::relocate(mm.kaslr_offset) } {

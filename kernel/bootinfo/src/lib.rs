@@ -9,15 +9,17 @@
 //! `dtb: u64`, `acpi_rsdp: u64` (физические адреса, 0 — нет), `mem_offset: u32`,
 //! `mem_count: u32`, `bundle: u64`, `bundle_size: u64`, `cmdline_offset: u32`,
 //! `cmdline_len: u32`, `rng_seed: [u8; 32]`, `entry_el: u32`, резерв `u32`, `log: u64`,
-//! `log_size: u64` (буфер журнала ядра, `memlog`; 0 — нет). Новые поля — в бывшем резерве:
-//! старый загрузчик оставляет там нули, версия не меняется.
+//! `log_size: u64` (буфер журнала ядра, `memlog`; 0 — нет); с версии 2 — кадровый буфер GOP
+//! (ADR 046): `fb: u64`, `fb_size: u64`, `fb_width: u32`, `fb_height: u32`, `fb_stride: u32`
+//! (пикселей в строке), `fb_format: u32` (`FB_RGBX`/`FB_BGRX`; 0 — нет). Загрузчик и ядро
+//! лежат на томе вместе: версия сверяется строго.
 //! Запись карты памяти: `base: u64`, `size: u64`, `kind: u32`, резерв `u32`.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 pub const MAGIC: [u8; 8] = *b"AIDBOOT1";
-pub const VERSION: u32 = 1;
-pub const HEADER: usize = 128;
+pub const VERSION: u32 = 2;
+pub const HEADER: usize = 160;
 pub const REGION: usize = 24;
 
 /// Вошли через UEFI (Boot Services уже закрыты).
@@ -34,6 +36,47 @@ const OFF_CMDLINE: usize = 64;
 const OFF_SEED: usize = 72;
 const OFF_EL: usize = 104;
 const OFF_LOG: usize = 112;
+const OFF_FB: usize = 128;
+
+/// Формат пикселя кадрового буфера: 32 бита, по байту на канал (как у GOP).
+pub const FB_RGBX: u32 = 1;
+pub const FB_BGRX: u32 = 2;
+
+/// Кадровый буфер (GOP), проверенный `BootInfo::framebuffer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Framebuffer {
+    pub base: u64,
+    pub size: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Пикселей в строке (не меньше `width`).
+    pub stride: u32,
+    pub format: u32,
+}
+
+/// Больше по стороне кадровый буфер не бывает (8K — 7680): предел и для арифметики.
+const FB_MAX_SIDE: u32 = 16384;
+
+impl Framebuffer {
+    /// Байт, которые занимает кадр (`stride` × `height` × 4).
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.stride) * u64::from(self.height) * 4
+    }
+
+    /// Поля годятся ядру: 32-битный RGB/BGR, стороны в пределах, кадр помещается в буфер, адрес
+    /// выровнен и без переполнения. Загрузчик зовёт ту же проверку, чтобы сказать, почему нет.
+    pub fn is_valid(&self) -> bool {
+        matches!(self.format, FB_RGBX | FB_BGRX)
+            && self.base != 0
+            && self.base.is_multiple_of(4)
+            && (1..=FB_MAX_SIDE).contains(&self.width)
+            && (1..=FB_MAX_SIDE).contains(&self.height)
+            && (self.width..=FB_MAX_SIDE).contains(&self.stride)
+            && self.bytes() <= self.size
+            && self.size <= 1 << 30
+            && self.base.checked_add(self.size).is_some()
+    }
+}
 
 /// Вид области памяти.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +247,19 @@ impl<'a> BootInfo<'a> {
         u32_at(self.bytes, OFF_EL)
     }
 
+    /// Кадровый буфер GOP (ADR 046), если загрузчик его передал и поля годятся (`is_valid`).
+    pub fn framebuffer(&self) -> Option<Framebuffer> {
+        let fb = Framebuffer {
+            base: u64_at(self.bytes, OFF_FB),
+            size: u64_at(self.bytes, OFF_FB + 8),
+            width: u32_at(self.bytes, OFF_FB + 16),
+            height: u32_at(self.bytes, OFF_FB + 20),
+            stride: u32_at(self.bytes, OFF_FB + 24),
+            format: u32_at(self.bytes, OFF_FB + 28),
+        };
+        fb.is_valid().then_some(fb)
+    }
+
     /// Буфер журнала ядра (`memlog`): физический адрес и размер вместе с заголовком; `None` —
     /// его нет, он не выровнен на 8 (слова заголовка на памяти Device — только выровненные) или
     /// не вмещает заголовок и хотя бы байт данных.
@@ -368,6 +424,16 @@ impl<'a> Builder<'a> {
     pub fn set_log(&mut self, base: u64, size: u64) {
         self.put64(OFF_LOG, base);
         self.put64(OFF_LOG + 8, size);
+    }
+
+    /// Кадровый буфер GOP (ядро проверит его поля само).
+    pub fn set_framebuffer(&mut self, fb: Framebuffer) {
+        self.put64(OFF_FB, fb.base);
+        self.put64(OFF_FB + 8, fb.size);
+        self.put32(OFF_FB + 16, fb.width);
+        self.put32(OFF_FB + 20, fb.height);
+        self.put32(OFF_FB + 24, fb.stride);
+        self.put32(OFF_FB + 28, fb.format);
     }
 
     /// Карта памяти — после всех вложений; повторный вызов переписывает её на том же месте.

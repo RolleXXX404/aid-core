@@ -49,6 +49,12 @@ const RNG: Guid = Guid(
     0x433d,
     [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
 );
+const GOP: Guid = Guid(
+    0x9042_a9de,
+    0x23dc,
+    0x4a38,
+    [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
+);
 
 #[repr(C)]
 struct TableHeader {
@@ -197,6 +203,36 @@ const MODE_CREATE: u64 = 1 << 63;
 struct RngProtocol {
     get_info: usize,
     get_rng: extern "efiapi" fn(*mut RngProtocol, *const Guid, usize, *mut u8) -> Status,
+}
+
+/// `EFI_GRAPHICS_OUTPUT_PROTOCOL`: нужен только текущий режим.
+#[repr(C)]
+struct GraphicsOutput {
+    query_mode: usize,
+    set_mode: usize,
+    blt: usize,
+    mode: *const GopMode,
+}
+
+#[repr(C)]
+struct GopMode {
+    max_mode: u32,
+    mode: u32,
+    info: *const GopModeInfo,
+    size_of_info: usize,
+    frame_buffer_base: u64,
+    frame_buffer_size: usize,
+}
+
+#[repr(C)]
+struct GopModeInfo {
+    version: u32,
+    horizontal_resolution: u32,
+    vertical_resolution: u32,
+    /// 0 — RGB по байту и резерв, 1 — BGR и резерв, 2 — маски, 3 — только Blt.
+    pixel_format: u32,
+    pixel_information: [u32; 4],
+    pixels_per_scan_line: u32,
 }
 
 fn check(status: Status) -> Result<(), Status> {
@@ -414,6 +450,40 @@ impl Efi {
         // SAFETY: блоб занимает `total` байт (поле заголовка FDT, проверено выше); память
         // прошивки, неизменна.
         Some(unsafe { core::slice::from_raw_parts(addr as *const u8, total) })
+    }
+
+    /// Кадровый буфер GOP в текущем режиме (ADR 046); `None` — протокола нет или пиксели не
+    /// 32-битные RGB/BGR (маски, только Blt). Поля ядро проверит само.
+    pub fn framebuffer(&self) -> Option<aid_bootinfo::Framebuffer> {
+        let mut gop: *mut c_void = ptr::null_mut();
+        if (self.bs.locate_protocol)(&GOP, ptr::null_mut(), &mut gop) != SUCCESS || gop.is_null() {
+            return None;
+        }
+        // SAFETY: протокол найден прошивкой; режим и его описание — её структуры, указатели
+        // проверены на нуль, размер описания — не меньше нашей раскладки.
+        unsafe {
+            let mode = (*gop.cast::<GraphicsOutput>()).mode;
+            if mode.is_null()
+                || (*mode).info.is_null()
+                || (*mode).size_of_info < core::mem::size_of::<GopModeInfo>()
+            {
+                return None;
+            }
+            let info = &*(*mode).info;
+            let format = match info.pixel_format {
+                0 => aid_bootinfo::FB_RGBX,
+                1 => aid_bootinfo::FB_BGRX,
+                _ => return None,
+            };
+            Some(aid_bootinfo::Framebuffer {
+                base: (*mode).frame_buffer_base,
+                size: (*mode).frame_buffer_size as u64,
+                width: info.horizontal_resolution,
+                height: info.vertical_resolution,
+                stride: info.pixels_per_scan_line,
+                format,
+            })
+        }
     }
 
     /// Случайные байты от `EFI_RNG_PROTOCOL`; `false` — протокола нет.

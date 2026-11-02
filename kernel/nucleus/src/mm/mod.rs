@@ -13,7 +13,7 @@ use aid_fdt::Fdt;
 use aid_hwgraph::{Feature, FeatureSet, IdRegs};
 use aid_mm::layout::{self, IMAGE_BASE, MMIO_BASE, MMIO_SIZE};
 use aid_mm::physmap::{align_down, checked_align_up};
-use aid_mm::{Attrs, Granule, MapError, Mapper, Range, RangeSet};
+use aid_mm::{Attrs, Granule, MapError, Mapper, MemType, Range, RangeSet};
 
 pub use kaslr::Source as KaslrSource;
 pub(crate) use store::FrameStore;
@@ -46,6 +46,8 @@ pub struct MmState {
     pub uart_va: usize,
     /// Окно буфера журнала ядра (`aid.log=esp`); 0 — буфера нет.
     pub memlog_va: usize,
+    /// Кадровый буфер (ADR 046) в окне ядра; 0 — нет.
+    pub fb_va: usize,
     pub mmio_next: u64,
     pub tables: usize,
 }
@@ -191,6 +193,11 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
     if let Some((start, size)) = boot.platform.memlog {
         add(&mut reserved, range(start, size));
     }
+    // Кадровый буфер GOP: в карте UEFI он резерв или MMIO, но и в свободной ОЗУ (ramfb) не
+    // отдавать — экран показывал бы чужие страницы, а консоль портила бы их.
+    if let Some(fb) = boot.platform.fb {
+        add(&mut reserved, range(fb.base, fb.size));
+    }
     if let Some(node) = fdt.find_node("/reserved-memory") {
         for child in node.children() {
             for (addr, size) in child.reg() {
@@ -328,6 +335,30 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             mmio_next += len;
         }
     }
+    // Кадровый буфер — так же: тождественно (консоль пишет в него и до `kmain_va`, по
+    // физическому адресу) как Device и окном ядра — с объединением записей (Normal-NC, как
+    // writecombine в Linux; тождественное отображение к тому времени снято). Отображается кадр
+    // (`bytes`), а не весь буфер. Экран вспомогательный: не отобразился — консоль без него, а
+    // не отказ загрузки (тождественно не вышло — выключить сразу, до смены таблиц).
+    let mut fb_va = 0;
+    if let Some(fb) = boot.platform.fb {
+        let page = align_down(fb.base, gsize);
+        let len = checked_align_up(fb.base + fb.bytes(), gsize).map_or(0, |end| end - page);
+        let fits = len != 0 && mmio_next + len <= MMIO_BASE + MMIO_SIZE;
+        let nc = Attrs {
+            mem: MemType::NormalNc,
+            ..Attrs::DEVICE
+        };
+        if fits
+            && idmap.map(&mut store, page, page, len, Attrs::DEVICE).is_ok()
+            && kernel.map(&mut store, mmio_next, page, len, nc).is_ok()
+        {
+            fb_va = (mmio_next + (fb.base - page)) as usize;
+            mmio_next += len;
+        } else {
+            crate::console::move_fb(0);
+        }
+    }
     let (lo, hi, tables) = (store.lo, store.hi, store.count);
 
     let boot_regs = arch::read_id_regs();
@@ -356,6 +387,7 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             kaslr,
             uart_va,
             memlog_va,
+            fb_va,
             mmio_next,
             tables,
         })

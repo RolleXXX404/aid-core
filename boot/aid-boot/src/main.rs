@@ -85,6 +85,9 @@ struct Ready {
     bundle: (u64, usize),
     /// Заголовок буфера журнала (если он есть) — очистить из кэшей вместе с остальным.
     memlog: Option<u64>,
+    /// Кадр GOP: прошивка могла писать в него через кэш — грязные строки, вытесненные позже,
+    /// легли бы поверх текста ядра.
+    screen: Option<(u64, usize)>,
     block: u64,
     builder: Builder<'static>,
     map: &'static mut [u8],
@@ -144,6 +147,24 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     b.set_dtb(dtb).map_err(|_| LOAD_ERROR)?;
     b.set_cmdline(cmdline).map_err(|_| LOAD_ERROR)?;
     b.set_bundle(pbase, plen as u64);
+    let mut screen = None;
+    match efi.framebuffer() {
+        Some(fb) if fb.is_valid() => {
+            let mut line = Line::new();
+            line.text("aid-boot: framebuffer ")
+                .dec(u64::from(fb.width))
+                .text("x")
+                .dec(u64::from(fb.height))
+                .text(" at ")
+                .hex(fb.base)
+                .text(" - kernel log goes to the screen too\n");
+            efi.print(core::str::from_utf8(line.bytes()).unwrap_or(""));
+            b.set_framebuffer(fb);
+            screen = Some((fb.base, fb.bytes() as usize));
+        }
+        Some(_) => efi.print("aid-boot: GOP framebuffer fields are unusable - no kernel log on the screen\n"),
+        None => efi.print("aid-boot: no GOP framebuffer with 32-bit RGB pixels - no kernel log on the screen\n"),
+    }
     if let Some(rsdp) = efi.config_table(&uefi::ACPI_20_TABLE) {
         b.set_acpi_rsdp(rsdp);
     }
@@ -162,6 +183,7 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
         kernel: (kbase, kbuf.len()),
         bundle: (pbase, plen),
         memlog,
+        screen,
         block: bbase,
         builder: b,
         map,
@@ -174,6 +196,7 @@ impl Ready {
             kernel,
             bundle,
             memlog,
+            screen,
             block,
             mut builder,
             map,
@@ -201,6 +224,9 @@ impl Ready {
             // Весь буфер, а не только заголовок: обнулён он через кэш, и грязные строки,
             // вытесненные позже, легли бы поверх того, что ядро пишет мимо кэша.
             uefi::flush_range(addr, LOG_SIZE);
+        }
+        if let Some((addr, len)) = screen {
+            uefi::flush_range(addr, len);
         }
         // SAFETY: Boot Services закрыты, образ ядра, BootInfo и пакет очищены из кэшей, код
         // загрузчика — в тождественной карте UEFI.

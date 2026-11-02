@@ -181,6 +181,8 @@ pub struct Platform {
     /// Буфер журнала ядра от загрузчика (`aid.log=esp`): физический адрес и размер с
     /// заголовком `aid_bootinfo::memlog`.
     pub memlog: Option<(u64, u64)>,
+    /// Кадровый буфер GOP (путь UEFI, ADR 046): журнал ядра — ещё и на экран.
+    pub fb: Option<aid_bootinfo::Framebuffer>,
     pub devices: [Device; MAX_DEVICES],
     pub device_count: usize,
 }
@@ -248,6 +250,7 @@ impl Platform {
             self.initrd = Some(bundle);
         }
         self.memlog = info.log();
+        self.fb = info.framebuffer();
         if !info.cmdline().is_empty() {
             self.bootargs = info.cmdline();
         }
@@ -322,6 +325,7 @@ pub fn discover(fdt: &Fdt<'static>) -> Platform {
             (end > start).then_some((start, end))
         }),
         memlog: None,
+        fb: None,
         devices,
         device_count,
     }

@@ -32,6 +32,16 @@ const DEAD_AFTER: u32 = 8;
 static STALLS: AtomicU32 = AtomicU32::new(0);
 
 static PL011_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Кадровый буфер (ADR 046): до MMU — физический адрес, после — окно ядра; 0 — нет. Поля
+/// меняет только печатающий (под блокировкой консоли, до неё — одно ЦП-ядро): load/store.
+static FB_BASE: AtomicUsize = AtomicUsize::new(0);
+static FB_STRIDE: AtomicU32 = AtomicU32::new(0);
+static FB_COLS: AtomicU32 = AtomicU32::new(0);
+static FB_ROWS: AtomicU32 = AtomicU32::new(0);
+static FB_COL: AtomicU32 = AtomicU32::new(0);
+static FB_ROW: AtomicU32 = AtomicU32::new(0);
+/// Цвет знака: серо-белый — одинаков в RGBX и BGRX.
+const FB_INK: u32 = 0x00d0_d0d0;
 /// Буфер журнала (заголовок `memlog`): до MMU — физический адрес, после — окно ядра; 0 — нет.
 static MEMLOG: AtomicUsize = AtomicUsize::new(0);
 /// Места под данные буфера — проверенное при подключении (заголовок в памяти не перечитывается).
@@ -45,6 +55,60 @@ const LOCK_SPINS: u32 = 10_000_000;
 /// поэтому делитель и формат кадра не трогаем.
 pub fn init_pl011(base: usize) {
     PL011_BASE.store(base, Ordering::Relaxed);
+}
+
+/// Подключить кадровый буфер GOP: до MMU — по физическому адресу (`fb.base`).
+pub fn init_fb(fb: &aid_bootinfo::Framebuffer) {
+    let Some(screen) = aid_fbcon::Screen::new(fb.width, fb.height) else {
+        return;
+    };
+    let base = fb.base as usize;
+    let stride = fb.stride as usize;
+    FB_STRIDE.store(fb.stride, Ordering::Relaxed);
+    FB_COLS.store(screen.cols, Ordering::Relaxed);
+    FB_ROWS.store(screen.rows, Ordering::Relaxed);
+    let at = aid_fbcon::start(screen, &mut |x, y, on| fb_put(base, stride, x, y, on));
+    FB_COL.store(at.col, Ordering::Relaxed);
+    FB_ROW.store(at.row, Ordering::Relaxed);
+    FB_BASE.store(base, Ordering::Relaxed);
+}
+
+/// После MMU: кадровый буфер — по адресу в окне ядра (0 — не отобразился: выключить).
+pub fn move_fb(va: usize) {
+    if FB_BASE.load(Ordering::Relaxed) != 0 {
+        FB_BASE.store(va, Ordering::Relaxed);
+    }
+}
+
+/// Размер экрана в знаках, если консоль на кадровом буфере есть.
+pub fn fb_screen() -> Option<(u32, u32)> {
+    (FB_BASE.load(Ordering::Relaxed) != 0)
+        .then(|| (FB_COLS.load(Ordering::Relaxed), FB_ROWS.load(Ordering::Relaxed)))
+}
+
+fn fb_write(base: usize, s: &str) {
+    let stride = FB_STRIDE.load(Ordering::Relaxed) as usize;
+    let screen = aid_fbcon::Screen {
+        cols: FB_COLS.load(Ordering::Relaxed),
+        rows: FB_ROWS.load(Ordering::Relaxed),
+    };
+    let at = aid_fbcon::Cursor {
+        col: FB_COL.load(Ordering::Relaxed),
+        row: FB_ROW.load(Ordering::Relaxed),
+    };
+    let at = aid_fbcon::write(screen, at, s, &mut |x, y, on| fb_put(base, stride, x, y, on));
+    FB_COL.store(at.col, Ordering::Relaxed);
+    FB_ROW.store(at.row, Ordering::Relaxed);
+    // После MMU буфер отображён с объединением записей (Normal-NC): дотолкать их до экрана.
+    arch::store_barrier();
+}
+
+fn fb_put(base: usize, stride: usize, x: u32, y: u32, on: bool) {
+    let px = base + (y as usize * stride + x as usize) * 4;
+    // SAFETY: base — кадровый буфер из BootInfo (`Framebuffer::is_valid`: `height` строк по
+    // `stride` пикселей помещаются в его размер); `aid_fbcon` ставит пиксели только внутри
+    // экрана: x < cols·8 ≤ width ≤ stride, y < rows·16 ≤ height.
+    unsafe { write_volatile(px as *mut u32, if on { FB_INK } else { 0 }) };
 }
 
 /// Подключить буфер журнала по адресу `base` (0 — отключить). Заголовок положил загрузчик;
@@ -182,19 +246,24 @@ pub struct Console;
 
 impl Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        // Порядок — от надёжного к рискованному: журнал в ОЗУ, UART, экран. Упади запись в
+        // кадровый буфер (неверный адрес от прошивки), паника всё равно успеет в два первых.
         let log = MEMLOG.load(Ordering::Relaxed);
         if log != 0 {
             memlog_append(log, s);
         }
         let base = PL011_BASE.load(Ordering::Relaxed);
-        if base == 0 {
-            return Ok(());
-        }
-        for b in s.bytes() {
-            if b == b'\n' {
-                putc(base, b'\r');
+        if base != 0 {
+            for b in s.bytes() {
+                if b == b'\n' {
+                    putc(base, b'\r');
+                }
+                putc(base, b);
             }
-            putc(base, b);
+        }
+        let fb = FB_BASE.load(Ordering::Relaxed);
+        if fb != 0 {
+            fb_write(fb, s);
         }
         Ok(())
     }
