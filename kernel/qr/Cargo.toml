@@ -1,0 +1,10 @@
+[package]
+name = "aid-qr"
+description = "AID: журнал на экране QR-кодами — кодировщик QR (ISO/IEC 18004, байтовый режим), сжатие deflate с фиксированными кодами, CRC32 (ADR 049)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

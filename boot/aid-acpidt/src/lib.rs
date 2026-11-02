@@ -18,12 +18,37 @@ const HEADER: usize = 36;
 /// ППИ таймеров по SBSA — если GTDT номер не дал: защищённый, обычный, виртуальный, EL2.
 const DEFAULT_TIMER_PPI: [u32; 4] = [13, 14, 11, 10];
 const GIC_PHANDLE: u32 = 1;
+/// Фазандлы ЦП-ядер (для `cpu-map`): `CPU_PHANDLE + номер`.
+const CPU_PHANDLE: u32 = 0x100;
+/// Контроллеров ITS не больше (MADT, тип 0x0F).
+const MAX_ITS: usize = 8;
+/// Глубина обхода родителей в PPTT: недоверенные смещения могут замкнуться в цикл.
+const PPTT_DEPTH: usize = 8;
+
+/// Место ЦП-ядра в топологии из PPTT (номера — по порядку первого появления).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Topo {
+    socket: u16,
+    cluster: u16,
+    core: u16,
+    /// Номер аппаратного потока в ядре (SMT); `None` — ядро без потоков.
+    thread: Option<u16>,
+}
 
 /// Что загрузчик узнал из таблиц.
 pub struct Acpi {
     oem: [u8; 14],
     cpus: [u64; MAX_CPUS],
+    /// ACPI Processor UID каждого ЦП-ядра (GICC): по нему PPTT ссылается на ЦП-ядро.
+    uids: [u32; MAX_CPUS],
     ncpus: usize,
+    /// Топология из PPTT (ADR 051); `false` — PPTT нет или он противоречив: `cpu-map` не выводится,
+    /// ядро угадывает кластеры по MPIDR.
+    topo: [Topo; MAX_CPUS],
+    has_topo: bool,
+    /// Контроллеры ITS (MADT): MSI для PCIe.
+    its: [u64; MAX_ITS],
+    nits: usize,
     gic_version: u8,
     gicd: u64,
     /// GICv2: интерфейс ЦП-ядра (из GICC); GICv3: участок редистрибьюторов.
@@ -75,7 +100,12 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
     let mut a = Acpi {
         oem: [b' '; 14],
         cpus: [0; MAX_CPUS],
+        uids: [0; MAX_CPUS],
         ncpus: 0,
+        topo: [Topo::default(); MAX_CPUS],
+        has_topo: false,
+        its: [0; MAX_ITS],
+        nits: 0,
         gic_version: 0,
         gicd: 0,
         gicc: 0,
@@ -91,6 +121,7 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
     a.oem[6..].copy_from_slice(&xsdt[16..24]);
     let mut madt = false;
     let mut dbg2 = None;
+    let mut pptt = None;
     for t in tables(phys, xsdt) {
         match &t[..4] {
             // Вторая MADT — не повод раздвоить ЦП-ядра.
@@ -118,6 +149,8 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
             // Консоль отладчика — запасной источник, если SPCR нет: эталонная прошивка CIX
             // снимает SPCR перед загрузкой ОС, а DBG2 указывает на её собственную консоль.
             b"DBG2" if dbg2.is_none() => dbg2 = dbg2_uart(t),
+            // Топология — после MADT (ЦП-ядра по UID): XSDT может перечислять таблицы в любом порядке.
+            b"PPTT" if pptt.is_none() => pptt = Some(t),
             // ARM_BOOT_ARCH: бит 0 — PSCI, бит 1 — вызов через HVC.
             b"FACP" if t.len() >= 131 => {
                 let arch = u16_at(t, 129);
@@ -137,6 +170,9 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
     }
     if a.gicd == 0 || a.ncpus == 0 {
         return Err("MADT has no GICD or CPUs");
+    }
+    if let Some(t) = pptt {
+        a.has_topo = a.pptt(t).is_some();
     }
     match a.gic_version {
         2 if a.gicc == 0 => return Err("MADT has no GICv2 CPU interface"),
@@ -219,6 +255,7 @@ impl Acpi {
                     let mpidr = u64_at(e, 68) & 0xff_00ff_ffff;
                     if self.ncpus < MAX_CPUS && !self.cpus[..self.ncpus].contains(&mpidr) {
                         self.cpus[self.ncpus] = mpidr;
+                        self.uids[self.ncpus] = u32_at(e, 8);
                         self.ncpus += 1;
                     }
                     if self.gicc == 0 {
@@ -233,6 +270,14 @@ impl Acpi {
                 0x0c if len >= 24 => {
                     self.gicd = u64_at(e, 8);
                     self.gic_version = e[20];
+                }
+                // GIC ITS: ID, базовый адрес (кадры управления и трансляции — 128 КиБ).
+                0x0f if len >= 20 && u64_at(e, 8) != 0 => {
+                    let base = u64_at(e, 8);
+                    if self.nits < MAX_ITS && !self.its[..self.nits].contains(&base) {
+                        self.its[self.nits] = base;
+                        self.nits += 1;
+                    }
                 }
                 // GICR: первый участок; смежные с ним сливаются. Ядро обходит одно окно до
                 // `GICR_TYPER.Last` — несмежный участок оно бы не нашло всё равно.
@@ -254,6 +299,115 @@ impl Acpi {
         if self.gic_version == 0 {
             self.gic_version = if self.gicr.is_some() || self.gicr_span.is_some() { 3 } else { 2 };
         }
+    }
+
+    /// Топология из PPTT (ACPI 6.2+, «Processor Properties Topology Table»): узлы процессорной
+    /// иерархии (тип 0) — лист с действительным UID — ЦП-ядро из MADT (или поток, если флаг
+    /// «поток»: тогда ядро — его родитель); ближайший предок ядра, не являющийся пакетом, —
+    /// кластер; предок с флагом «физический пакет» — сокет. Таблица недоверенная: смещения
+    /// проверяются, обход родителей ограничен `PPTT_DEPTH`; ЦП-ядро без листа, два ЦП-ядра в
+    /// одном месте, битый узел — `None` (топологии нет, ядро угадает по MPIDR).
+    fn pptt(&mut self, t: &[u8]) -> Option<()> {
+        const PACKAGE: u32 = 1 << 0;
+        const UID_VALID: u32 = 1 << 1;
+        const THREAD: u32 = 1 << 2;
+        const LEAF: u32 = 1 << 3;
+        // Узел процессорной иерархии по смещению: (флаги, родитель, UID).
+        let node = |off: u32| -> Option<(u32, u32, u32)> {
+            let off = usize::try_from(off).ok()?;
+            let len = usize::from(*t.get(off + 1)?);
+            (off >= HEADER && t[off] == 0 && len >= 20 && off.checked_add(len)? <= t.len())
+                .then(|| (u32_at(t, off + 4), u32_at(t, off + 8), u32_at(t, off + 12)))
+        };
+        let n = self.ncpus;
+        let mut leaf = [0u32; MAX_CPUS];
+        let mut off = HEADER;
+        while off + 2 <= t.len() {
+            let len = usize::from(t[off + 1]);
+            if len < 2 || off + len > t.len() {
+                break;
+            }
+            if let Some((flags, _, uid)) = node(off as u32)
+                && flags & (LEAF | UID_VALID) == LEAF | UID_VALID
+            {
+                for (slot, &u) in leaf[..n].iter_mut().zip(&self.uids[..n]) {
+                    if u == uid {
+                        *slot = off as u32;
+                    }
+                }
+            }
+            off += len;
+        }
+        // Ключи мест: смещения узлов пакета, кластера и ядра, признак потока.
+        let mut keys = [(0u32, 0u32, 0u32, false); MAX_CPUS];
+        for (k, &l) in keys[..n].iter_mut().zip(&leaf[..n]) {
+            let (flags, parent, _) = node(l)?;
+            let thread = flags & THREAD != 0;
+            let (core, mut up) = if thread { (parent, node(parent)?.1) } else { (l, parent) };
+            let mut chain = [0u32; PPTT_DEPTH];
+            let mut depth = 0;
+            let mut package_found = false;
+            while up != 0 && depth < PPTT_DEPTH {
+                let (f, p, _) = node(up)?;
+                chain[depth] = up;
+                depth += 1;
+                if f & PACKAGE != 0 {
+                    package_found = true;
+                    break;
+                }
+                up = p;
+            }
+            // Ни пакета, ни корня за `PPTT_DEPTH` шагов — цикл родителей или неправдоподобная
+            // глубина: таблица битая.
+            if !package_found && up != 0 {
+                return None;
+            }
+            let package = if depth == 0 { 0 } else { chain[depth - 1] };
+            let cluster = if depth >= 2 { chain[0] } else { package };
+            *k = (package, cluster, core, thread);
+        }
+        // Номера по порядку первого появления; потоки — по порядку в ядре.
+        let index = |list: &[u32], key: u32| list.iter().position(|&x| x == key);
+        let (mut packages, mut clusters, mut cores) = ([0u32; MAX_CPUS], [0u32; MAX_CPUS], [0u32; MAX_CPUS]);
+        let (mut np, mut nc, mut nk) = (0, 0, 0);
+        let mut threads = [0u16; MAX_CPUS];
+        for (slot, &(package, cluster, core, thread)) in self.topo[..n].iter_mut().zip(&keys[..n]) {
+            let socket = index(&packages[..np], package).unwrap_or_else(|| {
+                packages[np] = package;
+                np += 1;
+                np - 1
+            });
+            let cl = index(&clusters[..nc], cluster).unwrap_or_else(|| {
+                clusters[nc] = cluster;
+                nc += 1;
+                nc - 1
+            });
+            let co = index(&cores[..nk], core).unwrap_or_else(|| {
+                cores[nk] = core;
+                nk += 1;
+                nk - 1
+            });
+            let th = thread.then(|| {
+                threads[co] += 1;
+                threads[co] - 1
+            });
+            *slot = Topo {
+                socket: socket as u16,
+                cluster: cl as u16,
+                core: co as u16,
+                thread: th,
+            };
+        }
+        // Два ЦП-ядра в одном ядре без потоков — PPTT противоречив.
+        for i in 0..n {
+            for j in i + 1..n {
+                let (a, b) = (self.topo[i], self.topo[j]);
+                if a.core == b.core && (a.thread.is_none() || b.thread.is_none()) {
+                    return None;
+                }
+            }
+        }
+        Some(())
     }
 
     /// Участок редистрибьюторов GICv3: структура GICR или охват адресов из GICC (последний
@@ -295,7 +449,7 @@ impl Acpi {
         w.begin("cpus");
         w.cells("#address-cells", &[2]);
         w.cells("#size-cells", &[0]);
-        for &mpidr in &self.cpus[..self.ncpus] {
+        for (i, &mpidr) in self.cpus[..self.ncpus].iter().enumerate() {
             w.begin(name.at("cpu@", mpidr).as_str());
             w.strs("device_type", &["cpu"]);
             w.strs("compatible", &["arm,armv8"]);
@@ -303,7 +457,11 @@ impl Acpi {
             if self.psci.is_some() {
                 w.strs("enable-method", &["psci"]);
             }
+            w.cells("phandle", &[CPU_PHANDLE + i as u32]);
             w.end();
+        }
+        if self.has_topo {
+            self.cpu_map(&mut w);
         }
         w.end();
 
@@ -319,6 +477,20 @@ impl Acpi {
         w.cells("#interrupt-cells", &[3]);
         w.prop("interrupt-controller", &[]);
         w.cells("phandle", &[GIC_PHANDLE]);
+        // ITS — дочерними узлами GIC (как в DT Linux): MSI функций PCIe.
+        if self.gic_version >= 3 && self.nits > 0 {
+            w.cells("#address-cells", &[2]);
+            w.cells("#size-cells", &[2]);
+            w.prop("ranges", &[]);
+            for &base in &self.its[..self.nits] {
+                w.begin(name.at("msi-controller@", base).as_str());
+                w.strs("compatible", &["arm,gic-v3-its"]);
+                w.prop("msi-controller", &[]);
+                w.cells("#msi-cells", &[1]);
+                w.reg(&[(base, 0x2_0000)]);
+                w.end();
+            }
+        }
         w.end();
 
         w.begin("timer");
@@ -349,6 +521,74 @@ impl Acpi {
         }
         w.end();
         w.finish()
+    }
+
+    /// `cpu-map` (DT binding cpus/cpu-map): socketN / clusterN / coreN [/ threadN] → `cpu`.
+    /// ЦП-ядра — по местам (сокет, кластер, ядро, поток); узлы открываются и закрываются при
+    /// смене места — без рекурсии.
+    fn cpu_map(&self, w: &mut Writer<'_>) {
+        let n = self.ncpus;
+        let mut order = [0u16; MAX_CPUS];
+        for (i, o) in order[..n].iter_mut().enumerate() {
+            *o = i as u16;
+        }
+        order[..n].sort_unstable_by_key(|&i| {
+            let t = self.topo[usize::from(i)];
+            (t.socket, t.cluster, t.core, t.thread)
+        });
+        let mut name = Name::new();
+        w.begin("cpu-map");
+        let mut open: Option<Topo> = None;
+        for &i in &order[..n] {
+            let t = self.topo[usize::from(i)];
+            let phandle = CPU_PHANDLE + u32::from(i);
+            // Закрыть, что сменилось: ядро, затем кластер, затем сокет.
+            if let Some(o) = open {
+                let socket = o.socket != t.socket;
+                let cluster = socket || o.cluster != t.cluster;
+                if cluster || o.core != t.core {
+                    w.end();
+                }
+                if cluster {
+                    w.end();
+                }
+                if socket {
+                    w.end();
+                }
+            }
+            let fresh_socket = open.is_none_or(|o| o.socket != t.socket);
+            let fresh_cluster = fresh_socket || open.is_some_and(|o| o.cluster != t.cluster);
+            let fresh_core = fresh_cluster || open.is_some_and(|o| o.core != t.core);
+            if fresh_socket {
+                w.begin(name.num("socket", u64::from(t.socket)).as_str());
+            }
+            if fresh_cluster {
+                w.begin(name.num("cluster", u64::from(t.cluster)).as_str());
+            }
+            if fresh_core {
+                w.begin(name.num("core", u64::from(t.core)).as_str());
+            }
+            match t.thread {
+                Some(th) => {
+                    w.begin(name.num("thread", u64::from(th)).as_str());
+                    w.cells("cpu", &[phandle]);
+                    w.end();
+                }
+                None => w.cells("cpu", &[phandle]),
+            }
+            open = Some(t);
+        }
+        if open.is_some() {
+            w.end();
+            w.end();
+            w.end();
+        }
+        w.end();
+    }
+
+    /// Топология из PPTT разобрана (будет `cpu-map`).
+    pub fn has_topology(&self) -> bool {
+        self.has_topo
     }
 
     /// Консоль ядра: адрес и откуда он (`SPCR`, `DBG2`, `aid.uart`).
@@ -411,6 +651,28 @@ impl Name {
             self.buf[len] = b"0123456789abcdef"[(value >> (4 * d)) as usize & 15];
             len += 1;
         }
+        self.buf[len] = 0;
+        self.len = len;
+        self
+    }
+
+    /// `префикс` + десятичное число (`cluster12`).
+    fn num(&mut self, prefix: &str, value: u64) -> &Name {
+        self.buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        let mut len = prefix.len();
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        let mut v = value;
+        loop {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.buf[len..len + tmp.len() - i].copy_from_slice(&tmp[i..]);
+        len += tmp.len() - i;
         self.buf[len] = 0;
         self.len = len;
         self

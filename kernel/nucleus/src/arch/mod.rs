@@ -14,10 +14,13 @@ pub use exception::TrapFrame;
 
 use crate::smp::{PROBE_DONE, ProbeSlot, SecondaryBoot};
 
-/// SCTLR_EL1 с выключенными MMU и кэшами: RES1-биты ARMv8.0 (11, 20, 22, 23, 28, 29).
-pub const SCTLR_EL1_INIT: u32 = 0x30d0_0800;
-/// SCTLR_EL2 при `E2H = 0` с выключенными MMU и кэшами: RES1-биты.
-pub const SCTLR_EL2_INIT: u32 = 0x30c5_0830;
+/// SCTLR_EL1 с выключенными MMU и кэшем данных, но с кэшем инструкций (I, бит 12): RES1-биты
+/// ARMv8.0 (11, 20, 22, 23, 28, 29). Без MMU выборка инструкций при I = 1 кэшируется
+/// (Normal, Write-Through), а данные остаются Device-nGnRnE: на Orange Pi 6 Plus без кэша
+/// инструкций ядро до MMU шло больше минуты (ADR 050).
+pub const SCTLR_EL1_INIT: u32 = 0x30d0_1800;
+/// SCTLR_EL2 при `E2H = 0`: так же — RES1-биты и кэш инструкций.
+pub const SCTLR_EL2_INIT: u32 = 0x30c5_1830;
 /// Размер стека ЦП-ядра (и загрузочного): он же — размер защитной половины под ним.
 pub const BOOT_STACK_SIZE: usize = aid_mm::layout::STACK_SIZE as usize;
 /// Запасной стек ЦП-ядра: на нём вход исключения сообщает о переполнении стека.
@@ -421,6 +424,72 @@ pub struct MmuRegs {
 pub unsafe fn mmu_on(r: &MmuRegs, cont: usize, sp: usize, arg: usize) -> ! {
     // SAFETY: условия — в контракте функции; asm не возвращается.
     unsafe { aid_mmu_on(r.mair, r.tcr, r.ttbr0, r.ttbr1, r.sctlr, cont, sp, arg) }
+}
+
+/// Включить MMU по тождественной карте и продолжить с того же места (ADR 050): TTBR0 —
+/// тождественная карта, TTBR1 не обходится (`EPD1` в `r.tcr`). Дальше код, стек и данные — по
+/// тем же (физическим) адресам, но с кэшами.
+///
+/// # Safety
+/// MMU выключен; TTBR0 тождественно отображает исполняемый код (без записи — WXN), стек и все
+/// данные, к которым идёт доступ до `mmu_ttbr1`; строки кэша для них устаревшие — выброшены.
+pub unsafe fn mmu_on_here(r: &MmuRegs) {
+    // SAFETY: условия — в контракте; после SCTLR код продолжается по тем же адресам.
+    unsafe {
+        asm!(
+            "msr mair_el1, {mair}",
+            "msr tcr_el1, {tcr}",
+            "msr ttbr0_el1, {ttbr0}",
+            "msr ttbr1_el1, xzr",
+            "isb",
+            "tlbi vmalle1", // записи, оставшиеся от прошивки
+            "dsb nsh",
+            "isb",
+            "msr sctlr_el1, {sctlr}",
+            "isb",
+            "ic iallu",
+            "dsb nsh",
+            "isb",
+            mair = in(reg) r.mair,
+            tcr = in(reg) r.tcr,
+            ttbr0 = in(reg) r.ttbr0,
+            sctlr = in(reg) r.sctlr,
+            options(nostack),
+        )
+    };
+}
+
+/// MMU уже включён ранней тождественной картой: подключить TTBR1 (`r.ttbr1`, `r.tcr` — уже без
+/// `EPD1`) и перейти на `cont(arg)` по виртуальному адресу со стеком `sp`. Кэш не трогается:
+/// таблицы и данные писались через него и согласованы.
+///
+/// # Safety
+/// TTBR0 — тождественная карта, по которой сейчас идёт код; TTBR1 отображает продолжение и
+/// стек; MAIR и гранула те же, что при `mmu_on_here`.
+pub unsafe fn mmu_ttbr1(r: &MmuRegs, cont: usize, sp: usize, arg: usize) -> ! {
+    // SAFETY: условия — в контракте функции; asm не возвращается.
+    unsafe {
+        asm!(
+            "msr ttbr1_el1, {ttbr1}",
+            "isb",
+            "msr tcr_el1, {tcr}",
+            "isb",
+            "dsb ish", // не ISHST: эррата Cortex-A720 (`store_barrier`)
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            "mov sp, {sp}",
+            "mov x29, xzr",
+            "mov x30, xzr",
+            "br {cont}",
+            ttbr1 = in(reg) r.ttbr1,
+            tcr = in(reg) r.tcr,
+            sp = in(reg) sp,
+            cont = in(reg) cont,
+            in("x0") arg,
+            options(noreturn, nostack),
+        )
+    }
 }
 
 /// VBAR текущего EL (в режиме H запись в VBAR_EL1 перенаправляется в VBAR_EL2).

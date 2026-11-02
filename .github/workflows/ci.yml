@@ -69,7 +69,12 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
-            qemu-system-arm qemu-efi-aarch64 binutils-multiarch
+            qemu-system-arm qemu-efi-aarch64 binutils-multiarch python3-pil python3-venv
+      - name: Разбор журнала QR-кодами (кейс uefi-qr, ADR 049)
+        run: |
+          python3 -m venv --system-site-packages /opt/qr
+          /opt/qr/bin/pip install --no-cache-dir zxing-cpp==3.1.1
+          echo "AIDCTL_PYTHON=/opt/qr/bin/python" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

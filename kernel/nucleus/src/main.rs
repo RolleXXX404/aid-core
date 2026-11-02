@@ -32,6 +32,7 @@ mod percore;
 mod platform;
 mod port;
 mod process;
+mod qrlog;
 mod racy;
 mod ring;
 mod sched;
@@ -95,6 +96,8 @@ static STATE: RacyCell<Option<BootState>> = RacyCell::new(None);
 /// Image) или блок BootInfo от `aid-boot` (путь UEFI, раздел 5.3).
 #[unsafe(no_mangle)]
 extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
+    let entry = arch::counter();
+    summary::mark_entry(entry);
     arch::set_load_delta(load_delta);
     let base = arch::image_base();
     // Испорченный BootInfo или путь UEFI без DT (только ACPI — позже): консоли ещё нет,
@@ -132,6 +135,7 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
         IMAGE_LEVEL.name(),
         IMAGE_LEVEL.title()
     );
+    summary::stage_at("entry", entry);
     if let Some(info) = &handoff.info {
         let dropped = platform.apply_boot_info(info);
         kprintln!(
@@ -267,7 +271,11 @@ fn boot_state() -> &'static mut BootState {
 /// Ядро в своём EL, MMU выключен: сводка, таблицы страниц, включение MMU.
 fn kmain() -> ! {
     let state = boot_state();
+    // MMU — сразу, тождественной картой (ADR 050): сводка и таблицы ядра — уже с кэшами.
+    mm::early_on(state);
+    summary::stage("early-mmu");
     summary::print(state);
+    summary::stage("summary");
     mm::switch(state, kmain_va)
 }
 

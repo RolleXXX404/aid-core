@@ -89,6 +89,149 @@ pub struct RunOptions {
     pub esp_log: bool,
     /// Режим службы init: оболочка на UART, сценарий в порт (`SERVICE`).
     pub service: bool,
+    /// Журнал QR-кодами на экране (`aid.qr=1`, ADR 049): снимки экрана и их разбор
+    /// (`check_qr`).
+    pub qr: bool,
+}
+
+/// Строка ядра перед показом QR (`@aid:qr pages=…`) и строки после него — конец снимков.
+pub const QR_TRIGGER: &str = "@aid:qr ";
+pub const QR_STOP: &[&str] = &["@aid:reset", "aid.pause:", "Журнал — в ОЗУ", "PSCI SYSTEM_OFF"];
+
+/// Снимки экрана для журнала QR-кодами: каталог `dir` (пересоздаётся) и сокет монитора в нём.
+pub fn qr_screens(dir: &Path) -> qemu::Screens {
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::create_dir_all(dir);
+    qemu::Screens {
+        dir: dir.to_path_buf(),
+        socket: dir.join("monitor.sock"),
+        trigger: QR_TRIGGER,
+        stop: QR_STOP,
+        every: std::time::Duration::from_millis(700),
+        max: 400,
+    }
+}
+
+/// Python для `tools/qrlog.py`: `AIDCTL_PYTHON` или `python3`.
+fn python() -> String {
+    std::env::var("AIDCTL_PYTHON").unwrap_or_else(|_| "python3".to_string())
+}
+
+/// Разобрать QR-коды из `inputs` (видео, снимки, каталоги) в журнал `out`: ответ — текст
+/// журнала или (ошибка) строка JSON от `tools/qrlog.py` и признак «нет инструментов».
+fn run_qrlog(root: &Path, inputs: &[String], out: &Path) -> Result<String, (String, bool)> {
+    let script = root.join("tools").join("qrlog.py");
+    let res = std::process::Command::new(python())
+        .arg(&script)
+        .arg("--json")
+        .arg("--out")
+        .arg(out)
+        .args(inputs)
+        .output();
+    let res = match res {
+        Ok(r) => r,
+        Err(e) => return Err((format!("{}: {e}", python()), true)),
+    };
+    let text = String::from_utf8_lossy(&res.stdout).trim().to_string();
+    if res.status.code() == Some(3) {
+        return Err((text, true));
+    }
+    if !text.contains("\"ok\": true") {
+        let err = String::from_utf8_lossy(&res.stderr);
+        return Err((format!("{text} {}", err.trim()), false));
+    }
+    std::fs::read_to_string(out).map_err(|e| (format!("{}: {e}", out.display()), false))
+}
+
+/// `cargo aidctl qr <видео|снимки|каталог>… [--out файл]` — журнал ядра из снимков экрана
+/// платы (ADR 049).
+pub fn qr_decode(root: &Path, inputs: &[String], out: Option<&str>) -> Report {
+    let mut r = Report::new("qr");
+    if inputs.is_empty() {
+        r.error("AID-TST-0012", "не указаны видео или снимки экрана");
+        return r;
+    }
+    let out = out.map_or_else(
+        || {
+            Path::new(&inputs[0])
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("LOG-QR.TXT")
+        },
+        PathBuf::from,
+    );
+    match run_qrlog(root, inputs, &out) {
+        Ok(log) => r.ok(
+            "журнал из QR",
+            format!("{} — {} байт, строк {}", out.display(), log.len(), log.lines().count()),
+        ),
+        Err((why, true)) => {
+            r.error("AID-ENV-0012", format!("нет инструментов разбора QR: {why}"));
+        }
+        Err((why, false)) => {
+            r.error("AID-TST-0012", format!("журнал из QR не собран: {why}"));
+        }
+    }
+    r
+}
+
+/// Что не так с журналом, собранным из снимков экрана: он — точная копия вывода ядра в
+/// порт (те же строки подряд), доходит до итога `@aid:done` и не пуст.
+pub fn qr_problems(decoded: &str, serial: &[String]) -> Vec<String> {
+    let mut why = Vec::new();
+    let lines: Vec<&str> = decoded.lines().collect();
+    let Some(first) = lines.first() else {
+        return vec!["журнал из QR пуст".to_string()];
+    };
+    let Some(start) = serial.iter().position(|l| l == first) else {
+        return vec![format!("первая строка журнала из QR не найдена в выводе порта: «{first}»")];
+    };
+    for (i, line) in lines.iter().enumerate() {
+        match serial.get(start + i) {
+            Some(s) if s == line => {}
+            other => {
+                why.push(format!(
+                    "строка {} журнала из QR: «{line}», в выводе порта: «{}»",
+                    i + 1,
+                    other.map_or("—", String::as_str)
+                ));
+                break;
+            }
+        }
+    }
+    if !lines.iter().any(|l| Event::parse(l).is_some_and(|e| e.name == "done")) {
+        why.push("в журнале из QR нет @aid:done".to_string());
+    }
+    why
+}
+
+/// Журнал QR-кодами (`AID-TST-0012`): снимки экрана из `dir` собраны в журнал, и он совпал с
+/// выводом ядра в порт.
+pub fn check_qr(root: &Path, dir: &Path, out: &Outcome, r: &mut Report) {
+    if out.event("qr").is_none() {
+        r.error("AID-TST-0012", "ядро не показало журнал QR-кодами: нет @aid:qr");
+        return;
+    }
+    let log = dir.join("LOG-QR.TXT");
+    match run_qrlog(root, &[dir.display().to_string()], &log) {
+        Ok(text) => {
+            let why = qr_problems(&text, &out.lines);
+            if why.is_empty() {
+                r.ok(
+                    "журнал QR-кодами",
+                    format!("собран из снимков экрана: {} байт, совпал с выводом в порт", text.len()),
+                );
+            } else {
+                r.error("AID-TST-0012", "журнал из QR не совпал с выводом ядра").details = why;
+            }
+        }
+        Err((why, true)) => {
+            r.error("AID-ENV-0012", format!("нет инструментов разбора QR: {why}"));
+        }
+        Err((why, false)) => {
+            r.error("AID-TST-0012", format!("журнал из QR не собран: {why}"));
+        }
+    }
 }
 
 /// Каталог ESP для настоящей платы (раздел 5.1): загрузчик по пути съёмного носителя,
@@ -209,6 +352,11 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         machine.append = format!("{} aid.init=service", machine.append).trim().to_string();
         machine.serial_input = SERVICE.script;
     }
+    let qr_dir = root.join("target").join("aidctl").join("qr");
+    if opts.qr {
+        machine.append = format!("{} aid.qr=1", machine.append).trim().to_string();
+        machine.screenshots = Some(qr_screens(&qr_dir));
+    }
     machine.initrd = Some(built.package.clone());
     // Дерево из таблиц ACPI (ADR 044) устройств virtio-mmio не знает: они в DSDT.
     if !machine.acpi {
@@ -231,6 +379,9 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     let outcome = qemu::run(&machine, &built.image, &[], opts.echo);
     if opts.esp_log {
         check_esp_log(&root.join("target").join("aidctl").join("esp"), &mut r);
+    }
+    if opts.qr {
+        check_qr(root, &qr_dir, &outcome, &mut r);
     }
     if outcome.event("init").is_some() && !opts.service {
         if dma_allowed(&machine) {
@@ -917,6 +1068,22 @@ mod tests {
         let mut twice = SERVICE_GOOD.to_vec();
         twice.push("@aid:done status=ok");
         assert_eq!(check(&twice, false).len(), 1);
+    }
+
+    #[test]
+    fn qr_log_must_equal_serial_output() {
+        let serial: Vec<String> = ["UEFI", "AID Nucleus", "@aid:boot mode=K", "@aid:done status=ok", "aid.pause"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(qr_problems("AID Nucleus\n@aid:boot mode=K\n@aid:done status=ok\n", &serial), Vec::<String>::new());
+        // Искажённая строка, чужое начало, нет итога, пусто.
+        assert_eq!(qr_problems("AID Nucleus\n@aid:boot mode=H\n@aid:done status=ok\n", &serial).len(), 1);
+        assert_eq!(qr_problems("XYZ\n", &serial).len(), 1);
+        assert_eq!(qr_problems("AID Nucleus\n@aid:boot mode=K\n", &serial).len(), 1);
+        assert_eq!(qr_problems("", &serial).len(), 1);
+        // Журнал длиннее вывода порта.
+        assert_eq!(qr_problems("@aid:done status=ok\naid.pause\nлишнее\n", &serial).len(), 1);
     }
 
     #[test]

@@ -180,6 +180,18 @@ pub const CATALOG: &[Entry] = &[
         fix: "Смотреть в выводе порта строки uart:/shell:/init: и ответы; проверить, что у UART в DT есть прерывание (device::UART_PL011); перезапуск — цикл init::service_mode.",
     },
     Entry {
+        code: "AID-TST-0012",
+        title: "журнал QR-кодами не собран или не совпал",
+        why: "С aid.qr=1 ядро в конце работы показывает сжатый журнал QR-страницами на экране (ADR 049). aidctl снимает экран монитором QEMU с @aid:qr до конца показа, tools/qrlog.py собирает страницы по сеансу, сверяет CRC32 и распаковывает журнал; он должен совпасть с выводом ядра в порт строка в строку и дойти до @aid:done. Для видео с платы — cargo aidctl qr <файл>.",
+        fix: "Смотреть снимки target/aidctl/qr-<кейс>/shot-*.ppm и qrlog.py --json; код — kernel/nucleus/src/qrlog.rs, console::fb_show_qr, крейт kernel/qr.",
+    },
+    Entry {
+        code: "AID-ENV-0012",
+        title: "нет инструментов разбора QR",
+        why: "tools/qrlog.py нужны Python 3, Pillow и zxing-cpp (pip install zxing-cpp), для видео — ffmpeg. Интерпретатор — AIDCTL_PYTHON (иначе python3).",
+        fix: "pip install zxing-cpp pillow (или venv и AIDCTL_PYTHON=<venv>/bin/python); ffmpeg — из пакетов системы.",
+    },
+    Entry {
         code: "AID-TST-0011",
         title: "проверка ОЗУ без ядра не прошла",
         why: "С aid.ramtest=1 aid-boot до ядра проходит этапы uefi-warm, reset2, psci-reset, uefi-cold: заполняет буфер и проверочные участки узором, сам сбрасывает машину этим способом и при следующем запуске пишет отчёт этапа (AID/RT-WARM.TXT, RT-RST2.TXT, RT-PSCI.TXT, RT-COLD.TXT; конец — RT-DONE.TXT), что уцелело (ADR 048). В QEMU ОЗУ при сбросе сохраняется: у каждого этапа буфер должен уцелеть целиком и лежать ниже 3 ГиБ (reset2 может быть пропущен — QEMU его не объявляет), в конце — строка done.",

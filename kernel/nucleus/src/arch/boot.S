@@ -106,8 +106,12 @@ aid_primary_entry:
     ubfx    x21, x21, #2, #2            // x21 = EL входа
     msr     spsel, #1
 
-    // Известное состояние SCTLR текущего EL: MMU и кэши выключены; TPIDR = 0
-    // («номер ЦП-ядра ещё не задан», см. percore.rs).
+    // Известное состояние SCTLR текущего EL: MMU и кэш данных выключены, кэш инструкций
+    // включён (ADR 050) — до включения сброшен: в нём могли остаться строки прошивки по тем же
+    // адресам. TPIDR = 0 («номер ЦП-ядра ещё не задан», см. percore.rs).
+    ic      iallu
+    dsb     nsh
+    isb
     cmp     x21, #2
     b.ne    1f
     aid_mov32 x1, {SCTLR_EL2_INIT}
@@ -345,6 +349,9 @@ aid_secondary_entry:
     msr     daifset, #0xf
     msr     spsel, #1
     mov     x19, x0
+    ic      iallu                       // перед включением кэша инструкций (SCTLR_*_INIT)
+    dsb     nsh
+    isb
     mrs     x1, currentel
     ubfx    x1, x1, #2, #2
     cmp     x1, #2

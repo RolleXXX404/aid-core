@@ -50,6 +50,8 @@ pub struct MmState {
     pub fb_va: usize,
     pub mmio_next: u64,
     pub tables: usize,
+    /// MMU включался рано, тождественной картой (`early_on`, ADR 050).
+    pub early: bool,
 }
 
 static MM: RacyCell<Option<MmState>> = RacyCell::new(None);
@@ -154,19 +156,11 @@ fn tcr_value(g: Granule, va_bits: u32, boot: &IdRegs, system: FeatureSet) -> u64
         | (asid16 << 36)
 }
 
-/// Построить карту и таблицы, включить MMU и перейти в `cont` по VA.
-pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
-    let granule = choose_granule(boot.system);
-    let gsize = granule.size();
-    let va_bits = granule.default_va_bits();
-    // SAFETY: DTB разобран при входе и не менялся; MMU выключен — адрес физический.
-    let fdt = match unsafe { Fdt::from_raw(boot.dtb as *const u8) } {
-        Ok(f) => f,
-        Err(e) => panic!("DTB: {e}"),
-    };
-
-    // Физическая карта: ОЗУ минус образ, DTB и резервы прошивки. ОЗУ выше предела PA ЦП-ядра
-    // отбрасывается: адрес обрезался бы маской дескриптора до чужой памяти (MDI-09).
+/// Физическая карта: ОЗУ (выровненная внутрь до гранулы, не выше предела PA ЦП-ядра) и свободное
+/// — минус образ, DTB, резервы прошивки, пакет, BootInfo, журнал и кадровый буфер.
+fn phys_layout(boot: &BootState, fdt: &Fdt<'_>, gsize: u64) -> (RangeSet, RangeSet) {
+    // ОЗУ выше предела PA ЦП-ядра отбрасывается: адрес обрезался бы маской дескриптора до чужой
+    // памяти (MDI-09).
     let limit = pa_limit(arch::read_id_regs().mmfr0);
     let mut ram = RangeSet::new();
     let mut beyond = 0u64;
@@ -184,7 +178,7 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             "Память выше предела физических адресов ЦП-ядра ({limit:#x}) отброшена: {beyond:#x} байт"
         );
     }
-    let [(text, rodata), (_, data), (_, image_end)] = arch::image_sections();
+    let [(text, _), _, (_, image_end)] = arch::image_sections();
     let mut reserved = RangeSet::new();
     add(
         &mut reserved,
@@ -231,6 +225,193 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             panic!("слишком много диапазонов физической памяти");
         }
     }
+    (ram, free)
+}
+
+/// Тождественная карта до MMU, общая для ранней (`early_on`) и обычной (`switch`): образ
+/// (код RX, .rodata и данные RW), UART, журнал и кадровый буфер (Device). С `whole_ram` — ещё вся
+/// ОЗУ (RW+XN; без журнала и кадрового буфера — они Device) и DTB, BootInfo и пакет вне её (только
+/// чтение): по ней ранний этап идёт с кэшами. UART не отобразился — печать в него выключается,
+/// кадровый буфер — консоль без экрана.
+fn identity_map(
+    boot: &BootState,
+    fdt: &Fdt<'_>,
+    idmap: &Mapper,
+    store: &mut PhysStore<'_>,
+    ram: &RangeSet,
+    whole_ram: bool,
+) {
+    let gsize = idmap.granule.size();
+    let [(text, rodata), (_, data), (_, image_end)] = arch::image_sections();
+    let parts = [
+        (text, rodata, Attrs::TEXT),
+        (rodata, data, Attrs::DATA),
+        (data, image_end, Attrs::DATA),
+    ];
+    for (start, end, attrs) in parts {
+        let size = (end - start) as u64;
+        check(
+            idmap.map(store, start as u64, start as u64, size, attrs),
+            "тождественное",
+        );
+    }
+    if whole_ram {
+        let image = Range {
+            start: text as u64,
+            end: image_end as u64,
+        }
+        .align_outward(gsize);
+        // ОЗУ — без образа (он выше, со своими правами), журнала и кадрового буфера (ниже, Device):
+        // отображения не пересекаются.
+        let mut plain = ram.clone();
+        let mut cut = |r: Range| {
+            if plain.remove(r.align_outward(gsize)).is_err() {
+                panic!("слишком много диапазонов физической памяти");
+            }
+        };
+        cut(image);
+        if let Some((start, size)) = boot.platform.memlog {
+            cut(range(start, size));
+        }
+        if let Some(fb) = boot.platform.fb {
+            cut(range(fb.base, fb.bytes()));
+        }
+        for piece in plain.as_slice() {
+            check(
+                idmap.map(store, piece.start, piece.start, piece.size(), Attrs::DATA),
+                "тождественное ОЗУ",
+            );
+        }
+        // То, что читается до TTBR1, но лежит вне ОЗУ из карты (у прошивки — резерв): только
+        // непокрытые куски, иначе отображение пересеклось бы.
+        let mut extra = RangeSet::new();
+        add(&mut extra, range(boot.dtb as u64, fdt.total_size() as u64).align_outward(gsize));
+        if let Some((start, size)) = boot.handoff {
+            add(&mut extra, range(start, size).align_outward(gsize));
+        }
+        if let Some((start, end)) = boot.platform.initrd {
+            add(&mut extra, range(start, end - start).align_outward(gsize));
+        }
+        for r in ram.as_slice() {
+            let _ = extra.remove(*r);
+        }
+        let _ = extra.remove(image);
+        for r in extra.as_slice() {
+            check(
+                idmap.map(store, r.start, r.start, r.size(), Attrs::RODATA),
+                "тождественное: DTB и BootInfo",
+            );
+        }
+    }
+    if let Some(uart) = boot.platform.uart {
+        let page = align_down(uart, gsize);
+        if idmap.map(store, page, page, gsize, Attrs::DEVICE).is_err() {
+            crate::console::init_pl011(0);
+        }
+    }
+    if let Some((base, size)) = boot.platform.memlog {
+        let page = align_down(base, gsize);
+        let len = checked_align_up(base + size, gsize).map_or(0, |end| end - page);
+        if len != 0 {
+            check(
+                idmap.map(store, page, page, len, Attrs::DEVICE),
+                "журнал тождественно",
+            );
+        }
+    }
+    if let Some(fb) = boot.platform.fb {
+        let page = align_down(fb.base, gsize);
+        let len = checked_align_up(fb.base + fb.bytes(), gsize).map_or(0, |end| end - page);
+        if len == 0 || idmap.map(store, page, page, len, Attrs::DEVICE).is_err() {
+            crate::console::move_fb(0);
+        }
+    }
+}
+
+/// Ранняя тождественная карта (ADR 050), отданная `switch`.
+struct Early {
+    idmap: Mapper,
+    ram: RangeSet,
+    free: RangeSet,
+    store: store::StoreState,
+}
+
+static EARLY: RacyCell<Option<Early>> = RacyCell::new(None);
+
+/// Бит TCR `EPD1`: обход TTBR1 запрещён.
+const TCR_EPD1: u64 = 1 << 23;
+
+/// Включить MMU рано, в начале `kmain` (ADR 050): тождественная карта TTBR0 с итоговыми гранулой,
+/// MAIR и TCR (TTBR1 пока не обходится) — образ, вся ОЗУ, DTB, BootInfo, пакет, UART, журнал и
+/// экран. Дальше сводка и построение таблиц ядра идут с кэшами (на Orange Pi 6 Plus без них —
+/// минута), а `switch` достраивает TTBR1 и переходит на него, не выключая MMU. Карта не
+/// сложилась — MMU не включается, `switch` работает по-старому.
+pub fn early_on(boot: &BootState) {
+    let granule = choose_granule(boot.system);
+    let va_bits = granule.default_va_bits();
+    // SAFETY: DTB разобран при входе и не менялся; MMU выключен — адрес физический.
+    let Ok(fdt) = (unsafe { Fdt::from_raw(boot.dtb as *const u8) }) else {
+        return;
+    };
+    let (ram, mut free) = phys_layout(boot, &fdt, granule.size());
+    let [(text, _), _, (_, image_end)] = arch::image_sections();
+    let mut store = PhysStore::new(&mut free, granule, 0, image_end as u64);
+    let Ok(idmap) = Mapper::new(&mut store, granule, va_bits) else {
+        return;
+    };
+    identity_map(boot, &fdt, &idmap, &mut store, &ram, true);
+    let at = store.save();
+    let (lo, hi) = (store.lo, store.hi);
+    let boot_regs = arch::read_id_regs();
+    let regs = MmuRegs {
+        mair: aid_mm::pte::MAIR,
+        tcr: tcr_value(granule, va_bits, &boot_regs, boot.system) | TCR_EPD1,
+        ttbr0: idmap.root,
+        ttbr1: 0,
+        sctlr: arch::SCTLR_MMU_ON,
+    };
+    // Всё это писалось мимо кэша: возможные старые копии строк выбрасываем (как в `switch`).
+    arch::dcache_invalidate(text, image_end);
+    if lo < hi {
+        arch::dcache_invalidate(lo as usize, hi as usize);
+    }
+    // SAFETY: карта отображает исполняемый код (RX), стек и данные образа, всю ОЗУ, DTB, BootInfo,
+    // пакет, UART, журнал и экран — всё, к чему идёт доступ до `switch`; старые строки выброшены.
+    unsafe { arch::mmu_on_here(&regs) };
+    // SAFETY: единственная запись; работает одно ЦП-ядро.
+    unsafe {
+        *EARLY.get() = Some(Early {
+            idmap,
+            ram,
+            free,
+            store: at,
+        })
+    };
+}
+
+/// Построить карту и таблицы, включить MMU и перейти в `cont` по VA. После `early_on` MMU уже
+/// включён тождественной картой: таблицы строятся с кэшами, и остаётся подключить TTBR1.
+pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
+    let granule = choose_granule(boot.system);
+    let gsize = granule.size();
+    let va_bits = granule.default_va_bits();
+    // SAFETY: DTB разобран при входе и не менялся; до TTBR1 адрес физический (MMU выключен или
+    // тождественная карта).
+    let fdt = match unsafe { Fdt::from_raw(boot.dtb as *const u8) } {
+        Ok(f) => f,
+        Err(e) => panic!("DTB: {e}"),
+    };
+    // SAFETY: ранняя карта записана в `early_on` на этом же ЦП-ядре, других нет.
+    let early = unsafe { (*EARLY.get()).take() };
+    let early_on = early.is_some();
+    let [(text, rodata), (_, data), (_, image_end)] = arch::image_sections();
+    let (ram, mut free, early_idmap, at) = match early {
+        Some(e) => (e.ram, e.free, Some(e.idmap), Some(e.store)),
+        None => {
+            let (ram, free) = phys_layout(boot, &fdt, gsize);
+            (ram, free, None, None)
+        }
+    };
 
     // KASLR: образ по случайному адресу в окне, кратном 2 МиБ.
     let (seed, kaslr) = kaslr::seed(&fdt, boot.system, boot.loader_seed);
@@ -241,17 +422,27 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
     let kva_base = IMAGE_BASE as usize + offset;
     let va_of = |p: usize| p - text + kva_base;
 
-    // Таблицы страниц — сразу за образом.
+    // Таблицы страниц — сразу за образом (после ранней карты — дальше неё).
     let linear_base = ram
         .as_slice()
         .first()
         .map_or(0, |r| align_down(r.start, 1 << 30));
     let linear_offset = layout::linear_offset(linear_base);
-    let mut store = PhysStore::new(&mut free, granule, 0, image_end as u64);
+    let mut store = match at {
+        Some(at) => PhysStore::resume(&mut free, granule, 0, at),
+        None => PhysStore::new(&mut free, granule, 0, image_end as u64),
+    };
     let kernel =
         Mapper::new(&mut store, granule, va_bits).unwrap_or_else(|e| panic!("TTBR1: {e:?}"));
-    let idmap =
-        Mapper::new(&mut store, granule, va_bits).unwrap_or_else(|e| panic!("TTBR0: {e:?}"));
+    let idmap = match early_idmap {
+        Some(m) => m,
+        None => {
+            let m = Mapper::new(&mut store, granule, va_bits)
+                .unwrap_or_else(|e| panic!("TTBR0: {e:?}"));
+            identity_map(boot, &fdt, &m, &mut store, &ram, false);
+            m
+        }
+    };
     // .rodata пока на запись: после включения MMU по ней ещё пройдут релокации. Защитная
     // половина под загрузочным стеком в таблицы ядра не попадает (ADR 039): запись в неё —
     // отказ, а не порча соседних данных.
@@ -267,18 +458,6 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
         check(
             kernel.map(&mut store, va_of(start) as u64, start as u64, size, attrs),
             "образ",
-        );
-    }
-    let parts = [
-        (text, rodata, Attrs::TEXT),
-        (rodata, data, Attrs::DATA),
-        (data, image_end, Attrs::DATA),
-    ];
-    for (start, end, attrs) in parts {
-        let size = (end - start) as u64;
-        check(
-            idmap.map(&mut store, start as u64, start as u64, size, attrs),
-            "тождественное",
         );
     }
     // Линейное отображение: ОЗУ RW+XN, физическая копия кода и .rodata ядра — только чтение.
@@ -320,7 +499,8 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             }
         }
     }
-    // Консоль: окно MMIO ядра и тождественно — чтобы печать работала и во время перехода.
+    // Консоль: окно MMIO ядра (тождественно — в `identity_map`, чтобы печать работала и во время
+    // перехода).
     let mut mmio_next = MMIO_BASE;
     let mut uart_va = 0;
     // UART вне досягаемости (адрес из DT выше предела) — без него, а не отказ загрузки: журнал
@@ -328,19 +508,15 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
     if let Some(uart) = boot.platform.uart {
         let page = align_down(uart, gsize);
         let va = mmio_next;
-        let in_kernel = kernel.map(&mut store, va, page, gsize, Attrs::DEVICE).is_ok();
-        if in_kernel {
-            // Окно занято, даже если тождественно не вышло: следующие отображения — дальше.
+        if kernel.map(&mut store, va, page, gsize, Attrs::DEVICE).is_ok() {
             mmio_next += gsize;
-        }
-        if in_kernel && idmap.map(&mut store, page, page, gsize, Attrs::DEVICE).is_ok() {
             uart_va = (va + (uart - page)) as usize;
         } else {
             crate::console::init_pl011(0);
         }
     }
-    // Буфер журнала (путь UEFI, `aid.log=esp`) — тоже окном ядра и тождественно, мимо кэша:
-    // перезагрузка не обязана сбросить кэш в ОЗУ, а журнал должен её пережить.
+    // Буфер журнала (путь UEFI, `aid.log=esp`) — окном ядра мимо кэша: перезагрузка не обязана
+    // сбросить кэш в ОЗУ, а журнал должен её пережить.
     let mut memlog_va = 0;
     if let Some((base, size)) = boot.platform.memlog {
         let page = align_down(base, gsize);
@@ -350,19 +526,13 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
                 kernel.map(&mut store, mmio_next, page, len, Attrs::DEVICE),
                 "журнал",
             );
-            check(
-                idmap.map(&mut store, page, page, len, Attrs::DEVICE),
-                "журнал тождественно",
-            );
             memlog_va = (mmio_next + (base - page)) as usize;
             mmio_next += len;
         }
     }
-    // Кадровый буфер — так же: тождественно (консоль пишет в него и до `kmain_va`, по
-    // физическому адресу) как Device и окном ядра — с объединением записей (Normal-NC, как
-    // writecombine в Linux; тождественное отображение к тому времени снято). Отображается кадр
-    // (`bytes`), а не весь буфер. Экран вспомогательный: не отобразился — консоль без него, а
-    // не отказ загрузки (тождественно не вышло — выключить сразу, до смены таблиц).
+    // Кадровый буфер — окном ядра с объединением записей (Normal-NC, как writecombine в Linux;
+    // тождественное отображение (Device) к тому времени снято). Отображается кадр (`bytes`), а не
+    // весь буфер. Экран вспомогательный: не отобразился — консоль без него.
     let mut fb_va = 0;
     if let Some(fb) = boot.platform.fb {
         let page = align_down(fb.base, gsize);
@@ -372,10 +542,7 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             mem: MemType::NormalNc,
             ..Attrs::DEVICE
         };
-        if fits
-            && idmap.map(&mut store, page, page, len, Attrs::DEVICE).is_ok()
-            && kernel.map(&mut store, mmio_next, page, len, nc).is_ok()
-        {
+        if fits && kernel.map(&mut store, mmio_next, page, len, nc).is_ok() {
             fb_va = (mmio_next + (fb.base - page)) as usize;
             mmio_next += len;
         } else {
@@ -392,7 +559,7 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
         ttbr1: kernel.root,
         sctlr: arch::SCTLR_MMU_ON,
     };
-    // SAFETY: единственная запись до включения MMU; работает одно ЦП-ядро.
+    // SAFETY: единственная запись до TTBR1; работает одно ЦП-ядро.
     unsafe {
         *MM.get() = Some(MmState {
             granule,
@@ -413,15 +580,22 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             fb_va,
             mmio_next,
             tables,
+            early: early_on,
         })
     };
 
+    let (_, stack_top) = arch::boot_stack();
+    if early_on {
+        // Таблицы и данные писались через кэш — он согласован; выбрасывать строки нельзя.
+        // SAFETY: TTBR0 — ранняя тождественная карта, по которой идёт код; TTBR1 — образ по
+        // kva_base вместе со стеком и продолжением; MAIR и гранула — те же.
+        unsafe { arch::mmu_ttbr1(&regs, va_of(cont as usize), va_of(stack_top), 0) }
+    }
     // Всё это писалось мимо кэша: возможные старые копии строк выбрасываем.
     arch::dcache_invalidate(text, image_end);
     if lo < hi {
         arch::dcache_invalidate(lo as usize, hi as usize);
     }
-    let (_, stack_top) = arch::boot_stack();
     // SAFETY: TTBR0 тождественно отображает образ (а значит, и aid_mmu_on),
     // TTBR1 — образ по kva_base вместе со стеком и продолжением.
     unsafe { arch::mmu_on(&regs, va_of(cont as usize), va_of(stack_top), 0) }

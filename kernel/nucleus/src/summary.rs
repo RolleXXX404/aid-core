@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_hwgraph::{Feature, FeatureSet, IdRegs, IsaLevel, Midr, cache};
 
@@ -106,10 +107,11 @@ fn print_platform(s: &BootState) {
         None => kprintln!("  PSCI: нет узла /psci — вторичные ЦП-ядра недоступны"),
     }
     kprintln!(
-        "@aid:platform model={} mem_bytes={} gic={} timer_hz={freq} uart={:#x} psci={} psci_ver={major}.{minor}",
+        "@aid:platform model={} mem_bytes={} gic={} its={:#x} timer_hz={freq} uart={:#x} psci={} psci_ver={major}.{minor}",
         Quoted(p.model),
         p.memory_total(),
         p.gic.map_or(0, |g| g.version),
+        p.gic.and_then(|g| g.its).unwrap_or(0),
         p.uart.unwrap_or(0),
         p.psci.map_or("none", |c| c.name())
     );
@@ -143,13 +145,31 @@ fn print_psci_features() {
     }
 }
 
+/// Кластеров, в которых ЦП-ядра разных классов (опрошенные): топология противоречит регистрам.
+fn mixed_clusters(t: &smp::CpuTable) -> usize {
+    let mut first = [u8::MAX; smp::MAX_CORES];
+    let mut mixed = [false; smp::MAX_CORES];
+    for c in t.cpus().iter().filter(|c| c.state.ok()) {
+        let Some(slot) = first.get_mut(usize::from(c.cluster)) else {
+            continue;
+        };
+        if *slot == u8::MAX {
+            *slot = c.class;
+        } else if *slot != c.class {
+            mixed[usize::from(c.cluster)] = true;
+        }
+    }
+    mixed.iter().filter(|m| **m).count()
+}
+
 fn print_cpus(s: &BootState) {
     let t = smp::table();
     let probed = t.cpus().iter().filter(|c| c.state.ok()).count();
-    let topo = if t.from_cpu_map {
-        "по cpu-map"
-    } else {
-        "по MPIDR"
+    let topo = match t.scheme {
+        None => "по cpu-map",
+        Some(aid_hwgraph::topology::MpidrScheme::DynamIq) => "по MPIDR, DynamIQ: Aff1 — ядро",
+        Some(aid_hwgraph::topology::MpidrScheme::Smt) => "по MPIDR, SMT: Aff0 — поток",
+        Some(aid_hwgraph::topology::MpidrScheme::Classic) => "по MPIDR, Aff0 — ядро",
     };
     kprintln!(
         "ЦП-ядра: {} в DT, опрошено {probed}; кластеров {} ({topo}), классов {}",
@@ -157,6 +177,12 @@ fn print_cpus(s: &BootState) {
         t.clusters,
         s.classes
     );
+    let mixed = mixed_clusters(t);
+    if mixed != 0 {
+        kprintln!(
+            "Внимание: кластеров с ЦП-ядрами разных классов — {mixed}: топология противоречит регистрам"
+        );
+    }
     if t.truncated {
         kprintln!(
             "  предупреждение: в DT больше {} ЦП-ядер, лишние пропущены",
@@ -272,10 +298,12 @@ fn print_system(s: &BootState) {
     kprintln!("Гранула по возможностям ЦП-ядер: {granule}{note}");
     let t = smp::table();
     kprintln!(
-        "@aid:hw cores={} probed={} clusters={} classes={} sys_level={} vhe={} granule={granule} features={}",
+        "@aid:hw cores={} probed={} clusters={} topo={} mixed_clusters={} classes={} sys_level={} vhe={} granule={granule} features={}",
         t.count,
         t.cpus().iter().filter(|c| c.state.ok()).count(),
         t.clusters,
+        t.scheme.map_or("cpu-map", |s| s.name()),
+        mixed_clusters(t),
         s.classes,
         s.best.name(),
         u8::from(s.system.contains(Feature::Vhe)),
@@ -344,7 +372,7 @@ pub fn print_mm(_s: &BootState) {
     );
     kprintln!("  W^X: код RX, .rodata R, данные и стек RW+XN; TTBR0 отключён");
     kprintln!(
-        "@aid:mm mmu=on el={el} granule={} va_bits={} kaslr={kaslr} kaslr_src={} kva={:#x} offset={:#x} linear={:#x} ram_bytes={} free_bytes={} tables={} ttbr1={:#x} idmap={:#x} mmio_bytes={}",
+        "@aid:mm mmu=on early={early} el={el} granule={} va_bits={} kaslr={kaslr} kaslr_src={} kva={:#x} offset={:#x} linear={:#x} ram_bytes={} free_bytes={} tables={} ttbr1={:#x} idmap={:#x} mmio_bytes={}",
         mm.granule.name(),
         mm.va_bits,
         mm.kaslr.name(),
@@ -356,7 +384,8 @@ pub fn print_mm(_s: &BootState) {
         mm.tables,
         mm.kernel.root,
         mm.idmap.root,
-        mm.mmio_next - aid_mm::layout::MMIO_BASE
+        mm.mmio_next - aid_mm::layout::MMIO_BASE,
+        early = u8::from(mm.early)
     );
 }
 
@@ -446,10 +475,25 @@ pub fn print_smp(r: &smp::SmpResult) {
 }
 
 /// Метка этапа загрузки: миллисекунды по системному счётчику (с запуска машины).
+/// Счётчик при входе в ядро (0 — не отмечен): этапы печатают и время от него (ADR 050).
+static ENTRY: AtomicU64 = AtomicU64::new(0);
+
+/// Отметить вход в ядро. Без RMW — годится до MMU.
+pub fn mark_entry(counter: u64) {
+    ENTRY.store(counter, Ordering::Relaxed);
+}
+
+/// Этап загрузки: `ms` — от включения счётчика (с прошивкой), `kernel_ms` — от входа в ядро.
 pub fn stage(name: &str) {
+    stage_at(name, arch::counter());
+}
+
+pub fn stage_at(name: &str, at: u64) {
     let freq = arch::counter_freq().max(1);
+    let since_entry = at.saturating_sub(ENTRY.load(Ordering::Relaxed));
     kprintln!(
-        "@aid:stage name={name} ms={}",
-        arch::counter() * 1000 / freq
+        "@aid:stage name={name} ms={} kernel_ms={}",
+        at * 1000 / freq,
+        since_entry * 1000 / freq
     );
 }

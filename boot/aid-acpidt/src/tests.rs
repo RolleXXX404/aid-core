@@ -406,3 +406,240 @@ fn hostile_dbg2_without_panic() {
         assert_eq!(a.uart(), want);
     }
 }
+
+const PKG: u32 = 1;
+const UIDV: u32 = 2;
+const THR: u32 = 4;
+const LEAF: u32 = 8;
+const IDENT: u32 = 16;
+
+fn gicc_uid(mpidr: u64, uid: u32) -> Vec<u8> {
+    let mut e = gicc(mpidr, 0, 0);
+    e[8..12].copy_from_slice(&uid.to_le_bytes());
+    e
+}
+
+fn its(base: u64, id: u32) -> Vec<u8> {
+    let mut e = vec![0u8; 20];
+    e[0] = 0x0f;
+    e[1] = 20;
+    e[4..8].copy_from_slice(&id.to_le_bytes());
+    e[8..16].copy_from_slice(&base.to_le_bytes());
+    e
+}
+
+/// PPTT из узлов процессорной иерархии (флаги, родитель — смещение в таблице, UID); узел —
+/// 20 байт, k-й лежит по смещению 36 + 20·k.
+fn pptt_raw(nodes: &[(u32, u32, u32)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for &(flags, parent, uid) in nodes {
+        let mut n = vec![0u8; 20];
+        n[1] = 20;
+        n[4..8].copy_from_slice(&flags.to_le_bytes());
+        n[8..12].copy_from_slice(&parent.to_le_bytes());
+        n[12..16].copy_from_slice(&uid.to_le_bytes());
+        body.extend_from_slice(&n);
+    }
+    sdt(b"PPTT", &body)
+}
+
+/// То же, родитель — номер узла (`None` — корень).
+fn pptt(nodes: &[(u32, Option<usize>, u32)]) -> Vec<u8> {
+    let raw: Vec<(u32, u32, u32)> = nodes
+        .iter()
+        .map(|&(f, p, u)| (f, p.map_or(0, |k| (HEADER + 20 * k) as u32), u))
+        .collect();
+    pptt_raw(&raw)
+}
+
+/// Как Orange Pi 6 Plus (CIX P1): 12 ЦП-ядер, UID 0..11, пакет и пять кластеров — пары A720
+/// (UID 0–1, 6–7, 8–9, 10–11) и четвёрка A520 (UID 2–5); ITS 0x0e050000.
+const CIX_MPIDR: [u64; 12] = [0xa00, 0xb00, 0x0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900];
+
+fn cix_pptt() -> Vec<u8> {
+    let mut nodes = vec![(PKG | UIDV, None, 0)];
+    nodes.extend((1..=5).map(|u| (UIDV | IDENT, Some(0), u)));
+    let cluster_of = [1, 1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 5];
+    nodes.extend((0..12u32).map(|u| (UIDV | LEAF | IDENT, Some(cluster_of[u as usize]), u)));
+    pptt(&nodes)
+}
+
+fn cix_like(pptt_table: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut m = vec![gicd(0x0e01_0000, 4), gicr(0x0e09_0000, 0x30_0000)];
+    m.extend(CIX_MPIDR.iter().enumerate().map(|(i, &mp)| gicc_uid(mp, i as u32)));
+    m.push(its(0x0e05_0000, 0));
+    vec![madt(&m), pptt_table, gtdt([(29, 2), (30, 2), (27, 2), (26, 2)]), fadt(1)]
+}
+
+/// MPIDR ЦП-ядер каждого кластера из `cpu-map` (по фазандлам `cpu`).
+fn clusters_of(fdt: &Fdt<'_>) -> Vec<Vec<u64>> {
+    let map = fdt.find_node("/cpus/cpu-map/socket0").expect("socket0");
+    map.children()
+        .map(|cl| {
+            cl.children()
+                .map(|core| {
+                    let ph = core.property("cpu").and_then(|p| p.as_u32()).expect("cpu");
+                    fdt.node_by_phandle(ph).and_then(|n| n.reg().next()).expect("ЦП-ядро").0
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn pptt_gives_cpu_map_and_madt_its_gives_msi_controller() {
+    let mem = firmware(&cix_like(cix_pptt()));
+    assert!(parse(&mem.phys(), RSDP_AT).unwrap().has_topology());
+    let blob = dt(&mem);
+    let fdt = Fdt::new(&blob).expect("FDT");
+    assert_eq!(
+        clusters_of(&fdt),
+        [vec![0xa00, 0xb00], vec![0x0, 0x100, 0x200, 0x300], vec![0x400, 0x500], vec![0x600, 0x700], vec![0x800, 0x900]]
+    );
+    let its = fdt.find_compatible("arm,gic-v3-its").expect("ITS");
+    assert_eq!(its.reg().next(), Some((0x0e05_0000, 0x2_0000)));
+    assert!(its.property("msi-controller").is_some());
+    // Без PPTT — дерево без cpu-map (ядро угадает по MPIDR), ITS остаётся.
+    let mut no_pptt = cix_like(cix_pptt());
+    no_pptt.remove(1);
+    let blob = dt(&firmware(&no_pptt));
+    let fdt = Fdt::new(&blob).unwrap();
+    assert!(fdt.find_node("/cpus/cpu-map").is_none());
+    assert!(fdt.find_compatible("arm,gic-v3-its").is_some());
+}
+
+#[test]
+fn pptt_threads_become_thread_nodes() {
+    // Пакет → два ядра (не листья) → по два потока-листа (UID 0..3); MPIDR с MT.
+    let nodes = [
+        (PKG, None, 0),
+        (0, Some(0), 0),
+        (0, Some(0), 0),
+        (UIDV | LEAF | THR, Some(1), 0),
+        (UIDV | LEAF | THR, Some(1), 1),
+        (UIDV | LEAF | THR, Some(2), 2),
+        (UIDV | LEAF | THR, Some(2), 3),
+    ];
+    let mt = 1u64 << 24;
+    let mut m = vec![gicd(0x0800_0000, 3), gicr(0x080a_0000, 0x10_0000)];
+    m.extend([mt, mt | 1, mt | 0x100, mt | 0x101].iter().enumerate().map(|(i, &mp)| gicc_uid(mp, i as u32)));
+    let blob = dt(&firmware(&[madt(&m), pptt(&nodes), fadt(1)]));
+    let fdt = Fdt::new(&blob).unwrap();
+    for path in [
+        "/cpus/cpu-map/socket0/cluster0/core0/thread0",
+        "/cpus/cpu-map/socket0/cluster0/core0/thread1",
+        "/cpus/cpu-map/socket0/cluster0/core1/thread1",
+    ] {
+        assert!(fdt.find_node(path).is_some(), "{path}");
+    }
+    assert!(fdt.find_node("/cpus/cpu-map/socket0/cluster1").is_none());
+}
+
+#[test]
+fn hostile_pptt_falls_back_without_panic() {
+    let leaf = UIDV | LEAF;
+    let mut cases: Vec<Vec<u8>> = Vec::new();
+    // Цикл родителей: кластер ↔ кластер, без пакета.
+    let mut cyc = vec![(UIDV, (HEADER + 20) as u32, 100), (UIDV, HEADER as u32, 101)];
+    cyc.extend((0..12u32).map(|u| (leaf, HEADER as u32, u)));
+    cases.push(pptt_raw(&cyc));
+    // Родитель за концом таблицы.
+    cases.push(pptt_raw(&(0..12u32).map(|u| (leaf, 0xffff_0000, u)).collect::<Vec<_>>()));
+    // У ЦП-ядра (UID 11) нет листа.
+    cases.push(pptt(&(0..11u32).map(|u| (leaf, None, u)).collect::<Vec<_>>()));
+    // Два листа без потоков на одном ядре? Нет — один лист на два UID: ЦП-ядра совпали.
+    let mut dup = cix_pptt();
+    // Лист UID 11 переименовать в UID 10: у UID 11 листа нет, а UID 10 — два листа.
+    let off = dup.len() - 20 + 12;
+    dup[off..off + 4].copy_from_slice(&10u32.to_le_bytes());
+    fix_sum(&mut dup, 9);
+    cases.push(dup);
+    // Короткий узел (длина 8) — обход прерывается, листьев не хватает.
+    let mut short = cix_pptt();
+    short[HEADER + 1] = 8;
+    fix_sum(&mut short, 9);
+    cases.push(short);
+    // Лист UID 11 без флага «UID действителен»: его UID не в счёт — у ЦП-ядра нет листа.
+    let mut no_uid = cix_pptt();
+    let off = no_uid.len() - 20 + 4;
+    no_uid[off..off + 4].copy_from_slice(&LEAF.to_le_bytes());
+    fix_sum(&mut no_uid, 9);
+    cases.push(no_uid);
+    // Родитель листьев — узел кэша (тип 1), а не процессорной иерархии.
+    let mut cache_parent = pptt(&(0..12u32).map(|u| (leaf, Some(12), u)).collect::<Vec<_>>());
+    let mut cache = vec![0u8; 24];
+    cache[0] = 1;
+    cache[1] = 24;
+    cache_parent.extend_from_slice(&cache);
+    let len = cache_parent.len() as u32;
+    cache_parent[4..8].copy_from_slice(&len.to_le_bytes());
+    fix_sum(&mut cache_parent, 9);
+    cases.push(cache_parent);
+    for (i, p) in cases.into_iter().enumerate() {
+        let mem = firmware(&cix_like(p));
+        let a = parse(&mem.phys(), RSDP_AT).expect("MADT разбирается");
+        assert!(!a.has_topology(), "случай {i}");
+        let blob = dt(&mem);
+        assert!(Fdt::new(&blob).unwrap().find_node("/cpus/cpu-map").is_none(), "случай {i}");
+    }
+}
+
+/// Мост на настоящих таблицах платы: `AID_ACPI_BIN=<ACPI.BIN>` (сохраняет `aid-boot` в режиме
+/// журнала) и `cargo test -p aid-acpidt -- --ignored real_board`. Печатает итог; для Orange Pi 6
+/// Plus сверяет пять кластеров и ITS.
+#[test]
+#[ignore]
+fn real_board_tables() {
+    let Ok(path) = std::env::var("AID_ACPI_BIN") else {
+        return;
+    };
+    let blob = std::fs::read(path).expect("ACPI.BIN");
+    let mut tables = Vec::new();
+    let mut off = 0;
+    while off + HEADER <= blob.len() {
+        let len = u32_at(&blob, off + 4) as usize;
+        if len < HEADER || off + len > blob.len() {
+            break;
+        }
+        // XSDT строит `firmware`; DSDT — по ссылке из FADT, мосту она не нужна.
+        if &blob[off..off + 4] != b"XSDT" && &blob[off..off + 4] != b"DSDT" {
+            tables.push(blob[off..off + len].to_vec());
+        }
+        off += len;
+    }
+    let mem = firmware(&tables);
+    let a = parse(&mem.phys(), RSDP_AT).expect("таблицы платы");
+    let dtb = dt(&mem);
+    let fdt = Fdt::new(&dtb).unwrap();
+    let clusters = clusters_of(&fdt);
+    let its = fdt.find_compatible("arm,gic-v3-its").and_then(|n| n.reg().next());
+    println!("топология: {}; кластеры: {clusters:x?}; ITS: {its:x?}", a.has_topology());
+    if a.oem.starts_with(b"CIXTEK") {
+        assert_eq!(
+            clusters,
+            [vec![0xa00, 0xb00], vec![0x0, 0x100, 0x200, 0x300], vec![0x400, 0x500], vec![0x600, 0x700], vec![0x800, 0x900]]
+        );
+        assert_eq!(its, Some((0x0e05_0000, 0x2_0000)));
+    }
+}
+
+#[test]
+fn pptt_matches_cpus_by_madt_uid_not_by_order() {
+    // GICC в MADT — в обратном порядке, UID — прежние: кластеры те же.
+    let mut m = vec![gicd(0x0e01_0000, 4), gicr(0x0e09_0000, 0x30_0000)];
+    m.extend(CIX_MPIDR.iter().enumerate().rev().map(|(i, &mp)| gicc_uid(mp, i as u32)));
+    let blob = dt(&firmware(&[madt(&m), cix_pptt(), fadt(1)]));
+    let mut got = clusters_of(&Fdt::new(&blob).unwrap());
+    for c in &mut got {
+        c.sort_unstable();
+    }
+    got.sort_unstable();
+    let mut want = vec![vec![0x0, 0x100, 0x200, 0x300], vec![0x400, 0x500], vec![0x600, 0x700], vec![0x800, 0x900], vec![0xa00, 0xb00]];
+    want.sort_unstable();
+    assert_eq!(got, want);
+    // Два ЦП-ядра с одним UID — на одном листе: PPTT противоречив, cpu-map нет.
+    let mut m = vec![gicd(0x0e01_0000, 4), gicr(0x0e09_0000, 0x30_0000)];
+    m.extend(CIX_MPIDR.iter().enumerate().map(|(i, &mp)| gicc_uid(mp, (i as u32).min(10))));
+    let mem = firmware(&[madt(&m), cix_pptt(), fadt(1)]);
+    assert!(!parse(&mem.phys(), RSDP_AT).unwrap().has_topology());
+}

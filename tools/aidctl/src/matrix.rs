@@ -39,6 +39,9 @@ pub struct Case {
     /// Проверка ОЗУ без ядра (`aid.ramtest=1`, ADR 048): после прогона сверяется
     /// `AID/RAMTEST.TXT` (`run::check_ramtest`).
     pub ramtest: bool,
+    /// Журнал QR-кодами (`aid.qr=1`, ADR 049): снимки экрана собираются в журнал и сверяются с
+    /// выводом в порт (`run::check_qr`).
+    pub qr: bool,
 }
 
 type Expect = (&'static str, &'static str, &'static str);
@@ -48,6 +51,8 @@ const OK: Expect = ("done", "status", "ok");
 const FB_ON: Expect = ("fb", "console", "on");
 const BRK_OK: Expect = ("selftest", "result", "ok");
 const MMU_ON: Expect = ("mm", "mmu", "on");
+/// MMU включён рано, тождественной картой (ADR 050): иначе ядро до MMU шло бы без кэшей.
+const EARLY_MMU: Expect = ("mm", "early", "1");
 const G4K: Expect = ("mm", "granule", "4K");
 const G16K: Expect = ("mm", "granule", "16K");
 const KASLR_ON: Expect = ("mm", "kaslr", "on");
@@ -121,6 +126,7 @@ const BASE: Case = Case {
     service: None,
     mem_mib: 0,
     ramtest: false,
+    qr: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -135,6 +141,7 @@ pub const CASES: &[Case] = &[
             ("hw", "sys_level", "A0"),
             ("hw", "vhe", "0"),
             MMU_ON,
+            EARLY_MMU,
             ("mm", "el", "1"),
             G4K,
             ("mm", "va_bits", "48"),
@@ -176,6 +183,7 @@ pub const CASES: &[Case] = &[
             ("boot", "mode", "E"),
             ("hw", "probed", "2"),
             MMU_ON,
+            EARLY_MMU,
             G4K,
             IRQ,
             TIMER_EL1,
@@ -215,6 +223,7 @@ pub const CASES: &[Case] = &[
             ("platform", "gic", "2"),
             ("hw", "probed", "4"),
             MMU_ON,
+            EARLY_MMU,
             G4K,
             IRQ,
             ("irq", "gic", "2"),
@@ -253,6 +262,7 @@ pub const CASES: &[Case] = &[
             ("hw", "sys_level", "A1"),
             ("hw", "vhe", "1"),
             MMU_ON,
+            EARLY_MMU,
             ("mm", "el", "2"),
             G16K,
             ("mm", "va_bits", "47"),
@@ -295,7 +305,11 @@ pub const CASES: &[Case] = &[
             ("hw", "cores", "8"),
             ("hw", "probed", "8"),
             ("hw", "clusters", "2"),
+            ("hw", "topo", "cpu-map"),
+            ("hw", "mixed_clusters", "0"),
+            ("platform", "its", "0x8080000"),
             MMU_ON,
+            EARLY_MMU,
             G16K,
             ("mm", "kaslr_src", "rndr"),
             IRQ,
@@ -323,6 +337,31 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Запасной путь топологии (ADR 051): QEMU всегда даёт `cpu-map`, а без него (плата без PPTT)
+    // кластеры угадываются по MPIDR. QEMU разносит ЦП-ядра по кластерам только в `cpu-map`, в
+    // MPIDR — до 16 в одном Aff1: по MPIDR кластер один (а по `cpu-map` было бы два) — значит,
+    // `cpu-map` действительно не взят.
+    Case {
+        name: "mpidr-2-clusters",
+        cpu: "max",
+        smp: 8,
+        clusters: 2,
+        level: Some(IsaLevel::A2),
+        append: "aid.cpumap=off",
+        expect: &[
+            ("hw", "cores", "8"),
+            ("hw", "clusters", "1"),
+            ("hw", "topo", "classic"),
+            ("hw", "mixed_clusters", "0"),
+            MMU_ON,
+            EARLY_MMU,
+            ("smp", "online", "8"),
+            INIT_OK,
+            OK,
+        ],
+        debug_only: true,
+        ..BASE
+    },
     Case {
         name: "max-granule-4k",
         cpu: "max",
@@ -332,6 +371,7 @@ pub const CASES: &[Case] = &[
         expect: &[
             ("boot", "mode", "H"),
             MMU_ON,
+            EARLY_MMU,
             G4K,
             ("mm", "va_bits", "48"),
             IRQ,
@@ -369,6 +409,7 @@ pub const CASES: &[Case] = &[
             ("errata", "forced", "1"),
             ("hw", "sys_level", "A2"),
             MMU_ON,
+            EARLY_MMU,
             G16K,
             IRQ,
             TIMER_EL2,
@@ -405,6 +446,7 @@ pub const CASES: &[Case] = &[
             ("selftest", "peers", "63"),
             NO_DROPS,
             MMU_ON,
+            EARLY_MMU,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -441,6 +483,7 @@ pub const CASES: &[Case] = &[
             ("smmu", "two_level", "1"),
             DMA_TESTED,
             MMU_ON,
+            EARLY_MMU,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -478,6 +521,7 @@ pub const CASES: &[Case] = &[
             SMMU_TEST,
             DMA_TESTED,
             MMU_ON,
+            EARLY_MMU,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -509,6 +553,7 @@ pub const CASES: &[Case] = &[
                 "домены DMA: SMMU не запущена — функция за ней не взята",
             ),
             MMU_ON,
+            EARLY_MMU,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -548,6 +593,7 @@ pub const CASES: &[Case] = &[
                 "блочное устройство: DMA некогерентного устройства запрещён — драйвер не запущен",
             ),
             MMU_ON,
+            EARLY_MMU,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -575,6 +621,7 @@ pub const CASES: &[Case] = &[
             ("handoff", "kind", "uefi"),
             FB_ON,
             MMU_ON,
+            EARLY_MMU,
             KASLR_ON,
             SMP_TEST,
             INIT_OK,
@@ -610,7 +657,11 @@ pub const CASES: &[Case] = &[
             FB_ON,
             // Дерево — из моста ACPI → DT (OEM таблиц QEMU), а не от прошивки.
             ("platform", "model", "ACPI: BOCHS BXPC"),
+            // Топология — из PPTT, ITS — из MADT (ADR 051).
+            ("hw", "topo", "cpu-map"),
+            ("platform", "its", "0x8080000"),
             MMU_ON,
+            EARLY_MMU,
             SMP_TEST,
             INIT_OK,
             CAPS_CLEAN,
@@ -633,6 +684,7 @@ pub const CASES: &[Case] = &[
             ("handoff", "kind", "uefi"),
             FB_ON,
             MMU_ON,
+            EARLY_MMU,
             INIT_OK,
             CAPS_CLEAN,
             THREADS_CLEAN,
@@ -656,7 +708,21 @@ pub const CASES: &[Case] = &[
         ramtest: true,
         mem_mib: 6144,
         append: "aid.log=esp aid.ramtest=1",
-        expect: &[("handoff", "kind", "uefi"), MMU_ON, INIT_OK, OK],
+        expect: &[("handoff", "kind", "uefi"), MMU_ON, EARLY_MMU, INIT_OK, OK],
+        ..BASE
+    },
+    // Журнал QR-кодами на экране (ramfb): aidctl снимает экран монитором QEMU, собирает журнал
+    // `tools/qrlog.py` и сверяет его с выводом ядра в порт.
+    Case {
+        name: "uefi-qr",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        smp: 2,
+        uefi: true,
+        esp_log: true,
+        qr: true,
+        append: "aid.log=esp aid.qr=1",
+        expect: &[("handoff", "kind", "uefi"), FB_ON, MMU_ON, EARLY_MMU, INIT_OK, OK],
         ..BASE
     },
     Case {
@@ -665,6 +731,7 @@ pub const CASES: &[Case] = &[
         append: "aid.kaslr=0",
         expect: &[
             MMU_ON,
+            EARLY_MMU,
             ("mm", "kaslr", "off"),
             ("mm", "offset", "0x0"),
             ("mm", "kva", "0xffffc00000000000"),
@@ -754,7 +821,7 @@ pub const CASES: &[Case] = &[
         name: "service-uart",
         smp: 2,
         service: Some(&run::SERVICE),
-        expect: &[MMU_ON, ("power", "op", "off"), OK],
+        expect: &[MMU_ON, EARLY_MMU, ("power", "op", "off"), OK],
         ..BASE
     },
     // Перезагрузка с журналом на ESP: ядро — тёплый сброс с меткой `STATE_REBOOT`, загрузчик

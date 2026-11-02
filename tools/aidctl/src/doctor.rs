@@ -96,6 +96,24 @@ pub fn run(_root: &Path) -> Report {
         }
     }
 
+    // Разбор журнала QR-кодами (ADR 049): кейс матрицы uefi-qr и `aidctl qr`.
+    let py = std::env::var("AIDCTL_PYTHON").unwrap_or_else(|_| "python3".to_string());
+    let qr_ok = std::process::Command::new(&py)
+        .args(["-c", "import zxingcpp, PIL"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if qr_ok {
+        r.ok("разбор QR", format!("{py}: zxing-cpp и Pillow есть"));
+    } else {
+        r.warn(
+            "AID-ENV-0012",
+            format!("{py}: нет zxing-cpp или Pillow — кейс uefi-qr и aidctl qr не пройдут"),
+        );
+    }
+    if util::tool_version("ffmpeg", &["-version"]).is_none() {
+        r.warn("AID-ENV-0012", "ffmpeg не найден — aidctl qr не разберёт видео (снимки — разберёт)");
+    }
+
     if let Some(mib) = util::mem_available_mib() {
         data.set("mem_available_mib", mib);
         if mib < 1536 {

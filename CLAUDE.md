@@ -71,6 +71,14 @@
   `mm::phys_to_virt` или окно MMIO.
 - Вторичные ЦП-ядра до включения MMU не исполняют Rust: после второй релокации указатели в
   данных виртуальные. Их путь до MMU — только `aid_secondary_entry` в boot.S.
+- Ранняя загрузка (ADR 050): кэш инструкций включён с входа (`SCTLR_*_INIT`, бит I; до первого
+  включения — `ic iallu`). `kmain` сначала зовёт `mm::early_on`: MMU по тождественной карте
+  (`identity_map` с `whole_ram`: образ, вся ОЗУ, DTB, BootInfo, пакет, UART, журнал, экран) с
+  итоговыми гранулой, MAIR и TCR (`EPD1`) — сводка и таблицы ядра идут с кэшами; `switch` при
+  ранней карте подключает TTBR1 (`arch::mmu_ttbr1`) и кэш не инвалидирует (данные в нём). Новое,
+  к чему идёт доступ между `early_on` и `switch`, — в `identity_map`. Код до `early_on`
+  (`aid_boot_main`) — без кэша данных. Матрица ждёт `@aid:mm early=1` (`EARLY_MMU`); время этапов
+  от входа в ядро — `@aid:stage … kernel_ms=`.
 - Недоверенный ввод загрузки — DT (в том числе `\AID\DT.DTB` производителя) и ELF из пакета:
   ячейки и длины — с проверкой пределов, сложения адресов — `checked_*` (MDI-07/08); `Mapper::map`
   отвергает PA выше 48 бит (`MapError::OutOfRange`), ОЗУ выше PARange `mm::switch` отбрасывает
@@ -84,6 +92,11 @@
   ядро разбирает только DT. Консоль: SPCR, иначе DBG2, поверх — `aid.uart=0x…`/`off` и
   `aid.uart_irq=<GSIV>` (прерывание для ввода — режим службы, ADR 047).
   Отбор свободной ОЗУ из карты UEFI — `aid_bootinfo::pack_ram` (хост-тесты), не в ядре.
+  Топология — из PPTT (`Acpi::pptt` → `cpu-map`, UID из GICC), ITS — из MADT (тип 0x0F) → узел
+  `arm,gic-v3-its` в GIC (ADR 051); проверка на таблицах платы — `AID_ACPI_BIN=<ACPI.BIN> cargo
+  test -p aid-acpidt -- --ignored real_board`. Без `cpu-map` ядро угадывает кластеры по MPIDR
+  (`aid_hwgraph::topology`, DynamIQ — Aff1 номер ядра); `@aid:hw topo=…`, `mixed_clusters`;
+  запасной путь в QEMU — `aid.cpumap=off` (кейс `mpidr-2-clusters`).
   Новое, что ядро берёт из DT, на пути ACPI должно приходить из статических таблиц (MADT,
   GTDT, SPCR/DBG2, FADT) — иначе проверять, что ядро обходится без него (`cargo aidctl run --acpi`).
 - Барьер «записи видны раньше сигнала/обхода таблиц» — `arch::store_barrier`/`mapping_barrier`
@@ -111,6 +124,13 @@
   Конец работы ядра — через страж (`panic::finish_ok`, `power`, `watchdog_end`), консоль —
   только завершающему ЦП-ядру (`console::freeze`); сброс — с отчётом `@aid:reset call=… ret=…`;
   `aid.pause=<с>` — пауза перед концом работы (фото экрана на плате без UART).
+  ОЗУ Orange Pi 6 Plus обнуляется при любом сбросе — журнал с платы без UART идёт QR-кодами
+  (ADR 049): `aid.qr=1` → `qrlog::show` в конце работы (после `@aid:done`): копия буфера журнала,
+  `aid_qr::deflate`, страницы `aid_qr::page_header`, символы `aid_qr::qr` (версия по экрану —
+  `pick_version`, модуль ≥ 6 пикселей) через `console::fb_show_qr`. Разбор — `cargo aidctl qr
+  <видео|снимки>` (`tools/qrlog.py`: zxing-cpp, Pillow, ffmpeg; интерпретатор — `AIDCTL_PYTHON`);
+  кейс `uefi-qr` снимает экран монитором QEMU и сверяет журнал с выводом в порт (`AID-TST-0012`).
+  Крейт `kernel/qr` без `unsafe`; изменения кодировщика — с прогоном эталона `segno` (160 матриц).
   Новый путь конца работы ядра — через `panic::finish`, иначе журнал не сохранится. Проверка —
   кейс `uefi-log`, `cargo aidctl run --esp-log` (`AID-TST-0009`).
 - Эрраты ЦП-ядер (ADR 030): таблица `aid_hwgraph::errata` по MIDR, обход — вариант кода,

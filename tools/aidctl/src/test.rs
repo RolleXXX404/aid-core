@@ -14,7 +14,7 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
-pub const HOST_CRATES: [&str; 16] = [
+pub const HOST_CRATES: [&str; 17] = [
     "aid-abi",
     "aid-bootinfo",
     "aid-fbcon",
@@ -30,6 +30,7 @@ pub const HOST_CRATES: [&str; 16] = [
     "aid-sync",
     "aid-virtq",
     "aid-term",
+    "aid-qr",
     "aidctl",
 ];
 
@@ -150,8 +151,9 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             } else {
                 run::bootargs(Some(case.selftest), false, case.append)
             },
-            // Цепочка проверки ОЗУ — несколько перезагрузок прошивки до ядра.
-            timeout: Duration::from_secs(if case.ramtest { 400 } else { 90 }),
+            // Цепочка проверки ОЗУ — несколько перезагрузок прошивки до ядра; показ QR — страницы
+            // по кругу.
+            timeout: Duration::from_secs(if case.ramtest || case.qr { 400 } else { 90 }),
             mem_mib: if case.mem_mib != 0 {
                 case.mem_mib
             } else {
@@ -217,6 +219,10 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
                 if case.el2 { 2 } else { 1 }
             );
         }
+        let qr_dir = root.join("target").join("aidctl").join(format!("qr-{}", case.name));
+        if case.qr {
+            machine.screenshots = Some(run::qr_screens(&qr_dir));
+        }
         let started = Instant::now();
         let outcome = qemu::run(&machine, &image, &[], echo);
         let mut sub = Report::new(case.name);
@@ -239,6 +245,9 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         }
         if case.ramtest {
             run::check_ramtest(&esp, &mut sub);
+        }
+        if case.qr {
+            run::check_qr(root, &qr_dir, &outcome, &mut sub);
         }
         let mut failures = Vec::new();
         for f in sub

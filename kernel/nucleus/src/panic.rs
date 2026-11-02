@@ -217,6 +217,7 @@ pub fn watchdog_end(after_s: u64) {
     crate::console::freeze();
     kprintln!("@aid:watchdog reason=memlog after_s={after_s}");
     kprintln!("Сторож журнала: ядро не дошло до итога — тёплая перезагрузка.");
+    crate::qrlog::show();
     end_pause("перезагрузка");
     crate::console::memlog_finish(aid_bootinfo::memlog::STATE_RUNNING);
     reset_reported_warm();
@@ -274,6 +275,7 @@ pub fn power(reboot: bool, pid: u32) -> ! {
         finish(true);
     }
     kprintln!("@aid:done status=ok");
+    crate::qrlog::show();
     end_pause("перезагрузка");
     if crate::console::memlog_active() {
         kprintln!("Журнал — в ОЗУ: тёплая перезагрузка, aid-boot сохранит его и загрузит систему.");
@@ -299,6 +301,7 @@ pub fn finish(ok: bool) -> ! {
         kprintln!("aid.halt=1: ЦП-ядро остановлено, машина не выключается.");
         arch::halt();
     }
+    crate::qrlog::show();
     end_pause(if log { "перезагрузка" } else { "выключение" });
     if log {
         kprintln!("Журнал — в ОЗУ: тёплая перезагрузка, aid-boot сохранит его в \\AID\\LOG.TXT.");

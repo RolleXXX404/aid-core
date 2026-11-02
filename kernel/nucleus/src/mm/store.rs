@@ -36,6 +36,43 @@ impl<'a> PhysStore<'a> {
     fn entry(&self, table: u64, index: usize) -> *mut u64 {
         (table.wrapping_add(self.virt_offset) as usize + index * 8) as *mut u64
     }
+
+    /// Где хранилище остановилось — чтобы продолжить его позже (`resume`) над тем же `free`.
+    pub fn save(&self) -> StoreState {
+        StoreState {
+            hint: self.hint,
+            lo: self.lo,
+            hi: self.hi,
+            count: self.count,
+        }
+    }
+
+    /// Продолжить хранилище с места `save` (ранняя тождественная карта → `mm::switch`).
+    pub fn resume(
+        free: &'a mut RangeSet,
+        granule: Granule,
+        virt_offset: u64,
+        at: StoreState,
+    ) -> PhysStore<'a> {
+        PhysStore {
+            free,
+            granule,
+            virt_offset,
+            hint: at.hint,
+            lo: at.lo,
+            hi: at.hi,
+            count: at.count,
+        }
+    }
+}
+
+/// Состояние `PhysStore` между этапами (без заимствования свободной памяти).
+#[derive(Clone, Copy, Debug)]
+pub struct StoreState {
+    hint: u64,
+    lo: u64,
+    hi: u64,
+    count: usize,
 }
 
 impl TableStore for PhysStore<'_> {

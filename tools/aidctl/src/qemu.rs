@@ -75,6 +75,49 @@ pub struct Machine {
     /// подаётся в stdin QEMU при k-м появлении `SERIAL_TRIGGER` в выводе (k-й запуск
     /// оболочки). Пусто — stdin закрыт.
     pub serial_input: &'static [&'static str],
+    /// Снимки экрана (журнал QR-кодами, ADR 049): монитор QEMU на своём сокете, `screendump`
+    /// с появления строки-триггера до строки конца.
+    pub screenshots: Option<Screens>,
+}
+
+/// Снимки экрана во время прогона.
+#[derive(Clone, Debug)]
+pub struct Screens {
+    /// Каталог снимков (`shot-NNN.ppm`) и сокет монитора.
+    pub dir: PathBuf,
+    pub socket: PathBuf,
+    /// Строка вывода, с которой начать, и строки, на которых остановиться.
+    pub trigger: &'static str,
+    pub stop: &'static [&'static str],
+    pub every: Duration,
+    pub max: u32,
+}
+
+/// Снимать экран через монитор на `socket`, пока не поднят `stop` (или `max` снимков).
+fn take_screens(screens: Screens, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::Ordering;
+    let Ok(mut mon) = UnixStream::connect(&screens.socket) else {
+        return;
+    };
+    // Ответы монитора не нужны — вычерпывать, чтобы QEMU не встал на полном сокете.
+    if let Ok(mut rx) = mon.try_clone() {
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while rx.read(&mut sink).is_ok_and(|n| n > 0) {}
+        });
+    }
+    for n in 0..screens.max {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let path = screens.dir.join(format!("shot-{n:03}.ppm"));
+        // Путь — в кавычках: монитор делит аргументы по пробелам (каталог проекта — «AID Core»).
+        if writeln!(mon, "screendump \"{}\"", path.display()).is_err() {
+            break;
+        }
+        std::thread::sleep(screens.every);
+    }
 }
 
 /// Строка вывода, после которой подаётся очередная фаза `Machine::serial_input`: приветствие
@@ -143,6 +186,7 @@ impl Default for Machine {
             reboot: false,
             acpi: false,
             serial_input: &[],
+            screenshots: None,
         }
     }
 }
@@ -174,10 +218,13 @@ impl Machine {
         // Отладка: `AIDCTL_QEMU_MONITOR=<сокет>` — монитор QEMU на unix-сокете (например, снимок
         // экрана `screendump` при проверке консоли на кадровом буфере). Только для одной машины:
         // параллельные QEMU матрицы делили бы один сокет.
-        let monitor = std::env::var("AIDCTL_QEMU_MONITOR").map_or_else(
-            |_| "none".to_string(),
-            |p| format!("unix:{},server=on,wait=off", p.replace(',', ",,")),
-        );
+        let monitor = match &self.screenshots {
+            Some(s) => format!("unix:{},server=on,wait=off", s.socket.display().to_string().replace(',', ",,")),
+            None => std::env::var("AIDCTL_QEMU_MONITOR").map_or_else(
+                |_| "none".to_string(),
+                |p| format!("unix:{},server=on,wait=off", p.replace(',', ",,")),
+            ),
+        };
         let mut args: Vec<String> = [
             "-machine",
             &machine,
@@ -482,6 +529,8 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     // быстрее, чем FIFO PL011, так что потерь нет. stdin держится открытым до конца.
     let mut serial = child.stdin.take();
     let mut phase = 0;
+    let shots_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut shots: Option<std::thread::JoinHandle<()>> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
@@ -493,6 +542,14 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                         done_at = Some(Instant::now());
                     }
                     out.events.push(ev);
+                }
+                if let Some(s) = &machine.screenshots {
+                    if shots.is_none() && line.contains(s.trigger) {
+                        let (s, stop) = (s.clone(), shots_stop.clone());
+                        shots = Some(std::thread::spawn(move || take_screens(s, stop)));
+                    } else if shots.is_some() && s.stop.iter().any(|m| line.contains(m)) {
+                        shots_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 if let Some(text) = machine.serial_input.get(phase)
                     && line.contains(SERIAL_TRIGGER)
@@ -527,6 +584,10 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                 }
             }
         }
+    }
+    shots_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(t) = shots {
+        let _ = t.join();
     }
     out.exit = child.wait().ok().and_then(|s| s.code());
     out.stderr = err_thread.join().unwrap_or_default();

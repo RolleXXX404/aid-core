@@ -102,6 +102,8 @@ pub struct CpuTable {
     pub truncated: bool,
     /// Топология взята из `cpu-map` (иначе — из полей MPIDR).
     pub from_cpu_map: bool,
+    /// Раскладка MPIDR, по которой кластеры угаданы без `cpu-map`.
+    pub scheme: Option<aid_hwgraph::topology::MpidrScheme>,
     pub clusters: usize,
     pub cpus: [Cpu; MAX_CORES],
 }
@@ -117,6 +119,7 @@ static TABLE: RacyCell<CpuTable> = RacyCell::new(CpuTable {
     count: 0,
     truncated: false,
     from_cpu_map: false,
+    scheme: None,
     clusters: 0,
     cpus: [Cpu::EMPTY; MAX_CORES],
 });
@@ -157,11 +160,14 @@ pub fn discover(fdt: &Fdt<'static>) {
         };
         t.count += 1;
     }
-    t.from_cpu_map = cpus
-        .child("cpu-map")
-        .is_some_and(|map| apply_cpu_map(fdt, map, t));
+    t.from_cpu_map = !crate::bootargs::cpumap_off()
+        && cpus
+            .child("cpu-map")
+            .is_some_and(|map| apply_cpu_map(fdt, map, t));
     if !t.from_cpu_map {
         cluster_by_mpidr(t);
+    } else {
+        t.scheme = None;
     }
     let mut seen = [false; MAX_CORES];
     for c in t.cpus() {
@@ -172,27 +178,20 @@ pub fn discover(fdt: &Fdt<'static>) {
     t.clusters = seen.iter().filter(|s| **s).count();
 }
 
-/// Без `cpu-map`: кластер — общие Aff3:Aff2:Aff1 (при SMT — Aff3:Aff2).
+/// Без `cpu-map`: кластеры по раскладке MPIDR (`aid_hwgraph::topology` — SMT, DynamIQ,
+/// классическая).
 fn cluster_by_mpidr(t: &mut CpuTable) {
-    let mut keys = [0u64; MAX_CORES];
-    let mut n = 0usize;
-    for i in 0..t.count {
-        let m = t.cpus[i].mpidr;
-        let key = if m.mt() {
-            m.affinity() >> 16
-        } else {
-            m.affinity() >> 8
-        };
-        let id = match keys[..n].iter().position(|k| *k == key) {
-            Some(id) => id,
-            None => {
-                keys[n] = key;
-                n += 1;
-                n - 1
-            }
-        };
-        t.cpus[i].cluster = id as u16;
+    let mut mpidrs = [Mpidr(0); MAX_CORES];
+    let mut ids = [0u16; MAX_CORES];
+    for (m, c) in mpidrs.iter_mut().zip(t.cpus()) {
+        *m = c.mpidr;
     }
+    let n = t.count;
+    let (scheme, _) = aid_hwgraph::topology::clusters_by_mpidr(&mpidrs[..n], &mut ids[..n]);
+    for (c, &id) in t.cpus[..n].iter_mut().zip(&ids[..n]) {
+        c.cluster = id;
+    }
+    t.scheme = Some(scheme);
 }
 
 /// `cpu-map`: [socketN/] clusterN [/clusterM] / coreN [/threadN] → `cpu = <phandle>`.

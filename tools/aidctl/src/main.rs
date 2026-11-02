@@ -162,7 +162,9 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         reboot: false,
         acpi: args.flag("--acpi"),
         serial_input: &[],
+        screenshots: None,
     };
+    let qr = args.flag("--qr");
     if machine.smp == 0 || machine.smp > 512 {
         return Err(format!("--smp: {} (1..512)", machine.smp));
     }
@@ -175,8 +177,9 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         selftest: args.value("--selftest")?,
         halt: args.flag("--halt"),
         echo,
-        uefi: args.flag("--uefi") || esp_log || machine.acpi,
-        esp_log,
+        uefi: args.flag("--uefi") || esp_log || machine.acpi || qr,
+        esp_log: esp_log || qr,
+        qr,
         service: args.flag("--service"),
         machine,
     })
@@ -218,6 +221,11 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             };
             args.finish()?;
             kbuild::run(root, &levels, release)
+        }
+        "qr" => {
+            let out = args.value("--out")?;
+            let inputs = std::mem::take(&mut args.items);
+            run::qr_decode(root, &inputs, out.as_deref())
         }
         "esp" => {
             let release = args.flag("--release");
@@ -351,6 +359,8 @@ fn clippy(root: &Path) -> Report {
                 "aid-virtq",
                 "-p",
                 "aid-term",
+                "-p",
+                "aid-qr",
                 "-p",
                 "aid-abi",
                 "-p",

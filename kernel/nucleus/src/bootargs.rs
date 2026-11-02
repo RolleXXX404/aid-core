@@ -50,6 +50,9 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 =
     SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP | SELFTEST_PORTS;
+/// `aid.cpumap=off` (отладочное ядро): `cpu-map` из DT не брать — кластеры по MPIDR
+/// (`aid_hwgraph::topology`): так QEMU, всегда дающий `cpu-map`, проверяет запасной путь.
+const CPUMAP_OFF: u32 = 1 << 23;
 /// `aid.init=service`: init в режиме службы (оболочка, без проверок и без выключения).
 const SERVICE: u32 = 1 << 24;
 /// `aid.coherent=off`: считать DMA всех устройств некогерентным (проверка запрета, ADR 041).
@@ -66,6 +69,8 @@ static FLAGS: AtomicU32 = AtomicU32::new(SELFTEST_DEFAULT);
 static PCI_RID_MASK: AtomicU32 = AtomicU32::new(0);
 /// `aid.pause=<с>`: пауза перед перезагрузкой или выключением (0 — без неё).
 static PAUSE_S: AtomicU32 = AtomicU32::new(0);
+/// `aid.qr=1`: в конце работы журнал — QR-кодами на экране (ADR 049).
+static QR_LOG: AtomicU32 = AtomicU32::new(0);
 /// Предел `aid.pause`: машина не висит дольше двух минут.
 const PAUSE_MAX_S: u32 = 120;
 
@@ -114,6 +119,7 @@ pub fn parse(args: &str) {
                 }
             }
             "aid.init" if value == "service" => flags |= SERVICE,
+            "aid.cpumap" if value == "off" && cfg!(debug_assertions) => flags |= CPUMAP_OFF,
             "aid.halt" if value == "1" => flags |= HALT,
             "aid.halt" => flags &= !HALT,
             "aid.smmu" if value == "off" => flags |= SMMU_OFF,
@@ -139,6 +145,7 @@ pub fn parse(args: &str) {
                     Err(_) => kprintln!("Предупреждение: маска RID «{value}» не шестнадцатеричная"),
                 }
             }
+            "aid.qr" => QR_LOG.store(u32::from(value == "1"), Ordering::Relaxed),
             "aid.pause" => match value.parse::<u32>() {
                 Ok(s) => PAUSE_S.store(s.min(PAUSE_MAX_S), Ordering::Relaxed),
                 Err(_) => kprintln!("Предупреждение: пауза «{value}» — не число секунд"),
@@ -188,6 +195,16 @@ pub fn pci_rid_mask() -> Option<u32> {
 /// выключением (на плате без UART журнал виден только на экране).
 pub fn end_pause_s() -> u32 {
     PAUSE_S.load(Ordering::Relaxed)
+}
+
+/// `aid.qr=1`: показать журнал QR-кодами в конце работы.
+pub fn qr_log() -> bool {
+    QR_LOG.load(Ordering::Relaxed) != 0
+}
+
+/// `aid.cpumap=off`: топология — по MPIDR, без `cpu-map`.
+pub fn cpumap_off() -> bool {
+    FLAGS.load(Ordering::Relaxed) & CPUMAP_OFF != 0
 }
 
 /// `aid.init=service`: система работает, пока её не выключат (веха M-b).

@@ -112,6 +112,7 @@ dependencies = [
  "aid-fdt",
  "aid-hwgraph",
  "aid-mm",
+ "aid-qr",
  "aid-sched",
  "aid-sync",
  "aid-time",
@@ -132,6 +133,10 @@ dependencies = [
  "aid-abi",
  "aid-sys",
 ]
+
+[[package]]
+name = "aid-qr"
+version = "0.1.0"
 
 [[package]]
 name = "aid-ringcheck"

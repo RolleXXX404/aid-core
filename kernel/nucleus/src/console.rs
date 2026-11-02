@@ -37,6 +37,9 @@ static PL011_BASE: AtomicUsize = AtomicUsize::new(0);
 /// меняет только печатающий (под блокировкой консоли, до неё — одно ЦП-ядро): load/store.
 static FB_BASE: AtomicUsize = AtomicUsize::new(0);
 static FB_STRIDE: AtomicU32 = AtomicU32::new(0);
+/// Видимая область кадра, пикселей (для картинок поверх текста — `fb_show_qr`).
+static FB_WIDTH: AtomicU32 = AtomicU32::new(0);
+static FB_HEIGHT: AtomicU32 = AtomicU32::new(0);
 static FB_COLS: AtomicU32 = AtomicU32::new(0);
 static FB_ROWS: AtomicU32 = AtomicU32::new(0);
 static FB_COL: AtomicU32 = AtomicU32::new(0);
@@ -69,6 +72,8 @@ pub fn init_fb(fb: &aid_bootinfo::Framebuffer) {
     let base = fb.base as usize;
     let stride = fb.stride as usize;
     FB_STRIDE.store(fb.stride, Ordering::Relaxed);
+    FB_WIDTH.store(fb.width, Ordering::Relaxed);
+    FB_HEIGHT.store(fb.height, Ordering::Relaxed);
     FB_COLS.store(screen.cols, Ordering::Relaxed);
     FB_ROWS.store(screen.rows, Ordering::Relaxed);
     let at = aid_fbcon::start(screen, &mut |x, y, on| fb_put(base, stride, x, y, on));
@@ -82,6 +87,12 @@ pub fn move_fb(va: usize) {
     if FB_BASE.load(Ordering::Relaxed) != 0 {
         FB_BASE.store(va, Ordering::Relaxed);
     }
+}
+
+/// Размер экрана в пикселях, если консоль на кадровом буфере есть.
+pub fn fb_pixels() -> Option<(u32, u32)> {
+    (FB_BASE.load(Ordering::Relaxed) != 0)
+        .then(|| (FB_WIDTH.load(Ordering::Relaxed), FB_HEIGHT.load(Ordering::Relaxed)))
 }
 
 /// Размер экрана в знаках, если консоль на кадровом буфере есть.
@@ -105,6 +116,110 @@ fn fb_write(base: usize, s: &str) {
     FB_ROW.store(at.row, Ordering::Relaxed);
     // После MMU буфер отображён с объединением записей (Normal-NC): дотолкать их до экрана.
     arch::store_barrier();
+}
+
+/// Страница QR поверх экрана (ADR 049): символ `qr` — тёмные модули на белом поле с тихой
+/// зоной 4 модуля, квадратом в левом верхнем углу, модуль — целое число пикселей; справа —
+/// строки `caption` (по одной на строку текста). Без кадрового буфера — ничего.
+pub fn fb_show_qr(qr: &aid_qr::qr::Matrix, caption: &[&str]) {
+    let base = FB_BASE.load(Ordering::Relaxed);
+    let n = qr.size();
+    if base == 0 || n == 0 {
+        return;
+    }
+    let stride = FB_STRIDE.load(Ordering::Relaxed) as usize;
+    let (w, h) = (
+        FB_WIDTH.load(Ordering::Relaxed) as usize,
+        FB_HEIGHT.load(Ordering::Relaxed) as usize,
+    );
+    let quiet = 4;
+    let module = w.min(h) / (n + 2 * quiet);
+    if module == 0 {
+        return;
+    }
+    let side = module * (n + 2 * quiet);
+    for y in 0..h {
+        for x in 0..w {
+            let white = if x < side && y < side {
+                let (mx, my) = (x / module, y / module);
+                let inside = (quiet..quiet + n).contains(&mx) && (quiet..quiet + n).contains(&my);
+                !(inside && qr.get(mx - quiet, my - quiet))
+            } else {
+                false
+            };
+            fb_pixel(base, stride, x, y, if white { 0x00ff_ffff } else { 0 });
+        }
+    }
+    let screen = aid_fbcon::Screen {
+        cols: FB_COLS.load(Ordering::Relaxed),
+        rows: FB_ROWS.load(Ordering::Relaxed),
+    };
+    let col = (side / aid_fbcon::W as usize + 1) as u32;
+    if col < screen.cols {
+        for (row, line) in caption.iter().enumerate().take(screen.rows as usize) {
+            let mut at = aid_fbcon::Cursor { col, row: row as u32 };
+            for ch in line.chars() {
+                if at.col >= screen.cols {
+                    break;
+                }
+                draw_glyph(base, stride, at, ch);
+                at.col += 1;
+            }
+        }
+    }
+    arch::store_barrier();
+}
+
+/// Знак `ch` в клетке `at` (светлым по чёрному).
+fn draw_glyph(base: usize, stride: usize, at: aid_fbcon::Cursor, ch: char) {
+    let g = aid_fbcon::glyph(ch);
+    for (dy, row) in g.iter().enumerate() {
+        for dx in 0..aid_fbcon::W {
+            let on = row & (0x80 >> dx) != 0;
+            let x = at.col * aid_fbcon::W + dx;
+            let y = at.row * aid_fbcon::H + dy as u32;
+            fb_put(base, stride, x, y, on);
+        }
+    }
+}
+
+fn fb_pixel(base: usize, stride: usize, x: usize, y: usize, color: u32) {
+    let px = base + (y * stride + x) * 4;
+    // SAFETY: base — кадровый буфер из BootInfo (`Framebuffer::is_valid`: `height` строк по
+    // `stride` пикселей помещаются в его размер); вызывающий держит x < width ≤ stride,
+    // y < height.
+    unsafe { write_volatile(px as *mut u32, color) };
+}
+
+/// Копия журнала из буфера (`aid.log=esp`) в `out`: длиннее — начало (четверть `out`), строка
+/// пропуска и конец. Буфер мимо кэша — читается побайтно. Ответ — длина копии (0 — буфера нет).
+pub fn memlog_copy(out: &mut [u8]) -> usize {
+    let base = MEMLOG.load(Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    let len = (memlog_word(base, memlog::OFF_LEN) as usize).min(MEMLOG_CAP.load(Ordering::Relaxed));
+    let read = |i: usize| {
+        // SAFETY: i < len ≤ cap — внутри данных буфера журнала (`init_memlog` проверил `cap`).
+        unsafe { read_volatile((base + memlog::HEADER + i) as *const u8) }
+    };
+    if len <= out.len() {
+        for (i, b) in out[..len].iter_mut().enumerate() {
+            *b = read(i);
+        }
+        return len;
+    }
+    const GAP: &[u8] = b"\n[aid.qr: middle of the log skipped]\n";
+    let head = out.len() / 4;
+    let tail = out.len() - head - GAP.len();
+    for (i, b) in out[..head].iter_mut().enumerate() {
+        *b = read(i);
+    }
+    out[head..head + GAP.len()].copy_from_slice(GAP);
+    for (i, b) in out[head + GAP.len()..].iter_mut().enumerate() {
+        *b = read(len - tail + i);
+    }
+    out.len()
 }
 
 fn fb_put(base: usize, stride: usize, x: u32, y: u32, on: bool) {
