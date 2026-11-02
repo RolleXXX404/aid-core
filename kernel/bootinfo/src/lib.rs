@@ -519,6 +519,205 @@ pub mod memlog {
         h
     }
 
+    /// Слово узора проверки сохранности ОЗУ по адресу `addr` для запуска `id`: от адреса и
+    /// метки, чтобы ни нули, ни содержимое прошлых запусков за сохранившийся узор не сошли.
+    pub fn pattern_word(addr: u64, id: u64) -> u64 {
+        (addr ^ id.rotate_left(32) ^ 0xa1d0_5eed_0000_0000).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    /// Заполнить `buf` (лежит по физическому адресу `base`, кратному 8) узором запуска `id`;
+    /// хвост короче слова не трогается.
+    pub fn fill_pattern(buf: &mut [u8], base: u64, id: u64) {
+        for (i, w) in buf.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *w = pattern_word(base.wrapping_add(8 * i as u64), id).to_le_bytes();
+        }
+    }
+
+    /// Первое слово, не совпавшее с узором.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Mismatch {
+        /// Смещение от начала проверенного куска.
+        pub offset: u64,
+        pub expected: u64,
+        pub found: u64,
+    }
+
+    /// Сколько узора пережило перезагрузку и что лежит вместо него: нули (память очищена),
+    /// единицы, прочее (чужие данные, мусор или ключ скремблера сменился).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Survival {
+        /// Слов проверено.
+        pub words: u64,
+        /// Из них совпало с узором.
+        pub intact: u64,
+        /// Не совпало и равно нулю.
+        pub zeros: u64,
+        /// Не совпало и равно `u64::MAX`.
+        pub ones: u64,
+        pub first_bad: Option<Mismatch>,
+    }
+
+    impl Survival {
+        /// Доля сохранившегося, в процентах (вниз); слов нет — `None`.
+        pub fn percent(&self) -> Option<u64> {
+            self.intact.saturating_mul(100).checked_div(self.words)
+        }
+    }
+
+    /// Сверить `buf` (по адресу `base`) с узором запуска `id`.
+    pub fn check_pattern(buf: &[u8], base: u64, id: u64) -> Survival {
+        let mut s = Survival {
+            words: 0,
+            intact: 0,
+            zeros: 0,
+            ones: 0,
+            first_bad: None,
+        };
+        for (i, w) in buf.as_chunks::<8>().0.iter().enumerate() {
+            let offset = 8 * i as u64;
+            let found = u64::from_le_bytes(*w);
+            let expected = pattern_word(base.wrapping_add(offset), id);
+            s.words += 1;
+            if found == expected {
+                s.intact += 1;
+                continue;
+            }
+            match found {
+                0 => s.zeros += 1,
+                u64::MAX => s.ones += 1,
+                _ => {}
+            }
+            if s.first_bad.is_none() {
+                s.first_bad = Some(Mismatch {
+                    offset,
+                    expected,
+                    found,
+                });
+            }
+        }
+        s
+    }
+
+    /// Проверочных участков в `PENDING.TXT` не больше.
+    pub const PROBES_MAX: usize = 8;
+
+    /// Этапы проверки сохранности ОЗУ без ядра (`aid.ramtest=1`, ADR 048): загрузчик заполняет
+    /// участки узором и сам сбрасывает машину одним из способов, при следующем запуске —
+    /// отчёт. Так поведение прошивки при сбросе отделено от всего, что делает ядро.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum RamTest {
+        /// UEFI `ResetSystem(EfiResetWarm)`.
+        UefiWarm,
+        /// PSCI `SYSTEM_RESET2` (тёплый) из загрузчика — если прошивка его объявляет.
+        Reset2,
+        /// PSCI `SYSTEM_RESET` (холодный).
+        PsciReset,
+        /// UEFI `ResetSystem(EfiResetCold)`.
+        UefiCold,
+    }
+
+    impl RamTest {
+        pub const FIRST: RamTest = RamTest::UefiWarm;
+
+        pub const fn name(self) -> &'static str {
+            match self {
+                RamTest::UefiWarm => "uefi-warm",
+                RamTest::Reset2 => "reset2",
+                RamTest::PsciReset => "psci-reset",
+                RamTest::UefiCold => "uefi-cold",
+            }
+        }
+
+        pub fn parse(name: &str) -> Option<RamTest> {
+            [
+                RamTest::UefiWarm,
+                RamTest::Reset2,
+                RamTest::PsciReset,
+                RamTest::UefiCold,
+            ]
+            .into_iter()
+            .find(|t| t.name() == name)
+        }
+
+        pub const fn next(self) -> Option<RamTest> {
+            match self {
+                RamTest::UefiWarm => Some(RamTest::Reset2),
+                RamTest::Reset2 => Some(RamTest::PsciReset),
+                RamTest::PsciReset => Some(RamTest::UefiCold),
+                RamTest::UefiCold => None,
+            }
+        }
+    }
+
+    /// Содержимое `PENDING.TXT`: первая строка — буфер (`<адрес> <размер> <метка>`), строки
+    /// `probe <адрес> <размер>` — проверочные участки, `ramtest <этап>` — проверка без ядра.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Pending {
+        pub addr: u64,
+        pub size: u64,
+        pub id: u64,
+        probes: [(u64, u64); PROBES_MAX],
+        nprobes: usize,
+        pub ramtest: Option<RamTest>,
+    }
+
+    impl Pending {
+        pub fn probes(&self) -> &[(u64, u64)] {
+            &self.probes[..self.nprobes]
+        }
+    }
+
+    /// `0x…` → число.
+    pub fn parse_hex(s: &str) -> Option<u64> {
+        u64::from_str_radix(s.strip_prefix("0x")?, 16).ok()
+    }
+
+    /// Участок годен: по границе страницы, не пуст, не больше `max`, конец без переполнения.
+    fn region_ok(addr: u64, size: u64, min: u64, max: u64) -> bool {
+        addr.is_multiple_of(4096) && size > min && size <= max && addr.checked_add(size).is_some()
+    }
+
+    /// Разобрать `PENDING.TXT` (недоверенный файл на томе): буфер — больше заголовка и не больше
+    /// `size_max`, иначе `None`; испорченные и лишние строки участков пропускаются, неизвестный
+    /// этап — не этап.
+    pub fn parse_pending(file: &[u8], size_max: u64, probe_max: u64) -> Option<Pending> {
+        let text = core::str::from_utf8(file).ok()?;
+        let mut lines = text.lines();
+        let mut words = lines.next()?.split_ascii_whitespace();
+        let addr = parse_hex(words.next()?)?;
+        let size = parse_hex(words.next()?)?;
+        let id = parse_hex(words.next()?)?;
+        if !region_ok(addr, size, HEADER as u64, size_max) {
+            return None;
+        }
+        let mut p = Pending {
+            addr,
+            size,
+            id,
+            probes: [(0, 0); PROBES_MAX],
+            nprobes: 0,
+            ramtest: None,
+        };
+        for line in lines {
+            let mut w = line.split_ascii_whitespace();
+            match w.next() {
+                Some("probe") if p.nprobes < PROBES_MAX => {
+                    let (Some(a), Some(n)) = (w.next().and_then(parse_hex), w.next().and_then(parse_hex))
+                    else {
+                        continue;
+                    };
+                    if region_ok(a, n, 0, probe_max) {
+                        p.probes[p.nprobes] = (a, n);
+                        p.nprobes += 1;
+                    }
+                }
+                Some("ramtest") => p.ramtest = w.next().and_then(RamTest::parse),
+                _ => {}
+            }
+        }
+        Some(p)
+    }
+
     /// Заголовок буфера, найденного после перезагрузки.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Found {

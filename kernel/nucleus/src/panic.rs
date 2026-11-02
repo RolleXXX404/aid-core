@@ -26,7 +26,11 @@ fn enter() {
     let me = (arch::mpidr() & Mpidr::AFF_MASK) + 1;
     const SAVING: u64 = 1 << 63;
     match PANIC_CORE.load(Ordering::Relaxed) {
-        0 => PANIC_CORE.store(me, Ordering::Relaxed),
+        0 => {
+            PANIC_CORE.store(me, Ordering::Relaxed);
+            // Отчёт о панике — только с этого ЦП-ядра: вывод других его не перемешает.
+            crate::console::freeze();
+        }
         core if core == me && !bootargs::halt_after_boot() => {
             // Упал и сам итог журнала (метка `SAVING`) — сброс без журнала, а не круг паник.
             PANIC_CORE.store(me | SAVING, Ordering::Relaxed);
@@ -137,6 +141,88 @@ pub fn exception(frame: &TrapFrame, vector: Vector) -> ! {
     finish(false)
 }
 
+/// Пауза перед концом работы (`aid.pause`): на плате без UART последний экран журнала успевают
+/// прочесть и сфотографировать. Прерывания маскируются — ожидание по счётчику.
+fn end_pause(what: &str) {
+    let s = bootargs::end_pause_s();
+    if s == 0 {
+        return;
+    }
+    kprintln!("aid.pause: {what} через {s} с");
+    wait_s(u64::from(s));
+}
+
+fn wait_s(s: u64) {
+    arch::irq_disable();
+    let ticks = arch::counter_freq().saturating_mul(s);
+    let until = arch::counter().saturating_add(ticks);
+    while arch::counter() < until {
+        core::hint::spin_loop();
+    }
+}
+
+/// Сколько держать на экране отказ `SYSTEM_RESET2` перед холодным сбросом (при `aid.pause`).
+const RESET2_FAIL_HOLD_S: u64 = 10;
+
+/// Тёплая перезагрузка с отчётом — что вызвано и что вернулось (ADR 048): объявленный
+/// `SYSTEM_RESET2` ещё не значит, что сброс тёплый, а вернувшийся вызов — что сброса не было.
+/// Возвращается только при отказе обоих вызовов.
+fn reset_reported_warm() {
+    if psci::has_reset2() {
+        kprintln!("@aid:reset call=SYSTEM_RESET2");
+        let ret = psci::system_reset2_warm();
+        kprintln!("@aid:reset call=SYSTEM_RESET2 ret={ret} name={}", psci::error_name(ret));
+        // Дальше — холодный сброс: строку отказа успеть снять.
+        if bootargs::end_pause_s() != 0 {
+            wait_s(RESET2_FAIL_HOLD_S);
+        }
+    }
+    reset_reported_cold();
+}
+
+/// Холодная перезагрузка (`SYSTEM_RESET`) с отчётом. Возвращается только при отказе.
+fn reset_reported_cold() {
+    kprintln!("@aid:reset call=SYSTEM_RESET");
+    let ret = psci::system_reset();
+    kprintln!("@aid:reset call=SYSTEM_RESET ret={ret} name={}", psci::error_name(ret));
+}
+
+/// Занять страж конца работы для штатного конца (итог init, `POWER`, сторож журнала; после
+/// MMU — RMW разрешены). Занят — другое ЦП-ядро уже завершает работу (паника, сторож, итог):
+/// `false`, второго итога не будет.
+fn claim_end() -> bool {
+    arch::irq_disable();
+    let me = (arch::mpidr() & Mpidr::AFF_MASK) + 1;
+    PANIC_CORE
+        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
+/// Итог init — штатный конец работы через страж (паника другого ЦП-ядра в это время печатает
+/// свой итог, а этот останавливается).
+pub fn finish_ok() -> ! {
+    if !claim_end() {
+        arch::halt();
+    }
+    finish(true)
+}
+
+/// Сторож журнала (`aid.log=esp`): ядро не дошло до итога за `after_s` секунд — тёплая
+/// перезагрузка, журнал сохранит `aid-boot`. Конец работы уже идёт (итог в паузе `aid.pause`,
+/// паника) — ничего не делать.
+pub fn watchdog_end(after_s: u64) {
+    if !claim_end() {
+        return;
+    }
+    crate::console::freeze();
+    kprintln!("@aid:watchdog reason=memlog after_s={after_s}");
+    kprintln!("Сторож журнала: ядро не дошло до итога — тёплая перезагрузка.");
+    end_pause("перезагрузка");
+    crate::console::memlog_finish(aid_bootinfo::memlog::STATE_RUNNING);
+    reset_reported_warm();
+    arch::halt()
+}
+
 /// Бэктрейс по цепочке записей кадров (x29). Адреса — адреса связывания ELF:
 /// `aidctl` символизирует их (адрес возврата − 4 = инструкция вызова).
 fn backtrace(fp: usize) {
@@ -178,48 +264,47 @@ fn walk(mut fp: usize, first: usize) {
 /// `aid-boot` сохранит журнал и загрузит систему снова; без журнала — холодная PSCI.
 /// `aid.halt=1` на перезагрузку не действует: её попросил человек, это не конец прогона.
 pub fn power(reboot: bool, pid: u32) -> ! {
-    arch::irq_disable();
-    let me = (arch::mpidr() & Mpidr::AFF_MASK) + 1;
-    // После MMU (вызов из EL0) RMW-атомики разрешены.
-    if PANIC_CORE
-        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
+    if !claim_end() {
         arch::halt();
     }
+    crate::console::freeze();
     let op = if reboot { "reboot" } else { "off" };
     kprintln!("@aid:power op={op} pid={pid}");
     if !reboot {
         finish(true);
     }
     kprintln!("@aid:done status=ok");
+    end_pause("перезагрузка");
     if crate::console::memlog_active() {
         kprintln!("Журнал — в ОЗУ: тёплая перезагрузка, aid-boot сохранит его и загрузит систему.");
         crate::console::memlog_finish(aid_bootinfo::memlog::STATE_REBOOT);
-        let ret = psci::system_reset_warm();
-        kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
+        reset_reported_warm();
+    } else {
+        reset_reported_cold();
     }
-    let ret = psci::system_reset();
-    kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
     arch::halt()
 }
 
 /// Итог загрузки и выключение машины (если не задан `aid.halt=1`). С буфером журнала
 /// (`aid.log=esp`) — тёплая перезагрузка вместо выключения: журнал переживёт её в ОЗУ, а
-/// `aid-boot` при следующем запуске сохранит его в файл и выключит машину сам.
+/// `aid-boot` при следующем запуске сохранит его в файл и выключит машину сам. Вызывающий уже
+/// занял страж конца работы (`enter`, `claim_end`); консоль отдаётся этому ЦП-ядру — вывод
+/// других не затрёт последний экран и конец журнала.
 pub fn finish(ok: bool) -> ! {
+    arch::irq_disable();
+    crate::console::freeze();
     kprintln!("@aid:done status={}", if ok { "ok" } else { "panic" });
     let log = crate::console::memlog_active();
     if bootargs::halt_after_boot() {
         kprintln!("aid.halt=1: ЦП-ядро остановлено, машина не выключается.");
         arch::halt();
     }
+    end_pause(if log { "перезагрузка" } else { "выключение" });
     if log {
         kprintln!("Журнал — в ОЗУ: тёплая перезагрузка, aid-boot сохранит его в \\AID\\LOG.TXT.");
         use aid_bootinfo::memlog::{STATE_DONE, STATE_PANIC};
         crate::console::memlog_finish(if ok { STATE_DONE } else { STATE_PANIC });
-        let ret = psci::system_reset_warm();
-        kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
+        reset_reported_warm();
     }
     let ret = psci::system_off();
     kprintln!("PSCI SYSTEM_OFF не сработал: {}", psci::error_name(ret));

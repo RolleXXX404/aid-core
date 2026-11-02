@@ -64,6 +64,10 @@ const HALT: u32 = 1 << 31;
 static FLAGS: AtomicU32 = AtomicU32::new(SELFTEST_DEFAULT);
 /// `aid.pci_rid_mask` (0 — не задан).
 static PCI_RID_MASK: AtomicU32 = AtomicU32::new(0);
+/// `aid.pause=<с>`: пауза перед перезагрузкой или выключением (0 — без неё).
+static PAUSE_S: AtomicU32 = AtomicU32::new(0);
+/// Предел `aid.pause`: машина не висит дольше двух минут.
+const PAUSE_MAX_S: u32 = 120;
 
 /// Строка параметров ядра после MMU (адрес — линейный): её читает init (`SYSTEM_ARGS`).
 static CMDLINE: crate::racy::InitCell<&'static str> = crate::racy::InitCell::new();
@@ -135,6 +139,10 @@ pub fn parse(args: &str) {
                     Err(_) => kprintln!("Предупреждение: маска RID «{value}» не шестнадцатеричная"),
                 }
             }
+            "aid.pause" => match value.parse::<u32>() {
+                Ok(s) => PAUSE_S.store(s.min(PAUSE_MAX_S), Ordering::Relaxed),
+                Err(_) => kprintln!("Предупреждение: пауза «{value}» — не число секунд"),
+            },
             "aid.granule" => {
                 flags &= !(GRANULE_4K | GRANULE_16K);
                 match value {
@@ -174,6 +182,12 @@ pub fn coherent_off() -> bool {
 /// `aid.pci_rid_mask` (отладочное ядро): маска RID поверх масок карт RID из DT.
 pub fn pci_rid_mask() -> Option<u32> {
     Some(PCI_RID_MASK.load(Ordering::Relaxed)).filter(|&m| m != 0)
+}
+
+/// `aid.pause=<с>`: сколько секунд держать последний экран перед перезагрузкой или
+/// выключением (на плате без UART журнал виден только на экране).
+pub fn end_pause_s() -> u32 {
+    PAUSE_S.load(Ordering::Relaxed)
 }
 
 /// `aid.init=service`: система работает, пока её не выключат (веха M-b).

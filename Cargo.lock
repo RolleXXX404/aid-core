@@ -19,6 +19,7 @@ version = "0.1.0"
 dependencies = [
  "aid-acpidt",
  "aid-bootinfo",
+ "aid-fdt",
 ]
 
 [[package]]

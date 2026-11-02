@@ -13,6 +13,9 @@ pub const SYSTEM_OFF: u32 = 0x8400_0008;
 pub const SYSTEM_RESET: u32 = 0x8400_0009;
 pub const PSCI_FEATURES: u32 = 0x8400_000a;
 pub const SYSTEM_RESET2: u32 = 0xc400_0012;
+/// PSCI 1.1 `MEM_PROTECT` (только 32-битный вызов): включить/выключить защиту памяти — при
+/// включённой прошивка затирает ОЗУ при сбросе (кроме тёплого); ответ — прежнее состояние.
+pub const MEM_PROTECT: u32 = 0x8400_0013;
 
 pub const SUCCESS: i64 = 0;
 pub const NOT_SUPPORTED: i64 = -1;
@@ -34,6 +37,35 @@ impl Conduit {
 }
 
 static CONDUIT: AtomicU8 = AtomicU8::new(0);
+/// Объявленные прошивкой функции (`probe_features`): 0 — не опрошено, 1 — есть, 2 — нет.
+static RESET2: AtomicU8 = AtomicU8::new(0);
+static MEMPROT: AtomicU8 = AtomicU8::new(0);
+
+/// Объявлена ли функция `fid` (`PSCI_FEATURES`).
+fn advertised(fid: u32) -> bool {
+    call(PSCI_FEATURES, u64::from(fid), 0, 0) >= 0
+}
+
+/// Опросить `SYSTEM_RESET2` и `MEM_PROTECT` один раз, при загрузке: в конце работы (и в
+/// панике) лишний вызов прошивки не нужен. Без RMW — годится и до MMU.
+pub fn probe_features() -> (bool, bool) {
+    let (r2, mp) = (advertised(SYSTEM_RESET2), advertised(MEM_PROTECT));
+    RESET2.store(if r2 { 1 } else { 2 }, Ordering::Relaxed);
+    MEMPROT.store(if mp { 1 } else { 2 }, Ordering::Relaxed);
+    (r2, mp)
+}
+
+/// Выключить защиту памяти (`MEM_PROTECT(0)`), если прошивка её объявила: ответ — прежнее
+/// состояние (`Some(true)` — была включена) или `None` (не объявлена, ошибка).
+pub fn mem_protect_off() -> Option<bool> {
+    if MEMPROT.load(Ordering::Relaxed) != 1 {
+        return None;
+    }
+    match call(MEM_PROTECT, 0, 0, 0) {
+        r if r < 0 => None,
+        r => Some(r != 0),
+    }
+}
 
 pub fn set_conduit(conduit: Option<Conduit>) {
     let v = match conduit {
@@ -108,14 +140,29 @@ pub fn system_off() -> i64 {
     call(SYSTEM_OFF, 0, 0, 0)
 }
 
-/// Тёплая перезагрузка — ОЗУ не теряет питания (журнал ядра в ней переживёт её): PSCI 1.1
-/// `SYSTEM_RESET2` с видом 0 (`SYSTEM_WARM_RESET`), если прошивка его знает, иначе
-/// `SYSTEM_RESET` (вид перезагрузки выбирает прошивка). Возвращается только при ошибке.
+/// Тёплая перезагрузка без отчёта (вложенная паника — печать может быть сломана): PSCI 1.1
+/// `SYSTEM_RESET2` с видом 0 (`SYSTEM_WARM_RESET`), если прошивка его объявила, иначе
+/// `SYSTEM_RESET` (по PSCI — холодный сброс). Возвращается только при ошибке. Объявленный
+/// `SYSTEM_RESET2` не доказывает, что ОЗУ сохранится (платформа вправе исполнить его холодным
+/// сбросом): доказательство — только узор загрузчика (ADR 048).
 pub fn system_reset_warm() -> i64 {
-    if call(PSCI_FEATURES, u64::from(SYSTEM_RESET2), 0, 0) >= 0 {
-        let _ = call(SYSTEM_RESET2, 0, 0, 0);
+    if has_reset2() {
+        let _ = system_reset2_warm();
     }
     call(SYSTEM_RESET, 0, 0, 0)
+}
+
+/// `SYSTEM_RESET2(SYSTEM_WARM_RESET)`. Возвращается только при ошибке.
+pub fn system_reset2_warm() -> i64 {
+    call(SYSTEM_RESET2, 0, 0, 0)
+}
+
+/// Прошивка объявила `SYSTEM_RESET2` (по `probe_features`; не опрошено — опросить сейчас).
+pub fn has_reset2() -> bool {
+    match RESET2.load(Ordering::Relaxed) {
+        0 => advertised(SYSTEM_RESET2),
+        v => v == 1,
+    }
 }
 
 /// Холодная перезагрузка (`SYSTEM_RESET`). Возвращается только при ошибке.

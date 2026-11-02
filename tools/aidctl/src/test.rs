@@ -150,7 +150,13 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             } else {
                 run::bootargs(Some(case.selftest), false, case.append)
             },
-            timeout: Duration::from_secs(90),
+            // Цепочка проверки ОЗУ — несколько перезагрузок прошивки до ядра.
+            timeout: Duration::from_secs(if case.ramtest { 400 } else { 90 }),
+            mem_mib: if case.mem_mib != 0 {
+                case.mem_mib
+            } else {
+                Machine::default().mem_mib
+            },
             initrd: Some(package.clone()),
             // Режим службы — консоль на UART (ввод — сценарий в порт): virtio не нужны.
             console: if case.acpi || case.service.is_some() {
@@ -230,6 +236,9 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         }
         if case.esp_log {
             run::check_esp_log(&esp, &mut sub);
+        }
+        if case.ramtest {
+            run::check_ramtest(&esp, &mut sub);
         }
         let mut failures = Vec::new();
         for f in sub

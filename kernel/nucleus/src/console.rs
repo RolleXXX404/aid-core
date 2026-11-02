@@ -9,9 +9,10 @@
 
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use aid_bootinfo::memlog;
+use aid_hwgraph::Mpidr;
 
 use crate::arch;
 
@@ -48,6 +49,9 @@ static MEMLOG: AtomicUsize = AtomicUsize::new(0);
 static MEMLOG_CAP: AtomicUsize = AtomicUsize::new(0);
 static LOCK: AtomicBool = AtomicBool::new(false);
 static LOCK_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Консоль отдана ЦП-ядру, завершающему работу (MPIDR + 1; 0 — всем): последний экран и конец
+/// журнала — его отчёт, другие ЦП-ядра его не затирают (`freeze`).
+static OWNER: AtomicU64 = AtomicU64::new(0);
 /// Сколько раз ждать блокировку, прежде чем печатать без неё.
 const LOCK_SPINS: u32 = 10_000_000;
 
@@ -214,8 +218,18 @@ pub fn enable_lock() {
     LOCK_ENABLED.store(true, Ordering::Release);
 }
 
+/// Отдать консоль текущему ЦП-ядру до конца работы (конец работы, паника, сторож): вывод
+/// остальных отбрасывается. Без RMW — годится и до MMU.
+pub fn freeze() {
+    OWNER.store((arch::mpidr() & Mpidr::AFF_MASK) + 1, Ordering::Relaxed);
+}
+
 /// Напечатать одним куском под блокировкой (если она включена).
 pub fn write_fmt(args: fmt::Arguments<'_>) {
+    let owner = OWNER.load(Ordering::Relaxed);
+    if owner != 0 && owner != (arch::mpidr() & Mpidr::AFF_MASK) + 1 {
+        return;
+    }
     if !LOCK_ENABLED.load(Ordering::Acquire) {
         let _ = Console.write_fmt(args);
         return;

@@ -233,11 +233,7 @@ const MEMLOG_WATCHDOG_NS: u64 = 180_000_000_000;
 /// Сторож журнала сработал: ядро не дошло до итога за `MEMLOG_WATCHDOG_NS` — тёплая
 /// перезагрузка (журнал сохранит `aid-boot`; итог в нём — «running»).
 fn memlog_watchdog(_: aid_time::TimerId, _: u64) {
-    kprintln!("@aid:watchdog reason=memlog after_s={}", MEMLOG_WATCHDOG_NS / 1_000_000_000);
-    kprintln!("Сторож журнала: ядро не дошло до итога — тёплая перезагрузка.");
-    console::memlog_finish(aid_bootinfo::memlog::STATE_RUNNING);
-    let ret = psci::system_reset_warm();
-    kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
+    panic::watchdog_end(MEMLOG_WATCHDOG_NS / 1_000_000_000);
 }
 
 /// Журнал на томе загрузки (`aid.log=esp`): зависшее ядро не дождётся выключения питания —
@@ -447,5 +443,5 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
 fn after_init(_code: i64) -> ! {
     summary::stage("init");
     summary::print_time();
-    panic::finish(true)
+    panic::finish_ok()
 }

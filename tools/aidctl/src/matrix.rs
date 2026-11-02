@@ -34,6 +34,11 @@ pub struct Case {
     pub debug_only: bool,
     /// Режим службы init (`aid.init=service`): оболочка на UART, сценарий — в порт (M-b).
     pub service: Option<&'static run::Service>,
+    /// ОЗУ гостя, МиБ (0 — по умолчанию у `Machine`).
+    pub mem_mib: u32,
+    /// Проверка ОЗУ без ядра (`aid.ramtest=1`, ADR 048): после прогона сверяется
+    /// `AID/RAMTEST.TXT` (`run::check_ramtest`).
+    pub ramtest: bool,
 }
 
 type Expect = (&'static str, &'static str, &'static str);
@@ -114,6 +119,8 @@ const BASE: Case = Case {
     acpi: false,
     debug_only: false,
     service: None,
+    mem_mib: 0,
+    ramtest: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -634,6 +641,22 @@ pub const CASES: &[Case] = &[
             BRK_OK,
             OK,
         ],
+        ..BASE
+    },
+    // Размещение журнала на ОЗУ выше границ (буфер ниже 3 ГиБ, участки ниже 4/8 ГиБ и у
+    // вершины): 6 ГиБ — ОЗУ 1–7 ГиБ. Сначала цепочка проверки ОЗУ без ядра (тёплый и холодный
+    // сброс UEFI, SYSTEM_RESET2/SYSTEM_RESET PSCI из загрузчика), затем ядро с журналом.
+    Case {
+        name: "uefi-ramtest-6g",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        smp: 2,
+        uefi: true,
+        esp_log: true,
+        ramtest: true,
+        mem_mib: 6144,
+        append: "aid.log=esp aid.ramtest=1",
+        expect: &[("handoff", "kind", "uefi"), MMU_ON, INIT_OK, OK],
         ..BASE
     },
     Case {

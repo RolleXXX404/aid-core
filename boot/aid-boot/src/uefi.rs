@@ -12,6 +12,12 @@ pub const SUCCESS: Status = 0;
 const ERROR_BIT: usize = 1 << (usize::BITS - 1);
 pub const LOAD_ERROR: Status = ERROR_BIT | 1;
 pub const NOT_FOUND: Status = ERROR_BIT | 14;
+pub const INVALID_PARAMETER: Status = ERROR_BIT | 2;
+
+/// Код ошибки UEFI без старшего бита — для журнала (14 — NOT_FOUND).
+pub fn status_code(status: Status) -> u64 {
+    (status & !ERROR_BIT) as u64
+}
 
 pub const PAGE: usize = 4096;
 /// Верхний адрес выделений загрузчика, если место есть (`allocate_typed`).
@@ -96,7 +102,7 @@ struct TextOutput {
     output_string: extern "efiapi" fn(*mut TextOutput, *const u16) -> Status,
 }
 
-/// Таблица Runtime Services: нужен только `ResetSystem`.
+/// Таблица Runtime Services: нужны `GetVariable` и `ResetSystem`.
 #[repr(C)]
 struct RuntimeServices {
     hdr: TableHeader,
@@ -106,7 +112,8 @@ struct RuntimeServices {
     set_wakeup_time: usize,
     set_virtual_address_map: usize,
     convert_pointer: usize,
-    get_variable: usize,
+    get_variable:
+        extern "efiapi" fn(*const u16, *const Guid, *mut u32, *mut usize, *mut c_void) -> Status,
     get_next_variable_name: usize,
     set_variable: usize,
     get_next_high_monotonic_count: usize,
@@ -115,6 +122,19 @@ struct RuntimeServices {
 
 /// Вид `ResetSystem`: выключение.
 const RESET_SHUTDOWN: u32 = 2;
+/// Вид `ResetSystem`: холодная перезагрузка.
+pub const RESET_COLD: u32 = 0;
+/// Вид `ResetSystem`: тёплая перезагрузка.
+pub const RESET_WARM: u32 = 1;
+
+/// Переменная MOR (TCG Platform Reset Attack Mitigation): бит 0 — прошивка очистит ОЗУ при
+/// следующей загрузке.
+const MOR_GUID: Guid = Guid(
+    0xe209_39be,
+    0x32d4,
+    0x41be,
+    [0xa1, 0x50, 0x89, 0x7f, 0x85, 0xd4, 0x98, 0x29],
+);
 
 /// Таблица Boot Services: неиспользуемые входы — `usize`, порядок — по спецификации.
 #[repr(C)]
@@ -305,25 +325,54 @@ impl Efi {
 
     /// Выключить машину (`ResetSystem`). Возвращается только при отказе прошивки.
     pub fn shutdown(&self) -> Status {
+        self.reset(RESET_SHUTDOWN)
+    }
+
+    /// `ResetSystem` вида `kind` (`RESET_COLD`, `RESET_WARM`). Возвращается только при отказе.
+    pub fn reset(&self, kind: u32) -> Status {
         // SAFETY: таблица Runtime Services — из системной таблицы прошивки.
-        unsafe { ((*self.st.runtime_services).reset_system)(RESET_SHUTDOWN, SUCCESS, 0, ptr::null()) }
+        unsafe { ((*self.st.runtime_services).reset_system)(kind, SUCCESS, 0, ptr::null()) }
+    }
+
+    /// Переменная MOR (`MemoryOverwriteRequestControl`): `None` — её нет или не прочесть.
+    pub fn mor(&self) -> Option<u8> {
+        let name = ucs2::<32>("MemoryOverwriteRequestControl");
+        let mut value = 0u8;
+        let mut size = 1usize;
+        let mut attrs = 0u32;
+        // SAFETY: имя — строка UCS-2 с нулём, GUID и буфер на 1 байт живут до конца вызова;
+        // таблица — из системной таблицы прошивки, Boot Services открыты.
+        let status = unsafe {
+            ((*self.st.runtime_services).get_variable)(
+                name.as_ptr(),
+                &MOR_GUID,
+                &mut attrs,
+                &mut size,
+                (&raw mut value).cast(),
+            )
+        };
+        (status == SUCCESS && size == 1).then_some(value)
     }
 
     /// Страницы вида `memtype` с границами, кратными `align` (степень двойки, не меньше
-    /// страницы; `bytes` — кратно странице): у участка в карте памяти — те же границы, и
-    /// соседние участки ядро не урежет при грануле до `align`. Свободный кусок с запасом
-    /// находится выделением, отдаётся и занимается снова — по выровненному адресу.
+    /// страницы; `bytes` — кратно странице), целиком ниже адреса `below` (`u64::MAX` — где
+    /// угодно): у участка в карте памяти — те же границы, и соседние участки ядро не урежет
+    /// при грануле до `align`. Свободный кусок с запасом находится выделением, отдаётся и
+    /// занимается снова — по выровненному адресу.
     pub fn allocate_aligned(
         &self,
         bytes: usize,
         align: usize,
         memtype: u32,
+        below: u64,
     ) -> Result<(u64, &'static mut [u8]), Status> {
         let pages = bytes / PAGE;
         let slack = pages + align / PAGE;
-        let mut raw = 0u64;
-        // 0 — AllocateAnyPages, 2 — EfiLoaderData.
-        check((self.bs.allocate_pages)(0, 2, slack, &mut raw))?;
+        let mut raw = below.wrapping_sub(1);
+        // 1 — AllocateMaxAddress (последний байт не выше `raw`), 0 — AllocateAnyPages;
+        // 2 — EfiLoaderData.
+        let how = if below == u64::MAX { 0 } else { 1 };
+        check((self.bs.allocate_pages)(how, 2, slack, &mut raw))?;
         check((self.bs.free_pages)(raw, slack))?;
         let mut aligned = raw.next_multiple_of(align as u64);
         // 2 — AllocateAddress: кусок только что был свободен.
@@ -338,8 +387,25 @@ impl Efi {
     /// взяли ни прошивка, ни мы сами: целиком в ОЗУ по карте памяти UEFI и свободен. `None` —
     /// нет (читать его нельзя: память прошивки может менять DMA, а страницы-сторожа её кучи —
     /// не отображены).
-    pub fn claim_old(&self, addr: u64, len: usize) -> Option<OldRam> {
-        let end = addr.checked_add(len as u64)?;
+    ///
+    /// Занятие — само выделение по адресу (`AllocateAddress`), без своих выделений до него:
+    /// удалось — участок был свободной обычной памятью (ОЗУ, которое прошивка не держит), его
+    /// можно читать. Отказ — статус прошивки: участок занят ею (или нами), не в ОЗУ, или лежит
+    /// в её особом диапазоне (EDK2 не выдаёт по адресу страниц внутри них).
+    pub fn claim_old(&self, addr: u64, len: usize) -> Result<OldRam, Status> {
+        if !addr.is_multiple_of(PAGE as u64) || addr.checked_add(len as u64).is_none() {
+            return Err(INVALID_PARAMETER);
+        }
+        // 2 — AllocateAddress, 2 — EfiLoaderData: свободен — теперь наш.
+        let mut at = addr;
+        let pages = len.div_ceil(PAGE);
+        check((self.bs.allocate_pages)(2, 2, pages, &mut at))?;
+        Ok(OldRam { addr, len })
+    }
+
+    /// Текущая карта памяти UEFI: записи подряд и шаг записи (не меньше 40 байт). Буфер —
+    /// память загрузчика.
+    pub fn memory_map(&self) -> Option<(&'static [u8], usize)> {
         let size = self.memory_map_size() + 4096;
         let (_, map) = self.allocate(size, PAGE).ok()?;
         let mut got = map.len();
@@ -352,26 +418,8 @@ impl Efi {
             &mut version,
         ))
         .ok()?;
-        if stride < 40 {
-            return None;
-        }
-        // ОЗУ — всё, кроме резерва (0), неисправной (8), MMIO (11, 12) и вида за пределами
-        // спецификации; участок — внутри одной записи (соседние записи прошивка не сливает,
-        // но журнал выделялся одним куском и обычно в одну и попадает).
-        let inside = map[..got.min(map.len())].chunks_exact(stride).any(|d| {
-            let kind = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
-            let base = u64::from_le_bytes(d[8..16].try_into().unwrap_or([0; 8]));
-            let pages = u64::from_le_bytes(d[24..32].try_into().unwrap_or([0; 8]));
-            let ram = matches!(kind, 1..=7 | 9 | 10 | 14);
-            ram && base <= addr && pages.saturating_mul(PAGE as u64).saturating_add(base) >= end
-        });
-        if !inside || !addr.is_multiple_of(PAGE as u64) {
-            return None;
-        }
-        // 2 — AllocateAddress, 2 — EfiLoaderData: свободен — теперь наш.
-        let mut at = addr;
-        let pages = len.div_ceil(PAGE);
-        ((self.bs.allocate_pages)(2, 2, pages, &mut at) == SUCCESS).then_some(OldRam { addr, len })
+        let map: &'static [u8] = map;
+        (stride >= 40).then_some((&map[..got.min(map.len())], stride))
     }
 
     /// Сторож прошивки (5 минут) не перезагрузит машину посреди загрузки.
@@ -697,6 +745,39 @@ impl Dir {
         let _ = unsafe { ((*file).close)(file) };
         result
     }
+
+    /// Маленький файл `path` — в `buf` без выделения памяти (до занятия участков прошлого
+    /// запуска своих выделений быть не должно). Ответ — прочитано байт; файл длиннее буфера —
+    /// `LOAD_ERROR`.
+    pub fn read_small(&self, path: &str, buf: &mut [u8]) -> Result<usize, Status> {
+        let name = ucs2::<128>(path);
+        let mut file: *mut FileProtocol = ptr::null_mut();
+        // SAFETY: каталог открыт прошивкой; режим 1 — только чтение.
+        check(unsafe { ((*self.0).open)(self.0, &mut file, name.as_ptr(), 1, 0) })?;
+        let mut done = 0;
+        let result = loop {
+            let mut n = buf.len() - done;
+            if n == 0 {
+                // Буфер полон: файл длиннее — не наш формат.
+                let mut probe = [0u8; 1];
+                let mut one = 1usize;
+                // SAFETY: файл открыт; читаем 1 байт в свой массив.
+                let more = unsafe { ((*file).read)(file, &mut one, probe.as_mut_ptr()) };
+                break if more == SUCCESS && one == 0 { Ok(done) } else { Err(LOAD_ERROR) };
+            }
+            // SAFETY: файл открыт; читаем в свой буфер, не дальше его конца.
+            if let Err(e) = check(unsafe { ((*file).read)(file, &mut n, buf[done..].as_mut_ptr()) }) {
+                break Err(e);
+            }
+            if n == 0 {
+                break Ok(done);
+            }
+            done += n;
+        };
+        // SAFETY: файл открыт выше и больше не нужен.
+        let _ = unsafe { ((*file).close)(file) };
+        result
+    }
 }
 
 /// Очистить диапазон из кэшей данных до точки когерентности (clean + invalidate): ядро
@@ -724,6 +805,37 @@ pub fn halt() -> ! {
         // SAFETY: ожидание события, без побочных эффектов.
         unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
     }
+}
+
+/// Вызов PSCI из загрузчика (SMC или HVC — как указывает DT): ответ из w0 со знаком.
+pub fn psci(hvc: bool, fid: u32, a1: u64) -> i64 {
+    let mut x0 = u64::from(fid);
+    // SAFETY: вызов прошивки по SMCCC v1.0: регистры x0–x17 считаются испорченными, память
+    // загрузчика прошивка не трогает.
+    unsafe {
+        if hvc {
+            core::arch::asm!(
+                "hvc #0",
+                inout("x0") x0, inout("x1") a1 => _, inout("x2") 0u64 => _,
+                inout("x3") 0u64 => _,
+                out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _,
+                out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _,
+                out("x15") _, out("x16") _, out("x17") _,
+                options(nostack),
+            );
+        } else {
+            core::arch::asm!(
+                "smc #0",
+                inout("x0") x0, inout("x1") a1 => _, inout("x2") 0u64 => _,
+                inout("x3") 0u64 => _,
+                out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _, out("x9") _,
+                out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _,
+                out("x15") _, out("x16") _, out("x17") _,
+                options(nostack),
+            );
+        }
+    }
+    i64::from(x0 as u32 as i32)
 }
 
 /// Текущий уровень исключений (1 или 2).

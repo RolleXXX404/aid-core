@@ -15,3 +15,4 @@ bench = false
 [dependencies]
 aid-bootinfo = { path = "../../kernel/bootinfo" }
 aid-acpidt = { path = "../aid-acpidt" }
+aid-fdt = { path = "../../kernel/fdt" }

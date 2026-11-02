@@ -180,9 +180,15 @@ pub const CATALOG: &[Entry] = &[
         fix: "Смотреть в выводе порта строки uart:/shell:/init: и ответы; проверить, что у UART в DT есть прерывание (device::UART_PL011); перезапуск — цикл init::service_mode.",
     },
     Entry {
+        code: "AID-TST-0011",
+        title: "проверка ОЗУ без ядра не прошла",
+        why: "С aid.ramtest=1 aid-boot до ядра проходит этапы uefi-warm, reset2, psci-reset, uefi-cold: заполняет буфер и проверочные участки узором, сам сбрасывает машину этим способом и при следующем запуске пишет отчёт этапа (AID/RT-WARM.TXT, RT-RST2.TXT, RT-PSCI.TXT, RT-COLD.TXT; конец — RT-DONE.TXT), что уцелело (ADR 048). В QEMU ОЗУ при сбросе сохраняется: у каждого этапа буфер должен уцелеть целиком и лежать ниже 3 ГиБ (reset2 может быть пропущен — QEMU его не объявляет), в конце — строка done.",
+        fix: "Смотреть target/aidctl/esp-uefi-ramtest-6g/AID/RT-*.TXT и PENDING.TXT; код — run_ramtest, arm_regions и settle_pending в boot/aid-boot/src/main.rs.",
+    },
+    Entry {
         code: "AID-TST-0009",
         title: "журнал ядра на ESP не сохранён",
-        why: "С aid.log=esp ядро пишет вывод в буфер в ОЗУ и в конце делает тёплую перезагрузку; при следующем запуске aid-boot сохраняет буфер в AID/LOG.TXT, удаляет AID/PENDING.TXT и выключает машину. Файла нет, итог не «done», контрольная сумма не сошлась, PENDING.TXT остался или нет копии DT (AID/BOARD.DTB).",
+        why: "С aid.log=esp ядро пишет вывод в буфер в ОЗУ и в конце делает тёплую перезагрузку; при следующем запуске aid-boot сохраняет буфер в AID/LOG.TXT, удаляет AID/PENDING.TXT и выключает машину. Файла нет, итог не «done», контрольная сумма не сошлась, узор загрузчика за текстом ядра не уцелел (строка RAM retention), PENDING.TXT остался или нет копии DT (AID/BOARD.DTB) и карты памяти (AID/MEMMAP.TXT).",
         fix: "cargo aidctl run --esp-log и смотреть target/aidctl/esp/AID; проверить console::memlog_append, panic::finish (system_reset_warm) и rescue в boot/aid-boot.",
     },
     Entry {

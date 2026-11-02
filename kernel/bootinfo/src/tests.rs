@@ -251,3 +251,100 @@ fn framebuffer_roundtrip_and_validation() {
     let huge = Framebuffer { width: 0x8000_0000, height: 0x8000_0000, stride: 0x8000_0000, ..fb };
     assert_eq!(check(huge), None, "стороны больше предела");
 }
+
+#[test]
+fn ram_pattern_survives_only_where_untouched() {
+    let base = 0x8_0000_0000u64;
+    let mut buf = vec![0u8; 4096];
+    memlog::fill_pattern(&mut buf, base, 7);
+    let s = memlog::check_pattern(&buf, base, 7);
+    assert_eq!((s.words, s.intact, s.zeros, s.ones, s.first_bad), (512, 512, 0, 0, None));
+    // Другой запуск (метка) и другой адрес — узор не тот: старое содержимое за сохранность
+    // не сходит.
+    assert_eq!(memlog::check_pattern(&buf, base, 8).intact, 0);
+    assert_eq!(memlog::check_pattern(&buf, base + 8, 7).intact, 0);
+    // Нули (ОЗУ очищено) и единицы — не узор, и их видно отдельно.
+    let z = memlog::check_pattern(&[0u8; 64], base, 7);
+    assert_eq!((z.intact, z.zeros, z.ones), (0, 8, 0));
+    let o = memlog::check_pattern(&[0xffu8; 64], base, 7);
+    assert_eq!((o.intact, o.zeros, o.ones), (0, 0, 8));
+    // Затёрт кусок в середине: первое несовпадение — смещение, ожидаемое и найденное слово.
+    buf[1000..1100].fill(0xff);
+    let s = memlog::check_pattern(&buf, base, 7);
+    let off = 1000 / 8 * 8;
+    let mut found = [0u8; 8];
+    found.copy_from_slice(&buf[off..off + 8]);
+    assert_eq!(
+        s.first_bad,
+        Some(memlog::Mismatch {
+            offset: off as u64,
+            expected: memlog::pattern_word(base + off as u64, 7),
+            found: u64::from_le_bytes(found),
+        })
+    );
+    assert_eq!(s.intact, 512 - 13);
+    // Слова 125..=136 затёрты целиком, слово 137 — наполовину (не «единицы»).
+    assert_eq!(s.ones, 12);
+    assert_eq!(s.percent(), Some((512 - 13) * 100 / 512));
+    // Хвост короче слова не проверяется и не портится; пусто — доли нет.
+    let mut odd = vec![0xaau8; 21];
+    memlog::fill_pattern(&mut odd, base, 1);
+    assert_eq!(&odd[16..], &[0xaa; 5]);
+    assert_eq!(memlog::check_pattern(&odd, base, 1).words, 2);
+    assert_eq!(memlog::check_pattern(&[], base, 1).percent(), None);
+}
+
+#[test]
+fn pending_parses_buffer_probes_and_ramtest_stage() {
+    let text = b"0x80000000 0x100000 0x5\nprobe 0xf0000000 0x10000\nprobe 0x1f0000000 0x10000\nramtest reset2\n";
+    let p = memlog::parse_pending(text, 1 << 20, 64 << 10).expect("PENDING");
+    assert_eq!((p.addr, p.size, p.id), (0x8000_0000, 0x10_0000, 5));
+    assert_eq!(p.probes(), &[(0xf000_0000, 0x1_0000), (0x1_f000_0000, 0x1_0000)]);
+    assert_eq!(p.ramtest, Some(memlog::RamTest::Reset2));
+    // Старый формат — одна строка.
+    let old = memlog::parse_pending(b"0x80000000 0x100000 0x1\n", 1 << 20, 64 << 10).unwrap();
+    assert_eq!((old.probes().len(), old.ramtest), (0, None));
+}
+
+#[test]
+fn pending_rejects_or_skips_hostile_input() {
+    let parse = |t: &[u8]| memlog::parse_pending(t, 1 << 20, 64 << 10);
+    // Испорченная первая строка, буфер не по странице, размер вне пределов, переполнение.
+    for bad in [
+        &b""[..],
+        b"zz 0x100000 0x1",
+        b"0x80000001 0x100000 0x1",
+        b"0x80000000 0x10 0x1",
+        b"0x80000000 0x200000 0x1",
+        b"0xfffffffffffff000 0x100000 0x1",
+        b"\xff\xfe",
+    ] {
+        assert!(parse(bad).is_none(), "{bad:?}");
+    }
+    // Плохие участки пропускаются, лишние — тоже; неизвестный этап — не этап.
+    let mut text = b"0x80000000 0x100000 0x1\nprobe 0x1000 0x0\nprobe 0x1001 0x1000\nprobe 0x2000 0x20000\nprobe 0xfffffffffffff000 0x10000\nprobe 0x3000\nramtest boom\n".to_vec();
+    for i in 0..(memlog::PROBES_MAX + 3) {
+        text.extend_from_slice(format!("probe {:#x} 0x1000\n", 0x10_0000 * (i + 1)).as_bytes());
+    }
+    let p = parse(&text).unwrap();
+    assert_eq!(p.probes().len(), memlog::PROBES_MAX);
+    assert_eq!(p.probes()[0], (0x10_0000, 0x1000));
+    assert_eq!(p.ramtest, None);
+}
+
+#[test]
+fn ramtest_stages_in_order() {
+    use memlog::RamTest;
+    let mut seen = Vec::new();
+    let mut s = Some(RamTest::FIRST);
+    while let Some(stage) = s {
+        assert_eq!(RamTest::parse(stage.name()), Some(stage));
+        seen.push(stage);
+        s = stage.next();
+    }
+    assert_eq!(
+        seen,
+        [RamTest::UefiWarm, RamTest::Reset2, RamTest::PsciReset, RamTest::UefiCold]
+    );
+    assert_eq!(RamTest::parse("warm"), None);
+}

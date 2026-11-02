@@ -113,6 +113,34 @@ fn print_platform(s: &BootState) {
         p.uart.unwrap_or(0),
         p.psci.map_or("none", |c| c.name())
     );
+    if p.psci.is_some() {
+        print_psci_features();
+    }
+}
+
+/// Что прошивка объявляет для конца работы (на первом экране — даже если запуск зависнет):
+/// `SYSTEM_RESET2` и `MEM_PROTECT`. С журналом в ОЗУ (`aid.log=esp`) защита памяти
+/// выключается: при включённой прошивка затирает ОЗУ при сбросе, и журнал бы не уцелел
+/// (ADR 048; только в режиме журнала — это отладочная загрузка).
+fn print_psci_features() {
+    let word = |yes: bool| if yes { "advertised" } else { "absent" };
+    let (reset2, mem_protect) = psci::probe_features();
+    kprintln!(
+        "@aid:psci reset2={} mem_protect={}",
+        word(reset2),
+        word(mem_protect)
+    );
+    if crate::console::memlog_active() && mem_protect {
+        match psci::mem_protect_off() {
+            Some(was) => {
+                kprintln!("@aid:psci mem_protect_off was={}", if was { "on" } else { "off" });
+                if was {
+                    kprintln!("Защита памяти PSCI была включена — выключена ради журнала в ОЗУ.");
+                }
+            }
+            None => kprintln!("@aid:psci mem_protect_off failed"),
+        }
+    }
 }
 
 fn print_cpus(s: &BootState) {

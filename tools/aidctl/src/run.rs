@@ -294,6 +294,12 @@ pub fn check_esp_log(esp: &Path, r: &mut Report) {
         if !done {
             problems.push("в журнале нет @aid:done status=ok".to_string());
         }
+        // Узор загрузчика за текстом ядра пережил перезагрузку (в QEMU ОЗУ сохраняется):
+        // проверка сохранности ОЗУ на плате сама проверена.
+        let retention = log.lines().find(|l| l.contains("RAM retention")).unwrap_or("");
+        if !buffer_intact(retention) {
+            problems.push(format!("строка сохранности ОЗУ: «{retention}»"));
+        }
     }
     if let Some(pending) = read("PENDING.TXT") {
         let id = pending.split_whitespace().nth(2).unwrap_or("?");
@@ -304,6 +310,11 @@ pub fn check_esp_log(esp: &Path, r: &mut Report) {
     if find_ci(&aid, "BOARD.DTB").is_none() {
         problems.push("нет AID/BOARD.DTB".to_string());
     }
+    for map in ["MEMMAP.TXT", "MEMMAP2.TXT"] {
+        if find_ci(&aid, map).is_none() {
+            problems.push(format!("нет AID/{map}"));
+        }
+    }
     if problems.is_empty() {
         r.ok(
             "журнал на ESP",
@@ -312,6 +323,77 @@ pub fn check_esp_log(esp: &Path, r: &mut Report) {
     } else {
         r.error("AID-TST-0009", "журнал ядра на ESP не сохранён как надо")
             .details = problems;
+    }
+}
+
+/// В строке отчёта о сохранности ОЗУ буфер уцелел целиком: «buffer 0x…: 100% intact» или
+/// «n/a» (текст ядра занял весь буфер — проверять за ним нечего).
+fn buffer_intact(line: &str) -> bool {
+    line.split(';')
+        .find(|seg| seg.contains("buffer 0x"))
+        .is_some_and(|seg| seg.ends_with(": 100% intact") || seg.contains(": n/a"))
+}
+
+/// Адрес буфера в строке отчёта (`buffer 0x…:`).
+fn buffer_addr(line: &str) -> Option<u64> {
+    let rest = line.split("buffer ").nth(1)?;
+    parse_hex(rest.split(':').next()?.trim())
+}
+
+/// Что не так с отчётами проверки ОЗУ без ядра (файлы этапов `AID/RT-*.TXT` подряд, QEMU):
+/// каждый этап — либо
+/// буфер уцелел целиком (в QEMU ОЗУ при сбросе сохраняется), либо этап пропущен по причине
+/// (нет `SYSTEM_RESET2`), буфер — ниже 3 ГиБ (размещение журнала), цепочка дошла до `done`.
+pub fn ramtest_problems(text: &str) -> Vec<String> {
+    let mut why = Vec::new();
+    for stage in ["uefi-warm", "reset2", "psci-reset", "uefi-cold"] {
+        let prefix = format!("stage {stage}: ");
+        let Some(line) = text.lines().find(|l| l.starts_with(&prefix)) else {
+            why.push(format!("нет строки этапа {stage}"));
+            continue;
+        };
+        if line.contains("skipped") && stage == "reset2" {
+            continue;
+        }
+        if !buffer_intact(line) {
+            why.push(format!("этап {stage}: {line}"));
+        }
+        if buffer_addr(line).is_none_or(|a| a >= 0xc000_0000) {
+            why.push(format!("этап {stage}: буфер не ниже 3 ГиБ"));
+        }
+    }
+    if !text.lines().any(|l| l.starts_with("done")) {
+        why.push("цепочка не дошла до done".to_string());
+    }
+    why
+}
+
+/// Файлы отчёта проверки ОЗУ: пояснение, по файлу на этап, конец цепочки.
+const RAMTEST_FILES: [&str; 6] = [
+    "RAMTEST.TXT",
+    "RT-WARM.TXT",
+    "RT-RST2.TXT",
+    "RT-PSCI.TXT",
+    "RT-COLD.TXT",
+    "RT-DONE.TXT",
+];
+
+/// Проверка ОЗУ без ядра прошла (`aid.ramtest=1`, `AID-TST-0011`).
+pub fn check_ramtest(esp: &Path, r: &mut Report) {
+    let aid = esp.join("AID");
+    let text: String = RAMTEST_FILES
+        .iter()
+        .filter_map(|name| find_ci(&aid, name).and_then(|p| std::fs::read_to_string(p).ok()))
+        .collect();
+    let why = if text.is_empty() {
+        vec!["нет файлов AID/RAMTEST.TXT и AID/RT-*.TXT".to_string()]
+    } else {
+        ramtest_problems(&text)
+    };
+    if why.is_empty() {
+        r.ok("проверка ОЗУ без ядра", "все этапы: буфер ниже 3 ГиБ уцелел целиком");
+    } else {
+        r.error("AID-TST-0011", "проверка ОЗУ без ядра не прошла").details = why;
     }
 }
 
@@ -835,6 +917,29 @@ mod tests {
         let mut twice = SERVICE_GOOD.to_vec();
         twice.push("@aid:done status=ok");
         assert_eq!(check(&twice, false).len(), 1);
+    }
+
+    #[test]
+    fn ramtest_report_needs_every_stage_intact_and_low_buffer() {
+        let good = "aid-boot: RAM test without the kernel\n\
+            stage uefi-warm: id=0x1 buffer 0xbff00000: 100% intact; probe 0xfff00000: 100% intact; MOR absent\n\
+            stage reset2: skipped - SYSTEM_RESET2 is not advertised by PSCI_FEATURES\n\
+            stage psci-reset: id=0x2 buffer 0xbff00000: 100% intact; probe 0x1bff00000: 0% intact; MOR absent\n\
+            stage uefi-cold: id=0x3 buffer 0xbff00000: 100% intact; MOR absent\n\
+            done - RAM test finished\n";
+        assert_eq!(ramtest_problems(good), Vec::<String>::new());
+        // Буфер не целиком, буфер у вершины, нет этапа, нет конца.
+        assert_eq!(ramtest_problems(&good.replace("0xbff00000: 100%", "0xbff00000: 99%")).len(), 3);
+        assert_eq!(ramtest_problems(&good.replace("buffer 0xbff00000", "buffer 0x1bff00000")).len(), 3);
+        assert_eq!(ramtest_problems(&good.replace("stage uefi-cold", "stage x")).len(), 1);
+        assert_eq!(ramtest_problems(&good.replace("done", "dune")).len(), 1);
+        // Пропуск — только у reset2.
+        assert_eq!(
+            ramtest_problems(&good.replace("stage uefi-cold: id=0x3 buffer 0xbff00000: 100% intact", "stage uefi-cold: skipped")).len(),
+            2
+        );
+        assert!(buffer_intact("x: id=0x1 buffer 0x1000: n/a (nothing left to check); probe 0x2: 5% intact"));
+        assert!(!buffer_intact("x: id=0x1 buffer 0x1000: 37% intact (zero words 63%); probe 0x2: 100% intact"));
     }
 
     #[test]
