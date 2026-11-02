@@ -82,7 +82,7 @@ impl Slot {
             last_fault: AtomicU64::new(0),
             pending: AtomicBool::new(false),
             bind: SpinLock::new(None),
-            inner: SpinLock::new(None),
+            inner: SpinLock::ranked(crate::lock::rank::DOMAIN, None),
         }
     }
 }

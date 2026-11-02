@@ -7,9 +7,17 @@ name = "aid-abi"
 version = "0.1.0"
 
 [[package]]
+name = "aid-acpidt"
+version = "0.1.0"
+dependencies = [
+ "aid-fdt",
+]
+
+[[package]]
 name = "aid-boot"
 version = "0.1.0"
 dependencies = [
+ "aid-acpidt",
  "aid-bootinfo",
 ]
 

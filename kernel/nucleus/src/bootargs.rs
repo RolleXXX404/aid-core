@@ -31,6 +31,8 @@ pub const SELFTEST_SMMU: u32 = 1 << 10;
 pub const SELFTEST_STACKGUARD: u32 = 1 << 11;
 /// Порты: закрытие с забранным потоком в очереди, одна выдача на наблюдателя (ADR 041).
 pub const SELFTEST_PORTS: u32 = 1 << 12;
+/// Заказанное нарушение порядка блокировок: отладочное ядро обязано паниковать (ADR 045).
+pub const SELFTEST_LOCKRANK: u32 = 1 << 13;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -43,7 +45,8 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_STACKEND
     | SELFTEST_SMMU
     | SELFTEST_STACKGUARD
-    | SELFTEST_PORTS;
+    | SELFTEST_PORTS
+    | SELFTEST_LOCKRANK;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 =
     SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP | SELFTEST_PORTS;
@@ -82,6 +85,7 @@ pub fn parse(args: &str) {
                         "smmu" => SELFTEST_SMMU,
                         "stackguard" => SELFTEST_STACKGUARD,
                         "ports" => SELFTEST_PORTS,
+                        "lockrank" => SELFTEST_LOCKRANK,
                         "none" | "" => 0,
                         other => {
                             kprintln!("Предупреждение: неизвестная самопроверка «{other}»");

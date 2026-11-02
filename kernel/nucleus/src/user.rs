@@ -1993,7 +1993,7 @@ fn pinned<R>(pid: u32, f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error>
     r
 }
 
-/// Имя для журнала из памяти программы (1..=16 байт UTF-8).
+/// Имя для журнала из памяти программы: 1..=16 байт `[A-Za-z0-9_.-]`.
 fn name_arg(
     pid: u32,
     ptr: u64,
@@ -2005,7 +2005,14 @@ fn name_arg(
         .filter(|&l| l > 0 && l <= process::NAME_MAX)
         .ok_or(Error::InvalidArgs)?;
     read_user(pid, ptr, &mut buf[..len])?;
-    core::str::from_utf8(&buf[..len]).map_err(|_| Error::InvalidArgs)?;
+    // Имя печатается в строках журнала как есть (`@aid:proc-create name=…`, `[имя] …`):
+    // перевод строки, пробел или `=` подделали бы событие или его поля (N2).
+    if !buf[..len]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(Error::InvalidArgs);
+    }
     Ok(len)
 }
 

@@ -27,6 +27,10 @@ pub struct Case {
     /// Журнал на ESP (`aid.log=esp`, путь UEFI): перезагрузка гостя — не конец, после
     /// прогона сверяется `AID/LOG.TXT` (`run::check_esp_log`).
     pub esp_log: bool,
+    /// С `uefi`: прошивка в режиме ACPI, DT строит `aid-boot` (`Machine::acpi`, ADR 044).
+    pub acpi: bool,
+    /// Только отладочное ядро (параметры и проверки, которых в release нет): в release — пропуск.
+    pub debug_only: bool,
 }
 
 type Expect = (&'static str, &'static str, &'static str);
@@ -102,6 +106,8 @@ const BASE: Case = Case {
     smmu: false,
     edu_pair: false,
     esp_log: false,
+    acpi: false,
+    debug_only: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -449,6 +455,7 @@ pub const CASES: &[Case] = &[
         selftest: "brk,frames,irq,timers,smp,ports,smmu",
         smmu: true,
         edu_pair: true,
+        debug_only: true,
         expect: &[
             (
                 "user",
@@ -579,6 +586,28 @@ pub const CASES: &[Case] = &[
     // делает тёплую перезагрузку, aid-boot при следующем запуске сохраняет его в AID/LOG.TXT
     // и выключает машину — так снимается журнал с платы без последовательного порта.
     Case {
+        name: "uefi-acpi",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        uefi: true,
+        acpi: true,
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            // Дерево — из моста ACPI → DT (OEM таблиц QEMU), а не от прошивки.
+            ("platform", "model", "ACPI: BOCHS BXPC"),
+            MMU_ON,
+            SMP_TEST,
+            INIT_OK,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "uefi-log",
         cpu: "max",
         level: Some(IsaLevel::A2),
@@ -687,6 +716,15 @@ pub const CASES: &[Case] = &[
             ("done", "status", "panic"),
         ],
         crash_symbol: Some("overflow_stack_at"),
+        ..BASE
+    },
+    Case {
+        name: "lock-rank",
+        smp: 1,
+        selftest: "lockrank",
+        expect: &[("done", "status", "panic")],
+        crash_symbol: Some("lock::enter"),
+        debug_only: true,
         ..BASE
     },
     Case {

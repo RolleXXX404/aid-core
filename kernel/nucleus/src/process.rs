@@ -128,9 +128,9 @@ impl Process {
             name: SpinLock::new([0; NAME_MAX]),
             exc_ep: AtomicU32::new(0),
             exc_badge: AtomicU64::new(0),
-            cspace: SpinLock::new(KCSpace::new()),
+            cspace: SpinLock::ranked(crate::lock::rank::CSPACE, KCSpace::new()),
             exit_watch: SpinLock::new(None),
-            life: SpinLock::new(()),
+            life: SpinLock::ranked(crate::lock::rank::LIFE, ()),
             generation: AtomicU32::new(0),
         }
     }
@@ -217,6 +217,12 @@ pub fn info(pid: u32) -> (u64, i64, u32) {
 
 /// Имя процесса (обрезается до `NAME_MAX` байт по границе символа).
 pub fn set_name(pid: u32, name: &str) {
+    // Имя печатается в строках журнала как есть (N2): программы — после `user::name_arg`,
+    // из пакета — доверенные.
+    debug_assert!(
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    );
     let mut end = name.len().min(NAME_MAX);
     while !name.is_char_boundary(end) {
         end -= 1;

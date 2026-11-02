@@ -121,7 +121,7 @@ static ENTRIES: [InitCell<Entry>; MAX] = [const { InitCell::new() }; MAX];
 /// Следующий свободный номер.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static CLAIMS: [SpinLock<Claim>; MAX] = [const {
-    SpinLock::new(Claim {
+    SpinLock::ranked(crate::lock::rank::CLAIM, Claim {
         mmio_refs: 0,
         irq_refs: 0,
         dma: None,

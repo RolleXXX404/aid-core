@@ -140,7 +140,7 @@ impl GicV2 {
         let Some(mask) = self.targets.get(index).map(|t| t.load(Ordering::Acquire)) else {
             return;
         };
-        arch::dsb_ishst();
+        arch::store_barrier();
         self.dist
             .write32(GICD_SGIR, (u32::from(mask) << 16) | (intid & 0xf));
     }

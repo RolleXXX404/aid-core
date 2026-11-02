@@ -48,7 +48,7 @@ impl MemObj {
             pages: AtomicU32::new(0),
             table: AtomicU64::new(0),
             committed: AtomicU32::new(0),
-            lock: SpinLock::new(()),
+            lock: SpinLock::ranked(crate::lock::rank::MEMOBJ, ()),
         }
     }
 }

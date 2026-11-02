@@ -69,14 +69,14 @@ fn metrics(out: &Outcome) -> Vec<(&'static str, u64)> {
         e.and_then(|e| e.get(key))
             .and_then(|v| v.parse::<u64>().ok())
     };
-    // `ipc` — и метрика init (`fast_ns`), и счётчики ядра (`fast`, `slow`): различаются полями.
-    let user = out.events_named("ipc").find(|e| e.get("fast_ns").is_some());
-    let kernel = out.events_named("ipc").find(|e| e.get("fast").is_some());
-    let ring = out.event("ring");
+    // `@ipc` — метрика init, `ipc` — счётчики ядра (`fast`, `slow`).
+    let user = out.event("@ipc");
+    let kernel = out.event("ipc");
+    let ring = out.event("@ring");
     let mut m = Vec::new();
     for (key, value) in [
         ("ipc", num(user, "fast_ns")),
-        ("ipcx", num(out.event("ipcx"), "fast_ns")),
+        ("ipcx", num(out.event("@ipcx"), "fast_ns")),
         ("ring32", num(ring, "enter32_ns")),
         ("sys32", num(ring, "sys32_ns")),
         ("fixed32", num(ring, "fixed32_ns")),

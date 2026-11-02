@@ -203,7 +203,7 @@ impl GicV3 {
             return Err("GIC читает таблицы LPI некогерентно — пока не поддерживается");
         }
         rd.write64(GICR_PENDBASER, pend | LPI_TABLE_WB_IS | PENDBASER_PTZ);
-        arch::dsb_ishst();
+        arch::store_barrier();
         rd.write32(GICR_CTLR, rd.read32(GICR_CTLR) | GICR_CTLR_ENABLE_LPIS);
         wait_clear(rd, GICR_CTLR, GICR_CTLR_RWP, "GICR: RWP не сбросился")?;
         Ok(((typer >> 8) & 0xffff, self.redist_pa + off as u64))
@@ -307,7 +307,7 @@ impl GicV3 {
             | (u64::from(intid & 0xf) << 24)
             | (((mpidr >> 8) & 0xff) << 16)
             | (1 << (aff0 & 0xf));
-        arch::dsb_ishst();
+        arch::store_barrier();
         icc::set_sgi1r(value);
     }
 }

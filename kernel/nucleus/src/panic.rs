@@ -2,7 +2,7 @@
 
 use core::panic::PanicInfo;
 use core::ptr::read_volatile;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_hwgraph::Mpidr;
 
@@ -11,17 +11,37 @@ use crate::arch::{self, TrapFrame, psci};
 use crate::console::Quoted;
 use crate::{bootargs, kprintln};
 
-static PANICKING: AtomicBool = AtomicBool::new(false);
+/// ЦП-ядро, печатающее отчёт о панике: MPIDR + 1, 0 — паники нет.
+static PANIC_CORE: AtomicU64 = AtomicU64::new(0);
 
 const MAX_FRAMES: usize = 32;
 
-/// Паника внутри паники — сразу стоп. Без RMW-атомиков: в M0 MMU выключен,
-/// а паникует только загрузочное ЦП-ядро.
+/// Вход в панику. Без RMW-атомиков: до MMU память — Device. Отчёт печатает одно ЦП-ядро;
+/// другое, запаниковавшее следом, останавливается, чтобы не оборвать его отчёт. Паника внутри
+/// паники на том же ЦП-ядре (отчёт сломан — например, упала сама печать): ничего не печатать,
+/// но журнал на томе загрузки сохранить — итог и тёплая перезагрузка (иначе плата висела бы
+/// без журнала).
 fn enter() {
-    if PANICKING.load(Ordering::Relaxed) {
-        arch::halt();
+    arch::irq_disable();
+    let me = (arch::mpidr() & Mpidr::AFF_MASK) + 1;
+    const SAVING: u64 = 1 << 63;
+    match PANIC_CORE.load(Ordering::Relaxed) {
+        0 => PANIC_CORE.store(me, Ordering::Relaxed),
+        core if core == me && !bootargs::halt_after_boot() => {
+            // Упал и сам итог журнала (метка `SAVING`) — сброс без журнала, а не круг паник.
+            PANIC_CORE.store(me | SAVING, Ordering::Relaxed);
+            if crate::console::memlog_active() {
+                crate::console::memlog_finish(aid_bootinfo::memlog::STATE_PANIC);
+            }
+            let _ = psci::system_reset_warm();
+            arch::halt();
+        }
+        core if core == me | SAVING => {
+            let _ = psci::system_reset_warm();
+            arch::halt();
+        }
+        _ => arch::halt(),
     }
-    PANICKING.store(true, Ordering::Relaxed);
 }
 
 #[panic_handler]

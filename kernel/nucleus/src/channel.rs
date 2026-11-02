@@ -171,7 +171,7 @@ impl Channel {
             state: AtomicU32::new(FREE),
             refs: [AtomicU32::new(0), AtomicU32::new(0)],
             finished: AtomicU32::new(0),
-            q: SpinLock::new(Ends {
+            q: SpinLock::ranked(crate::lock::rank::CHANNEL, Ends {
                 closed: [false; 2],
                 readers: [WaitList::new(), WaitList::new()],
                 rings: [[RingRead::EMPTY; RING_READERS]; 2],

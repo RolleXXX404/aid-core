@@ -1,13 +1,79 @@
 //! Спин-блокировка с билетами (раздел 17): справедливая, в порядке очереди. На время
 //! владения IRQ замаскированы — блокировку можно брать и в обработчике прерывания,
-//! не рискуя взаимоблокировкой ЦП-ядра с самим собой.
+//! не рискуя взаимоблокировкой ЦП-ядра с самим собой. У блокировок записанного порядка
+//! (`CLAUDE.md`) есть ранг: отладочное ядро проверяет порядок взятия (`aid_sync::ranks`).
 
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
+#[cfg(debug_assertions)]
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::arch;
+
+/// Ранги блокировок записанного порядка: младший берётся раньше старшего, одинаковые
+/// вкладываются. Блокировки вне порядка — `SpinLock::new` (ранг 0, не проверяются).
+pub mod rank {
+    pub const NEST: u8 = 1;
+    /// Две CSpace — в порядке номеров процессов: единственный вкладываемый ранг.
+    pub const CSPACE: u8 = 2;
+    pub const OBJECTS: u8 = 3;
+    /// Канал, кольцо, точка входа: друг в друга не вкладываются.
+    pub const CHANNEL: u8 = 4;
+    /// Взятие устройства (`dev::CLAIMS`).
+    pub const CLAIM: u8 = 5;
+    /// Домен DMA.
+    pub const DOMAIN: u8 = 6;
+    pub const MEMOBJ: u8 = 7;
+    /// SMMU: под ней выделяются кадры таблиц (второй уровень таблицы потоков в `write_ste`).
+    pub const SMMU: u8 = 8;
+    /// Кадры — лист записанного порядка.
+    pub const FRAMES: u8 = 9;
+    /// `Process::life` — лист: под ней только атомики.
+    pub const LIFE: u8 = 10;
+    /// Запас отправителей-заявок `ipc::SENDS` — лист под точкой входа.
+    pub const SENDS: u8 = 11;
+}
+
+/// Взятые ранги каждого ЦП-ядра (`aid_sync::ranks::Held`). Слот меняет только его ЦП-ядро
+/// при замаскированных IRQ — без RMW.
+#[cfg(debug_assertions)]
+static HELD: [AtomicU64; crate::smp::MAX_CORES] =
+    [const { AtomicU64::new(0) }; crate::smp::MAX_CORES];
+
+/// Учесть взятие блокировки ранга `rank`; нарушение порядка — паника (отладочное ядро).
+#[inline(always)]
+fn enter(rank: u8) {
+    #[cfg(debug_assertions)]
+    if rank != 0
+        && let Some(i) = crate::percore::current_index()
+    {
+        let nests = rank == rank::CSPACE;
+        match aid_sync::ranks::Held(HELD[i].load(Ordering::Relaxed)).acquire(rank, nests) {
+            Ok(h) => HELD[i].store(h.0, Ordering::Relaxed),
+            Err(v) => panic!(
+                "порядок блокировок: ранг {} взят при уже взятом ранге {} (lock::rank)",
+                v.rank, v.held
+            ),
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = rank;
+}
+
+#[inline(always)]
+fn leave(rank: u8) {
+    #[cfg(debug_assertions)]
+    if rank != 0
+        && let Some(i) = crate::percore::current_index()
+    {
+        let h = aid_sync::ranks::Held(HELD[i].load(Ordering::Relaxed)).release(rank);
+        HELD[i].store(h.0, Ordering::Relaxed);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = rank;
+}
 
 /// Дольше ждать блокировку нельзя: это взаимоблокировка или забытый `Guard`.
 const DEADLOCK_SECS: u64 = 2;
@@ -15,6 +81,9 @@ const DEADLOCK_SECS: u64 = 2;
 pub struct SpinLock<T> {
     next: AtomicU32,
     serving: AtomicU32,
+    /// Только в отладочном ядре: раскладка release-сборки не меняется.
+    #[cfg(debug_assertions)]
+    rank: u8,
     value: UnsafeCell<T>,
 }
 
@@ -23,16 +92,34 @@ unsafe impl<T: Send> Sync for SpinLock<T> {}
 
 impl<T> SpinLock<T> {
     pub const fn new(value: T) -> Self {
+        SpinLock::ranked(0, value)
+    }
+
+    /// Блокировка записанного порядка с рангом из `rank`.
+    pub const fn ranked(rank: u8, value: T) -> Self {
+        assert!(rank <= aid_sync::ranks::MAX_RANK);
+        #[cfg(not(debug_assertions))]
+        let _ = rank;
         SpinLock {
             next: AtomicU32::new(0),
             serving: AtomicU32::new(0),
+            #[cfg(debug_assertions)]
+            rank,
             value: UnsafeCell::new(value),
         }
+    }
+
+    fn rank(&self) -> u8 {
+        #[cfg(debug_assertions)]
+        return self.rank;
+        #[cfg(not(debug_assertions))]
+        0
     }
 
     #[inline]
     pub fn lock(&self) -> Guard<'_, T> {
         let daif = arch::irq_save();
+        enter(self.rank());
         self.acquire();
         Guard {
             lock: self,
@@ -47,6 +134,7 @@ impl<T> SpinLock<T> {
     #[inline]
     pub fn lock_masked(&self) -> MaskedGuard<'_, T> {
         debug_assert!(arch::irqs_masked(), "lock_masked при разрешённых IRQ");
+        enter(self.rank());
         self.acquire();
         MaskedGuard {
             lock: self,
@@ -119,6 +207,7 @@ impl<T> DerefMut for Guard<'_, T> {
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         self.lock.release();
+        leave(self.lock.rank());
         arch::irq_restore(self.daif);
     }
 }
@@ -149,5 +238,6 @@ impl<T> DerefMut for MaskedGuard<'_, T> {
 impl<T> Drop for MaskedGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.release();
+        leave(self.lock.rank());
     }
 }

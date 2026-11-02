@@ -36,7 +36,7 @@ struct State {
 }
 
 static FRAMES: InitCell<Frames> = InitCell::new();
-static STATE: SpinLock<Option<State>> = SpinLock::new(None);
+static STATE: SpinLock<Option<State>> = SpinLock::ranked(crate::lock::rank::FRAMES, None);
 
 pub fn get() -> &'static Frames {
     match FRAMES.get() {

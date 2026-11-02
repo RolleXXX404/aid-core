@@ -157,8 +157,8 @@ pub const CATALOG: &[Entry] = &[
     },
     Entry {
         code: "AID-TST-0007",
-        title: "кейс пропущен: нужен параметр отладочного ядра",
-        why: "Кейс smmu-shared-sid задаёт общий StreamID и DeviceID параметром aid.pci_rid_mask, а release-ядро его не принимает (подмена описания железа — только для проверок).",
+        title: "кейс пропущен: нужно отладочное ядро",
+        why: "Кейс проверяет то, чего в release нет: smmu-shared-sid задаёт общий StreamID и DeviceID параметром aid.pci_rid_mask (подмена описания железа — только для проверок), lock-rank — проверку рангов блокировок (только в отладочном ядре).",
         fix: "Прогнать матрицу без --release, чтобы проверить этот кейс.",
     },
     Entry {
@@ -292,6 +292,12 @@ pub const CATALOG: &[Entry] = &[
         title: "индекс из дескриптора без маскирования против спекуляции",
         why: "Раздел 6.9: индекс, выведенный из пользовательского значения, после проверки границ маскируется (CSEL + CSDB) — иначе Spectre v1 прочитает за таблицей capabilities.",
         fix: "Брать индекс дескриптора только как G::clamp(h.slot_index(Self::INDEX_BITS), N) в CSpace::index; остальной код получает слот через self.index(h).",
+    },
+    Entry {
+        code: "AID-UNS-0006",
+        title: "барьер только для записей (DSB ST) в ядре",
+        why: "Эррата Cortex-A720 (CIX P1): DSB ST может не упорядочить младшие чтения; ядро ставит полный DSB ISH (`arch::store_barrier`, `mapping_barrier`).",
+        fix: "Заменить `dsb ishst`/`dsb st` на `arch::store_barrier()` или `dsb ish`.",
     },
 ];
 

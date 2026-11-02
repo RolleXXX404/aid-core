@@ -2118,6 +2118,24 @@ fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
     close(proc_h);
 }
 
+/// Имя процесса попадает в строки журнала как есть (`@aid:proc-create name=…`, `[имя] …`):
+/// перевод строки, пробел или `=` в нём подделали бы событие или его поля (N2) — отказ.
+fn process_name_test(t: &mut Checks, proc_h: u64) {
+    for name in [&b"x\n@aid:forged"[..], b"two words", b"x=y"] {
+        let [st, child, _, _] = syscall8(
+            sys::PROCESS_CREATE,
+            [proc_h, name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0, 0],
+        );
+        if st == 0 {
+            close(child);
+        }
+        t.check(
+            "PROCESS_CREATE: имя с переводом строки, пробелом или «=» — INVALID_ARGS",
+            st as i64 == Error::InvalidArgs.status(),
+        );
+    }
+}
+
 /// Не запущенный процесс (ADR 026): его CSpace держат ссылки на него, а не потоки, — ни он
 /// сам, ни его поток не кладутся ни в канал, ни в его же CSpace; концы каналов — можно.
 fn unstarted_nest_test(t: &mut Checks, proc_h: u64) {
@@ -6040,6 +6058,15 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
     );
 }
 
+/// Сколько в списке устройств virtio-mmio.
+fn virtio_count(devs: u64) -> u64 {
+    (0..64)
+        .map(|i| syscall(sys::DEVICE_INFO, [devs, i, 0, 0]))
+        .take_while(|r| r[0] == 0)
+        .filter(|r| r[1] == aid_abi::device::VIRTIO_MMIO)
+        .count() as u64
+}
+
 /// Признак когерентного DMA устройства `i` (`DEVICE_INFO`, признаки; ADR 041).
 fn dma_coherent(devs: u64, i: u64) -> bool {
     let [st, f, _, _] = syscall(sys::DEVICE_INFO, [devs, i, aid_abi::device::INFO_FLAGS, 0]);
@@ -6093,7 +6120,13 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
         close(m);
         close(irq);
     }
-    t.check("устройства найдены", seen > 0 && virtio == seen);
+    // Платформа без virtio-mmio (дерево из таблиц ACPI, ADR 044; плата): проверять нечего.
+    // В QEMU пропажу устройств ловит aidctl — по выводу консоли virtio.
+    if seen == 0 {
+        write(log, "устройства: virtio-mmio нет — проверки устройств пропущены");
+        return;
+    }
+    t.check("устройства найдены", virtio == seen);
     t.check("virtio 1.x (не устаревший интерфейс)", modern == virtio);
     t.check("одна консоль virtio", consoles == 1);
     t.check(
@@ -6268,7 +6301,13 @@ fn console_service_test(
             .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vcon", (m, irq), handler))
     };
     let Some((m, irq, coherent)) = claim_virtio(devs, VIRTIO_CONSOLE) else {
-        t.check("драйвер консоли запущен", false);
+        if virtio_count(devs) == 0 {
+            write(log, "консоль: virtio-mmio нет — сервис консоли не проверялся");
+        } else {
+            t.check("драйвер консоли запущен", false);
+        }
+        close(handler);
+        close(sup);
         return;
     };
     // DMA некогерентного устройства запрещён (ADR 041): адресов очередей драйвер не получит.
@@ -7169,6 +7208,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     port_test(&mut t, proc_h, pkg_h);
     channel_cycle_test(&mut t, proc_h);
     unstarted_nest_test(&mut t, proc_h);
+    process_name_test(&mut t, proc_h);
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
     device_test(&mut t, log, devs_h, dma_h);

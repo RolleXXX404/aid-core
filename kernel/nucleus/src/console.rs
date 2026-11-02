@@ -9,7 +9,7 @@
 
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use aid_bootinfo::memlog;
 
@@ -18,8 +18,18 @@ use crate::arch;
 const UARTDR: usize = 0x000;
 const UARTFR: usize = 0x018;
 const FR_TXFF: u32 = 1 << 5;
-/// Сколько раз ждать места в FIFO, прежде чем выбросить символ (не виснуть в панике).
-const SPIN_LIMIT: u32 = 1_000_000;
+/// Сколько ждать места в FIFO, прежде чем выбросить символ: 2 мс (при 115200 бод символ
+/// уходит за 87 мкс), но не меньше `SPIN_MIN` опросов — на случай нулевого CNTFRQ — и не
+/// больше `SPIN_MAX` — на случай стоящего счётчика.
+const SPIN_DIV: u64 = 500;
+const SPIN_MIN: u32 = 1000;
+const SPIN_MAX: u32 = 1_000_000;
+/// Выброшенных символов подряд, после которых порт считается мёртвым (выключен, без
+/// тактирования, держит CTS): вывод в него прекращается, журнал в ОЗУ остаётся. Иначе каждый
+/// символ стоил бы срок ожидания под маской прерываний — ядро ползло бы, а сроки (самопроверки,
+/// блокировки) срабатывали ложно.
+const DEAD_AFTER: u32 = 8;
+static STALLS: AtomicU32 = AtomicU32::new(0);
 
 static PL011_BASE: AtomicUsize = AtomicUsize::new(0);
 /// Буфер журнала (заголовок `memlog`): до MMU — физический адрес, после — окно ядра; 0 — нет.
@@ -103,18 +113,36 @@ pub fn memlog_finish(state: u32) {
 }
 
 fn putc(base: usize, byte: u8) {
-    // SAFETY: base — MMIO-окно PL011 из DT; MMU выключен, доступ идёт как Device-nGnRnE.
-    unsafe {
-        let mut spins = 0;
-        while read_volatile((base + UARTFR) as *const u32) & FR_TXFF != 0 {
-            spins += 1;
-            if spins == SPIN_LIMIT {
-                return;
-            }
-            core::hint::spin_loop();
-        }
-        write_volatile((base + UARTDR) as *mut u32, u32::from(byte));
+    let stalls = STALLS.load(Ordering::Relaxed);
+    if stalls >= DEAD_AFTER {
+        return;
     }
+    // Срок — только если FIFO полон: на обычном пути счётчик не читается.
+    let mut deadline = None;
+    let mut spins = 0u32;
+    // SAFETY: base — MMIO-окно PL011 из DT, отображённое как Device (до MMU — физический
+    // адрес, Device-nGnRnE).
+    while unsafe { read_volatile((base + UARTFR) as *const u32) } & FR_TXFF != 0 {
+        let until = *deadline
+            .get_or_insert_with(|| arch::counter().saturating_add(arch::counter_freq() / SPIN_DIV));
+        spins = spins.saturating_add(1);
+        if spins >= SPIN_MAX || (spins >= SPIN_MIN && arch::counter() >= until) {
+            // Не RMW: до MMU память — Device, эксклюзивные обращения там запрещены (CLAUDE.md).
+            // Гонка ЦП-ядер безвредна: худшее — заметка выйдет дважды или ни разу.
+            STALLS.store(stalls + 1, Ordering::Relaxed);
+            let log = MEMLOG.load(Ordering::Relaxed);
+            if stalls + 1 == DEAD_AFTER && log != 0 {
+                memlog_append(log, "\n[консоль: PL011 не передаёт — вывод в UART выключен]\n");
+            }
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    if stalls != 0 {
+        STALLS.store(0, Ordering::Relaxed);
+    }
+    // SAFETY: то же окно PL011; место в FIFO есть.
+    unsafe { write_volatile((base + UARTDR) as *mut u32, u32::from(byte)) };
 }
 
 /// Включить блокировку консоли (память уже Normal — RMW-атомики разрешены).

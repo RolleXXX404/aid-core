@@ -166,7 +166,7 @@ struct State {
     overflows: u32,
 }
 
-static SMMU: SpinLock<Option<State>> = SpinLock::new(None);
+static SMMU: SpinLock<Option<State>> = SpinLock::ranked(crate::lock::rank::SMMU, None);
 
 /// Сведения о запущенной SMMU.
 #[derive(Clone, Copy, Debug)]

@@ -5,7 +5,7 @@ use aid_fdt::Fdt;
 
 use crate::arch::psci::Conduit;
 
-pub const MAX_MEM: usize = 32;
+pub const MAX_MEM: usize = 64;
 
 /// Контроллер прерываний.
 #[derive(Clone, Copy)]
@@ -230,26 +230,18 @@ impl Platform {
     /// в ответе.
     pub fn apply_boot_info(&mut self, info: &aid_bootinfo::BootInfo<'static>) -> usize {
         let mut mem = [(0, 0); MAX_MEM];
-        let mut n = 0;
-        let mut dropped = 0;
+        let keep = [
+            info.bundle().map(|(start, end)| (start, end - start)),
+            info.log(),
+            info.dtb().map(|dtb| (dtb, 1)),
+        ];
+        // Пустой (0, 0) ничего не защищает: `pack_ram` пропускает записи нулевой длины.
+        let keep: [(u64, u64); 3] = keep.map(|k| k.unwrap_or((0, 0)));
         let usable = info
             .regions()
-            .filter(|r| r.kind == aid_bootinfo::MemKind::Usable && r.size != 0);
-        for r in usable {
-            if n > 0 {
-                let (base, size): &mut (u64, u64) = &mut mem[n - 1];
-                if base.checked_add(*size) == Some(r.base) {
-                    *size = size.saturating_add(r.size);
-                    continue;
-                }
-            }
-            if n == MAX_MEM {
-                dropped += 1;
-                continue;
-            }
-            mem[n] = (r.base, r.size);
-            n += 1;
-        }
+            .filter(|r| r.kind == aid_bootinfo::MemKind::Usable)
+            .map(|r| (r.base, r.size));
+        let (n, dropped) = aid_bootinfo::pack_ram(usable, &mut mem, &keep);
         self.mem = mem;
         self.mem_count = n;
         if let Some(bundle) = info.bundle() {

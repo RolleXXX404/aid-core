@@ -883,7 +883,7 @@ impl Ring {
             state: AtomicU32::new(FREE),
             refs: AtomicU32::new(0),
             version: AtomicU32::new(0),
-            inner: SpinLock::new(Inner::new()),
+            inner: SpinLock::ranked(crate::lock::rank::CHANNEL, Inner::new()),
         }
     }
 }

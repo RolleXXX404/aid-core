@@ -228,6 +228,56 @@ impl<'a> BootInfo<'a> {
     }
 }
 
+/// Свободная ОЗУ для ядра: идущие подряд смежные участки сливаются; не уместилось в `out` —
+/// отбрасываются самые мелкие, кроме пересекающих `keep` (BootInfo с DTB, пакет, журнал — без
+/// них ядро не стартует). Ответ — сколько записано (по возрастанию адреса) и сколько отброшено.
+pub fn pack_ram(
+    regions: impl Iterator<Item = (u64, u64)>,
+    out: &mut [(u64, u64)],
+    keep: &[(u64, u64)],
+) -> (usize, usize) {
+    let kept = |(base, size): (u64, u64)| {
+        let end = base.saturating_add(size);
+        keep.iter()
+            .filter(|&&(_, ks)| ks != 0)
+            .any(|&(k, ks)| k < end && base < k.saturating_add(ks))
+    };
+    let (mut n, mut dropped) = (0usize, 0usize);
+    let mut push = |r: (u64, u64), out: &mut [(u64, u64)]| {
+        if n < out.len() {
+            out[n] = r;
+            n += 1;
+            return;
+        }
+        dropped += 1;
+        // Самый мелкий из не защищённых — среди записанных и нового.
+        let victim = (0..n)
+            .filter(|&i| !kept(out[i]))
+            .min_by_key(|&i| out[i].1);
+        if let Some(i) = victim
+            && (kept(r) || out[i].1 < r.1)
+        {
+            out[i] = r;
+        }
+    };
+    let mut cur: Option<(u64, u64)> = None;
+    for (base, size) in regions.filter(|r| r.1 != 0) {
+        cur = match cur {
+            Some((b, s)) if b.checked_add(s) == Some(base) => Some((b, s.saturating_add(size))),
+            Some(prev) => {
+                push(prev, out);
+                Some((base, size))
+            }
+            None => Some((base, size)),
+        };
+    }
+    if let Some(last) = cur {
+        push(last, out);
+    }
+    out[..n].sort_unstable_by_key(|&(base, _)| base);
+    (n, dropped)
+}
+
 /// Сборка блока передачи (загрузчик). Порядок: вложения (`append`), затем карта памяти
 /// (`set_regions` — последней: карту памяти UEFI берут прямо перед выходом из Boot
 /// Services, и при повторе её можно переписать), затем `finish`.

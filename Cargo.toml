@@ -14,6 +14,7 @@ members = [
     "kernel/bootpkg",
     "kernel/bootinfo",
     "boot/aid-boot",
+    "boot/aid-acpidt",
     "user/init",
     "user/sys",
     "user/launch",
@@ -44,6 +45,7 @@ default-members = [
     "kernel/sched",
     "kernel/bootpkg",
     "kernel/bootinfo",
+    "boot/aid-acpidt",
     "user/virtq",
     "tools/aidctl",
 ]

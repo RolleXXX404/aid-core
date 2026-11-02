@@ -20,6 +20,7 @@
 
 mod uefi;
 
+use aid_acpidt as acpi;
 use aid_bootinfo::{Builder, FLAG_UEFI, HEADER, MemKind, MemRegion, REGION, memlog};
 use uefi::{Efi, Handle, LOAD_ERROR, NOT_FOUND, PAGE, Status, SystemTable};
 
@@ -31,9 +32,13 @@ const LOG_FLAG: &str = "aid.log=esp";
 const PENDING: &str = "\\AID\\PENDING.TXT";
 const LOG: &str = "\\AID\\LOG.TXT";
 const BOARD_DTB: &str = "\\AID\\BOARD.DTB";
+/// Таблицы ACPI прошивки подряд (XSDT и всё, на что она ссылается) — разбор на хосте.
+const BOARD_ACPI: &str = "\\AID\\ACPI.BIN";
 /// DT платы с тома — если прошивка своего не дала (режим ACPI): например, DTB из образа ОС
 /// производителя платы.
 const DT_FILE: &str = "\\AID\\DT.DTB";
+/// Место под дерево из таблиц ACPI (ADR 044): на 256 ЦП-ядер с запасом.
+const DT_ROOM: usize = 64 << 10;
 /// Сколько показывать сообщение об отказе, прежде чем выключить машину.
 const FAIL_PAUSE_US: usize = 30_000_000;
 /// Буфер журнала ядра вместе с заголовком.
@@ -97,6 +102,10 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     if log_mode && root.exists(PENDING) {
         log_mode = settle_pending(efi, &root)?;
     }
+    if log_mode {
+        // До выбора DT: таблицы нужнее всего как раз тогда, когда мост из них не сложился.
+        save_acpi(efi, &root);
+    }
     let (mut kbase, mut kbuf, klen) = root.read(efi, KERNEL, KERNEL_ALIGN, 0)?;
     let image_size = arm64_image_size(&kbuf[..klen]).ok_or(LOAD_ERROR)?;
     if image_size > kbuf.len() {
@@ -109,17 +118,19 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
         let b: &'static [u8] = b;
         fdt_blob(&b[..n])
     });
-    let Some(dtb) = efi.dtb().or(from_file) else {
-        efi.print("aid-boot: no device tree from firmware and no \\AID\\DT.DTB on the volume\n");
+    let firmware_dt = efi.dtb();
+    let file_dt = firmware_dt.is_none() && from_file.is_some();
+    let Some(dtb) = firmware_dt.or(from_file).or_else(|| dt_from_acpi(efi, cmdline)) else {
+        efi.print("aid-boot: no device tree from firmware, no \\AID\\DT.DTB and no usable ACPI tables\n");
         efi.print("aid-boot: select Device Tree in the firmware setup (System Table Selection),\n");
-        efi.print("aid-boot: or put the board DTB as \\AID\\DT.DTB (ACPI-only boot is not supported yet)\n");
+        efi.print("aid-boot: or put the board DTB as \\AID\\DT.DTB\n");
         if log_mode {
-            let note: &[u8] = b"aid-boot: no device tree from firmware and no \\AID\\DT.DTB on the volume - select Device Tree in the firmware setup (System Table Selection), or put the board DTB as \\AID\\DT.DTB; ACPI-only boot is not supported yet\n";
+            let note: &[u8] = b"aid-boot: no device tree from firmware, no \\AID\\DT.DTB and no usable ACPI tables - select Device Tree in the firmware setup (System Table Selection), or put the board DTB as \\AID\\DT.DTB\n";
             let _ = root.write(LOG, &[note]);
         }
         return Err(NOT_FOUND);
     };
-    if efi.dtb().is_none() {
+    if file_dt {
         efi.print("aid-boot: the firmware gave no device tree - using \\AID\\DT.DTB\n");
     }
     let memlog = if log_mode {
@@ -394,6 +405,83 @@ impl Line {
     fn bytes(&self) -> &[u8] {
         &self.buf[..self.len]
     }
+}
+
+/// Таблицы ACPI прошивки — в `\\AID\\ACPI.BIN` (подряд, каждая со своим заголовком).
+fn save_acpi(efi: &Efi, root: &uefi::Dir) {
+    let Some(all) = efi
+        .config_table(&uefi::ACPI_20_TABLE)
+        .and_then(|rsdp| acpi::raw_tables(&Efi::phys, rsdp))
+    else {
+        return;
+    };
+    let mut parts: [&[u8]; 64] = [&[]; 64];
+    let mut n = 0;
+    let mut lost = 0u64;
+    for t in all {
+        match parts.get_mut(n) {
+            Some(slot) => {
+                *slot = t;
+                n += 1;
+            }
+            None => lost += 1,
+        }
+    }
+    if lost != 0 {
+        let mut line = Line::new();
+        line.text("aid-boot: ACPI.BIN: ").dec(lost).text(" tables did not fit\n");
+        efi.print(core::str::from_utf8(line.bytes()).unwrap_or(""));
+    }
+    if root.write(BOARD_ACPI, &parts[..n]).is_err() {
+        efi.print("aid-boot: cannot write \\AID\\ACPI.BIN\n");
+    }
+}
+
+/// Прошивка в режиме ACPI: дерево для ядра из таблиц ACPI (ADR 044).
+fn dt_from_acpi(efi: &Efi, cmdline: &str) -> Option<&'static [u8]> {
+    let rsdp = efi.config_table(&uefi::ACPI_20_TABLE)?;
+    let mut tables = match acpi::parse(&Efi::phys, rsdp) {
+        Ok(t) => t,
+        Err(why) => {
+            efi.print("aid-boot: ACPI tables unusable: ");
+            efi.print(why);
+            efi.print("\n");
+            return None;
+        }
+    };
+    match cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("aid.uart=")) {
+        Some("off") => tables.clear_uart(),
+        Some(v) => match parse_hex(v).filter(|&b| b != 0) {
+            Some(base) => tables.set_uart(base),
+            None => efi.print("aid-boot: aid.uart= wants 0x<address> or off - ignored\n"),
+        },
+        None => {}
+    }
+    let mut line = Line::new();
+    match tables.uart() {
+        Some((base, from)) => line
+            .text("aid-boot: kernel console: PL011 at ")
+            .hex(base)
+            .text(" (from ")
+            .text(from)
+            .text("; override with aid.uart=0x... in \\AID\\CMDLINE.TXT)\n"),
+        None => line.text(
+            "aid-boot: ACPI has no SPCR/DBG2 console - the kernel log goes to memory only (aid.uart=0x... in \\AID\\CMDLINE.TXT sets one)\n",
+        ),
+    };
+    efi.print(core::str::from_utf8(line.bytes()).unwrap_or(""));
+    let (_, buf) = efi.allocate(DT_ROOM, PAGE).ok()?;
+    let len = match tables.build_dt(buf) {
+        Ok(len) => len,
+        Err(why) => {
+            efi.print("aid-boot: device tree from ACPI failed: ");
+            efi.print(why);
+            efi.print("\n");
+            return None;
+        }
+    };
+    efi.print("aid-boot: the firmware gave no device tree - built one from ACPI tables\n");
+    Some(&buf[..len])
 }
 
 /// Блоб FDT из файла: магия и длина из заголовка (не больше файла и 16 МиБ).

@@ -31,7 +31,7 @@ use crate::ring::MAX_RINGS;
 use crate::{channel, process, ring, thread};
 
 /// Новые вложения контейнеров — по одному (см. описание модуля).
-pub static LOCK: SpinLock<()> = SpinLock::new(());
+pub static LOCK: SpinLock<()> = SpinLock::ranked(crate::lock::rank::NEST, ());
 
 /// Объект держит capabilities вне CSpace.
 pub fn is_container(kind: ObjKind) -> bool {

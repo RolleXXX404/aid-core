@@ -85,7 +85,7 @@ impl Endpoint {
         Endpoint {
             state: AtomicU32::new(FREE),
             refs: AtomicU32::new(0),
-            q: SpinLock::new(Queues {
+            q: SpinLock::ranked(crate::lock::rank::CHANNEL, Queues {
                 senders: WaitList::new(),
                 receivers: WaitList::new(),
                 ring_sends: 0,
@@ -125,7 +125,8 @@ impl RingSend {
 }
 
 /// Запас отправителей-заявок всех точек входа.
-static SENDS: SpinLock<[RingSend; RING_SENDS]> = SpinLock::new([RingSend::FREE; RING_SENDS]);
+static SENDS: SpinLock<[RingSend; RING_SENDS]> =
+    SpinLock::ranked(crate::lock::rank::SENDS, [RingSend::FREE; RING_SENDS]);
 
 /// Получатель — заявка кольца: сообщения кладёт в буферы группы своего кольца.
 #[derive(Clone, Copy)]

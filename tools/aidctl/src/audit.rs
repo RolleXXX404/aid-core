@@ -7,12 +7,13 @@ use crate::report::Report;
 use crate::util;
 
 /// Крейты ядра; `false` — unsafe запрещён.
-const CRATES: [(&str, bool); 13] = [
+const CRATES: [(&str, bool); 14] = [
     ("kernel/nucleus", true),
     ("kernel/fdt", true),
     // Привязки UEFI и переход в ядро — весь unsafe загрузчика в его модуле `uefi`.
     ("boot/aid-boot", true),
     ("kernel/bootinfo", false),
+    ("boot/aid-acpidt", false),
     ("kernel/hwgraph", false),
     ("kernel/mm", false),
     ("kernel/time", false),
@@ -169,6 +170,30 @@ fn brace_delta(s: &str) -> i64 {
 }
 
 /// Модули `kernel/nucleus` вне `NUCLEUS_UNSAFE` без `#![forbid(unsafe_code)]`.
+/// Строки ядра с `dsb ishst`/`dsb st`/`dsb oshst`/`dsb nshst` вне комментариев.
+fn store_only_barriers(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    rust_files(&root.join("kernel/nucleus/src"), &mut files);
+    for asm in ["boot.S", "vectors.S"] {
+        files.push(root.join("kernel/nucleus/src/arch").join(asm));
+    }
+    let mut out = Vec::new();
+    for path in &files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for (n, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("").to_ascii_lowercase();
+            let code: String = code.split_whitespace().collect::<Vec<_>>().join(" ");
+            if ["dsb ishst", "dsb st", "dsb oshst", "dsb nshst"].iter().any(|b| code.contains(b)) {
+                let rel = path.strip_prefix(root).unwrap_or(path).display();
+                out.push(format!("{rel}:{}: {}", n + 1, line.trim()));
+            }
+        }
+    }
+    out
+}
+
 fn unguarded_modules(root: &Path) -> Vec<String> {
     let src = root.join("kernel/nucleus/src");
     let mut files = Vec::new();
@@ -283,6 +308,15 @@ pub fn run(root: &Path) -> Report {
         // В присваивании правая часть вычисляется первой: сообщение — заранее.
         let msg = format!("индекс дескриптора без clamp — {}", nospec.len());
         r.error("AID-UNS-0004", msg).details = nospec;
+    }
+    // Структурный инвариант (как проверки архитектуры в ginux): барьер только для записей —
+    // под запретом, эррата Cortex-A720 (CIX P1).
+    let store_only = store_only_barriers(root);
+    if store_only.is_empty() {
+        r.ok("барьеры", "в ядре нет DSB ST: только полный DSB ISH (эррата Cortex-A720)");
+    } else {
+        let msg = format!("барьер только для записей — {}", store_only.len());
+        r.error("AID-UNS-0006", msg).details = store_only;
     }
     let asm_lines: usize = [
         "kernel/nucleus/src/arch/boot.S",

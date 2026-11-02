@@ -227,6 +227,14 @@ fn memlog_watchdog(_: aid_time::TimerId, _: u64) {
     kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
 }
 
+/// Журнал на томе загрузки (`aid.log=esp`): зависшее ядро не дождётся выключения питания —
+/// по сторожу оно само перезагрузится, и журнал сохранится.
+fn arm_memlog_watchdog() {
+    if console::memlog_active() && timer::add(MEMLOG_WATCHDOG_NS, 0, 0, memlog_watchdog).is_none() {
+        kprintln!("Сторож журнала не взведён: таймеров нет.");
+    }
+}
+
 /// Байт данных в буфере журнала размера `size` (с заголовком; `BootInfo::log` проверил, что
 /// они помещаются в u32).
 fn memlog_room(size: u64) -> u32 {
@@ -405,13 +413,12 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     );
     selftest::run();
     summary::stage("selftests");
-    // Журнал на томе загрузки (`aid.log=esp`): зависшее ядро не дождётся выключения питания
-    // — по сторожу оно само перезагрузится, и журнал сохранится. После самопроверок: `timers`
-    // сверяет пустую очередь таймеров (а зависание в самопроверках кончается паникой по
-    // сроку — `selftest::wait_irq`).
-    if console::memlog_active() && timer::add(MEMLOG_WATCHDOG_NS, 0, 0, memlog_watchdog).is_none() {
-        kprintln!("Сторож журнала не взведён: таймеров нет.");
-    }
+    // После самопроверок: `timers` сверяет пустую очередь таймеров, а раньше сторож и не
+    // сработал бы — на загрузочном ЦП-ядре до них прерывания замаскированы (открывают их только
+    // `selftest::wait_irq` и простой планировщика). Зависание до этой точки сторож журнала не
+    // ловит — нужен аппаратный сторож (SBSA из GTDT; прошивка CIX свой снимает на выходе из
+    // Boot Services).
+    arm_memlog_watchdog();
     user::run_init(state.platform.initrd, after_init)
 }
 

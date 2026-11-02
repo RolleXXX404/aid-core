@@ -68,6 +68,9 @@ pub struct Machine {
     /// Перезагрузка гостя — не конец прогона (без `-no-reboot`): журнал на ESP
     /// (`aid.log=esp`) сохраняет загрузчик при следующем запуске, после тёплой перезагрузки.
     pub reboot: bool,
+    /// С `uefi`: прошивка отдаёт таблицы ACPI, а не DT (как плата в режиме ACPI) — дерево
+    /// строит `aid-boot` (ADR 044).
+    pub acpi: bool,
 }
 
 /// Загрузка через UEFI: прошивка EDK2 и каталог, который QEMU отдаёт ей как диск FAT.
@@ -130,6 +133,7 @@ impl Default for Machine {
             smmu: false,
             edu_pair: false,
             reboot: false,
+            acpi: false,
         }
     }
 }
@@ -140,7 +144,7 @@ impl Machine {
         if self.el2 {
             machine.push_str(",virtualization=on");
         }
-        if self.uefi.is_some() {
+        if self.uefi.is_some() && !self.acpi {
             // Прошивка отдаёт DT (как плата в режиме Device Tree), а не таблицы ACPI.
             machine.push_str(",acpi=off");
         }
@@ -278,7 +282,9 @@ pub struct Event {
 
 impl Event {
     /// Событие строки и вложенное: программа EL0 сообщает метрики строкой журнала,
-    /// начатой с `@` (`@aid:user text="@ipc fast_ns=…"` → событие `ipc`).
+    /// начатой с `@` (`@aid:user text="@ipc fast_ns=…"` → событие `@ipc`). Имя вложенного
+    /// начинается с `@` — своё пространство имён: событие ядра (итог прогона) программа
+    /// подделать не может (S3).
     pub fn parse_all(line: &str) -> Vec<Event> {
         let Some(ev) = Event::parse(line) else {
             return Vec::new();
@@ -286,7 +292,11 @@ impl Event {
         let nested = (ev.name == "user")
             .then(|| ev.get("text").and_then(|t| t.strip_prefix('@')))
             .flatten()
-            .and_then(|t| Event::parse(&format!("@aid:{t}")));
+            .and_then(|t| Event::parse(&format!("@aid:{t}")))
+            .map(|e| Event {
+                name: format!("@{}", e.name),
+                ..e
+            });
         let mut out = vec![ev];
         out.extend(nested);
         out
@@ -489,8 +499,12 @@ mod tests {
     fn nested_user_event() {
         let evs = Event::parse_all(r#"@aid:user name=init text="@ipc fast_ns=12 slow_ns=34""#);
         assert_eq!(evs.len(), 2);
-        assert_eq!(evs[1].name, "ipc");
+        assert_eq!(evs[1].name, "@ipc");
         assert_eq!(evs[1].get("slow_ns"), Some("34"));
+        // Событие программы — в своём пространстве имён: итог ядра им не подделать (S3).
+        let forged = Event::parse_all(r#"@aid:user name=init text="@init exit=0""#);
+        assert!(forged.iter().all(|e| e.name != "init"));
+        assert_eq!(forged[1].name, "@init");
         assert_eq!(
             Event::parse_all(r#"@aid:user name=init text="привет""#).len(),
             1

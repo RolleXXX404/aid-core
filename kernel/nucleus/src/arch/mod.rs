@@ -336,6 +336,11 @@ pub unsafe fn enter_vhe() {
     // FP/SIMD/SVE/SME в ядре — ловушка (ядро softfloat).
     unsafe {
         asm!(
+            // Записи TLB режима EL2 (E2H = 0), оставшиеся от UEFI, — пока E2H ещё 0: после
+            // него и `alle2`, и `vmalle1` бьют уже по EL2&0 (находка 10 запуска на плате).
+            "tlbi alle2",
+            "dsb nsh",
+            "isb",
             "msr hcr_el2, {hcr}",
             "isb",
             "msr sctlr_el2, {sctlr}",
@@ -482,7 +487,7 @@ pub fn tlb_flush_all() {
     // SAFETY: только барьеры и инвалидация TLB.
     unsafe {
         asm!(
-            "dsb ishst",
+            "dsb ish", // не ISHST: эррата Cortex-A720 (`store_barrier`)
             "tlbi vmalle1is",
             "dsb ish",
             "isb",
@@ -679,7 +684,7 @@ pub fn tlb_flush_asid(asid: u16) {
     // на режим трансляции EL2&0.
     unsafe {
         asm!(
-            "dsb ishst",
+            "dsb ish", // не ISHST: эррата Cortex-A720 (`store_barrier`)
             "tlbi aside1is, {a}",
             "dsb ish",
             "isb",
@@ -712,10 +717,14 @@ pub fn dsb_sy() {
     unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
 }
 
-/// Записи в память видны другим ЦП-ядрам раньше последующего сигнала (DSB ISHST).
-pub fn dsb_ishst() {
+/// Записи в память видны другим ЦП-ядрам раньше последующего сигнала. Полный `DSB ISH`, а
+/// не `DSB ISHST`: эррата Cortex-A720 «DSB ST может не упорядочить младшие чтения» (номер
+/// 3711910/3711913 и ревизии не сверены с SDEN), обхода которой в прошивке CIX P1 может не быть
+/// (`AID Labs/Запуск-на-плате.md`, находка 9); цена — сверх ожидания записей ещё и чтений, на
+/// путях сигналов и таблиц ничтожна.
+pub fn store_barrier() {
     // SAFETY: только барьер.
-    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
 }
 
 /// Записи в память, которую читает устройство (очереди и таблицы SMMU), видны ему раньше
@@ -732,22 +741,23 @@ pub fn dma_rmb() {
     unsafe { asm!("dmb oshld", options(nostack, preserves_flags)) };
 }
 
-/// Новые записи таблиц страниц видны обходу таблиц (DSB ISHST; ISB).
+/// Новые записи таблиц страниц видны обходу таблиц (DSB ISH — см. `store_barrier`; ISB).
 pub fn mapping_barrier() {
     // SAFETY: только барьеры.
-    unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
+    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
-/// Разрешить IRQ (DAIF.I = 0).
+/// Разрешить IRQ (DAIF.I = 0). Смена маски — без `nomem` (как clobber "memory" в Linux): иначе
+/// компилятор вправе перенести через неё обращения к памяти — запись блокировки, учёт рангов.
 pub fn irq_enable() {
     // SAFETY: обработчик IRQ установлен (векторы ядра).
-    unsafe { asm!("msr daifclr, #2", options(nomem, nostack, preserves_flags)) };
+    unsafe { asm!("msr daifclr, #2", options(nostack, preserves_flags)) };
 }
 
 /// Запретить IRQ (DAIF.I = 1).
 pub fn irq_disable() {
     // SAFETY: только маска прерываний.
-    unsafe { asm!("msr daifset, #2", options(nomem, nostack, preserves_flags)) };
+    unsafe { asm!("msr daifset, #2", options(nostack, preserves_flags)) };
 }
 
 /// IRQ замаскированы (DAIF.I = 1).
@@ -763,7 +773,7 @@ pub fn irq_save() -> u64 {
     let daif: u64;
     // SAFETY: чтение DAIF и маска IRQ.
     unsafe {
-        asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif, options(nomem, nostack, preserves_flags))
+        asm!("mrs {}, daif", "msr daifset, #2", out(reg) daif, options(nostack, preserves_flags))
     };
     daif
 }
@@ -771,7 +781,7 @@ pub fn irq_save() -> u64 {
 /// Вернуть DAIF, сохранённое `irq_save`.
 pub fn irq_restore(daif: u64) {
     // SAFETY: восстанавливается ранее прочитанное значение.
-    unsafe { asm!("msr daif, {}", in(reg) daif, options(nomem, nostack, preserves_flags)) };
+    unsafe { asm!("msr daif, {}", in(reg) daif, options(nostack, preserves_flags)) };
 }
 
 /// Ждать прерывания.

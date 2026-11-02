@@ -14,8 +14,10 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
-pub const HOST_CRATES: [&str; 12] = [
+pub const HOST_CRATES: [&str; 14] = [
     "aid-abi",
+    "aid-bootinfo",
+    "aid-acpidt",
     "aid-bootpkg",
     "aid-cap",
     "aid-sched",
@@ -116,10 +118,10 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             results.push(Json::obj().with("case", case.name).with("skipped", true));
             continue;
         }
-        if release && case.edu_pair {
+        if release && case.debug_only {
             r.warn(
                 "AID-TST-0007",
-                format!("{}: aid.pci_rid_mask — только у отладочного ядра", case.name),
+                format!("{}: кейс только для отладочного ядра", case.name),
             );
             results.push(Json::obj().with("case", case.name).with("skipped", true));
             continue;
@@ -144,7 +146,11 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             append: run::bootargs(Some(case.selftest), false, case.append),
             timeout: Duration::from_secs(90),
             initrd: Some(package.clone()),
-            console: run::console_files(root),
+            console: if case.acpi {
+                None
+            } else {
+                run::console_files(root)
+            },
             disk: if case.uefi {
                 None
             } else {
@@ -153,6 +159,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             smmu: case.smmu,
             edu_pair: case.edu_pair,
             reboot: case.esp_log,
+            acpi: case.acpi,
             ..Machine::default()
         };
         let esp = root

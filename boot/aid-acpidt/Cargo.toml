@@ -1,0 +1,10 @@
+[package]
+name = "aid-acpidt"
+description = "AID: мост ACPI → DT для aid-boot (ADR 044) — разбор статических таблиц ACPI и запись FDT без unsafe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+aid-fdt = { path = "../../kernel/fdt" }

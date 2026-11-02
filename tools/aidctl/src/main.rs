@@ -64,6 +64,7 @@ const USAGE: &str = "\
   --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
   --release   --selftest brk,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (60)
   --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
+  --acpi (путь UEFI, прошивка в режиме ACPI: дерево строит aid-boot из таблиц, ADR 044)
   --smmu (SMMUv3 и устройство edu на PCIe; с --selftest …,smmu — проверка DMA через домен)
   --edu-pair (SMMUv3 и две функции edu с общим StreamID и DeviceID: aid.pci_rid_mask=0xfff8)
   --esp-log (путь UEFI с aid.log=esp: журнал ядра в ОЗУ, тёплая перезагрузка, aid-boot
@@ -158,6 +159,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         smmu: args.flag("--smmu") || edu_pair,
         edu_pair,
         reboot: false,
+        acpi: args.flag("--acpi"),
     };
     if machine.smp == 0 || machine.smp > 512 {
         return Err(format!("--smp: {} (1..512)", machine.smp));
@@ -171,7 +173,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         selftest: args.value("--selftest")?,
         halt: args.flag("--halt"),
         echo,
-        uefi: args.flag("--uefi") || esp_log,
+        uefi: args.flag("--uefi") || esp_log || machine.acpi,
         esp_log,
         machine,
     })
@@ -486,11 +488,11 @@ fn check_fuzz(r: &mut Report) {
             .filter(|e| e.name == name)
             .find_map(|e| e.get(key).map(str::to_string))
     };
-    let Some(seed) = find("fuzz", "seed") else {
+    let Some(seed) = find("@fuzz", "seed") else {
         r.error("AID-TST-0008", "нет строки @fuzz: фаззер не дошёл до итога");
         return;
     };
-    let num = |key: &str| find("fuzz", key).unwrap_or_else(|| "?".to_string());
+    let num = |key: &str| find("@fuzz", key).unwrap_or_else(|| "?".to_string());
     let mut problems = Vec::new();
     for key in ["odd", "bug"] {
         if num(key) != "0" {
@@ -498,8 +500,8 @@ fn check_fuzz(r: &mut Report) {
         }
     }
     // Зонд кода выхода потока (F11): расхождения — код ещё не записан, а `Dead` уже виден.
-    if let Some(m) = find("fuzz-race", "mismatches").filter(|m| m != "0") {
-        let probes = find("fuzz-race", "probes").unwrap_or_else(|| "?".to_string());
+    if let Some(m) = find("@fuzz-race", "mismatches").filter(|m| m != "0") {
+        let probes = find("@fuzz-race", "probes").unwrap_or_else(|| "?".to_string());
         problems.push(format!(
             "гонка кода выхода потока: {m} из {probes} (THREAD_INFO: DEAD раньше кода — thread::mark_dead)"
         ));

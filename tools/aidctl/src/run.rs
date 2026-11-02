@@ -28,7 +28,7 @@ impl Expected {
             Expected::Exception
         } else if names
             .iter()
-            .any(|n| matches!(*n, "panic" | "stackend" | "stackguard"))
+            .any(|n| matches!(*n, "panic" | "stackend" | "stackguard" | "lockrank"))
         {
             Expected::Panic
         } else {
@@ -161,8 +161,11 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         machine.reboot = true;
     }
     machine.initrd = Some(built.package.clone());
-    machine.console = console_files(root);
-    machine.disk = disk_file(root);
+    // Дерево из таблиц ACPI (ADR 044) устройств virtio-mmio не знает: они в DSDT.
+    if !machine.acpi {
+        machine.console = console_files(root);
+        machine.disk = disk_file(root);
+    }
     if opts.uefi {
         let esp = root.join("target").join("aidctl").join("esp");
         let paths = (built.image.as_path(), built.package.as_path());
@@ -224,7 +227,12 @@ pub fn check_esp_log(esp: &Path, r: &mut Report) {
         if !head.contains("state=done") || !head.contains("checksum=ok") {
             problems.push(format!("заголовок: {head}"));
         }
-        if !log.contains("@aid:done status=ok") {
+        // Итог — только событием ядра: строку `@aid:done …` в тексте программы (S3) не считать.
+        let done = log
+            .lines()
+            .filter_map(Event::parse)
+            .any(|e| e.name == "done" && e.get("status") == Some("ok"));
+        if !done {
             problems.push("в журнале нет @aid:done status=ok".to_string());
         }
     }
@@ -346,7 +354,7 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
             }
         }
     }
-    for (event, title) in [("ipc", "IPC ping-pong"), ("ipcx", "IPC между процессами")]
+    for (event, title) in [("@ipc", "IPC ping-pong"), ("@ipcx", "IPC между процессами")]
     {
         if let Some(ipc) = out.event(event) {
             let slow = match ipc.get("slow_ns") {
@@ -362,7 +370,7 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
             );
         }
     }
-    if let Some(ring) = out.event("ring") {
+    if let Some(ring) = out.event("@ring") {
         r.ok(
             "кольца",
             format!(

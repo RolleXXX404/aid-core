@@ -50,6 +50,9 @@ pub fn run() {
             if ok { "ok" } else { "fail" }
         );
     }
+    if tests & bootargs::SELFTEST_LOCKRANK != 0 {
+        lock_rank_violation();
+    }
     if tests & bootargs::SELFTEST_UNDEF != 0 {
         kprintln!("Самопроверка undef: ожидается отчёт о неопределённой инструкции");
         // SAFETY: UDF вызывает синхронное исключение; диспетчер завершит загрузку отчётом.
@@ -477,6 +480,19 @@ fn smmu_fault_paths(sid: u32) -> Result<(), &'static str> {
 }
 
 #[inline(never)]
+/// Заказанное нарушение порядка блокировок (`aid.selftest=lockrank`): старший ранг, затем
+/// младший — отладочное ядро обязано паниковать в `lock::enter` (кейс матрицы `lock-rank`).
+fn lock_rank_violation() {
+    use crate::lock::{SpinLock, rank};
+    static HIGH: SpinLock<()> = SpinLock::ranked(rank::CHANNEL, ());
+    static LOW: SpinLock<()> = SpinLock::ranked(rank::NEST, ());
+    kprintln!("Самопроверка lockrank: ожидается паника «порядок блокировок»");
+    let high = HIGH.lock();
+    let low = LOW.lock();
+    drop((low, high));
+    kprintln!("@aid:selftest name=lockrank result=fail reason=\"нарушение порядка не поймано\"");
+}
+
 fn selftest_panic() -> ! {
     panic!("самопроверка: намеренная паника")
 }

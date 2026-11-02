@@ -144,7 +144,8 @@ pub mod sys {
     pub const ASPACE_PROTECT: u64 = 39;
     /// Пустой процесс (8.2): адресное пространство без отображений, CSpace без
     /// capabilities, ни одного потока. x0 — `Process` создателя (MANAGE: пока вместо
-    /// пула домена), x1–x2 — имя для журнала (до 16 байт). x1 ← `Process` нового.
+    /// пула домена), x1–x2 — имя для журнала (1–16 байт `[A-Za-z0-9_.-]`, иначе
+    /// `INVALID_ARGS`). x1 ← `Process` нового.
     pub const PROCESS_CREATE: u64 = 40;
     /// Переместить capability в процесс: x0 — `Process` (MANAGE), x1 — дескриптор
     /// (TRANSFER). x1 ← дескриптор в CSpace того процесса. Процессу, которому ещё не

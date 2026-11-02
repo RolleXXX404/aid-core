@@ -388,6 +388,17 @@ impl Efi {
             .map(|t| t.vendor_table as u64)
     }
 
+    /// Окно в физическую память прошивки (таблицы ACPI): `None` — нулевой адрес или
+    /// переполнение.
+    pub fn phys(addr: u64, len: usize) -> Option<&'static [u8]> {
+        if addr == 0 || addr.checked_add(len as u64).is_none() {
+            return None;
+        }
+        // SAFETY: адрес — из таблиц прошивки (RSDP, XSDT); Boot Services отображают память
+        // тождественно, таблицы ACPI до выхода из них не меняются и не освобождаются.
+        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+    }
+
     /// DTB от прошивки (таблица конфигурации), проверенный по заголовку FDT.
     pub fn dtb(&self) -> Option<&'static [u8]> {
         let addr = self.config_table(&DTB_TABLE)?;

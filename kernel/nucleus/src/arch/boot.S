@@ -64,6 +64,11 @@
 
 // Режим H: ядро в EL2 с VHE (как arch::enter_vhe). Портит x3.
 .macro aid_vhe_setup
+    // Записи TLB режима EL2 (E2H = 0) от прошивки — пока E2H ещё 0: после него `tlbi alle2`
+    // бьёт уже по EL2&0 (находка 10 запуска на плате).
+    tlbi    alle2
+    dsb     nsh
+    isb
     aid_mov64 x3, {HCR_EL2_VHE}
     msr     hcr_el2, x3
     isb

@@ -1,0 +1,103 @@
+# CI AID Core (идея — курс DevOps и ginux: пирамида проверок на каждый push).
+# check — на push в main и PR: модульные тесты хоста, clippy, unsafe-audit и структурные
+# проверки aidctl, сборка образа (отладочная и release — ловит asm, компоновку и ветки
+# cfg(not(debug_assertions)), которых clippy не видит). qemu — интеграционная матрица QEMU
+# (TCG, 23 кейса): долгая, поэтому по расписанию и вручную (Actions → CI → Run workflow),
+# в Debian trixie — QEMU 10 и пути EDK2, как в среде разработки.
+# Внешних крейтов нет (Cargo.lock без registry) — проверка зависимостей не нужна; сторонних
+# действий тоже нет, `actions/*` закреплены по SHA; тулчейн закреплён версией.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "AID Labs/**"]
+  pull_request:
+    paths-ignore: ["**/*.md", "AID Labs/**"]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+# Push в main не отменяет идущую по расписанию или вручную матрицу: группы — по событию.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+env:
+  RUST_VERSION: "1.99.1"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Тулчейн Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy \
+            --target aarch64-unknown-none-softfloat --target aarch64-unknown-uefi
+          rustup default "$RUST_VERSION"
+      - name: cargo aidctl check
+        run: cargo aidctl check
+      - name: cargo aidctl build
+        run: cargo aidctl build
+      - name: cargo aidctl build --release
+        run: cargo aidctl build --release
+      - name: Отчёт aidctl
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aidctl-check
+          path: target/aidctl/last-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  qemu:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    timeout-minutes: 150
+    steps:
+      - name: QEMU, EDK2, binutils для aarch64
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            qemu-system-arm qemu-efi-aarch64 binutils-multiarch
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Тулчейн Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+            --profile minimal --default-toolchain "$RUST_VERSION" \
+            --target aarch64-unknown-none-softfloat --target aarch64-unknown-uefi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: addr2line читает ELF aarch64 (иначе бэктрейсы кейсов с падением без символов)
+        run: addr2line --help | grep -q elf64-littleaarch64
+      - name: cargo aidctl doctor
+        run: cargo aidctl doctor
+      - name: cargo aidctl test integ
+        run: cargo aidctl test integ
+      - name: Пропущенный кейс — провал (нет модели ЦП или прошивки в этом QEMU)
+        run: |
+          if grep -q '"skipped": *true' target/aidctl/last-report.json; then
+            echo "в матрице есть пропущенные кейсы"; exit 1
+          fi
+      - name: Отчёт и вывод консоли
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aidctl-integ
+          path: |
+            target/aidctl/last-report.json
+            target/aidctl/vcon.out
+            target/aidctl/esp-*/AID/*.TXT
+          if-no-files-found: ignore
+          retention-days: 14

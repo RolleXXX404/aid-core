@@ -139,7 +139,8 @@ pub fn release_held(obj: ObjRef) {
 }
 
 /// Порядок блокировок: сначала CSpace процесса, затем OBJECTS.
-pub static OBJECTS: SpinLock<KernelObjects> = SpinLock::new(KernelObjects::new());
+pub static OBJECTS: SpinLock<KernelObjects> =
+    SpinLock::ranked(crate::lock::rank::OBJECTS, KernelObjects::new());
 
 /// Счётчики аудита (10.8): отказы по причинам.
 pub struct Audit {

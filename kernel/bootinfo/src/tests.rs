@@ -129,7 +129,11 @@ fn log_region_round_trip_and_limits() {
         b.set_log(base, size);
         b.set_regions(core::iter::empty()).unwrap();
         b.finish();
-        assert_eq!(BootInfo::parse(&buf).unwrap().log(), None, "{base:#x} {size:#x}");
+        assert_eq!(
+            BootInfo::parse(&buf).unwrap().log(),
+            None,
+            "{base:#x} {size:#x}"
+        );
     }
 }
 
@@ -137,7 +141,10 @@ fn log_region_round_trip_and_limits() {
 fn memlog_header_parse_and_sum() {
     let h = memlog::header(100);
     let f = memlog::parse(&h, 100).unwrap();
-    assert_eq!((f.len, f.cap, f.sum, f.state), (0, 100, memlog::SUM_INIT, memlog::STATE_RUNNING));
+    assert_eq!(
+        (f.len, f.cap, f.sum, f.state),
+        (0, 100, memlog::SUM_INIT, memlog::STATE_RUNNING)
+    );
     // Места меньше, чем заявлено, длина больше места, чужая магия — не журнал.
     assert_eq!(memlog::parse(&h, 99), None);
     let mut long = h;
@@ -152,4 +159,58 @@ fn memlog_header_parse_and_sum() {
         memlog::sum(memlog::sum(memlog::SUM_INIT, b"ab"), b"c"),
         memlog::sum(memlog::SUM_INIT, b"abc")
     );
+}
+
+/// 70 разрозненных участков в 64 места: отброшены самые мелкие, но не те, где BootInfo, пакет
+/// и журнал; идущие подряд смежные — слиты до отбора (находка 7 запуска на плате).
+#[test]
+fn pack_ram_drops_smallest_but_keeps_boot_data() {
+    let mut map: Vec<(u64, u64)> = (0..70u64)
+        .map(|i| (0x1_0000_0000 + i * 0x100_0000, 0x10_0000 + i * 0x1000))
+        .collect();
+    // Самые мелкие участки — со страницей BootInfo (вверху карты) и смежная с ней пара.
+    map.push((0x9_0000_0000, 0x1000));
+    map.push((0x9_0000_1000, 0x1000));
+    let mut out = [(0u64, 0u64); 64];
+    let keep = [(0x9_0000_0800, 1), (0, 0), (0, 0)];
+    let (n, dropped) = pack_ram(map.iter().copied(), &mut out, &keep);
+    assert_eq!(n, 64);
+    assert_eq!(dropped, 71 - 64);
+    assert!(
+        out[..n].contains(&(0x9_0000_0000, 0x2000)),
+        "BootInfo со смежной страницей — на месте"
+    );
+    assert!(
+        out[..n].windows(2).all(|w| w[0].0 < w[1].0),
+        "по возрастанию адреса"
+    );
+    // Отброшены первые (самые мелкие) из 70.
+    assert!(!out[..n].iter().any(|&(b, _)| b == 0x1_0000_0000));
+    assert!(
+        out[..n]
+            .iter()
+            .any(|&(b, _)| b == 0x1_0000_0000 + 69 * 0x100_0000)
+    );
+}
+
+#[test]
+fn pack_ram_merges_and_fits() {
+    let map = [
+        (0x1000, 0x1000),
+        (0x2000, 0x1000),
+        (0x5000, 0),
+        (0x8000, 0x1000),
+    ];
+    let mut out = [(0u64, 0u64); 4];
+    assert_eq!(pack_ram(map.iter().copied(), &mut out, &[]), (2, 0));
+    assert_eq!(&out[..2], &[(0x1000, 0x2000), (0x8000, 0x1000)]);
+}
+
+/// Пустая запись `keep` (0, 0) участок по адресу 0 не защищает.
+#[test]
+fn pack_ram_empty_keep_protects_nothing() {
+    let map = [(0, 0x1000), (0x10_0000, 0x10_0000)];
+    let mut out = [(0u64, 0u64); 1];
+    assert_eq!(pack_ram(map.iter().copied(), &mut out, &[(0, 0)]), (1, 1));
+    assert_eq!(out[0], (0x10_0000, 0x10_0000));
 }

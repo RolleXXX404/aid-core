@@ -410,9 +410,21 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
                 a[2] = 0x7000_0000 & !15;
             }
         }
+        // Имя — чаще допустимое (`[A-Za-z0-9_.-]`, 1..=16): иначе процессов в пуле почти не
+        // будет; изредка один байт портится — проверка отказа (N2).
         sys::PROCESS_CREATE => {
+            const OK: &[u8] = b"abcxyzABZ019_.-";
+            let len = 1 + r.below(16) as usize;
+            for i in 0..len {
+                let mut b = OK[r.below(OK.len() as u64) as usize];
+                if r.below(16) == 0 {
+                    b = [b'\n', b' ', b'=', 0, 0xff][r.below(5) as usize];
+                }
+                // SAFETY: первые 16 байт своего куска буфера; его пишет только этот поток.
+                unsafe { (buf as *mut u8).add(i).write(b) };
+            }
             a[1] = buf;
-            a[2] = r.below(20);
+            a[2] = if r.below(8) == 0 { r.below(20) } else { len as u64 };
         }
         sys::HANDLE_GIVE => a[1] = pick_any(r),
         sys::MEMOBJ_CREATE => a[0] = r.size(),
