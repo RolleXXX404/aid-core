@@ -21,6 +21,9 @@ pub enum MapError {
     NotMapped,
     /// Смена атрибутов задела бы часть блока.
     WouldSplit,
+    /// Физический адрес не помещается в дескриптор (выше 48 бит): маска молча обрезала бы его
+    /// до чужой памяти (MDI-09).
+    OutOfRange,
 }
 
 /// Дерево таблиц одного регистра TTBR.
@@ -58,6 +61,10 @@ impl Mapper {
         let mask = g.size() - 1;
         if va & mask != 0 || pa & mask != 0 || size & mask != 0 {
             return Err(MapError::Misaligned);
+        }
+        let last = pa.checked_add(size.saturating_sub(1)).ok_or(MapError::OutOfRange)?;
+        if (pa | last) & !(crate::pte::OA_MASK | 0xfff) != 0 {
+            return Err(MapError::OutOfRange);
         }
         let start = g.start_level(self.va_bits);
         let mut off = 0;
@@ -319,6 +326,22 @@ pub(crate) mod tests {
 
     const LINEAR: u64 = 0xffff_8000_0000_0000;
     const IMAGE: u64 = 0xffff_c000_0000_0000;
+
+    /// Адрес выше 48 бит не обрезается маской дескриптора, а отвергается (MDI-09).
+    #[test]
+    fn physical_address_beyond_descriptor_is_refused() {
+        let g = Granule::K4;
+        let mut s = VecStore::new(g);
+        let m = Mapper::new(&mut s, g, 48).unwrap();
+        let high = 1u64 << 48;
+        assert_eq!(m.map(&mut s, LINEAR, high, 0x1000, Attrs::DATA), Err(MapError::OutOfRange));
+        assert_eq!(
+            m.map(&mut s, LINEAR, high - 0x1000, 0x2000, Attrs::DATA),
+            Err(MapError::OutOfRange),
+            "хвост за пределом"
+        );
+        assert_eq!(m.translate(&s, LINEAR), None, "ничего не отображено");
+    }
 
     #[test]
     fn linear_map_uses_blocks() {

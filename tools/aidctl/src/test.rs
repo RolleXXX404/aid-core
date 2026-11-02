@@ -163,6 +163,16 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             acpi: case.acpi,
             ..Machine::default()
         };
+        // Файлы консоли и диска не созданы — кейс провален, а не тихо без проверок сервисов
+        // (S10; ACPI — без консоли и диска нарочно, UEFI — без диска).
+        if (!case.acpi && machine.console.is_none()) || (!case.uefi && machine.disk.is_none()) {
+            r.error(
+                "AID-ENV-0011",
+                format!("{}: не созданы файлы консоли или образ диска", case.name),
+            );
+            results.push(Json::obj().with("case", case.name).with("ok", false));
+            continue;
+        }
         let esp = root
             .join("target")
             .join("aidctl")

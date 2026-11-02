@@ -111,6 +111,34 @@ impl Iterator for RegIter<'_> {
     }
 }
 
+/// Окно моста PCI из `ranges`: флаги (ячейка `phys.hi`), адрес PCI, адрес ЦП, размер.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciRange {
+    pub flags: u32,
+    pub pci: u64,
+    pub cpu: u64,
+    pub size: u64,
+}
+
+/// Записи `ranges` моста PCI (адрес PCI — 3 ячейки): `parent` — `#address-cells` родителя,
+/// `size` — `#size-cells` моста. Ячеек вне 1..=2 (недоверенный DT) — ни одной записи; окна
+/// нулевого размера и с переполнением конца (адрес PCI или ЦП + размер) пропускаются.
+pub fn pci_ranges(value: &[u8], parent: u32, size: u32) -> impl Iterator<Item = PciRange> + '_ {
+    let ok = (1..=2).contains(&parent) && (1..=2).contains(&size);
+    let (pa, sz) = (parent as usize, size as usize);
+    let entry = (3 + pa + sz) * 4;
+    value
+        .chunks_exact(entry)
+        .take_while(move |_| ok)
+        .map(move |c| PciRange {
+            flags: be32(c, 0).unwrap_or(0),
+            pci: read_cells(&c[4..12], 2),
+            cpu: read_cells(&c[12..12 + pa * 4], pa),
+            size: read_cells(&c[12 + pa * 4..], sz),
+        })
+        .filter(|r| r.size != 0 && r.pci.checked_add(r.size).is_some() && r.cpu.checked_add(r.size).is_some())
+}
+
 /// Число из `n` ячеек (старшая — первой).
 pub fn read_cells(bytes: &[u8], n: usize) -> u64 {
     (0..n).fold(0u64, |acc, i| {

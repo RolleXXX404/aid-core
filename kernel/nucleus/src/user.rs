@@ -171,6 +171,12 @@ fn map_zeroed(
 /// Загрузить проверенную программу в новое адресное пространство: дерево, точка входа
 /// и число занятых кадров (страницы и таблицы). При сбое всё занятое возвращается.
 fn load(prog: &Program<'_>) -> Result<(Mapper, u64, u64), &'static str> {
+    // Образ — ниже окна отображений программы (`vm::MAP_BASE`): адреса сегментов из ELF
+    // недоверенные, `IMAGE_BASE + vaddr` не должен ни переполниться, ни залезть в окно (MDI-08).
+    let (_, hi) = prog.span();
+    if IMAGE_BASE.checked_add(hi).is_none_or(|end| end > aid_abi::vm::MAP_BASE) {
+        return Err("образ программы вне её окна адресов");
+    }
     let mm = mm::state();
     let mut s = store();
     let mapper =
@@ -219,7 +225,8 @@ fn fill(
         copy_in(
             &mapper,
             IMAGE_BASE + offset,
-            &(IMAGE_BASE + addend).to_le_bytes(),
+            // RELATIVE — по модулю 2⁶⁴: это лишь данные программы (MDI-08).
+            &IMAGE_BASE.wrapping_add(addend).to_le_bytes(),
         )?;
     }
     map_zeroed(
@@ -230,6 +237,7 @@ fn fill(
         STACK_TOP,
         Attrs::USER_DATA,
     )?;
+    // Точка входа — внутри исполняемого сегмента (`Program::parse`), образ — ниже `MAP_BASE`.
     Ok(IMAGE_BASE + prog.entry)
 }
 
@@ -363,7 +371,7 @@ fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
 /// освобождения, которые нельзя было сделать под блокировками CSpace и таблицы
 /// объектов, и процессы без последней capability.
 ///
-/// Проверка — встроенная (два атомарных слова), разбор — отдельной функцией: после каждой
+/// Проверка — встроенная (три атомарных слова), разбор — отдельной функцией: после каждой
 /// операции кольца и каждого вызова работы обычно нет (AID Labs, H9).
 #[inline(always)]
 pub fn deferred_work() {
@@ -375,7 +383,29 @@ pub fn deferred_work() {
 #[inline(never)]
 fn deferred_slow() {
     cap::drain_deferred();
+    run_teardowns();
     process::reap();
+}
+
+/// Отложенный разбор доменов DMA и векторов прерываний (MDI-12) — без блокировок.
+pub fn run_teardowns() {
+    cap::TEARDOWN_ACTIVE.fetch_add(1, Ordering::SeqCst);
+    if cap::take_teardown() {
+        crate::dma::teardown();
+        crate::dev::teardown_irqs();
+    }
+    cap::TEARDOWN_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Довести отложенный разбор до конца — и тот, что идёт сейчас на другом ЦП-ядре: перед
+/// событием о завершении процесса, итогами init и взятием устройства (иначе ложный `BUSY`).
+/// Ожидание ограничено: при неисполняющей SMMU разбор долог, взятие тогда просто откажет.
+pub fn settle_teardowns() {
+    run_teardowns();
+    let deadline = arch::counter().saturating_add(2 * arch::counter_freq());
+    while cap::TEARDOWN_ACTIVE.load(Ordering::SeqCst) != 0 && arch::counter() < deadline {
+        core::hint::spin_loop();
+    }
 }
 
 /// Текущий поток и его процесс.
@@ -513,6 +543,8 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         return;
     };
     arch::disable_ttbr0();
+    // Итоги — после отложенного разбора доменов и векторов init: иначе счётчики их ещё видят.
+    settle_teardowns();
     let revokers = OBJECTS.lock().live_revokers();
     let n = |c: &core::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
     let st = sched::stats();
@@ -2421,6 +2453,8 @@ fn ring_create(pid: u32, mo: u64, entries: u64) -> Result<[u64; 4], Error> {
 /// Взять устройство: capability на его регистры, на его прерывание и — у устройства за
 /// SMMU — на его домен DMA.
 fn device_claim(pid: u32, devs: u64, index: u64, dma: u64) -> Result<[u64; 4], Error> {
+    // Устройство прежнего владельца свободно только после разбора его домена и линии (MDI-12).
+    settle_teardowns();
     lookup(pid, devs, ObjKind::Devices, Rights::MANAGE)?;
     // Право доверенного DMA — явное решение политики для функции PCI мимо SMMU.
     let trusted = dma != 0;

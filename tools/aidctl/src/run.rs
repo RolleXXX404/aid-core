@@ -171,6 +171,12 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     if !machine.acpi {
         machine.console = console_files(root);
         machine.disk = disk_file(root);
+        // Не создались — проверки сервисов молча пропустились бы (S10). На пути UEFI диск не
+        // подключается (EDK2 искал бы на нём загрузчик).
+        if machine.console.is_none() || (machine.disk.is_none() && !opts.uefi) {
+            r.error("AID-ENV-0011", "не созданы файлы консоли или образ диска в target/aidctl");
+            return r;
+        }
     }
     if opts.uefi {
         let esp = root.join("target").join("aidctl").join("esp");
@@ -397,6 +403,11 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
                 "ожидался сбой самопроверки, а загрузка завершилась штатно",
             );
         }
+        // Чистый прогон — это и проверки init: без его выхода зелёного итога нет (S4).
+        Some("ok") if out.events_named("init").all(|e| e.get("exit").is_none()) => {
+            r.error("AID-RUN-0008", "init не запустился или не завершился: нет @aid:init exit")
+                .details = tail;
+        }
         Some("ok") => r.ok("загрузка", boot_summary(out)),
         Some(_) => {}
         None if out.timed_out => {
@@ -598,10 +609,30 @@ pub const CONSOLE_MARKERS: [&str; 6] = [
     "AID: консоль virtio работает",
     "AID: консоль после перезапуска драйвера",
     "оболочка AID",
-    "привет из оболочки",
+    CONSOLE_ECHO,
     "время работы:",
     "до свидания",
 ];
+
+/// Маркеры, которых нет в выводе консоли. Ответ `echo` — только отдельной строкой: в выводе
+/// есть и эхо набранной команды (`echo привет из оболочки`), и по нему маркер нашёлся бы,
+/// даже если команда не сработала (S9).
+fn console_missing(text: &str) -> Vec<&'static str> {
+    CONSOLE_MARKERS
+        .iter()
+        .copied()
+        .filter(|&m| {
+            if m == CONSOLE_ECHO {
+                !text.lines().any(|l| l.trim() == m)
+            } else {
+                !text.contains(m)
+            }
+        })
+        .collect()
+}
+
+/// Ответ оболочки на `echo` из сценария.
+const CONSOLE_ECHO: &str = "привет из оболочки";
 
 /// Проверить вывод virtio-console после запуска.
 pub fn check_console(root: &Path, console: &Option<(PathBuf, PathBuf)>, r: &mut Report) {
@@ -609,11 +640,7 @@ pub fn check_console(root: &Path, console: &Option<(PathBuf, PathBuf)>, r: &mut 
         return;
     };
     let text = std::fs::read_to_string(output).unwrap_or_default();
-    let missing: Vec<&str> = CONSOLE_MARKERS
-        .iter()
-        .copied()
-        .filter(|m| !text.contains(m))
-        .collect();
+    let missing = console_missing(&text);
     if missing.is_empty() {
         r.ok(
             "virtio-console",
@@ -650,11 +677,34 @@ mod tests {
     }
 
     #[test]
+    fn console_echo_counts_only_as_its_own_line() {
+        let script_echo_only = "aid> echo привет из оболочки\n";
+        assert!(console_missing(script_echo_only).contains(&CONSOLE_ECHO));
+        let replied = "aid> echo привет из оболочки\nпривет из оболочки\n";
+        assert!(!console_missing(replied).contains(&CONSOLE_ECHO));
+    }
+
+    #[test]
+    fn clean_boot_without_init_exit_is_an_error() {
+        let lines = ["@aid:init start elf_bytes=1", "@aid:done status=ok"];
+        let out = Outcome {
+            events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            exit: Some(0),
+            ..Outcome::default()
+        };
+        let mut r = Report::new("run");
+        analyze(Path::new("/"), Path::new("/nonexistent.elf"), &out, Expected::Clean, &mut r);
+        assert!(r.findings.iter().any(|f| f.code == "AID-RUN-0008"));
+    }
+
+    #[test]
     fn analyze_clean_boot_and_panic() {
         let lines = [
             "@aid:boot ver=0.1.0 image=A0 entry_el=2 mode=K el=1",
             "@aid:hw cores=4 probed=4 clusters=1 classes=1 sys_level=A0",
             "@aid:selftest name=brk result=ok",
+            "@aid:init exit=0",
             "@aid:done status=ok",
         ];
         let out = Outcome {

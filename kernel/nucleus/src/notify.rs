@@ -31,6 +31,10 @@ pub const RING_WAITERS: usize = 8;
 
 const FREE: u32 = 0;
 const LIVE: u32 = 1;
+/// Последняя ссылка ушла, ждущие разбираются (N3): новых заявок нет — `PEER_CLOSED`.
+const CLOSING: u32 = 2;
+/// Слот занят, поля и поколение ещё не обновлены (N6): события и заявки его не видят.
+const INIT: u32 = 3;
 
 #[derive(Clone, Copy)]
 struct RingWait {
@@ -166,7 +170,7 @@ fn get(id: u32) -> Option<&'static Notification> {
 pub fn create() -> Option<u32> {
     for (id, n) in TABLE.iter().enumerate() {
         if n.state
-            .compare_exchange(FREE, LIVE, Ordering::AcqRel, Ordering::Relaxed)
+            .compare_exchange(FREE, INIT, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
             {
@@ -179,6 +183,8 @@ pub fn create() -> Option<u32> {
                 w.generation = w.generation.wrapping_add(1);
             }
             n.refs.store(1, Ordering::Release);
+            // Видно — только с новым поколением и чистыми полями (N6).
+            n.state.store(LIVE, Ordering::Release);
             return Some(id as u32);
         }
     }
@@ -198,6 +204,12 @@ pub fn release(id: u32) {
     };
     if n.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
+    }
+    // Под блокировкой слова: заявка, которую событие вынуло и ставит обратно (`wait_ring`),
+    // либо встала до этого и будет разобрана ниже, либо увидит `CLOSING` (N3).
+    {
+        let _w = n.w.lock();
+        n.state.store(CLOSING, Ordering::Release);
     }
     loop {
         let waiter =
@@ -295,9 +307,11 @@ pub fn wait_bits(id: u32, me: u32) -> Result<Flow, Error> {
 /// (`None`), и завершение положит в кольцо тот, кто выставит биты. `generation` — заявка
 /// возвращается в очередь после доставки: только к тому же уведомлению.
 fn wait_ring(id: u32, generation: Option<u32>, origin: Origin) -> Result<Option<u64>, Error> {
-    let n = get(id).ok_or(Error::PeerClosed)?;
+    let n = TABLE.get(id as usize).ok_or(Error::PeerClosed)?;
     let mut w = n.w.lock();
-    if generation.is_some_and(|g| g != w.generation) {
+    // Состояние — под блокировкой слова (N3): `release` ставит `CLOSING` под ней же, так что
+    // заявка либо встала до этого и будет разобрана, либо видит отказ.
+    if n.state.load(Ordering::Acquire) != LIVE || generation.is_some_and(|g| g != w.generation) {
         return Err(Error::PeerClosed);
     }
     if w.bits != 0 {
@@ -378,11 +392,29 @@ pub fn selftest() -> Result<(), &'static str> {
         } else if rearm.is_ok() || n.w.lock().rings.iter().any(|r| r.used) {
             Err("заявка с прежним поколением встала к пересозданному уведомлению")
         } else {
-            Ok(())
+            closing_check(n, id)
         }
     };
     release(again);
     r
+}
+
+/// N3, N6: заявка, которую событие ставит обратно во время разбора (`CLOSING`), не встаёт —
+/// иначе разбор её бы уже не увидел; занимаемый слот (`INIT`) не видит события.
+fn closing_check(n: &Notification, id: u32) -> Result<(), &'static str> {
+    n.state.store(CLOSING, Ordering::Release);
+    let rearm = wait_ring(id, None, Origin::NONE);
+    let stuck = n.w.lock().rings.iter().any(|r| r.used);
+    n.state.store(INIT, Ordering::Release);
+    let signalled = signal(id, 4).is_ok();
+    n.state.store(LIVE, Ordering::Release);
+    if rearm.is_ok() || stuck {
+        Err("заявка встала к уведомлению во время разбора")
+    } else if signalled {
+        Err("событие попало в занимаемый слот уведомления")
+    } else {
+        Ok(())
+    }
 }
 
 /// Снятие потока: убрать из очереди ждущих.

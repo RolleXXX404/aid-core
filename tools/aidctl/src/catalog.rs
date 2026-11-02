@@ -77,6 +77,12 @@ pub const CATALOG: &[Entry] = &[
         fix: "rustup target add aarch64-unknown-uefi",
     },
     Entry {
+        code: "AID-ENV-0011",
+        title: "не созданы файлы консоли или образ диска",
+        why: "Без них машина идёт без virtio-console или virtio-blk, init пропускает проверки сервисов, и прогон позеленел бы без них (S10).",
+        fix: "Проверить место и права в target/aidctl (vcon.in, vcon.out, vblk.img).",
+    },
+    Entry {
         code: "AID-BLD-0001",
         title: "сборка не удалась",
         why: "cargo вернул ошибку; в находке — первые строки с ошибками.",
@@ -214,6 +220,12 @@ pub const CATALOG: &[Entry] = &[
         title: "программа подделала машинную строку журнала",
         why: "Машинные строки @aid: пишет только ядро; если текст программы (DEBUG_WRITE) начал свою строку, программа может подделать любой итог прогона.",
         fix: "Проверить экранирование в debug_write (console::Escaped) и Quoted: перевод строки и управляющие символы не должны уходить в журнал как есть.",
+    },
+    Entry {
+        code: "AID-RUN-0008",
+        title: "init не запустился или не завершился",
+        why: "Загрузка дошла до @aid:done status=ok, но события @aid:init exit нет: проверки init не выполнялись, а итог был бы зелёным (S4).",
+        fix: "Найти в журнале @aid:init start и сообщения загрузочного пакета; проверить, что init есть в target/aid/boot.pkg.",
     },
     Entry {
         code: "AID-CRS-0001",

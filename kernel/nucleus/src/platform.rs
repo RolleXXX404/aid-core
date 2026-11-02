@@ -96,9 +96,13 @@ pub struct PciHost {
 /// Поверх маски из DT — `aid.pci_rid_mask` отладочного ядра.
 fn map_rid(map: &[IommuMap], mask: u32, rid: u32) -> Option<(u32, u32)> {
     let rid = rid & mask & crate::bootargs::pci_rid_mask().unwrap_or(u32::MAX);
-    map.iter()
-        .find(|m| rid.wrapping_sub(m.rid_base) < m.len)
-        .map(|m| (m.smmu, m.sid_base.wrapping_add(rid - m.rid_base)))
+    // Номер ниже базы записи не её (как `of_map_id` в Linux), и вычитание не уходит ниже нуля
+    // при огромной длине из DT.
+    map.iter().find_map(|m| {
+        rid.checked_sub(m.rid_base)
+            .filter(|&d| d < m.len)
+            .map(|d| (m.smmu, m.sid_base.wrapping_add(d)))
+    })
 }
 
 impl PciHost {
@@ -406,8 +410,11 @@ fn find_pci_hosts(fdt: &Fdt<'static>) -> ([PciHost; MAX_PCI_HOSTS], usize) {
             coherent: node.property("dma-coherent").is_some(),
             ..PciHost::default()
         };
-        // Шин не больше, чем покрывает окно ECAM (1 МиБ на шину).
+        // Шин не больше, чем покрывает окно ECAM (1 МиБ на шину); меньше одной — не мост.
         let buses = (ecam_size >> 20).min(256) as u32;
+        if buses == 0 {
+            continue;
+        }
         let (start, end) = node
             .property("bus-range")
             .map(|p| {
@@ -419,20 +426,15 @@ fn find_pci_hosts(fdt: &Fdt<'static>) -> ([PciHost; MAX_PCI_HOSTS], usize) {
             continue;
         }
         h.bus_start = start as u8;
-        h.bus_end = end.min(start + buses - 1).min(255) as u8;
-        // `ranges`: (флаги, адрес PCI — 2 ячейки) (адрес ЦП) (размер).
+        h.bus_end = end.min(start.saturating_add(buses - 1)).min(255) as u8;
+        // `ranges`: (флаги, адрес PCI — 2 ячейки) (адрес ЦП) (размер); ячейки — недоверенные
+        // (`aid_fdt::pci_ranges` берёт только 1..=2, MDI-07).
         let (child, parent) = (node.cells(), node.parent_cells());
         if let Some(ranges) = node.property("ranges")
             && child.address == 3
         {
-            let entry = (child.address + parent.address + child.size) as usize * 4;
-            for chunk in ranges.value.chunks_exact(entry.max(4)) {
-                let flags = aid_fdt::read_cells(&chunk[0..4], 1) as u32;
-                let pci = aid_fdt::read_cells(&chunk[4..12], 2);
-                let pa_end = 12 + parent.address as usize * 4;
-                let cpu = aid_fdt::read_cells(&chunk[12..pa_end], parent.address as usize);
-                let size = aid_fdt::read_cells(&chunk[pa_end..], child.size as usize);
-                let w = PciWindow { pci, cpu, size };
+            for r in aid_fdt::pci_ranges(ranges.value, parent.address, child.size) {
+                let (flags, w) = (r.flags, PciWindow { pci: r.pci, cpu: r.cpu, size: r.size });
                 match (flags >> 24) & 3 {
                     2 if h.mem32.size == 0 && flags & (1 << 30) == 0 => h.mem32 = w,
                     3 if h.mem64.size == 0 => h.mem64 = w,

@@ -127,6 +127,12 @@ fn choose_granule(system: FeatureSet) -> Granule {
     }
 }
 
+/// Предел физических адресов ЦП-ядра (ID_AA64MMFR0.PARange, не выше 48 бит — как IPS в TCR).
+fn pa_limit(mmfr0: u64) -> u64 {
+    const BITS: [u32; 6] = [32, 36, 40, 42, 44, 48];
+    1u64 << BITS[(mmfr0 & 0xf).min(5) as usize]
+}
+
 /// TCR: обе половины WB-кэшируемые и inner shareable, PA по возможностям ЦП-ядра
 /// (не больше 48 бит — 52-битные дескрипторы LPA2 пока не используются).
 fn tcr_value(g: Granule, va_bits: u32, boot: &IdRegs, system: FeatureSet) -> u64 {
@@ -159,10 +165,24 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
         Err(e) => panic!("DTB: {e}"),
     };
 
-    // Физическая карта: ОЗУ минус образ, DTB и резервы прошивки.
+    // Физическая карта: ОЗУ минус образ, DTB и резервы прошивки. ОЗУ выше предела PA ЦП-ядра
+    // отбрасывается: адрес обрезался бы маской дескриптора до чужой памяти (MDI-09).
+    let limit = pa_limit(arch::read_id_regs().mmfr0);
     let mut ram = RangeSet::new();
+    let mut beyond = 0u64;
     for &(base, size) in boot.platform.memory() {
-        add(&mut ram, range(base, size).align_inward(gsize));
+        let r = range(base, size);
+        let fit = Range {
+            start: r.start.min(limit),
+            end: r.end.min(limit),
+        };
+        beyond = beyond.saturating_add(r.size() - fit.size());
+        add(&mut ram, fit.align_inward(gsize));
+    }
+    if beyond != 0 {
+        kprintln!(
+            "Память выше предела физических адресов ЦП-ядра ({limit:#x}) отброшена: {beyond:#x} байт"
+        );
     }
     let [(text, rodata), (_, data), (_, image_end)] = arch::image_sections();
     let mut reserved = RangeSet::new();
@@ -303,18 +323,21 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
     // Консоль: окно MMIO ядра и тождественно — чтобы печать работала и во время перехода.
     let mut mmio_next = MMIO_BASE;
     let mut uart_va = 0;
+    // UART вне досягаемости (адрес из DT выше предела) — без него, а не отказ загрузки: журнал
+    // в ОЗУ и экран остаются; печать в него выключается сразу, до смены таблиц.
     if let Some(uart) = boot.platform.uart {
         let page = align_down(uart, gsize);
-        check(
-            kernel.map(&mut store, mmio_next, page, gsize, Attrs::DEVICE),
-            "MMIO",
-        );
-        check(
-            idmap.map(&mut store, page, page, gsize, Attrs::DEVICE),
-            "MMIO тождественно",
-        );
-        uart_va = (mmio_next + (uart - page)) as usize;
-        mmio_next += gsize;
+        let va = mmio_next;
+        let in_kernel = kernel.map(&mut store, va, page, gsize, Attrs::DEVICE).is_ok();
+        if in_kernel {
+            // Окно занято, даже если тождественно не вышло: следующие отображения — дальше.
+            mmio_next += gsize;
+        }
+        if in_kernel && idmap.map(&mut store, page, page, gsize, Attrs::DEVICE).is_ok() {
+            uart_va = (va + (uart - page)) as usize;
+        } else {
+            crate::console::init_pl011(0);
+        }
     }
     // Буфер журнала (путь UEFI, `aid.log=esp`) — тоже окном ядра и тождественно, мимо кэша:
     // перезагрузка не обязана сбросить кэш в ОЗУ, а журнал должен её пережить.

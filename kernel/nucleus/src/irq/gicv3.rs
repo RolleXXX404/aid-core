@@ -236,11 +236,16 @@ impl GicV3 {
             if typer & TYPER_LAST != 0 {
                 break;
             }
-            off += match (self.stride, typer & TYPER_VLPIS != 0) {
+            let step = match (self.stride, typer & TYPER_VLPIS != 0) {
                 (0, true) => 0x4_0000,
                 (0, false) => 0x2_0000,
                 (s, _) => s,
             };
+            // Шаг из DT — недоверенный: переполнение конца — конец поиска.
+            let Some(next) = off.checked_add(step) else {
+                break;
+            };
+            off = next;
         }
         Err("GICv3: не найден редистрибьютор этого ЦП-ядра")
     }

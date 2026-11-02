@@ -34,6 +34,7 @@ pub enum ElfError {
     Interpreter,
     TooManySegments,
     BadRelocation,
+    BadEntry,
 }
 
 impl ElfError {
@@ -49,6 +50,7 @@ impl ElfError {
             ElfError::Interpreter => "PT_INTERP: динамического загрузчика нет",
             ElfError::TooManySegments => "слишком много сегментов",
             ElfError::BadRelocation => "релокация не R_AARCH64_RELATIVE или вне образа",
+            ElfError::BadEntry => "точка входа вне исполняемого сегмента",
         }
     }
 }
@@ -161,7 +163,17 @@ impl<'a> Program<'a> {
                         .ok_or(ElfError::TooManySegments)? = seg;
                     p.count += 1;
                 }
-                PT_DYNAMIC => dynamic = Some(seg),
+                // Таблица DT_* читается из файла — тоже в его пределах (MDI-08).
+                PT_DYNAMIC => {
+                    let in_file = seg
+                        .offset
+                        .checked_add(seg.filesz)
+                        .is_some_and(|e| e <= data.len() as u64);
+                    if !in_file {
+                        return Err(ElfError::BadSegment);
+                    }
+                    dynamic = Some(seg);
+                }
                 PT_INTERP => return Err(ElfError::Interpreter),
                 PT_GNU_STACK if flags & PF_X != 0 => return Err(ElfError::ExecStack),
                 _ => {}
@@ -176,6 +188,14 @@ impl<'a> Program<'a> {
                 return Err(ElfError::Overlap);
             }
         }
+        // Точка входа — внутри исполняемого сегмента: тогда и `IMAGE_BASE + entry` у загрузчика
+        // в пределах образа (MDI-08).
+        if !p
+            .segments()
+            .any(|s| s.flags & PF_X != 0 && s.vaddr <= entry && entry < s.end())
+        {
+            return Err(ElfError::BadEntry);
+        }
         if let Some(d) = dynamic {
             p.rela = p.find_rela(d)?;
         }
@@ -186,9 +206,11 @@ impl<'a> Program<'a> {
     fn find_rela(&self, dynamic: Segment) -> Result<Option<(usize, usize)>, ElfError> {
         let t = ElfError::Truncated;
         let (mut rela, mut size, mut ent) = (None, 0u64, 24u64);
+        // Сегмент в пределах файла (проверено при разборе): сложения не переполняются.
         let start = dynamic.offset as usize;
+        let end = start + dynamic.filesz as usize;
         let mut off = start;
-        while off + 16 <= start.saturating_add(dynamic.filesz as usize) {
+        while off + 16 <= end {
             let tag = u64_at(self.data, off).ok_or(t)?;
             let val = u64_at(self.data, off + 8).ok_or(t)?;
             match tag {
@@ -204,9 +226,10 @@ impl<'a> Program<'a> {
         if ent != 24 {
             return Err(ElfError::BadRelocation);
         }
+        let end = addr.checked_add(size).ok_or(ElfError::BadRelocation)?;
         let seg = self
             .segments()
-            .find(|s| s.vaddr <= addr && addr + size <= s.vaddr + s.filesz)
+            .find(|s| s.vaddr <= addr && end <= s.vaddr + s.filesz)
             .ok_or(ElfError::BadRelocation)?;
         let file_off = (addr - seg.vaddr + seg.offset) as usize;
         // Все релокации — RELATIVE и указывают внутрь образа.
@@ -215,7 +238,8 @@ impl<'a> Program<'a> {
             let e = file_off + i * 24;
             let r_offset = u64_at(self.data, e).ok_or(t)?;
             let info = u64_at(self.data, e + 8).ok_or(t)?;
-            if info as u32 != R_AARCH64_RELATIVE || r_offset < lo || r_offset + 8 > hi {
+            let inside = r_offset >= lo && r_offset.checked_add(8).is_some_and(|e| e <= hi);
+            if info as u32 != R_AARCH64_RELATIVE || !inside {
                 return Err(ElfError::BadRelocation);
             }
         }
@@ -338,6 +362,28 @@ mod tests {
             Program::parse(&outside).err(),
             Some(ElfError::BadRelocation)
         );
+    }
+
+    /// Значения, у которых сложение переполнилось бы (MDI-08): отказ, а не паника.
+    #[test]
+    fn overflowing_fields_are_refused() {
+        let base = build(PF_R | PF_X, &[(0x1_0008, R_AARCH64_RELATIVE, 0x40)], &[]);
+        // DT_RELASZ огромный: addr + size переполнил бы u64.
+        let mut big = base.clone();
+        big[0x1100 + 16 + 8..0x1100 + 16 + 16].copy_from_slice(&(u64::MAX - 0x100).to_le_bytes());
+        assert_eq!(Program::parse(&big).err(), Some(ElfError::BadRelocation));
+        // r_offset у конца адресов: r_offset + 8 переполнил бы u64.
+        let edge = build(PF_R | PF_X, &[(u64::MAX - 4, R_AARCH64_RELATIVE, 0)], &[]);
+        assert_eq!(Program::parse(&edge).err(), Some(ElfError::BadRelocation));
+        // Точка входа вне исполняемого сегмента (в данных) — отказ.
+        let mut data_entry = base.clone();
+        data_entry[24..32].copy_from_slice(&0x1_0010u64.to_le_bytes());
+        assert_eq!(Program::parse(&data_entry).err(), Some(ElfError::BadEntry));
+        // PT_DYNAMIC вне файла (смещение у конца usize).
+        let mut far = base.clone();
+        let ph_dyn = 0x40 + 2 * 56;
+        far[ph_dyn + 8..ph_dyn + 16].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        assert_eq!(Program::parse(&far).err(), Some(ElfError::BadSegment));
     }
 
     #[test]

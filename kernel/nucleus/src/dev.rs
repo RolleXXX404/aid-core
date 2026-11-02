@@ -174,6 +174,7 @@ pub fn init(p: &Platform, io: &Io) -> usize {
         } else {
             0
         };
+        quiesce_root_bus(&ecam, host);
         hosts[h] = Some(Host {
             ecam,
             host: *host,
@@ -483,15 +484,48 @@ pub fn retain_irq(i: u32) {
 /// Последняя capability на прерывание: линия выключается (у функции PCI — MSI и вектор
 /// ITS), привязка снимается.
 pub fn release_irq(i: u32) {
+    let Some(c) = CLAIMS.get(i as usize) else {
+        return;
+    };
+    {
+        let mut c = c.lock();
+        if c.irq_refs > 1 {
+            c.irq_refs -= 1;
+            return;
+        }
+        if c.irq_refs == 0 {
+            return;
+        }
+    }
+    // Последняя ссылка: снятие вектора (команды ITS с ожиданием) — в отложенной работе
+    // (MDI-12). До него ссылку держит сам разбор (`irq_refs` = 1): устройство не освободится
+    // через регистры (`on_free`) раньше снятия вектора.
+    IRQ_DYING.fetch_or(1 << i, Ordering::AcqRel);
+    crate::cap::note_teardown();
+}
+
+/// Линии взятых устройств, ждущие снятия (`release_irq` → `teardown_irqs`).
+static IRQ_DYING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const _: () = assert!(MAX <= 64);
+
+/// Снять линии, чья последняя ссылка ушла; звать без блокировок.
+pub fn teardown_irqs() {
+    let mut bits = IRQ_DYING.swap(0, Ordering::AcqRel);
+    while bits != 0 {
+        let i = bits.trailing_zeros();
+        bits &= bits - 1;
+        teardown_irq(i);
+    }
+}
+
+fn teardown_irq(i: u32) {
     let (Some(c), Some(e)) = (CLAIMS.get(i as usize), info(i)) else {
         return;
     };
     let target = {
         let mut c = c.lock();
-        c.irq_refs = c.irq_refs.saturating_sub(1);
-        if c.irq_refs != 0 {
-            return;
-        }
+        debug_assert_eq!(c.irq_refs, 1, "линия разбирается без ссылки разбора");
+        c.irq_refs = 0;
         let target = c.target.take();
         if let Some(v) = c.msi.take() {
             if let Some(pci) = e.pci
@@ -593,6 +627,14 @@ fn config_write(e: &Entry, off: u64, width: u64, value: u64) -> Result<(), Error
     if off & 0xfff == pcie::COMMAND && value as u32 & (pcie::CMD_MEMORY | pcie::CMD_MASTER) != 0 {
         return Err(Error::AccessDenied);
     }
+    let reg = off & 0xfff;
+    if reg >= 0x100
+        && let Some((lo, hi)) = sriov_span(&host.ecam, Bdf::from_rid(rid))
+        && reg < hi
+        && reg + width as usize > lo
+    {
+        return Err(Error::AccessDenied);
+    }
     // Функция не с заголовком типа 0 — мост PCI–PCI (тип 1), CardBus (тип 2, тоже с номерами
     // шин) или ничего не ответило (все единицы) — только до первой регистрации функции за этим
     // мостом к хосту (ADR 042): номера шин, окна, BAR, сброс вторичной шины и управление
@@ -605,6 +647,63 @@ fn config_write(e: &Entry, off: u64, width: u64, value: u64) -> Result<(), Error
     }
     host.ecam.write_off(off, value as u32);
     Ok(())
+}
+
+/// F12: прошивка могла оставить у функций корневой шины включённые память и DMA (UEFI
+/// пользовался накопителем, сетью). Незарегистрированная функция с декодированием памяти и
+/// BAR, сдвинутым сервисом шины на область зарегистрированной, дала бы два декодера на одном
+/// адресе, — ядро снимает MEM и MASTER до сервиса шины, как `pci_attach` до замера. Кроме
+/// контроллеров дисплея (класс 0x03): их память — кадровый буфер GOP, журнал на экране.
+fn quiesce_root_bus(ecam: &Ecam, host: &PciHost) {
+    for dev in 0..32u32 {
+        for func in 0..8u32 {
+            let rid = (u32::from(host.bus_start) << 8) | (dev << 3) | func;
+            let f = Bdf::from_rid(rid);
+            let id = ecam.read32(f, 0);
+            if id == u32::MAX || id == 0 {
+                if func == 0 {
+                    break;
+                }
+                continue;
+            }
+            let class = ecam.read32(f, pcie::CLASS) >> 24;
+            let cmd = ecam.read32(f, pcie::COMMAND);
+            // Мосты (заголовок не типа 0) не трогать: их MEM — пересылка вниз, и кадровый буфер
+            // за корневым портом погас бы; функции за мостами — веха «мосты» (F14).
+            let bridge = (ecam.read32(f, pcie::HEADER) >> 16) & 0x7f != 0;
+            if !bridge && class != 0x03 && cmd & (pcie::CMD_MEMORY | pcie::CMD_MASTER) != 0 {
+                ecam.write32(f, pcie::COMMAND, cmd & !(pcie::CMD_MEMORY | pcie::CMD_MASTER));
+            }
+            // Не многофункциональное устройство — функций 1–7 нет.
+            if func == 0 && (ecam.read32(f, pcie::HEADER) >> 16) & 0x80 == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Записи в capability SR-IOV не пропускаются (F13): бит VF MSE в её управлении включает
+/// память виртуальных функций в обход фильтра `COMMAND`, а BAR виртуальных функций — там же.
+/// Сервис шины SR-IOV не использует. `None` — capability у функции нет.
+fn sriov_span(ecam: &Ecam, f: Bdf) -> Option<(usize, usize)> {
+    const SRIOV: u32 = 0x0010;
+    const LEN: usize = 0x40;
+    let mut at = 0x100usize;
+    for _ in 0..48 {
+        let head = ecam.read32(f, at);
+        if head == 0 || head == u32::MAX {
+            return None;
+        }
+        if head & 0xffff == SRIOV {
+            return Some((at, at + LEN));
+        }
+        let next = (head >> 20) as usize & !3;
+        if next < 0x100 {
+            return None;
+        }
+        at = next;
+    }
+    None
 }
 
 /// У моста к хосту `h` есть зарегистрированная функция.

@@ -279,6 +279,9 @@ pub fn add_pages(pid: u32, n: u64) {
     proc(pid).pages.fetch_add(n, Ordering::Relaxed);
 }
 
+/// О пропуске слота с неснятыми регионами сказано (печатать один раз).
+static SKIPPED_NOTED: AtomicBool = AtomicBool::new(false);
+
 /// Новый процесс с готовым адресным пространством.
 pub fn create(root: u64, asid: u16) -> Option<u32> {
     for (pid, p) in PROCS.iter().enumerate() {
@@ -286,7 +289,15 @@ pub fn create(root: u64, asid: u16) -> Option<u32> {
             .compare_exchange(FREE, ALIVE, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            debug_assert!(crate::vm::regions_empty(pid as u32));
+            // Регионы прежнего процесса сняты при его разборе (F2); иначе новый получил бы чужие
+            // отображения — слот не брать и в release (MDI-10).
+            if !crate::vm::regions_empty(pid as u32) {
+                if !SKIPPED_NOTED.swap(true, Ordering::Relaxed) {
+                    crate::kprintln!("процесс {pid}: регионы прежнего не сняты — слот пропущен");
+                }
+                p.state.store(FREE, Ordering::Release);
+                continue;
+            }
             p.root.store(root, Ordering::Relaxed);
             p.asid.store(u32::from(asid), Ordering::Relaxed);
             p.threads.store(0, Ordering::Relaxed);
@@ -473,6 +484,9 @@ fn teardown(pid: u32) {
     p.state.store(TEARDOWN, Ordering::SeqCst);
     p.generation.fetch_add(1, Ordering::Release);
     let closed = p.cspace.lock().clear(&mut *OBJECTS.lock());
+    // Разбор доменов DMA и линий, чью последнюю ссылку держал процесс (MDI-12), — до события
+    // о завершении: супервизор, узнав о нём, сразу берёт устройство снова.
+    crate::user::settle_teardowns();
     let code = p.exit_code();
     crate::excmsg::forget_process(pid);
     // Регионы — первыми: их кадры принадлежат объектам памяти, не процессу.
@@ -550,6 +564,7 @@ pub fn discard(pid: u32) {
     p.state.store(TEARDOWN, Ordering::SeqCst);
     p.generation.fetch_add(1, Ordering::Release);
     p.cspace.lock().clear(&mut *OBJECTS.lock());
+    crate::user::settle_teardowns();
     // Обработчик исключений процесса, так и не запущенного, — как в `teardown`.
     crate::excmsg::forget_process(pid);
     wait_aspace_users(p);

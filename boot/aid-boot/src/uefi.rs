@@ -14,6 +14,8 @@ pub const LOAD_ERROR: Status = ERROR_BIT | 1;
 pub const NOT_FOUND: Status = ERROR_BIT | 14;
 
 pub const PAGE: usize = 4096;
+/// Верхний адрес выделений загрузчика, если место есть (`allocate_typed`).
+const LOW_MEMORY_TOP: u64 = 0xffff_ffff;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -397,9 +399,14 @@ impl Efi {
             .and_then(|b| b.checked_next_multiple_of(PAGE))
             .ok_or(LOAD_ERROR)?
             / PAGE;
-        let mut addr = 0u64;
-        // 0 — AllocateAnyPages.
-        check((self.bs.allocate_pages)(0, memtype, pages, &mut addr))?;
+        // Сначала ниже 4 ГиБ (1 — AllocateMaxAddress): на CIX P1 верхний банк ОЗУ — с
+        // 0x80_0000_0000, и проверка адреса входа CPU_ON в TF-A может его не знать (образ ядра
+        // там же); нет места — где угодно (0 — AllocateAnyPages).
+        let mut addr = LOW_MEMORY_TOP;
+        if (self.bs.allocate_pages)(1, memtype, pages, &mut addr) != SUCCESS {
+            addr = 0;
+            check((self.bs.allocate_pages)(0, memtype, pages, &mut addr))?;
+        }
         let aligned = addr.next_multiple_of(align as u64);
         // SAFETY: прошивка выдала `pages` страниц с `addr`; выровненный кусок `bytes` в них
         // помещается (запас `extra`); память наша, пока ядро её не возьмёт. Карта памяти

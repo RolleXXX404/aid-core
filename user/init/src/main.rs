@@ -6203,23 +6203,53 @@ struct Driver {
     memory: u64,
 }
 
+/// Срок готовности драйвера: инициализация устройства и очередей — миллисекунды, запас — на
+/// медленную эмуляцию.
+const DRIVER_READY_NS: u64 = 20_000_000_000;
+
+/// Отпустить память очередей драйвера — только после подтверждённого сброса устройства (S1):
+/// драйвер вышел с кодом 0 или 95 (сбросил до выхода) или следующий драйвер сказал `ready`.
+/// Иначе устройство может писать в неё по физическим адресам (доверенный DMA, 12.5) —
+/// память держится.
+fn free_queues(memory: u64, reset: bool) {
+    if reset {
+        close(memory);
+    }
+}
+
+/// Драйвер вышел, подтвердив сброс устройства: код 0 (клиент ушёл) или 95 (нарушение протокола
+/// или паника).
+fn reset_exit(code: Option<i64>) -> bool {
+    matches!(code, Some(0 | 95))
+}
+
 /// Взять устройство virtio-mmio с идентификатором `id`: регистры, прерывание и признак
 /// когерентного DMA.
 fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64, bool)> {
-    let mut device = None;
-    for i in 0..32 {
-        let [st, m, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
+    // Только транспорты virtio-mmio (S8): функции PCI не берутся — их регистры читать вслепую
+    // нельзя, а взятие отдало бы ещё и домен DMA, который здесь никому не нужен.
+    for i in 0..64 {
+        let [st, kind, _, _] = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
+        if st != 0 {
+            break;
+        }
+        if kind != aid_abi::device::VIRTIO_MMIO {
+            continue;
+        }
+        let [st, m, irq, domain] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
         if st != 0 {
             continue;
         }
-        if device.is_none() && mmio_read(m, 0x08) == id {
-            device = Some((m, irq, dma_coherent(devs, i)));
-        } else {
-            close(m);
-            close(irq);
+        if domain != 0 {
+            close(domain);
         }
+        if mmio_read(m, 0x00) == VIRTIO_MAGIC && mmio_read(m, 0x08) == id {
+            return Some((m, irq, dma_coherent(devs, i)));
+        }
+        close(m);
+        close(irq);
     }
-    device
+    None
 }
 
 /// Запустить драйвер `name` для устройства `(mmio, irq)`: дать ему объект памяти под
@@ -6227,6 +6257,7 @@ fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64, bool)> {
 /// конфигурацию и дождаться готовности.
 fn start_driver(
     log: u64,
+    clock: u64,
     dma: u64,
     pkg: u64,
     name: &str,
@@ -6263,12 +6294,23 @@ fn start_driver(
         cli_b as u32,
     ];
     ch_write(control, &vm::MAP_BASE.to_le_bytes(), &gifts);
+    // `ready` — со сроком (S5): зависший драйвер не держит супервизора вечно; сдавшись,
+    // супервизор держит память очередей (сброс не подтверждён — `free_queues`).
     let mut buf = [0u8; 16];
     let mut caps = [0u32; 1];
-    let [st, len, _, _] = ch_read(control, &mut buf, &mut caps, channel::WAIT);
+    let deadline = now(clock).saturating_add(DRIVER_READY_NS);
+    let (st, len) = loop {
+        let [st, len, _, _] = ch_read(control, &mut buf, &mut caps, 0);
+        if st as i64 != Error::WouldBlock.status() || now(clock) > deadline {
+            break (st, len);
+        }
+        sleep_ns(clock, 1_000_000);
+    };
     if st != 0 || &buf[..len as usize] != b"ready" {
-        // Драйвер вышел, не настроив очередь: очереди устройство без DRIVER_OK не читает.
-        for h in [process, thread, control, client, memory] {
+        // Драйвер вышел, не сказав `ready`: мог успеть выставить очереди и DRIVER_OK, а сброс
+        // не подтвердил — память очередей держится, пока устройство не сбросит следующий
+        // драйвер (S1, доверенный DMA 12.5).
+        for h in [process, thread, control, client] {
             close(h);
         }
         return None;
@@ -6298,7 +6340,7 @@ fn console_service_test(
     let handler = new_handle(mint(sup, rights::WRITE, SUPERVISOR_BADGE, 0));
     let start = || {
         claim_virtio(devs, VIRTIO_CONSOLE)
-            .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vcon", (m, irq), handler))
+            .and_then(|(m, irq, _)| start_driver(log, clock, dma, pkg, "vcon", (m, irq), handler))
     };
     let Some((m, irq, coherent)) = claim_virtio(devs, VIRTIO_CONSOLE) else {
         if virtio_count(devs) == 0 {
@@ -6314,7 +6356,7 @@ fn console_service_test(
     if !coherent {
         t.check(
             "некогерентная консоль: драйвер не запустился (DMA запрещён)",
-            start_driver(log, dma, pkg, "vcon", (m, irq), handler).is_none(),
+            start_driver(log, clock, dma, pkg, "vcon", (m, irq), handler).is_none(),
         );
         close(handler);
         close(sup);
@@ -6324,7 +6366,7 @@ fn console_service_test(
         );
         return;
     }
-    let Some(first) = start_driver(log, dma, pkg, "vcon", (m, irq), handler) else {
+    let Some(first) = start_driver(log, clock, dma, pkg, "vcon", (m, irq), handler) else {
         t.check("драйвер консоли запущен", false);
         return;
     };
@@ -6387,17 +6429,15 @@ fn console_service_test(
         process_code(clock, shell, shell_th) == Some(0),
     );
     // Клиент (оболочка) ушёл — драйвер завершается сам.
-    t.check(
-        "драйвер завершился за клиентом",
-        process_code(clock, second.process, second.thread) == Some(0),
-    );
+    let code = process_code(clock, second.process, second.thread);
+    t.check("драйвер завершился за клиентом", code == Some(0));
+    free_queues(second.memory, reset_exit(code));
     for h in [
         shell,
         shell_th,
         second.process,
         second.thread,
         second.control,
-        second.memory,
         handler,
         sup,
     ] {
@@ -6447,7 +6487,7 @@ fn fence_test(
     let len = blk::MAX_BYTES as usize;
     let start = || {
         claim_virtio(devs, VIRTIO_BLOCK)
-            .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vblk", (m, irq), 0))
+            .and_then(|(m, irq, _)| start_driver(log, clock, dma, pkg, "vblk", (m, irq), 0))
     };
     let attach = |d: &Driver, p: u64| {
         let gift = new_handle(dup(window, full)) as u32;
@@ -6470,7 +6510,8 @@ fn fence_test(
     // Ушёл, не дождавшись ответа: драйвер сбрасывает устройство и выходит.
     close(old.client);
     let gone = process_code(clock, old.process, old.thread) == Some(0);
-    for h in [old.process, old.thread, old.control, old.memory, p] {
+    free_queues(old.memory, gone);
+    for h in [old.process, old.thread, old.control, p] {
         close(h);
     }
     let Some(new) = start() else {
@@ -6499,7 +6540,8 @@ fn fence_test(
     )) && holds(BLK_VA, len, |i| blk::pattern(SEED_NEW, i));
     close(c);
     let exited = process_code(clock, new.process, new.thread) == Some(0);
-    for h in [new.process, new.thread, new.control, new.memory, p] {
+    free_queues(new.memory, exited);
+    for h in [new.process, new.thread, new.control, p] {
         close(h);
     }
     t.check(
@@ -6526,7 +6568,7 @@ fn stalled_reset_test(
     let sup = new_handle(call1(sys::ENDPOINT_CREATE, 0));
     let handler = new_handle(mint(sup, rights::WRITE, SUPERVISOR_BADGE, 0));
     let stuck = claim_virtio(devs, VIRTIO_BLOCK)
-        .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vblk", (m, irq), handler));
+        .and_then(|(m, irq, _)| start_driver(log, clock, dma, pkg, "vblk", (m, irq), handler));
     t.check("драйвер virtio-blk перезапущен", stuck.is_some());
     let Some(stuck) = stuck else {
         close(handler);
@@ -6582,11 +6624,12 @@ fn stalled_reset_test(
     };
     // Устройство сбрасывает следующий драйвер — до этого память зависшего не освобождается.
     let next = claim_virtio(devs, VIRTIO_BLOCK)
-        .and_then(|(m, irq, _)| start_driver(log, dma, pkg, "vblk", (m, irq), 0));
+        .and_then(|(m, irq, _)| start_driver(log, clock, dma, pkg, "vblk", (m, irq), 0));
     let reset = next.is_some_and(|n| {
         close(n.client);
         let code = process_code(clock, n.process, n.thread);
-        for h in [n.process, n.thread, n.control, n.memory] {
+        free_queues(n.memory, reset_exit(code));
+        for h in [n.process, n.thread, n.control] {
             close(h);
         }
         code == Some(0)
@@ -6595,15 +6638,9 @@ fn stalled_reset_test(
         "супервизор завершил зависший драйвер, следующий сбросил устройство",
         caught && killed && reset,
     );
-    for h in [
-        stuck.process,
-        stuck.thread,
-        stuck.control,
-        stuck.memory,
-        p,
-        handler,
-        sup,
-    ] {
+    // Память зависшего — только если следующий драйвер подтвердил сброс устройства.
+    free_queues(stuck.memory, reset);
+    for h in [stuck.process, stuck.thread, stuck.control, p, handler, sup] {
         close(h);
     }
 }
@@ -6708,7 +6745,7 @@ fn block_service_test(
     if !coherent {
         t.check(
             "некогерентный диск: драйвер не запустился (DMA запрещён)",
-            start_driver(log, dma, pkg, "vblk", (m, irq), 0).is_none(),
+            start_driver(log, clock, dma, pkg, "vblk", (m, irq), 0).is_none(),
         );
         write(
             log,
@@ -6718,7 +6755,7 @@ fn block_service_test(
     }
     // Копия регистров устройства — для `DMA_ADDR` в проверке ниже (адрес — для устройства).
     let probe = new_handle(dup(m, rights::READ));
-    let drv = start_driver(log, dma, pkg, "vblk", (m, irq), 0);
+    let drv = start_driver(log, clock, dma, pkg, "vblk", (m, irq), 0);
     t.check("драйвер virtio-blk запущен", drv.is_some());
     let Some(drv) = drv else {
         return;
@@ -6827,6 +6864,18 @@ fn block_service_test(
             Error::OutOfRange,
         ),
     );
+    // FLUSH — барьер (S2): поданный за записями без ожидания отвечается последним — после
+    // того, как завершились все записи до него.
+    let barrier_sent = (0..4u32).all(|k| {
+        blk_send(c, blk_rq(blk::WRITE, 40 + k, 1024 + u64::from(k), 1, 0), &[])
+    }) && blk_send(c, blk_rq(blk::FLUSH, 44, 0, 0, 0), &[]);
+    let replies: [Option<blk::Reply>; 5] = core::array::from_fn(|_| blk_reply(p, c));
+    t.check(
+        "FLUSH за записями в полёте — ответ последним, все успешны",
+        barrier_sent
+            && replies.iter().all(|r| r.is_some_and(|r| r.status == 0))
+            && replies[4].is_some_and(|r| r.tag == 44),
+    );
     let garbage = ok(ch_write(c, b"blk", &[]))
         && blk_reply(p, c)
             .is_some_and(|r| r.tag == 0 && i64::from(r.status) == Error::InvalidArgs.status());
@@ -6904,11 +6953,10 @@ fn block_service_test(
     );
     // Клиент ушёл — драйвер сбрасывает устройство и завершается сам; окна свободны.
     close(c);
-    t.check(
-        "драйвер завершился за клиентом",
-        process_code(clock, drv.process, drv.thread) == Some(0),
-    );
-    for h in [drv.process, drv.thread, drv.control, drv.memory, p, probe] {
+    let code = process_code(clock, drv.process, drv.thread);
+    t.check("драйвер завершился за клиентом", code == Some(0));
+    free_queues(drv.memory, reset_exit(code));
+    for h in [drv.process, drv.thread, drv.control, p, probe] {
         close(h);
     }
     fence_test(t, clock, log, devs, dma, pkg, window, full);

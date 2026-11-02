@@ -9,8 +9,8 @@
 //! Данные запросов устройство читает и пишет прямо в окне клиента — объекте памяти, который
 //! клиент отдаёт `ATTACH`, — без копий через драйвер. Запросов в полёте до
 //! `blk::MAX_INFLIGHT`; пока дескрипторов или мест не хватает, новые запросы ждут в канале
-//! (обратное давление). `ATTACH` — барьер: пока прежние запросы не завершены, канал не
-//! читается. Всё ожидание — один порт: прерывание, клиент, управление.
+//! (обратное давление). `ATTACH` и `FLUSH` — барьеры: пока прежние запросы не завершены,
+//! канал не читается (`FLUSH` иначе ответил бы раньше записей, поданных до него). Всё ожидание — один порт: прерывание, клиент, управление.
 //!
 //! Клиент ушёл — запросы без ответа отменяются: устройство сбрасывается, его DMA остановлен,
 //! и окно клиента можно освобождать (доверенный DMA, 12.5). Затем драйвер завершается.
@@ -30,6 +30,7 @@
 
 use core::arch::asm;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_abi::blk::{self, Reply, Request};
 use aid_abi::{Error, channel, obj, port, sys};
@@ -123,6 +124,10 @@ struct Dev {
     window: Option<(u64, u64)>,
     /// `ATTACH`, ждущий завершения запросов в полёте: метка, объект, размер.
     pending: Option<(u32, u64, u64)>,
+    /// `FLUSH`, ждущий завершения запросов в полёте (S2): сброс кэша устройства делает
+    /// долговечным только уже завершённое — поданную раньше, а ещё не завершённую запись
+    /// ответ `FLUSH` обогнал бы.
+    held_flush: Option<Request>,
     /// Дескрипторы: свободные и цепочки у устройства (тень — в памяти драйвера).
     chains: Chains<{ N as usize }>,
     slots: [Slot; SLOTS],
@@ -192,15 +197,21 @@ fn desc(d: &Dev, i: u16, addr: u64, len: u32, flags: u16, next: u16) {
 }
 
 /// Поле конфигурации в 64 бита — двумя чтениями, согласованными по поколению (4.2.2.2).
-fn config64(d: &Dev, off: u64) -> u64 {
-    loop {
+/// Устройство недоверенное (S5): поколение, меняющееся при каждом чтении, — не вечный цикл,
+/// а отказ инициализации.
+fn config64(d: &Dev, off: u64) -> Option<u64> {
+    for _ in 0..CONFIG_TRIES {
         let g = r32(d, CONFIG_GENERATION);
         let v = r32(d, off) | (r32(d, off + 4) << 32);
         if r32(d, CONFIG_GENERATION) == g {
-            return v;
+            return Some(v);
         }
     }
+    None
 }
+
+/// Попыток согласованного чтения конфигурации.
+const CONFIG_TRIES: u32 = 64;
 
 /// Инициализация по спецификации (3.1.1): сброс, ACK, DRIVER, функции, очередь, DRIVER_OK.
 fn init_device(d: &mut Dev) -> bool {
@@ -224,7 +235,10 @@ fn init_device(d: &mut Dev) -> bool {
     if r32(d, STATUS) & FEATURES_OK == 0 {
         return false;
     }
-    d.capacity = config64(d, CFG_CAPACITY);
+    let Some(capacity) = config64(d, CFG_CAPACITY) else {
+        return false;
+    };
+    d.capacity = capacity;
     d.block = if take & F_BLK_SIZE != 0 {
         r32(d, CFG_BLK_SIZE)
     } else {
@@ -288,7 +302,22 @@ fn reply(d: &Dev, tag: u32, status: i64, a: u64, b: u64) {
 /// Читать ли канал: не ждёт `ATTACH` и хватит места на самый длинный запрос — дескрипторов
 /// и свободного места запроса.
 fn has_room(d: &Dev) -> bool {
-    d.pending.is_none() && d.chains.available() >= MAX_CHAIN && d.slots.iter().any(|s| !s.used)
+    d.pending.is_none()
+        && d.held_flush.is_none()
+        && d.chains.available() >= MAX_CHAIN
+        && d.slots.iter().any(|s| !s.used)
+}
+
+/// Придержанный `FLUSH` — когда в полёте ничего нет.
+fn release_flush(d: &mut Dev) {
+    if d.slots.iter().any(|s| s.used) {
+        return;
+    }
+    if let Some(q) = d.held_flush.take()
+        && let Err(e) = submit(d, &q)
+    {
+        reply(d, q.tag, e.status(), 0, 0);
+    }
 }
 
 /// Поставить цепочку `chain` (её дескрипторы уже заполнены) в доступное кольцо.
@@ -440,11 +469,21 @@ fn fail(d: &mut Dev, port: u64, ctl: u64, log: u64, why: Corrupt) -> ! {
         },
     );
     let stopped = reset(d);
+    // Запросам в полёте — отказ, только если устройство остановлено: иначе клиент отдал бы
+    // окно, куда оно ещё может писать (как S6).
     for s in 0..SLOTS {
-        if d.slots[s].used {
+        if stopped && d.slots[s].used {
             d.slots[s].used = false;
             reply(d, d.slots[s].tag, Error::Internal.status(), 0, 0);
         }
+    }
+    // Придержанные барьеры тоже ждут ответа: иначе клиент ждал бы их вечно.
+    if let Some(q) = d.held_flush.take() {
+        reply(d, q.tag, Error::Internal.status(), 0, 0);
+    }
+    if let Some((tag, mo, _)) = d.pending.take() {
+        call1(sys::HANDLE_CLOSE, mo);
+        reply(d, tag, Error::Internal.status(), 0, 0);
     }
     if stopped {
         exit(EXIT_CORRUPT)
@@ -577,6 +616,10 @@ fn serve(d: &mut Dev) -> bool {
         match q.op {
             blk::ATTACH => attach(d, &q, window),
             blk::INFO => reply(d, q.tag, 0, d.capacity, d.block | (d.flags << 32)),
+            // Барьер, как `ATTACH`: подаётся устройству, когда прежние запросы завершены.
+            blk::FLUSH if d.flags & blk::F_FLUSH != 0 && d.slots.iter().any(|s| s.used) => {
+                d.held_flush = Some(q);
+            }
             _ => {
                 if let Err(e) = submit(d, &q) {
                     reply(d, q.tag, e.status(), 0, 0);
@@ -660,6 +703,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     if !ok(r) || r[2] != 5 {
         exit(92);
     }
+    PANIC_MMIO.store(u64::from(caps[0]), Ordering::Relaxed);
+    PANIC_CTL.store(ctl, Ordering::Relaxed);
     let mut d = Dev {
         mmio: u64::from(caps[0]),
         irq: u64::from(caps[1]),
@@ -672,6 +717,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         flags: 0,
         window: None,
         pending: None,
+        held_flush: None,
         chains: Chains::new(),
         slots: [Slot {
             used: false,
@@ -720,6 +766,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             fail(&mut d, port, ctl, log, why);
         }
         switch_window(&mut d);
+        release_flush(&mut d);
         if !serve(&mut d) {
             break;
         }
@@ -735,7 +782,42 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     exit(0)
 }
 
+/// Регистры устройства и управляющий канал для обработчика паники (0 — ещё не получены).
+static PANIC_MMIO: AtomicU64 = AtomicU64::new(0);
+static PANIC_CTL: AtomicU64 = AtomicU64::new(0);
+
+/// Паника (S6): DMA устройства остановить и здесь — ограниченный сброс. Подтвердился — выход
+/// 95 (устройство сброшено, супервизор может отпустить память). Нет — как `park`: не выходить
+/// (клиент по `PEER_CLOSED` отдал бы окно, куда устройство ещё пишет), супервизору —
+/// `reset-failed`, и ждать вечно. До получения устройства сбрасывать нечего — выход 101.
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    exit(101)
+    let mmio = PANIC_MMIO.load(Ordering::Relaxed);
+    if mmio == 0 {
+        exit(101)
+    }
+    syscall(sys::MMIO_WRITE, [mmio, STATUS, 4, 0]);
+    for i in 0..RESET_POLLS {
+        if syscall(sys::MMIO_READ, [mmio, STATUS, 4, 0])[1] == 0 {
+            exit(95);
+        }
+        if i % 64 == 63 {
+            call1(sys::THREAD_YIELD, 0);
+        }
+    }
+    let ctl = PANIC_CTL.load(Ordering::Relaxed);
+    let msg = b"reset-failed";
+    syscall8(
+        sys::CHANNEL_WRITE,
+        [ctl, msg.as_ptr() as u64, msg.len() as u64, 0, 0, 0, 0, 0],
+    );
+    let [st, n, _, _] = call1(sys::NOTIFY_CREATE, 0);
+    loop {
+        if st == 0 {
+            call1(sys::NOTIFY_WAIT, n);
+        } else {
+            // Уведомления нет — ждать уступками ЦП-ядра (выходить нельзя).
+            call1(sys::THREAD_YIELD, 0);
+        }
+    }
 }

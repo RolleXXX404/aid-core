@@ -52,6 +52,8 @@ const RING_WAITERS: usize = 8;
 
 const FREE: u32 = 0;
 const LIVE: u32 = 1;
+/// Слот занят, поля и эпоха ещё не обновлены (N6): никто его не видит.
+const INIT: u32 = 3;
 /// Последняя ссылка ушла, но в очереди ещё поток, забранный другим: слот не свободен.
 const CLOSING: u32 = 2;
 
@@ -370,7 +372,7 @@ fn get(id: u32) -> Option<&'static Port> {
 pub fn create() -> Option<u32> {
     for (id, p) in TABLE.iter().enumerate() {
         if p.state
-            .compare_exchange(FREE, LIVE, Ordering::AcqRel, Ordering::Relaxed)
+            .compare_exchange(FREE, INIT, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
             {
@@ -385,6 +387,8 @@ pub fn create() -> Option<u32> {
                 g.epoch = g.epoch.wrapping_add(1);
             }
             p.refs.store(1, Ordering::Release);
+            // Видно — только с новой эпохой и чистой очередью (N6).
+            p.state.store(LIVE, Ordering::Release);
             return Some(id as u32);
         }
     }

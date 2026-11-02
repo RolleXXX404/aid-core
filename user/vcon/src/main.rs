@@ -22,6 +22,7 @@
 
 use core::arch::asm;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_abi::{Error, channel, obj, sys};
 use aid_sys::{call1, exit, failed_with, new_handle, ok, start_info, syscall, syscall8, write};
@@ -78,6 +79,8 @@ struct Dev {
     rx_seen: u16,
     tx_seen: u16,
     tx_next: u16,
+    /// Устройство не вернуло ни одного буфера передачи за `TX_WAITS` (S5) — для журнала.
+    tx_stalled: bool,
     tx_free: [bool; N as usize],
     /// Буферы приёма уже у устройства (`rx-on` — один раз: индекс доступного кольца
     /// только растёт).
@@ -94,6 +97,8 @@ struct Dev {
 const EXIT_CORRUPT: u64 = 95;
 /// Чтений STATUS в ожидании сброса (уступка ЦП-ядра через 64).
 const RESET_POLLS: u32 = 100_000;
+/// Уступок ЦП-ядра в ожидании свободного буфера передачи.
+const TX_WAITS: u32 = 1_000_000;
 
 fn r32(d: &Dev, off: u64) -> u64 {
     syscall(sys::MMIO_READ, [d.mmio, off, 4, 0])[1]
@@ -317,6 +322,9 @@ fn drain_tx(d: &mut Dev) -> bool {
 fn transmit(d: &mut Dev, mut data: &[u8]) -> bool {
     while !data.is_empty() {
         let n = data.len().min(BUF as usize);
+        // Буферы передачи возвращает устройство — недоверенное (S5): не вернуло ни одного за
+        // `TX_WAITS` уступок ЦП-ядра — нарушение протокола, а не вечное ожидание.
+        let mut waits = 0u32;
         let slot = loop {
             if !drain_tx(d) {
                 return false;
@@ -328,6 +336,11 @@ fn transmit(d: &mut Dev, mut data: &[u8]) -> bool {
             {
                 break i;
             }
+            if waits == TX_WAITS {
+                d.tx_stalled = true;
+                return false;
+            }
+            waits += 1;
             call1(sys::THREAD_YIELD, 0);
         };
         d.tx_free[slot as usize] = false;
@@ -347,7 +360,11 @@ fn transmit(d: &mut Dev, mut data: &[u8]) -> bool {
 fn corrupt(d: &Dev, n: u64, ctl: u64, log: u64) -> ! {
     write(
         log,
-        "vcon: в used-кольце чужой номер — устройство остановлено",
+        if d.tx_stalled {
+            "vcon: устройство не возвращает буферы передачи — устройство остановлено"
+        } else {
+            "vcon: в used-кольце чужой номер — устройство остановлено"
+        },
     );
     if reset(d) {
         exit(EXIT_CORRUPT)
@@ -437,6 +454,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     if !ok(r) || r[2] != 5 {
         exit(92);
     }
+    PANIC_MMIO.store(u64::from(caps[0]), Ordering::Relaxed);
+    PANIC_CTL.store(ctl, Ordering::Relaxed);
     let mut d = Dev {
         mmio: u64::from(caps[0]),
         irq: u64::from(caps[1]),
@@ -447,6 +466,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         rx_seen: 0,
         tx_seen: 0,
         tx_next: 0,
+        tx_stalled: false,
         tx_free: [true; N as usize],
         rx_enabled: false,
         rx_posted: [false; N as usize],
@@ -469,7 +489,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     write(log, "vcon: virtio-console готов");
     ch_write(ctl, b"ready");
     let mut buf = [0u8; channel::DATA_MAX];
-    let mut none = [0u32; 1];
+    // Буфер — на любое число capabilities (S7): с меньшим сообщение клиента с ними застряло
+    // бы в очереди навсегда, а с одной она оседала бы в CSpace драйвера.
+    let mut caps = [0u32; channel::CAPS_MAX];
     loop {
         let bits = call1(sys::NOTIFY_WAIT, n)[1];
         if bits & IRQ_BIT != 0 {
@@ -487,14 +509,19 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                     d.client,
                     buf.as_mut_ptr() as u64,
                     buf.len() as u64,
-                    none.as_mut_ptr() as u64,
-                    1,
+                    caps.as_mut_ptr() as u64,
+                    caps.len() as u64,
                     0,
                     0,
                     0,
                 ],
             );
-            if r[0] != 0 {
+            // Канал клиента несёт только текст: capabilities в нём — закрыть.
+            if r[0] == 0 {
+                for &h in &caps[..r[2] as usize] {
+                    call1(sys::HANDLE_CLOSE, u64::from(h));
+                }
+            } else {
                 if r[0] as i64 == Error::PeerClosed.status() {
                     // Буферы приёма у устройства: выход — только после подтверждённого сброса.
                     if !reset(&d) {
@@ -558,7 +585,42 @@ fn control(d: &mut Dev, ctl: u64, log: u64) {
     }
 }
 
+/// Регистры устройства и управляющий канал для обработчика паники (0 — ещё не получены).
+static PANIC_MMIO: AtomicU64 = AtomicU64::new(0);
+static PANIC_CTL: AtomicU64 = AtomicU64::new(0);
+
+/// Паника (S6): DMA устройства остановить и здесь — ограниченный сброс. Подтвердился — выход
+/// 95 (устройство сброшено, супервизор может отпустить память). Нет — как `park`: не выходить
+/// (клиент по `PEER_CLOSED` отдал бы окно, куда устройство ещё пишет), супервизору —
+/// `reset-failed`, и ждать вечно. До получения устройства сбрасывать нечего — выход 101.
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    exit(101)
+    let mmio = PANIC_MMIO.load(Ordering::Relaxed);
+    if mmio == 0 {
+        exit(101)
+    }
+    syscall(sys::MMIO_WRITE, [mmio, STATUS, 4, 0]);
+    for i in 0..RESET_POLLS {
+        if syscall(sys::MMIO_READ, [mmio, STATUS, 4, 0])[1] == 0 {
+            exit(95);
+        }
+        if i % 64 == 63 {
+            call1(sys::THREAD_YIELD, 0);
+        }
+    }
+    let ctl = PANIC_CTL.load(Ordering::Relaxed);
+    let msg = b"reset-failed";
+    syscall8(
+        sys::CHANNEL_WRITE,
+        [ctl, msg.as_ptr() as u64, msg.len() as u64, 0, 0, 0, 0, 0],
+    );
+    let [st, n, _, _] = call1(sys::NOTIFY_CREATE, 0);
+    loop {
+        if st == 0 {
+            call1(sys::NOTIFY_WAIT, n);
+        } else {
+            // Уведомления нет — ждать уступками ЦП-ядра (выходить нельзя).
+            call1(sys::THREAD_YIELD, 0);
+        }
+    }
 }

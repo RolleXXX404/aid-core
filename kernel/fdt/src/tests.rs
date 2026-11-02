@@ -1,5 +1,5 @@
 use crate::builder::{Builder, qemu_virt_like};
-use crate::{CellSizes, Error, Fdt};
+use crate::{CellSizes, Error, Fdt, PciRange, pci_ranges};
 
 #[test]
 fn header_checks() {
@@ -180,4 +180,35 @@ fn memory_reservations() {
         fdt.mem_reservations().collect::<Vec<_>>(),
         [(0x4000_0000, 0x1_0000), (0x5000_0000, 0x20_0000)]
     );
+}
+
+/// `ranges` моста PCI: годная запись разбирается; ячейки вне 1..=2 и обрывок записи —
+/// ни паники, ни мусора (MDI-07).
+#[test]
+fn pci_ranges_parse_and_refuse_hostile_cells() {
+    let mut v = Vec::new();
+    for w in [0x0200_0000u32, 0, 0x1000_0000, 0, 0x1000_0000, 0, 0x2000_0000] {
+        v.extend_from_slice(&w.to_be_bytes());
+    }
+    let r: Vec<_> = pci_ranges(&v, 2, 2).collect();
+    assert_eq!(
+        r,
+        [PciRange { flags: 0x0200_0000, pci: 0x1000_0000, cpu: 0x1000_0000, size: 0x2000_0000 }]
+    );
+    // Огромные ячейки из DT (раньше — переполнение суммы и паника при загрузке).
+    assert_eq!(pci_ranges(&v, u32::MAX, u32::MAX).count(), 0);
+    // Ячеек 3 — отказ, хотя данных хватило бы на запись (32 байта).
+    let mut long = v.clone();
+    long.extend_from_slice(&[0; 8]);
+    assert_eq!(pci_ranges(&long, 3, 2).count(), 0);
+    assert_eq!(pci_ranges(&v, 2, 0).count(), 0);
+    // Окно с переполнением конца или нулевого размера — пропуск.
+    let mut wrap = v.clone();
+    wrap[20..28].copy_from_slice(&u64::MAX.to_be_bytes());
+    assert_eq!(pci_ranges(&wrap, 2, 2).count(), 0);
+    let mut empty = v.clone();
+    empty[20..28].fill(0);
+    assert_eq!(pci_ranges(&empty, 2, 2).count(), 0);
+    // Обрывок записи не читается.
+    assert_eq!(pci_ranges(&v[..20], 2, 2).count(), 0);
 }

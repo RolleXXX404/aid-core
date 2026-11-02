@@ -15,7 +15,7 @@ mod builder;
 mod tests;
 
 pub use node::{Children, Entry, Node, Nodes, Props};
-pub use prop::{Cells, Prop, RegIter, StrList, read_cells};
+pub use prop::{Cells, PciRange, Prop, RegIter, StrList, pci_ranges, read_cells};
 
 const MAGIC: u32 = 0xd00d_feed;
 const HEADER_LEN: usize = 40;

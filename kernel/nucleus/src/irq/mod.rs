@@ -118,12 +118,20 @@ pub fn register_spi(
     if !(32..SPECIAL).contains(&intid) {
         return Err("не SPI");
     }
-    match &irq().ok_or("GIC не настроен")?.driver {
-        Driver::V2(g) => g.set_edge(intid, edge),
-        Driver::V3(g) => g.set_edge(intid, edge),
+    {
+        let _config = CONFIG.lock();
+        match &irq().ok_or("GIC не настроен")?.driver {
+            Driver::V2(g) => g.set_edge(intid, edge),
+            Driver::V3(g) => g.set_edge(intid, edge),
+        }
     }
     register(intid, handler, priority)
 }
+
+/// Смена типа линии (MDI-11): `GICD_ICFGR` — 16 линий на регистр, чтение-изменение-запись
+/// двух ЦП-ядер иначе теряет чужую правку; а тип включённой линии архитектура менять не
+/// велит — сначала выключить.
+static CONFIG: crate::lock::SpinLock<()> = crate::lock::SpinLock::new(());
 
 /// Прерывания драйверов EL0 (12.1): линия → цель событий (уведомление или порт). Ссылку на
 /// цель держит взятие устройства (`dev`), таблица — копию.
@@ -159,12 +167,15 @@ pub fn user_bind(intid: u32, edge: bool, target: crate::port::Target) -> Result<
             }
         }
     }
+    let _config = CONFIG.lock();
     match &irq.driver {
         Driver::V2(g) => {
+            g.disable(intid);
             g.set_edge(intid, edge);
             g.enable(intid, DRIVER_PRIORITY);
         }
         Driver::V3(g) => {
+            g.disable(intid);
             g.set_edge(intid, edge);
             g.enable(intid, DRIVER_PRIORITY);
         }

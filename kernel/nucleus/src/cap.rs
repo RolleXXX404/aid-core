@@ -2,7 +2,7 @@
 //! отзыватели и аудит отказов (10.8). Логика прав — в крейте `aid-cap` (без unsafe).
 
 #![forbid(unsafe_code)]
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use aid_abi::Error;
 use aid_cap::{CSpace, CapError, ObjKind, ObjRef, Objects, Revokers};
@@ -218,9 +218,29 @@ pub fn defer_release(obj: ObjRef) {
     DEFERRED_LEN.store(d.len, Ordering::Release);
 }
 
-/// Ждут ли отложенные освобождения.
+/// Разбор с командами устройству и ожиданием (домен DMA, вектор прерывания) ждёт отложенной
+/// работы (MDI-12): под блокировками CSpace и таблицы объектов его не делать.
+static TEARDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Разборов, идущих сейчас (`user::run_teardowns`): отметку снимают до работы, поэтому «отметки
+/// нет» ещё не значит «разобрано» — ждущий итога сверяет и этот счёт (`settle_teardowns`).
+pub static TEARDOWN_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Отложенный разбор поставлен (`dma`, `dev` — после своей отметки). SeqCst — в одном порядке
+/// с `TEARDOWN_ACTIVE`: забравший отметку виден ждущему.
+pub fn note_teardown() {
+    TEARDOWN.store(true, Ordering::SeqCst);
+}
+
+/// Забрать отметку отложенного разбора.
+pub fn take_teardown() -> bool {
+    TEARDOWN.swap(false, Ordering::SeqCst)
+}
+
+/// Ждут ли отложенные освобождения или разбор. Чтение отметки — подсказка (синхронизирует
+/// `swap`), поэтому Relaxed: горячий путь (AID Labs H9).
 pub fn deferred_pending() -> bool {
-    DEFERRED_LEN.load(Ordering::Acquire) != 0
+    DEFERRED_LEN.load(Ordering::Acquire) != 0 || TEARDOWN.load(Ordering::Relaxed)
 }
 
 /// Разобрать отложенные освобождения; звать без блокировок.

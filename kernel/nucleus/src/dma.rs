@@ -30,8 +30,10 @@ use crate::port::Target;
 use crate::{dev, kprintln, smmu, vm};
 
 pub const MAX_DOMAINS: usize = 16;
-/// Удержанных доменов: не больше одного на поток, потоков с доменами — не больше доменов.
-const MAX_HELD: usize = MAX_DOMAINS;
+/// Удержанных доменов: не больше одного на поток (`create` сначала доводит разбор удержанного
+/// — `recover` — и при неудаче отказывает), потоков — не больше устройств. Слоты доменов
+/// освобождаются сразу после удержания, поэтому предел по числу доменов был бы мал (N7).
+const MAX_HELD: usize = dev::MAX;
 /// Отображений в домене.
 const MAX_MAPS: usize = 32;
 const FREE: u32 = 0;
@@ -209,6 +211,8 @@ pub fn create(dev: u32, sid: u32) -> Result<u32, Error> {
     });
     s.faults.store(0, Ordering::Relaxed);
     s.last_fault.store(0, Ordering::Relaxed);
+    // Отказ прежнего домена, не доставленный до его разбора, — не новому владельцу слота (N5).
+    s.pending.store(false, Ordering::Relaxed);
     s.sid.store(sid, Ordering::Release);
     s.refs.store(1, Ordering::Release);
     Ok(id as u32)
@@ -229,6 +233,30 @@ pub fn release(id: u32) {
     if s.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
+    // Последняя ссылка уходит и под блокировками CSpace и таблицы объектов: разбор (команды
+    // SMMU с ожиданием) — в отложенной работе (MDI-12). Слот до него — `LIVE`, устройство —
+    // взято (`release_dma` — в конце разбора).
+    DYING.fetch_or(1 << id, Ordering::AcqRel);
+    crate::cap::note_teardown();
+}
+
+/// Домены, ждущие разбора (`release` → `teardown`).
+static DYING: AtomicU64 = AtomicU64::new(0);
+const _: () = assert!(MAX_DOMAINS <= 64);
+
+/// Разобрать домены, чья последняя ссылка ушла; звать без блокировок.
+pub fn teardown() {
+    let mut bits = DYING.swap(0, Ordering::AcqRel);
+    while bits != 0 {
+        let id = bits.trailing_zeros();
+        bits &= bits - 1;
+        if let Ok(s) = slot(id) {
+            teardown_one(id, s);
+        }
+    }
+}
+
+fn teardown_one(id: u32, s: &Slot) {
     s.sid.store(NO_SID, Ordering::Release);
     let bound = s.bind.lock().take();
     if let Some(t) = bound {
@@ -493,6 +521,9 @@ pub fn held_selftest(sid: u32) -> Result<(), &'static str> {
     let id = create(NO_DEV, sid).map_err(|_| "после восстановления SMMU поток не взят")?;
     let recovered = held().0 == base.0;
     release(id);
+    // Разбор последней ссылки отложен (MDI-12): самопроверка — вне вызова, доводит его сама
+    // (и тот, что забрало ЦП-ядро в простое).
+    crate::user::settle_teardowns();
     if !recovered || (held().0, smmu::asids_in_use(), live()) != base {
         return Err("удержанный домен не разобран после восстановления");
     }
