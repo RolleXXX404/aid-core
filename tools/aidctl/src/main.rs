@@ -65,6 +65,7 @@ const USAGE: &str = "\
   --release   --selftest brk,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (60)
   --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
   --acpi (путь UEFI, прошивка в режиме ACPI: дерево строит aid-boot из таблиц, ADR 044)
+  --service (aid.init=service: без проверок init, оболочка на UART; сценарий — в порт)
   --smmu (SMMUv3 и устройство edu на PCIe; с --selftest …,smmu — проверка DMA через домен)
   --edu-pair (SMMUv3 и две функции edu с общим StreamID и DeviceID: aid.pci_rid_mask=0xfff8)
   --esp-log (путь UEFI с aid.log=esp: журнал ядра в ОЗУ, тёплая перезагрузка, aid-boot
@@ -160,6 +161,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         edu_pair,
         reboot: false,
         acpi: args.flag("--acpi"),
+        serial_input: &[],
     };
     if machine.smp == 0 || machine.smp > 512 {
         return Err(format!("--smp: {} (1..512)", machine.smp));
@@ -175,6 +177,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         echo,
         uefi: args.flag("--uefi") || esp_log || machine.acpi,
         esp_log,
+        service: args.flag("--service"),
         machine,
     })
 }
@@ -346,6 +349,8 @@ fn clippy(root: &Path) -> Report {
                 "aid-sync",
                 "-p",
                 "aid-virtq",
+                "-p",
+                "aid-term",
                 "-p",
                 "aid-abi",
                 "-p",

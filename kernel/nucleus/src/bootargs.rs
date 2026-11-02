@@ -50,6 +50,8 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 =
     SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP | SELFTEST_PORTS;
+/// `aid.init=service`: init в режиме службы (оболочка, без проверок и без выключения).
+const SERVICE: u32 = 1 << 24;
 /// `aid.coherent=off`: считать DMA всех устройств некогерентным (проверка запрета, ADR 041).
 const COHERENT_OFF: u32 = 1 << 25;
 const SMMU_OFF: u32 = 1 << 26;
@@ -62,6 +64,19 @@ const HALT: u32 = 1 << 31;
 static FLAGS: AtomicU32 = AtomicU32::new(SELFTEST_DEFAULT);
 /// `aid.pci_rid_mask` (0 — не задан).
 static PCI_RID_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// Строка параметров ядра после MMU (адрес — линейный): её читает init (`SYSTEM_ARGS`).
+static CMDLINE: crate::racy::InitCell<&'static str> = crate::racy::InitCell::new();
+
+/// Запомнить строку параметров (один раз, после MMU).
+pub fn set_cmdline(args: &'static str) {
+    let _ = CMDLINE.set(args);
+}
+
+/// Строка параметров ядра; до `set_cmdline` — пустая.
+pub fn cmdline() -> &'static str {
+    CMDLINE.get().copied().unwrap_or("")
+}
 
 pub fn parse(args: &str) {
     let mut flags = SELFTEST_DEFAULT;
@@ -94,6 +109,7 @@ pub fn parse(args: &str) {
                     };
                 }
             }
+            "aid.init" if value == "service" => flags |= SERVICE,
             "aid.halt" if value == "1" => flags |= HALT,
             "aid.halt" => flags &= !HALT,
             "aid.smmu" if value == "off" => flags |= SMMU_OFF,
@@ -158,6 +174,11 @@ pub fn coherent_off() -> bool {
 /// `aid.pci_rid_mask` (отладочное ядро): маска RID поверх масок карт RID из DT.
 pub fn pci_rid_mask() -> Option<u32> {
     Some(PCI_RID_MASK.load(Ordering::Relaxed)).filter(|&m| m != 0)
+}
+
+/// `aid.init=service`: система работает, пока её не выключат (веха M-b).
+pub fn service_mode() -> bool {
+    FLAGS.load(Ordering::Relaxed) & SERVICE != 0
 }
 
 /// `aid.halt=1`: после загрузки не выключать машину (для отладки в gdb).

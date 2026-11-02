@@ -359,14 +359,17 @@ fn console_from_dbg2_and_override() {
     assert_eq!(a.uart(), Some((0x040d_0000, "DBG2")));
     a.set_uart(0x040e_0000);
     assert_eq!(a.uart(), Some((0x040e_0000, "aid.uart")));
+    assert_eq!(a.uart_irq(), None);
+    a.set_uart_irq(330);
+    assert_eq!(a.uart_irq(), Some(330));
     let mut out = vec![0u8; 64 << 10];
     let n = a.build_dt(&mut out).expect("дерево");
     let fdt = Fdt::new(&out[..n]).expect("FDT");
-    assert_eq!(
-        fdt.find_compatible("arm,pl011")
-            .and_then(|u| u.reg().next()),
-        Some((0x040e_0000, 0x1000))
-    );
+    let uart = fdt.find_compatible("arm,pl011").expect("PL011");
+    assert_eq!(uart.reg().next(), Some((0x040e_0000, 0x1000)));
+    // Прерывание вручную (`aid.uart_irq`): GSIV 330 — SPI 298.
+    let irq: Vec<_> = uart.property("interrupts").expect("interrupts").cells().collect();
+    assert_eq!(irq, [0, 298, 4]);
     // SPCR есть — он главнее DBG2.
     let mut t = qemu_like();
     t.push(dbg2(0x040d_0000));

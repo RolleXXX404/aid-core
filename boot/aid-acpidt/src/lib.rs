@@ -356,11 +356,25 @@ impl Acpi {
         self.uart.map(|(base, _)| (base, self.uart_from))
     }
 
+    /// GSIV прерывания консоли (SPCR или `aid.uart_irq`); `None` — без прерывания: тогда порт
+    /// — только журнал ядра, оболочке на нём (режим службы, ADR 047) ввода не получить.
+    pub fn uart_irq(&self) -> Option<u32> {
+        self.uart.map(|(_, irq)| irq).filter(|&irq| irq != 0)
+    }
+
     /// Консоль, заданная вручную (`aid.uart=` в параметрах): таблицы прошивки могут указывать
     /// на порт, не выведенный на разъём платы.
     pub fn set_uart(&mut self, base: u64) {
         self.uart = Some((base, 0));
         self.uart_from = "aid.uart";
+    }
+
+    /// Прерывание консоли вручную (`aid.uart_irq=<GSIV>`): без него ввод с порта (оболочка в
+    /// режиме службы) не работает, а SPCR, где оно записано, у прошивки может не быть.
+    pub fn set_uart_irq(&mut self, gsiv: u32) {
+        if let Some((_, irq)) = self.uart.as_mut() {
+            *irq = gsiv;
+        }
     }
 
     /// Без консоли (`aid.uart=off`): порт, чьё чтение вешает шину, ограничение ожидания в ядре

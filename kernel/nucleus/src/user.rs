@@ -337,8 +337,35 @@ pub fn run_init(initrd: Option<(u64, u64)>, exit: fn(i64) -> !) -> ! {
     sched::idle()
 }
 
+/// Строка параметров ядра — в буфер программы (`SYSTEM_ARGS`).
+fn system_args(pid: u32, ptr: u64, len: u64) -> Result<[u64; 4], Error> {
+    let args = crate::bootargs::cmdline().as_bytes();
+    let need = args.len() as u64;
+    // Пустой буфер — вопрос о длине.
+    if len == 0 {
+        return Ok([need, 0, 0, 0]);
+    }
+    if len < need {
+        return Err(Error::BufferTooSmall);
+    }
+    write_user(pid, ptr, args)?;
+    Ok([need, 0, 0, 0])
+}
+
+/// Питание системы (`POWER`): выключение — обычный конец работы ядра (`panic::finish`,
+/// журнал на томе загрузки сохраняется), перезагрузка — `panic::reboot`.
+fn power(pid: u32, h: u64, op: u64) -> Result<[u64; 4], Error> {
+    lookup(pid, h, ObjKind::Power, Rights::MANAGE)?;
+    match op {
+        aid_abi::power::OFF => crate::panic::power(false, pid),
+        aid_abi::power::REBOOT => crate::panic::power(true, pid),
+        _ => Err(Error::InvalidArgs),
+    }
+}
+
 /// Начальные capabilities корневой задачи: журнал, часы, топология, сам процесс, его
-/// главный поток и право распоряжаться процессорным временем.
+/// главный поток, право распоряжаться процессорным временем, загрузочный пакет, устройства,
+/// DMA и питание (`Power` — только у init; дальше — тому, кому init его отдаст).
 fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
     let p = process::get(pid).ok_or(Error::Internal)?;
     let mut cs = p.cspace.lock();
@@ -353,6 +380,7 @@ fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
         (ObjKind::BootPackage, 0, ROOT_RIGHTS.union(Rights::READ)),
         (ObjKind::Devices, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
         (ObjKind::Dma, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
+        (ObjKind::Power, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
     ] {
         let obj = ObjRef { kind, id };
         let h = cs.insert(Cap::new(obj, rights)).map_err(cap::to_abi)?;
@@ -664,6 +692,8 @@ fn waiting_syscall(frame: *mut TrapFrame, tid: u32, pid: u32, nr: u64, x8: u64, 
 fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
     match nr {
         sys::DEBUG_WRITE => debug_write(pid, a[0], a[1], a[2]),
+        sys::SYSTEM_ARGS => system_args(pid, a[0], a[1]),
+        sys::POWER => power(pid, a[0], a[1]),
         sys::SYSTEM_INFO => Ok([
             u64::from(ABI_VERSION),
             features::HANDLES
@@ -691,7 +721,8 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
                 | features::MSI
                 | features::PCI_BUS
                 | features::IPC_CAPS
-                | features::PORTS,
+                | features::PORTS
+                | features::SYSTEM,
             mm::state().granule.size(),
             0,
         ]),

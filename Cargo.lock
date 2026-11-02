@@ -172,8 +172,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-term"
+version = "0.1.0"
+
+[[package]]
 name = "aid-time"
 version = "0.1.0"
+
+[[package]]
+name = "aid-uart"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+ "aid-term",
+]
 
 [[package]]
 name = "aid-vblk"

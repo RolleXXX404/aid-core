@@ -69,7 +69,7 @@ impl Objects for KernelObjects {
 }
 
 /// Объект живёт по ссылкам. Вечные объекты ядра (журнал, часы, топология, загрузочный
-/// пакет, список устройств, право DMA, `SchedControl`) ссылок не считают: удерживать их на
+/// пакет, список устройств, право DMA, `SchedControl`, питание) ссылок не считают: удерживать их на
 /// время вызова незачем. Новый тип объекта по умолчанию считать — список вечных закрыт.
 pub const fn counted(kind: ObjKind) -> bool {
     !matches!(
@@ -82,6 +82,7 @@ pub const fn counted(kind: ObjKind) -> bool {
             | ObjKind::Devices
             | ObjKind::Dma
             | ObjKind::SchedControl
+            | ObjKind::Power
     )
 }
 

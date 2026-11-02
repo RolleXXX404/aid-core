@@ -9,8 +9,8 @@
 
 use core::panic::PanicInfo;
 
-use aid_abi::{channel, obj, sys};
-use aid_sys::{call1, decimal, exit, start_info, syscall8, write};
+use aid_abi::{channel, obj, power, sys};
+use aid_sys::{call1, decimal, exit, start_info, syscall, syscall8, write};
 
 /// Вывод в консоль (одним сообщением канала). Не влезшее отбрасывается по границе
 /// символа — без обрывков UTF-8.
@@ -37,6 +37,8 @@ struct Shell {
     console: u64,
     clock: u64,
     topo: u64,
+    /// Право на питание системы (режим службы init); 0 — нет: `reboot`/`poweroff` недоступны.
+    power: u64,
 }
 
 impl Shell {
@@ -47,8 +49,22 @@ impl Shell {
             "" => {}
             "help" => out(
                 self.console,
-                &["команды: help, echo <текст>, uptime, cores, exit\n"],
+                &[
+                    "команды: help, echo <текст>, uptime, cores, exit",
+                    if self.power != 0 { ", reboot, poweroff\n" } else { "\n" },
+                ],
             ),
+            "reboot" | "poweroff" if self.power != 0 => {
+                out(self.console, &["система: ", cmd, "\n"]);
+                // Дать драйверу консоли передать строку: после команды ядро выключает машину
+                // сразу, и вывод, ещё не ушедший в порт, пропал бы (а байты драйвера вклинились
+                // бы в итоговые строки ядра).
+                let _ = aid_sys::sleep(self.clock, 100_000_000);
+                let op = if cmd == "reboot" { power::REBOOT } else { power::OFF };
+                // Не возвращается при успехе; вернулся — отказ.
+                syscall(sys::POWER, [self.power, op, 0, 0]);
+                out(self.console, &["не вышло\n"]);
+            }
             "echo" => out(self.console, &[rest, "\n"]),
             "uptime" => {
                 let ms = call1(sys::CLOCK_READ, self.clock)[1] / 1_000_000;
@@ -104,6 +120,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         console: u64::from(console),
         clock: u64::from(clock),
         topo: u64::from(topo),
+        power: info.find(obj::POWER).map_or(0, u64::from),
     };
     write(u64::from(log), "shell: оболочка запущена");
     out(
@@ -142,7 +159,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             }
             if b == b'\n' || b == b'\r' {
                 let text = valid_prefix(&line[..len]);
-                out(sh.console, &[text, "\n"]);
+                // Строку, завершённую `\n`, — отразить: у ввода из файла (virtio-console в
+                // QEMU) эха нет. Завершённую `\r` драйвер терминала уже отразил сам (`uart`).
+                if b == b'\n' {
+                    out(sh.console, &[text, "\n"]);
+                }
                 if !sh.run(text.trim()) {
                     exit(0);
                 }

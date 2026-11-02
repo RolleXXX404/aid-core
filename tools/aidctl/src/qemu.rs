@@ -71,7 +71,15 @@ pub struct Machine {
     /// С `uefi`: прошивка отдаёт таблицы ACPI, а не DT (как плата в режиме ACPI) — дерево
     /// строит `aid-boot` (ADR 044).
     pub acpi: bool,
+    /// Ввод последовательного порта по фазам (оболочка на UART, режим службы init): фаза k
+    /// подаётся в stdin QEMU при k-м появлении `SERIAL_TRIGGER` в выводе (k-й запуск
+    /// оболочки). Пусто — stdin закрыт.
+    pub serial_input: &'static [&'static str],
 }
+
+/// Строка вывода, после которой подаётся очередная фаза `Machine::serial_input`: приветствие
+/// оболочки.
+pub const SERIAL_TRIGGER: &str = "оболочка AID";
 
 /// Загрузка через UEFI: прошивка EDK2 и каталог, который QEMU отдаёт ей как диск FAT.
 #[derive(Clone, Debug)]
@@ -134,6 +142,7 @@ impl Default for Machine {
             edu_pair: false,
             reboot: false,
             acpi: false,
+            serial_input: &[],
         }
     }
 }
@@ -371,6 +380,8 @@ pub struct Outcome {
     pub events: Vec<Event>,
     pub exit: Option<i32>,
     pub timed_out: bool,
+    /// QEMU остановил aidctl (срок или пауза после итога), а не гость выключил машину сам.
+    pub killed: bool,
     pub stderr: String,
     pub spawn_error: Option<String>,
 }
@@ -430,7 +441,11 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     let mut cmd = Command::new(binary());
     cmd.args(machine.args(image))
         .args(extra)
-        .stdin(Stdio::null())
+        .stdin(if !machine.serial_input.is_empty() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
@@ -463,6 +478,10 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     });
     let deadline = Instant::now() + machine.timeout;
     let mut done_at: Option<Instant> = None;
+    // Ввод порта — после запуска оболочки (раньше его некому читать); QEMU принимает его не
+    // быстрее, чем FIFO PL011, так что потерь нет. stdin держится открытым до конца.
+    let mut serial = child.stdin.take();
+    let mut phase = 0;
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
@@ -474,6 +493,15 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                         done_at = Some(Instant::now());
                     }
                     out.events.push(ev);
+                }
+                if let Some(text) = machine.serial_input.get(phase)
+                    && line.contains(SERIAL_TRIGGER)
+                {
+                    if let Some(pipe) = serial.as_mut() {
+                        use std::io::Write;
+                        let _ = pipe.write_all(text.as_bytes()).and_then(|()| pipe.flush());
+                    }
+                    phase += 1;
                 }
                 out.lines.push(line);
             }
@@ -493,6 +521,7 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                     && done_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
                 if Instant::now() > deadline || grace_over {
                     out.timed_out = done_at.is_none();
+                    out.killed = true;
                     let _ = child.kill();
                     break;
                 }

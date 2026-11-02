@@ -171,6 +171,39 @@ fn walk(mut fp: usize, first: usize) {
     }
 }
 
+/// Конец работы по просьбе программы (`POWER`, ADR 047): выключение или перезагрузка. Страж —
+/// тот же, что у паники: если другое ЦП-ядро уже печатает отчёт о панике (и свой итог), это
+/// останавливается, а не печатает второй `@aid:done`. Выключение — как обычный конец работы
+/// (`finish`). Перезагрузка с журналом на томе загрузки — тёплая, с меткой `STATE_REBOOT`:
+/// `aid-boot` сохранит журнал и загрузит систему снова; без журнала — холодная PSCI.
+/// `aid.halt=1` на перезагрузку не действует: её попросил человек, это не конец прогона.
+pub fn power(reboot: bool, pid: u32) -> ! {
+    arch::irq_disable();
+    let me = (arch::mpidr() & Mpidr::AFF_MASK) + 1;
+    // После MMU (вызов из EL0) RMW-атомики разрешены.
+    if PANIC_CORE
+        .compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        arch::halt();
+    }
+    let op = if reboot { "reboot" } else { "off" };
+    kprintln!("@aid:power op={op} pid={pid}");
+    if !reboot {
+        finish(true);
+    }
+    kprintln!("@aid:done status=ok");
+    if crate::console::memlog_active() {
+        kprintln!("Журнал — в ОЗУ: тёплая перезагрузка, aid-boot сохранит его и загрузит систему.");
+        crate::console::memlog_finish(aid_bootinfo::memlog::STATE_REBOOT);
+        let ret = psci::system_reset_warm();
+        kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
+    }
+    let ret = psci::system_reset();
+    kprintln!("PSCI SYSTEM_RESET не сработал: {}", psci::error_name(ret));
+    arch::halt()
+}
+
 /// Итог загрузки и выключение машины (если не задан `aid.halt=1`). С буфером журнала
 /// (`aid.log=esp`) — тёплая перезагрузка вместо выключения: журнал переживёт её в ОЗУ, а
 /// `aid-boot` при следующем запуске сохранит его в файл и выключит машину сам.

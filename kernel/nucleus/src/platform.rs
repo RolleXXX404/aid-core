@@ -32,9 +32,12 @@ pub struct TimerIrqs {
     pub hyp_virt: u32,
 }
 
-/// Устройств из DT, которые ядро раздаёт драйверам EL0 (у QEMU `virt` транспортов
-/// virtio-mmio — 32). Функции PCIe добавляет `dev::init` в свой список (`dev::MAX`).
-pub const MAX_DEVICES: usize = 32;
+/// Устройств из DT, которые ядро раздаёт драйверам EL0: транспорты virtio-mmio (у QEMU
+/// `virt` их 32) и UART консоли — последний слот за ним. Функции PCIe добавляет `dev::init`
+/// в свой список (`dev::MAX`).
+pub const MAX_DEVICES: usize = 33;
+/// Транспортов virtio-mmio не больше: слот UART консоли они не занимают.
+const MAX_VIRTIO: usize = MAX_DEVICES - 1;
 
 /// SMMUv3 из DT (`arm,smmu-v3`, раздел 12.5).
 #[derive(Clone, Copy, Debug, Default)]
@@ -285,7 +288,7 @@ pub fn discover(fdt: &Fdt<'static>) -> Platform {
     }
 
     let chosen = fdt.find_node("/chosen");
-    let uart = chosen
+    let uart_node = chosen
         .and_then(|c| c.property("stdout-path"))
         .and_then(|p| p.as_str())
         .and_then(|path| fdt.resolve(path))
@@ -294,9 +297,8 @@ pub fn discover(fdt: &Fdt<'static>) -> Platform {
             fdt.nodes()
                 .map(|e| e.node)
                 .find(|n| n.is_compatible("arm,pl011") && n.is_enabled())
-        })
-        .and_then(|n| n.reg().next())
-        .map(|(base, _)| base);
+        });
+    let uart = uart_node.and_then(|n| n.reg().next()).map(|(base, _)| base);
 
     let psci = ["arm,psci-1.0", "arm,psci-0.2", "arm,psci"]
         .iter()
@@ -309,7 +311,15 @@ pub fn discover(fdt: &Fdt<'static>) -> Platform {
             _ => None,
         });
 
-    let (devices, device_count) = find_devices(fdt);
+    let (mut devices, mut device_count) = find_devices(fdt);
+    // UART консоли — ещё и устройство для драйвера EL0 (ввод по прерыванию): если у узла есть
+    // SPI. Без прерывания (мост ACPI без GSIV в SPCR) — только журнал ядра.
+    if let Some(d) = uart_node.and_then(uart_device)
+        && device_count < MAX_DEVICES
+    {
+        devices[device_count] = d;
+        device_count += 1;
+    }
     Platform {
         model,
         mem,
@@ -457,29 +467,44 @@ fn find_pci_hosts(fdt: &Fdt<'static>) -> ([PciHost; MAX_PCI_HOSTS], usize) {
     (out, n)
 }
 
+/// UART PL011 консоли как устройство: регистры и SPI.
+fn uart_device(node: aid_fdt::Node<'static>) -> Option<Device> {
+    let ((base, size), (intid, edge)) = node_regs_spi(node)?;
+    Some(Device {
+        kind: aid_abi::device::UART_PL011,
+        base,
+        size,
+        intid,
+        edge,
+        coherent: false,
+    })
+}
+
+/// Первая область регистров и SPI узла DT: (база, размер), (INTID, фронт ли). DT
+/// недоверенный: пустая область, не SPI и номер вне 32..1020 — `None`.
+fn node_regs_spi(node: aid_fdt::Node<'static>) -> Option<((u64, u64), (u32, bool))> {
+    let reg = node.reg().next().filter(|&(_, size)| size != 0)?;
+    let mut cells = node.property("interrupts")?.cells();
+    let (Some(0), Some(num), Some(flags)) = (cells.next(), cells.next(), cells.next()) else {
+        return None;
+    };
+    let intid = num.checked_add(32).filter(|&i| i < 1020)?;
+    // DT: 1 — фронт вверх, 4 — высокий уровень.
+    Some((reg, (intid, flags & 0xf == 1)))
+}
+
 /// Устройства virtio-mmio из DT: регистры и SPI (с типом: фронт или уровень).
 fn find_devices(fdt: &Fdt<'static>) -> ([Device; MAX_DEVICES], usize) {
     let mut out = [Device::default(); MAX_DEVICES];
     let mut n = 0;
     for node in fdt.nodes().map(|e| e.node) {
-        if n == MAX_DEVICES {
+        if n == MAX_VIRTIO {
             break;
         }
         if !node.is_compatible("virtio,mmio") || !node.is_enabled() {
             continue;
         }
-        let Some((base, size)) = node.reg().next().filter(|&(_, size)| size != 0) else {
-            continue;
-        };
-        let Some(prop) = node.property("interrupts") else {
-            continue;
-        };
-        let mut cells = prop.cells();
-        let (Some(0), Some(num), Some(flags)) = (cells.next(), cells.next(), cells.next()) else {
-            continue;
-        };
-        // SPI: INTID 32..1020; DT недоверенный — номер вне диапазона отбрасывается.
-        let Some(intid) = num.checked_add(32).filter(|&i| i < 1020) else {
+        let Some(((base, size), (intid, edge))) = node_regs_spi(node) else {
             continue;
         };
         out[n] = Device {
@@ -487,8 +512,7 @@ fn find_devices(fdt: &Fdt<'static>) -> ([Device; MAX_DEVICES], usize) {
             base,
             size,
             intid,
-            // DT: 1 — фронт вверх, 4 — высокий уровень.
-            edge: flags & 0xf == 1,
+            edge,
             coherent: node.property("dma-coherent").is_some(),
         };
         n += 1;

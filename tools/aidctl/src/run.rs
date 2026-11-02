@@ -16,7 +16,44 @@ pub enum Expected {
     Clean,
     Panic,
     Exception,
+    /// Режим службы init (`aid.init=service`): проверок init нет, оболочка на UART выполняет
+    /// сценарий и управляет питанием (`@aid:power`).
+    Service(&'static Service),
 }
+
+/// Сценарий режима службы: что «набирает» на последовательном порту aidctl и чем это должно
+/// кончиться.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Service {
+    /// Ввод по запускам оболочки (фаза — на каждое приветствие `qemu::SERIAL_TRIGGER`).
+    pub script: &'static [&'static str],
+    /// Что должно быть в выводе порта.
+    pub markers: &'static [&'static str],
+    /// Команды питания по порядку (`@aid:power op=…`): за каждой сразу — свой `@aid:done`.
+    pub power: &'static [&'static str],
+}
+
+/// Основной сценарий: первая оболочка отвечает на команды и выходит (init запускает драйвер
+/// и оболочку заново), вторая выключает систему.
+pub const SERVICE: Service = Service {
+    script: &["help\nuptime\ncores\nexit\n", "poweroff\n"],
+    markers: &[
+        "reboot, poweroff",
+        "время работы:",
+        "ЦП-ядер в сети:",
+        "до свидания",
+        "система: poweroff",
+    ],
+    power: &["off"],
+};
+
+/// Перезагрузка (с журналом на ESP — через загрузчик, `STATE_REBOOT`): после неё система
+/// загружается снова, и вторая оболочка выключает её.
+pub const SERVICE_REBOOT: Service = Service {
+    script: &["reboot\n", "poweroff\n"],
+    markers: &["система: reboot", "система: poweroff"],
+    power: &["reboot", "off"],
+};
 
 impl Expected {
     pub fn from_selftest(list: &str) -> Expected {
@@ -50,6 +87,8 @@ pub struct RunOptions {
     /// Журнал на ESP (`aid.log=esp`, путь UEFI): ядро пишет вывод в ОЗУ и перезагружается,
     /// загрузчик сохраняет его в `AID/LOG.TXT`; после прогона файл сверяется.
     pub esp_log: bool,
+    /// Режим службы init: оболочка на UART, сценарий в порт (`SERVICE`).
+    pub service: bool,
 }
 
 /// Каталог ESP для настоящей платы (раздел 5.1): загрузчик по пути съёмного носителя,
@@ -166,6 +205,10 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         machine.append = format!("{} aid.log=esp", machine.append).trim().to_string();
         machine.reboot = true;
     }
+    if opts.service {
+        machine.append = format!("{} aid.init=service", machine.append).trim().to_string();
+        machine.serial_input = SERVICE.script;
+    }
     machine.initrd = Some(built.package.clone());
     // Дерево из таблиц ACPI (ADR 044) устройств virtio-mmio не знает: они в DSDT.
     if !machine.acpi {
@@ -189,7 +232,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     if opts.esp_log {
         check_esp_log(&root.join("target").join("aidctl").join("esp"), &mut r);
     }
-    if outcome.event("init").is_some() {
+    if outcome.event("init").is_some() && !opts.service {
         if dma_allowed(&machine) {
             check_console(root, &machine.console, &mut r);
             check_disk(root, &machine, &mut r);
@@ -197,7 +240,11 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
             check_no_dma(root, &machine, &mut r);
         }
     }
-    let expected = Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""));
+    let expected = if opts.service {
+        Expected::Service(&SERVICE)
+    } else {
+        Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""))
+    };
     let data = analyze(root, &built.elf, &outcome, expected, &mut r);
     r.data = data
         .with("image", built.to_json(root))
@@ -397,6 +444,7 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
     check_init_and_stack(out, r);
     let tail: Vec<String> = out.lines.iter().rev().take(6).rev().cloned().collect();
     match out.event("done").and_then(|e| e.get("status")) {
+        Some("ok") if let Expected::Service(spec) = expected => check_service(spec, out, r),
         Some("ok") if expected != Expected::Clean => {
             r.error(
                 "AID-TST-0002",
@@ -425,6 +473,73 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
         }
     }
     data
+}
+
+/// Режим службы: оболочка ответила на сценарий в порт и управляла питанием по командам.
+fn check_service(spec: &Service, out: &Outcome, r: &mut Report) {
+    let why = service_problems(spec, out);
+    if why.is_empty() {
+        r.ok("служба", service_summary(spec));
+    } else {
+        r.error("AID-TST-0010", why.join("; "));
+    }
+}
+
+/// Итог зелёного прогона службы — для отчёта.
+pub fn service_summary(spec: &Service) -> String {
+    format!(
+        "оболочка на UART выполнила сценарий из {} фаз, питание: {}",
+        spec.script.len(),
+        spec.power.join(" → ")
+    )
+}
+
+/// Что не так с прогоном режима службы. Вердикт — по эффекту, а не по строкам, которые мог
+/// напечатать кто угодно: оболочка запускалась на каждую фазу сценария, итоги ядра — ровно по
+/// одному на команду питания, каждый сразу после своего `@aid:power`, и QEMU вышел сам (PSCI
+/// SYSTEM_OFF или выключение загрузчиком), а не остановлен aidctl.
+fn service_problems(spec: &Service, out: &Outcome) -> Vec<String> {
+    let mut why = Vec::new();
+    let missing: Vec<&str> = spec
+        .markers
+        .iter()
+        .copied()
+        .filter(|m| !out.lines.iter().any(|l| l.contains(m)))
+        .collect();
+    if !missing.is_empty() {
+        why.push(format!("в выводе порта нет: {}", missing.join(", ")));
+    }
+    let starts = out
+        .lines
+        .iter()
+        .filter(|l| l.contains(qemu::SERIAL_TRIGGER))
+        .count();
+    if starts < spec.script.len() {
+        why.push(format!(
+            "оболочка запускалась {starts} раз из {} (по разу на фазу сценария)",
+            spec.script.len()
+        ));
+    }
+    // События программ (`@имя`) идут сразу за своим `@aid:user` и имён ядра не носят.
+    let ev = &out.events;
+    let dones: Vec<usize> = (0..ev.len()).filter(|&i| ev[i].name == "done").collect();
+    if dones.len() != spec.power.len() {
+        why.push(format!(
+            "@aid:done — {} раз, ожидалось {}",
+            dones.len(),
+            spec.power.len()
+        ));
+    } else {
+        for (&i, op) in dones.iter().zip(spec.power) {
+            if i == 0 || ev[i - 1].name != "power" || ev[i - 1].get("op") != Some(op) {
+                why.push(format!("перед @aid:done нет @aid:power op={op}"));
+            }
+        }
+    }
+    if out.killed {
+        why.push("QEMU остановлен aidctl: система не выключилась сама".to_string());
+    }
+    why
 }
 
 /// Код выхода init — число проваленных проверок; глубина стеков ядра (`@aid:stack`) — запас
@@ -674,6 +789,76 @@ mod tests {
         );
         assert_eq!(Expected::from_selftest("brk,undef"), Expected::Exception);
         assert_eq!(Expected::from_selftest("brk"), Expected::Clean);
+    }
+
+    fn service_outcome(lines: &[&str], killed: bool) -> Outcome {
+        Outcome {
+            events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            killed,
+            ..Outcome::default()
+        }
+    }
+
+    const SERVICE_GOOD: [&str; 12] = [
+        "оболочка AID — help для списка команд",
+        "aid> help",
+        "команды: help, echo <текст>, uptime, cores, exit, reboot, poweroff",
+        "aid> время работы: 5 мс",
+        "aid> ЦП-ядер в сети: 2 из 2",
+        "aid> до свидания",
+        "@aid:proc-spawn pid=3 name=shell caps=5 pages=9 thread=40",
+        "оболочка AID — help для списка команд",
+        "aid> poweroff",
+        "система: poweroff",
+        "@aid:power op=off pid=1",
+        "@aid:done status=ok",
+    ];
+
+    #[test]
+    fn service_run_passes_only_by_effect() {
+        let check = |lines: &[&str], killed| service_problems(&SERVICE, &service_outcome(lines, killed));
+        assert_eq!(check(&SERVICE_GOOD, false), Vec::<String>::new());
+        // QEMU пришлось остановить — машина не выключилась сама.
+        assert_eq!(check(&SERVICE_GOOD, true).len(), 1);
+        // Перезапуска не было: приветствие одно.
+        let mut once = SERVICE_GOOD.to_vec();
+        once.remove(7);
+        assert_eq!(check(&once, false).len(), 1);
+        // Итог ядра без выключения перед ним (строку питания вывела программа, не ядро).
+        let mut forged = SERVICE_GOOD.to_vec();
+        forged[10] = r#"@aid:user name=shell text="@power op=off""#;
+        assert_eq!(check(&forged, false).len(), 1);
+        forged[10] = "@aid:proc-exit pid=3 op=off";
+        assert_eq!(check(&forged, false).len(), 1);
+        // Два итога: второй — подделка или паника следом.
+        let mut twice = SERVICE_GOOD.to_vec();
+        twice.push("@aid:done status=ok");
+        assert_eq!(check(&twice, false).len(), 1);
+    }
+
+    #[test]
+    fn service_reboot_needs_done_after_each_power_op() {
+        let good = [
+            "оболочка AID — help для списка команд",
+            "система: reboot",
+            "@aid:power op=reboot pid=2",
+            "@aid:done status=ok",
+            "aid-boot: kernel log saved to \\AID\\LOG.TXT; rebooting as requested",
+            "оболочка AID — help для списка команд",
+            "система: poweroff",
+            "@aid:power op=off pid=2",
+            "@aid:done status=ok",
+        ];
+        let check = |lines: &[&str]| service_problems(&SERVICE_REBOOT, &service_outcome(lines, false));
+        assert_eq!(check(&good), Vec::<String>::new());
+        // Порядок команд питания важен: выключение первым — не тот сценарий.
+        let mut swapped = good.to_vec();
+        swapped[2] = "@aid:power op=off pid=2";
+        swapped[7] = "@aid:power op=reboot pid=2";
+        assert_eq!(check(&swapped).len(), 2);
+        // Перезагрузка не загрузила систему снова: один итог.
+        assert_eq!(check(&good[..4]).len(), 3);
     }
 
     #[test]

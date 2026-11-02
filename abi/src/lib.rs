@@ -324,6 +324,13 @@ pub mod sys {
     /// Пакет программы: x0 — `Port` (SIGNAL), x1 — ключ, x2 — значение (32 бита, сигнал
     /// `port::USER`). Свободного наблюдателя нет — `NO_RESOURCES`.
     pub const PORT_QUEUE: u64 = 74;
+    /// Параметры ядра (строка загрузки), без capability: x0–x1 — буфер. x1 ← длина строки;
+    /// буфер длины 0 — только вопрос о длине, мал — `BUFFER_TOO_SMALL`. Режим init
+    /// (`aid.init=service`) и прочее, что задаёт загрузка.
+    pub const SYSTEM_ARGS: u64 = 75;
+    /// Питание системы: x0 — `Power` (MANAGE), x1 — `power::OFF` или `power::REBOOT`. Не
+    /// возвращается: журнал ядра закрывается, как в конце работы (`panic::finish`).
+    pub const POWER: u64 = 76;
 }
 
 /// Порты (11.3, ADR 038): сигналы пакетов и слово пакета.
@@ -381,6 +388,9 @@ pub mod device {
     pub const PCI: u64 = 2;
     /// Мост PCIe: регистры — конфигурация (окно ECAM, 1 МиБ на шину); у сервиса шины.
     pub const PCI_HOST: u64 = 3;
+    /// UART PL011 консоли ядра (узел `stdout-path`): драйвер EL0 принимает ввод по
+    /// прерыванию и передаёт; ядро продолжает писать в тот же порт свой журнал.
+    pub const UART_PL011: u64 = 4;
     /// Номер области в смещении `MMIO_READ`/`MMIO_WRITE`: биты [63:56].
     pub const REGION_SHIFT: u32 = 56;
     /// Областей у устройства (у функции PCIe — по числу BAR).
@@ -750,6 +760,14 @@ pub mod obj {
     pub const DMA_DOMAIN: u16 = 20;
     /// Порт: мультиплексор ожидания с пакетами (11.3).
     pub const PORT: u16 = 21;
+    /// Питание системы (выключение, перезагрузка) — у init, дальше по его решению.
+    pub const POWER: u16 = 22;
+}
+
+/// Операции `POWER`.
+pub mod power {
+    pub const OFF: u64 = 0;
+    pub const REBOOT: u64 = 1;
 }
 
 /// Состояния потока в `THREAD_INFO`.
@@ -843,6 +861,9 @@ pub mod features {
     pub const IPC_CAPS: u64 = 1 << 24;
     /// Порты: `PORT_CREATE`, `PORT_BIND`, `PORT_WAIT` (и в кольце), `PORT_QUEUE`.
     pub const PORTS: u64 = 1 << 25;
+    /// Система (ADR 047): `SYSTEM_ARGS`, `POWER` и объект `Power`, UART консоли как
+    /// устройство (`device::UART_PL011`).
+    pub const SYSTEM: u64 = 1 << 26;
 }
 
 /// Кольца AID (раздел 11.4): заявки (SQ) и завершения (CQ) в объекте памяти, общем для

@@ -320,16 +320,20 @@ fn settle_pending(efi: &Efi, root: &uefi::Dir) -> Result<bool, Status> {
     let mut head = Line::new();
     head.text("aid-boot: id=").hex(id).text(" ");
     let mut data: &[u8] = &[];
+    // Ядро перезагрузилось по просьбе программы (`POWER`): сохранив журнал, загрузиться снова.
+    let mut reboot = false;
     let room = (size - memlog::HEADER) as u32;
     match old.as_ref().map(|o| o.bytes()) {
         Some(bytes) => match memlog::parse(&bytes[..memlog::HEADER], room) {
             Some(f) => {
                 data = &bytes[memlog::HEADER..memlog::HEADER + f.len as usize];
                 let sum_ok = memlog::sum(memlog::SUM_INIT, data) == f.sum;
+                reboot = f.state == memlog::STATE_REBOOT;
                 head.text("kernel log of the previous boot: state=")
                     .text(match f.state {
                         memlog::STATE_DONE => "done",
                         memlog::STATE_PANIC => "panic",
+                        memlog::STATE_REBOOT => "reboot",
                         _ => "running (hang or reset before the end)",
                     })
                     .text(", bytes=")
@@ -368,6 +372,10 @@ fn settle_pending(efi: &Efi, root: &uefi::Dir) -> Result<bool, Status> {
     }
     // Не удалился — не страшно: метка в `LOG.TXT` скажет следующему запуску, что сохранено.
     let _ = root.delete(PENDING);
+    if reboot {
+        efi.print("aid-boot: kernel log saved to \\AID\\LOG.TXT; rebooting as requested\n");
+        return Ok(true);
+    }
     efi.print("aid-boot: kernel log saved to \\AID\\LOG.TXT; powering off\n");
     efi.stall(3_000_000);
     let status = efi.shutdown();
@@ -483,6 +491,14 @@ fn dt_from_acpi(efi: &Efi, cmdline: &str) -> Option<&'static [u8]> {
         },
         None => {}
     }
+    if let Some(gsiv) = cmdline
+        .split_ascii_whitespace()
+        .find_map(|t| t.strip_prefix("aid.uart_irq="))
+        .and_then(|v| parse_hex(v).or_else(|| v.parse().ok()))
+        .and_then(|v| u32::try_from(v).ok())
+    {
+        tables.set_uart_irq(gsiv);
+    }
     let mut line = Line::new();
     match tables.uart() {
         Some((base, from)) => line
@@ -490,11 +506,18 @@ fn dt_from_acpi(efi: &Efi, cmdline: &str) -> Option<&'static [u8]> {
             .hex(base)
             .text(" (from ")
             .text(from)
-            .text("; override with aid.uart=0x... in \\AID\\CMDLINE.TXT)\n"),
+            .text("; override with aid.uart=0x... in \\AID\\CMDLINE.TXT), ")
+            .text(match tables.uart_irq() {
+                Some(_) => "interrupt GSIV ",
+                None => "no interrupt - shell input needs aid.uart_irq=<GSIV>\n",
+            }),
         None => line.text(
             "aid-boot: ACPI has no SPCR/DBG2 console - the kernel log goes to memory only (aid.uart=0x... in \\AID\\CMDLINE.TXT sets one)\n",
         ),
     };
+    if let (Some(_), Some(irq)) = (tables.uart(), tables.uart_irq()) {
+        line.dec(u64::from(irq)).text("\n");
+    }
     efi.print(core::str::from_utf8(line.bytes()).unwrap_or(""));
     let (_, buf) = efi.allocate(DT_ROOM, PAGE).ok()?;
     let len = match tables.build_dt(buf) {

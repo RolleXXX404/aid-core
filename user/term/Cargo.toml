@@ -1,0 +1,10 @@
+[package]
+name = "aid-term"
+description = "AID: дисциплина строки терминала для драйверов консоли EL0 — правка строки, CRLF, escape-последовательности, фильтр вывода (ADR 047)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

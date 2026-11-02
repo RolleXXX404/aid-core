@@ -172,7 +172,12 @@ cargo aidctl esp --level a2  # каталог ESP для настоящей пл
 можно выбрать **Device Tree** или оставить **ACPI**: тогда дерево для ядра `aid-boot` строит из
 таблиц ACPI (ADR 044; устройств PCIe и virtio в нём нет). Журнал ядра виден и на экране
 (HDMI, кадровый буфер GOP — ADR 046); консоль —
-UART2 (PL011 0x040d0000), 115200. Признак, что путь сработал, — строка `@aid:handoff kind=uefi`;
+UART2 (PL011 0x040d0000), 115200. Для работы с оболочкой на UART2 (адаптер USB–UART, 3,3 В,
+115200) в `AID/CMDLINE.TXT` добавить `aid.init=service`: init не гоняет проверки, а запускает
+оболочку (`help`, `uptime`, `cores`, `exit`, `reboot`, `poweroff`; ADR 047). Вводу нужно
+прерывание порта: в режиме ACPI, если SPCR его не даёт, — `aid.uart_irq=<GSIV>` (строка
+`aid-boot: kernel console` показывает, какое прерывание выбрано). Признак, что путь сработал, —
+строка `@aid:handoff kind=uefi`;
 `@aid:errata spec_unpriv_cores=N` покажет, затронута ли ревизия Cortex-A520 эррата
 #2966298 (обход включается сам на этих ЦП-ядрах).
 

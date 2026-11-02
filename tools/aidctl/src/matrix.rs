@@ -1,6 +1,7 @@
 //! Интеграционная матрица QEMU: модели ЦП × EL входа × GIC × топология × память.
 
 use aid_hwgraph::IsaLevel;
+use crate::run;
 
 /// Кейс: машина, параметры ядра и ожидания `(событие, ключ, значение)` по строкам `@aid:`.
 pub struct Case {
@@ -31,6 +32,8 @@ pub struct Case {
     pub acpi: bool,
     /// Только отладочное ядро (параметры и проверки, которых в release нет): в release — пропуск.
     pub debug_only: bool,
+    /// Режим службы init (`aid.init=service`): оболочка на UART, сценарий — в порт (M-b).
+    pub service: Option<&'static run::Service>,
 }
 
 type Expect = (&'static str, &'static str, &'static str);
@@ -110,6 +113,7 @@ const BASE: Case = Case {
     esp_log: false,
     acpi: false,
     debug_only: false,
+    service: None,
 };
 
 pub const CASES: &[Case] = &[
@@ -721,6 +725,33 @@ pub const CASES: &[Case] = &[
             ("done", "status", "panic"),
         ],
         crash_symbol: Some("overflow_stack_at"),
+        ..BASE
+    },
+    Case {
+        name: "service-uart",
+        smp: 2,
+        service: Some(&run::SERVICE),
+        expect: &[MMU_ON, ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Перезагрузка с журналом на ESP: ядро — тёплый сброс с меткой `STATE_REBOOT`, загрузчик
+    // сохраняет журнал и загружает систему снова; вторая оболочка выключает её, `LOG.TXT` —
+    // журнал второй загрузки.
+    Case {
+        name: "service-reboot-log",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        smp: 2,
+        uefi: true,
+        esp_log: true,
+        append: "aid.log=esp",
+        service: Some(&run::SERVICE_REBOOT),
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            ("power", "op", "reboot"),
+            ("power", "op", "off"),
+            OK,
+        ],
         ..BASE
     },
     Case {

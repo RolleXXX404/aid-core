@@ -50,7 +50,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 50] = [
+const CALLS: [u64; 51] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -74,6 +74,7 @@ const CALLS: [u64; 50] = [
     sys::NOTIFY_SIGNAL,
     sys::WAKE_ADDR,
     sys::PROCESS_INFO,
+    sys::SYSTEM_ARGS,
     sys::PROCESS_CREATE,
     sys::HANDLE_GIVE,
     sys::MEMOBJ_CREATE,
@@ -453,6 +454,16 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
             a[4] = r.below(8);
             a[5] = 0;
         }
+        // Пишет строку параметров по x0 (до x1 байт): только в свой кусок буфера, как
+        // `CHANNEL_READ`, — случайный адрес попал бы в счётчики фаззера; иногда — адрес ядра.
+        sys::SYSTEM_ARGS => {
+            a[0] = if r.below(4) == 0 {
+                0xffff_8000_0000_0000 | (r.next() & 0xffff_fff8)
+            } else {
+                buf + 2048
+            };
+            a[1] = r.below(2048);
+        }
         sys::CHANNEL_BIND => {
             a[1] = if r.below(2) == 0 {
                 0
@@ -564,7 +575,7 @@ fn one_call(r: &mut Rng, buf: u64, strict: bool) {
     let nr = CALLS
         .get(i)
         .copied()
-        .unwrap_or(sys::PORT_QUEUE + 1 + r.below(64));
+        .unwrap_or(sys::POWER + 1 + r.below(64));
     let (a, info) = build_args(r, buf, nr);
     let ret = syscall8(nr | info, a);
     bump(&N_CALLS);

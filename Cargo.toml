@@ -24,12 +24,14 @@ members = [
     "user/shm",
     "user/chan",
     "user/vcon",
+    "user/uart",
     "user/shell",
     "user/fuzz",
     "user/pcid",
     "user/ringcheck",
     "user/vblk",
     "user/virtq",
+    "user/term",
     "tools/aidctl",
 ]
 # Ядро (nucleus) собирается только под aarch64-unknown-none-softfloat через aidctl;
@@ -49,6 +51,7 @@ default-members = [
     "kernel/fbcon",
     "boot/aid-acpidt",
     "user/virtq",
+    "user/term",
     "tools/aidctl",
 ]
 

@@ -14,7 +14,7 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
-pub const HOST_CRATES: [&str; 15] = [
+pub const HOST_CRATES: [&str; 16] = [
     "aid-abi",
     "aid-bootinfo",
     "aid-fbcon",
@@ -29,6 +29,7 @@ pub const HOST_CRATES: [&str; 15] = [
     "aid-time",
     "aid-sync",
     "aid-virtq",
+    "aid-term",
     "aidctl",
 ];
 
@@ -144,19 +145,25 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             clusters: case.clusters,
             gic: case.gic,
             el2: case.el2,
-            append: run::bootargs(Some(case.selftest), false, case.append),
+            append: if case.service.is_some() {
+                run::bootargs(Some(case.selftest), false, &format!("{} aid.init=service", case.append))
+            } else {
+                run::bootargs(Some(case.selftest), false, case.append)
+            },
             timeout: Duration::from_secs(90),
             initrd: Some(package.clone()),
-            console: if case.acpi {
+            // Режим службы — консоль на UART (ввод — сценарий в порт): virtio не нужны.
+            console: if case.acpi || case.service.is_some() {
                 None
             } else {
                 run::console_files(root)
             },
-            disk: if case.uefi {
+            disk: if case.uefi || case.service.is_some() {
                 None
             } else {
                 run::disk_file(root)
             },
+            serial_input: case.service.map_or(&[], |s| s.script),
             smmu: case.smmu,
             edu_pair: case.edu_pair,
             reboot: case.esp_log,
@@ -165,7 +172,10 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         };
         // Файлы консоли и диска не созданы — кейс провален, а не тихо без проверок сервисов
         // (S10; ACPI — без консоли и диска нарочно, UEFI — без диска).
-        if (!case.acpi && machine.console.is_none()) || (!case.uefi && machine.disk.is_none()) {
+        let wants_virtio = case.service.is_none();
+        if wants_virtio
+            && ((!case.acpi && machine.console.is_none()) || (!case.uefi && machine.disk.is_none()))
+        {
             r.error(
                 "AID-ENV-0011",
                 format!("{}: не созданы файлы консоли или образ диска", case.name),
@@ -204,14 +214,13 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         let started = Instant::now();
         let outcome = qemu::run(&machine, &image, &[], echo);
         let mut sub = Report::new(case.name);
-        let data = run::analyze(
-            root,
-            &elf,
-            &outcome,
-            Expected::from_selftest(case.selftest),
-            &mut sub,
-        );
-        if outcome.event("init").is_some() {
+        let expected = if let Some(spec) = case.service {
+            Expected::Service(spec)
+        } else {
+            Expected::from_selftest(case.selftest)
+        };
+        let data = run::analyze(root, &elf, &outcome, expected, &mut sub);
+        if outcome.event("init").is_some() && case.service.is_none() {
             if run::dma_allowed(&machine) {
                 run::check_console(root, &machine.console, &mut sub);
                 run::check_disk(root, &machine, &mut sub);
@@ -254,8 +263,9 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         }
         let secs = started.elapsed().as_secs_f32();
         if failures.is_empty() {
-            let what = match Expected::from_selftest(case.selftest) {
+            let what = match expected {
                 Expected::Clean => run::boot_summary(&outcome),
+                Expected::Service(spec) => run::service_summary(spec),
                 _ => "сбой самопроверки пойман и символизирован, как ожидалось".to_string(),
             };
             r.ok(

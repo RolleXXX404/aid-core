@@ -243,6 +243,11 @@ fn memlog_watchdog(_: aid_time::TimerId, _: u64) {
 /// Журнал на томе загрузки (`aid.log=esp`): зависшее ядро не дождётся выключения питания —
 /// по сторожу оно само перезагрузится, и журнал сохранится.
 fn arm_memlog_watchdog() {
+    // В режиме службы система работает, сколько нужно: сторож перезагрузил бы исправную.
+    // Журнал тогда сохраняет выключение из оболочки (`POWER` → `panic::finish`).
+    if bootargs::service_mode() {
+        return;
+    }
     if console::memlog_active() && timer::add(MEMLOG_WATCHDOG_NS, 0, 0, memlog_watchdog).is_none() {
         kprintln!("Сторож журнала не взведён: таймеров нет.");
     }
@@ -327,6 +332,8 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
             if let Some(info) = info {
                 platform.apply_boot_info(&info);
             }
+            bootargs::set_cmdline(platform.bootargs);
+            kprintln!("@aid:cmdline text={}", console::Quoted(platform.bootargs));
             state.platform = platform;
             platform::discover_io(&fdt)
         }

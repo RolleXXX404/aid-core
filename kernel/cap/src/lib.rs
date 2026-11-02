@@ -100,6 +100,7 @@ pub enum ObjKind {
     Ring = obj::RING,
     DmaDomain = obj::DMA_DOMAIN,
     Port = obj::PORT,
+    Power = obj::POWER,
 }
 
 impl ObjKind {

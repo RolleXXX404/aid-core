@@ -6207,12 +6207,111 @@ struct Driver {
 /// медленную эмуляцию.
 const DRIVER_READY_NS: u64 = 20_000_000_000;
 
+/// В параметрах ядра — `aid.init=service` (`SYSTEM_ARGS`).
+fn service_requested() -> bool {
+    let mut buf = [0u8; 1024];
+    let [st, len, _, _] = syscall(sys::SYSTEM_ARGS, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]);
+    st == 0
+        && core::str::from_utf8(&buf[..len as usize])
+            .is_ok_and(|a| a.split_ascii_whitespace().any(|t| t == "aid.init=service"))
+}
+
+/// Пауза перед повтором в режиме службы: удваивается с каждым сбоем подряд, до предела, —
+/// сбой, который не проходит, не заполняет журнал и не исчерпывает объекты памяти (память
+/// очередей драйвера без подтверждённого сброса держится, S1).
+const SERVICE_RETRY_NS: (u64, u64) = (1_000_000_000, 32_000_000_000);
+
+/// Режим службы (`aid.init=service`, веха M-b): без набора проверок и без выключения в конце.
+/// Консоль — UART платы (иначе virtio-console), оболочка — с правом питания (`reboot`,
+/// `poweroff`); оболочка вышла — драйвер закрывает устройство, и всё начинается заново. Сбой
+/// (консоли нет — например, её ещё держит разбор прежнего драйвера; драйвер или оболочка не
+/// запустились) — повтор с растущей паузой: система не остаётся без консоли навсегда. init не
+/// выходит: система работает, пока её не выключат.
+fn service_mode(log: u64, clock: u64, topo: u64, pkg: u64, devs: u64, dma: u64, power: u64) -> ! {
+    write(log, "init: режим службы — консоль и оболочка, без проверок");
+    let mut retry = SERVICE_RETRY_NS.0;
+    let fail = |why: &str, retry: &mut u64| {
+        // О сбое — один раз за серию, а не на каждом повторе.
+        if *retry == SERVICE_RETRY_NS.0 {
+            write_parts(log, &["init: ", why, " — повтор с паузой"]);
+        }
+        sleep_ns(clock, *retry);
+        *retry = (*retry * 2).min(SERVICE_RETRY_NS.1);
+    };
+    loop {
+        let console = claim_uart(devs).map(|(m, irq)| ("uart", m, irq)).or_else(|| {
+            claim_virtio(devs, VIRTIO_CONSOLE).map(|(m, irq, _)| ("vcon", m, irq))
+        });
+        let Some((name, m, irq)) = console else {
+            fail("консоли нет (ни UART с прерыванием, ни virtio-console)", &mut retry);
+            continue;
+        };
+        let Some(drv) = start_driver(log, clock, dma, pkg, name, (m, irq), 0) else {
+            fail("драйвер консоли не запустился", &mut retry);
+            continue;
+        };
+        let gifts = [
+            new_handle(dup(log, rights::WRITE | rights::TRANSFER)) as u32,
+            drv.client as u32,
+            new_handle(dup(clock, rights::READ | rights::TRANSFER)) as u32,
+            new_handle(dup(topo, rights::READ | rights::TRANSFER)) as u32,
+            new_handle(dup(power, rights::MANAGE | rights::TRANSFER)) as u32,
+        ];
+        let r = spawn(pkg, "shell", &gifts, 0);
+        if ok(r) {
+            if name == "vcon" {
+                ch_write(drv.control, b"rx-on", &[]);
+            }
+            retry = SERVICE_RETRY_NS.0;
+            // Оболочка живёт, сколько нужно: ждать без срока, изредка проверяя.
+            while call1(sys::THREAD_INFO, r[2])[1] != thread_state::DEAD {
+                sleep_ns(clock, 50_000_000);
+            }
+            close(r[1]);
+            close(r[2]);
+        } else {
+            // Запуск — целиком или никак: подарки остались у init. Закрыть их — конец канала
+            // клиента в том числе: драйвер увидит PEER_CLOSED и выйдет с кодом 0.
+            for h in gifts {
+                close(u64::from(h));
+            }
+            fail("оболочка не запустилась", &mut retry);
+        }
+        let code = process_code(clock, drv.process, drv.thread);
+        free_queues(drv.memory, reset_exit(code));
+        for h in [drv.process, drv.thread, drv.control] {
+            close(h);
+        }
+    }
+}
+
+/// Взять UART консоли (`device::UART_PL011`): регистры и прерывание.
+fn claim_uart(devs: u64) -> Option<(u64, u64)> {
+    for i in 0..64 {
+        let [st, kind, _, _] = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
+        if st != 0 {
+            break;
+        }
+        if kind != aid_abi::device::UART_PL011 {
+            continue;
+        }
+        let [st, m, irq, domain] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
+        if st == 0 {
+            if domain != 0 {
+                close(domain);
+            }
+            return Some((m, irq));
+        }
+    }
+    None
+}
+
 /// Отпустить память очередей драйвера — только после подтверждённого сброса устройства (S1):
 /// драйвер вышел с кодом 0 или 95 (сбросил до выхода) или следующий драйвер сказал `ready`.
 /// Иначе устройство может писать в неё по физическим адресам (доверенный DMA, 12.5) —
 /// память держится.
 fn free_queues(memory: u64, reset: bool) {
-    if reset {
+    if reset && memory != 0 {
         close(memory);
     }
 }
@@ -6252,9 +6351,14 @@ fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64, bool)> {
     None
 }
 
+/// Драйверу нужны память очередей и DMA (virtio); `uart` обходится регистрами и прерыванием.
+fn needs_queues(name: &str) -> bool {
+    name != "uart"
+}
+
 /// Запустить драйвер `name` для устройства `(mmio, irq)`: дать ему объект памяти под
-/// очереди, назначить супервизора обработчиком его исключений (0 — без него), отправить
-/// конфигурацию и дождаться готовности.
+/// очереди (если нужен — `needs_queues`), назначить супервизора обработчиком его исключений
+/// (0 — без него), отправить конфигурацию и дождаться готовности.
 fn start_driver(
     log: u64,
     clock: u64,
@@ -6264,7 +6368,12 @@ fn start_driver(
     (mmio, irq): (u64, u64),
     supervisor: u64,
 ) -> Option<Driver> {
-    let memory = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let queues = needs_queues(name);
+    let memory = if queues {
+        new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN))
+    } else {
+        0
+    };
     let [_, control, ctl_b, _] = call1(sys::CHANNEL_CREATE, 0);
     let [_, client, cli_b, _] = call1(sys::CHANNEL_CREATE, 0);
     let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
@@ -6279,21 +6388,29 @@ fn start_driver(
     if supervisor != 0 {
         syscall(sys::EXCEPTION_SET, [process, supervisor, 0, 0]);
     }
-    let rw = vm::PROT_READ | vm::PROT_WRITE;
-    aspace_map(process, memory, vm::MAP_BASE, 0, vm::ALIGN, rw);
-    let dma_gift = new_handle(dup(dma, rights::MANAGE | rights::TRANSFER));
-    let mem_gift = new_handle(dup(
-        memory,
-        rights::MAP | rights::READ | rights::WRITE | rights::TRANSFER,
-    ));
-    let gifts = [
-        mmio as u32,
-        irq as u32,
-        dma_gift as u32,
-        mem_gift as u32,
-        cli_b as u32,
-    ];
-    ch_write(control, &vm::MAP_BASE.to_le_bytes(), &gifts);
+    if queues {
+        let rw = vm::PROT_READ | vm::PROT_WRITE;
+        aspace_map(process, memory, vm::MAP_BASE, 0, vm::ALIGN, rw);
+        let dma_gift = new_handle(dup(dma, rights::MANAGE | rights::TRANSFER));
+        let mem_gift = new_handle(dup(
+            memory,
+            rights::MAP | rights::READ | rights::WRITE | rights::TRANSFER,
+        ));
+        let gifts = [
+            mmio as u32,
+            irq as u32,
+            dma_gift as u32,
+            mem_gift as u32,
+            cli_b as u32,
+        ];
+        ch_write(control, &vm::MAP_BASE.to_le_bytes(), &gifts);
+    } else {
+        ch_write(
+            control,
+            &vm::MAP_BASE.to_le_bytes(),
+            &[mmio as u32, irq as u32, cli_b as u32],
+        );
+    }
     // `ready` — со сроком (S5): зависший драйвер не держит супервизора вечно; сдавшись,
     // супервизор держит память очередей (сброс не подтверждён — `free_queues`).
     let mut buf = [0u8; 16];
@@ -6990,6 +7107,18 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     };
     let proc_h = u64::from(info.find(obj::PROCESS).unwrap_or(0));
     let (log, clock, topo) = (u64::from(log), u64::from(clock), u64::from(topo));
+    if service_requested() {
+        let h = |kind| u64::from(info.find(kind).unwrap_or(0));
+        service_mode(
+            log,
+            clock,
+            topo,
+            h(obj::BOOT_PACKAGE),
+            h(obj::DEVICES),
+            h(obj::DMA),
+            h(obj::POWER),
+        );
+    }
     let mut t = Checks {
         log,
         passed: 0,
@@ -7008,6 +7137,35 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         "журнал: перевод строки и управляющие символы экранированы",
         ok(write(log, "проверка журнала:\n@aid:forged by=init\x1b[2J")),
     );
+
+    // Параметры ядра (`SYSTEM_ARGS`): строка — в буфер; мал — `BUFFER_TOO_SMALL` с нужной
+    // длиной. Питание (`POWER`): здесь — только отказы (выключение кончило бы проверки).
+    let mut args = [0u8; 1024];
+    let [st, len, _, _] = syscall(sys::SYSTEM_ARGS, [args.as_mut_ptr() as u64, args.len() as u64, 0, 0]);
+    let [st_q, need, _, _] = syscall(sys::SYSTEM_ARGS, [args.as_mut_ptr() as u64, 0, 0, 0]);
+    let small = len == 0
+        || failed_with(
+            syscall(sys::SYSTEM_ARGS, [args.as_mut_ptr() as u64, 1, 0, 0]),
+            Error::BufferTooSmall,
+        );
+    let small = small && st_q == 0 && need == len;
+    t.check(
+        "SYSTEM_ARGS: строка параметров ядра, вопрос о длине, малый буфер — BUFFER_TOO_SMALL",
+        st == 0 && core::str::from_utf8(&args[..len as usize]).is_ok() && small,
+    );
+    // Отказы — только с неизвестной операцией: регрессия проверки capability не должна
+    // выключить машину посреди проверок.
+    let power = u64::from(info.find(obj::POWER).unwrap_or(0));
+    let weak = new_handle(dup(power, rights::INSPECT));
+    t.check(
+        "POWER: неизвестная операция — INVALID_ARGS, не тот объект — WRONG_TYPE, без MANAGE — ACCESS_DENIED",
+        power != 0
+            && weak != 0
+            && failed_with(syscall(sys::POWER, [power, 9, 0, 0]), Error::InvalidArgs)
+            && failed_with(syscall(sys::POWER, [log, 9, 0, 0]), Error::WrongType)
+            && failed_with(syscall(sys::POWER, [weak, 9, 0, 0]), Error::AccessDenied),
+    );
+    close(weak);
 
     // Сведения о ядре и топология.
     let [st, abi, feats, granule] = call1(sys::SYSTEM_INFO, 0);
@@ -7035,7 +7193,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::RING_DEADLINE != 0
             && feats & features::RING_POLL != 0
             && feats & features::IPC_CAPS != 0
-            && feats & features::PORTS != 0,
+            && feats & features::PORTS != 0
+            && feats & features::SYSTEM != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);

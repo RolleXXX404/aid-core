@@ -118,6 +118,11 @@ pub fn system_reset_warm() -> i64 {
     call(SYSTEM_RESET, 0, 0, 0)
 }
 
+/// Холодная перезагрузка (`SYSTEM_RESET`). Возвращается только при ошибке.
+pub fn system_reset() -> i64 {
+    call(SYSTEM_RESET, 0, 0, 0)
+}
+
 pub const fn error_name(code: i64) -> &'static str {
     match code {
         0 => "SUCCESS",
