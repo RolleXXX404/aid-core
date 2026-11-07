@@ -113,6 +113,12 @@ pub const CATALOG: &[Entry] = &[
         fix: "Исправить замечания из находки; полный вывод — cargo build/clippy (для ядра с --target aarch64-unknown-none-softfloat).",
     },
     Entry {
+        code: "AID-BLD-0007",
+        title: "в собранном образе локальные пути",
+        why: "Пути каталога проекта или домашнего каталога в образе (места паник, отладочные сведения) делают сборку невоспроизводимой из другого каталога и выдают раскладку машины сборки; воспроизводимый образ — основа измеряемой загрузки (M5) и сверки образа платы с CI. kbuild переназначает пути (--remap-path-prefix: домашний каталог → ~, корень → ., исходники Rust → /rustc/<хэш>).",
+        fix: "Найти источник строки (strings -a target/aid/aid-a0.img | grep …): обычно — флаги сборки мимо kbuild::rustflags_config или env!/file! с абсолютным путём.",
+    },
+    Entry {
         code: "AID-BLD-0006",
         title: "загрузчик aid-boot не собрался",
         why: "cargo вернул ошибку при сборке UEFI-приложения aid-boot (boot/aid-boot).",
@@ -184,6 +190,12 @@ pub const CATALOG: &[Entry] = &[
         title: "журнал QR-кодами не собран или не совпал",
         why: "С aid.qr=1 ядро в конце работы показывает сжатый журнал QR-страницами на экране (ADR 049). aidctl снимает экран монитором QEMU с @aid:qr до конца показа, tools/qrlog.py собирает страницы по сеансу, сверяет CRC32 и распаковывает журнал; он должен совпасть с выводом ядра в порт строка в строку и дойти до @aid:done. Для видео с платы — cargo aidctl qr <файл>.",
         fix: "Смотреть снимки target/aidctl/qr-<кейс>/shot-*.ppm и qrlog.py --json; код — kernel/nucleus/src/qrlog.rs, console::fb_show_qr, крейт kernel/qr.",
+    },
+    Entry {
+        code: "AID-TST-0013",
+        title: "трасса не собрана из журнала",
+        why: "aidctl trace ищет в журнале строки @aid:trace — записи самописца ядра (ADR 053): их печатает паника (хвост колец ЦП-ядер). Нет файла, нет таких строк (прогон кончился без паники) или не записать выходной файл.",
+        fix: "Дать журнал с паникой (отчёт aidctl, \\AID\\LOG.TXT, LOG-QR.TXT); живой буфер читает программа через TRACE_INFO; код — kernel/nucleus/src/trace.rs, крейт kernel/trace.",
     },
     Entry {
         code: "AID-ENV-0012",

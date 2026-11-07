@@ -36,6 +36,8 @@ pub struct MemObj {
     /// Кадр-таблица с физическими адресами страниц (0 — страницы ещё нет).
     table: AtomicU64,
     committed: AtomicU32,
+    /// Закреплён ядром навсегда (`wire`): не объект программ — сверка `live` его не считает.
+    wired: AtomicU32,
     /// Выделение страниц: две нити не выделят одну страницу дважды.
     lock: SpinLock<()>,
 }
@@ -48,6 +50,7 @@ impl MemObj {
             pages: AtomicU32::new(0),
             table: AtomicU64::new(0),
             committed: AtomicU32::new(0),
+            wired: AtomicU32::new(0),
             lock: SpinLock::ranked(crate::lock::rank::MEMOBJ, ()),
         }
     }
@@ -115,6 +118,7 @@ pub fn create(size: u64) -> Result<u32, Error> {
     o.table.store(table, Ordering::Relaxed);
     o.pages.store((size / granule()) as u32, Ordering::Relaxed);
     o.committed.store(0, Ordering::Relaxed);
+    o.wired.store(0, Ordering::Relaxed);
     o.refs.store(1, Ordering::Release);
     Ok(id as u32)
 }
@@ -210,10 +214,82 @@ pub fn commit(id: u32, bytes: u64, out: &mut [usize]) -> Result<usize, Error> {
     Ok(n)
 }
 
+/// Закреплённый объект памяти, доступный ядру словами (буферы трассировки, ADR 053): все
+/// страницы выделены (`commit`), объект держится ссылкой, которую `wire` берёт и никогда не
+/// отдаёт, — страницы живут, пока живёт ядро. Слова — только атомарные: тот же объект
+/// отображается в EL0 (только чтение), и его могут читать другие ЦП-ядра.
+pub struct Wired {
+    /// Кадр-таблица объекта (физический адрес): адреса страниц в ней не меняются, пока объект
+    /// жив, а он жив всегда.
+    table: u64,
+    len: usize,
+    shift: u32,
+}
+
+impl Wired {
+    /// Строка из 8 слов по смещению `off` (выровнено на 64 и внутри объекта): строка не
+    /// пересекает страницу (страница — не меньше 4 КиБ).
+    pub fn line(&self, off: usize) -> Option<&'static [AtomicU64; 8]> {
+        if !off.is_multiple_of(64) || off.checked_add(64)? > self.len {
+            return None;
+        }
+        // SAFETY: ячейка кадра-таблицы закреплённого объекта (индекс — внутри закреплённых
+        // страниц); `wire` выделил все эти страницы, и адреса в таблице больше не меняются.
+        let pa = unsafe { slot(self.table, off >> self.shift).read_volatile() };
+        if pa == 0 {
+            return None;
+        }
+        let va = mm::phys_to_virt(pa as usize) + (off & ((1usize << self.shift) - 1));
+        // SAFETY: страница выделена и живёт, пока жив объект, а он закреплён навсегда; адрес — в
+        // линейном отображении ядра (RW, Normal WB), выровнен на 64, строка целиком в странице;
+        // к памяти обращаются только атомарно (ядро и читатели в EL0).
+        Some(unsafe { &*(va as *const [AtomicU64; 8]) })
+    }
+
+    /// Слово по смещению `off` (выровнено на 8, внутри объекта).
+    pub fn word(&self, off: usize) -> Option<&'static AtomicU64> {
+        if !off.is_multiple_of(8) {
+            return None;
+        }
+        self.line(off & !63).map(|l| &l[(off % 64) / 8])
+    }
+}
+
+/// Закрепить первые `bytes` байт объекта `id` (`bytes` кратно 64): выделить страницы и взять
+/// ссылку, которую ядро не отдаёт.
+pub fn wire(id: u32, bytes: u64) -> Result<Wired, Error> {
+    if !bytes.is_multiple_of(64) {
+        return Err(Error::InvalidArgs);
+    }
+    let (size, _) = info(id)?;
+    if bytes > size {
+        return Err(Error::OutOfRange);
+    }
+    let g = granule();
+    for i in 0..bytes.div_ceil(g) as usize {
+        page(id, i)?;
+    }
+    retain(id);
+    obj(id)?.wired.store(1, Ordering::Relaxed);
+    Ok(Wired {
+        table: obj(id)?.table.load(Ordering::Relaxed),
+        len: bytes as usize,
+        shift: g.trailing_zeros(),
+    })
+}
+
 /// Живых объектов памяти.
+/// Живых объектов памяти программ (закреплённые ядром — `wired`).
 pub fn live() -> usize {
     OBJS.iter()
-        .filter(|o| o.state.load(Ordering::Acquire) == LIVE)
+        .filter(|o| o.state.load(Ordering::Acquire) == LIVE && o.wired.load(Ordering::Relaxed) == 0)
+        .count()
+}
+
+/// Объектов, закреплённых ядром (буфер трассировки).
+pub fn wired() -> usize {
+    OBJS.iter()
+        .filter(|o| o.state.load(Ordering::Acquire) == LIVE && o.wired.load(Ordering::Relaxed) != 0)
         .count()
 }
 

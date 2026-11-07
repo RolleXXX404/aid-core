@@ -19,6 +19,7 @@ mod report;
 mod run;
 mod symbolize;
 mod test;
+mod trace;
 mod util;
 
 use std::path::Path;
@@ -56,6 +57,11 @@ const USAGE: &str = "\
                             быстрый путь; release по умолчанию; --save — базовая линия
   lab trace ipc|ring [--debug] [--level L] [--limit N]
                             AID Labs: пошаговая трасса окна — раскладка по функциям и строкам
+  qr <видео|снимки>… [--out ФАЙЛ]
+                            журнал ядра из QR-кодов с экрана платы (ADR 049) → LOG-QR.TXT
+  trace [журнал…] [--out ФАЙЛ]
+                            записи @aid:trace (хвост самописца, ADR 053) → трасса Chrome
+                            для ui.perfetto.dev (по умолчанию — из last-report.json)
   unsafe-audit              бюджет unsafe и комментарии SAFETY
   explain [код]             объяснить код находки; без кода — список
 
@@ -70,6 +76,8 @@ const USAGE: &str = "\
   --edu-pair (SMMUv3 и две функции edu с общим StreamID и DeviceID: aid.pci_rid_mask=0xfff8)
   --esp-log (путь UEFI с aid.log=esp: журнал ядра в ОЗУ, тёплая перезагрузка, aid-boot
             сохраняет его в AID/LOG.TXT на ESP — проверка записи журнала для настоящей платы)
+  --icount (QEMU -icount shift=0: время гостя — инструкция за наносекунду; калибровка
+            ЦП-ядер без шума TCG, ADR 052)
   --append \"параметры ядра\"
 
 Коды выхода: 0 — порядок, 1 — есть ошибки, 2 — ошибка использования, 3 — сбой aidctl.";
@@ -163,6 +171,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         acpi: args.flag("--acpi"),
         serial_input: &[],
         screenshots: None,
+        icount: args.flag("--icount"),
     };
     let qr = args.flag("--qr");
     if machine.smp == 0 || machine.smp > 512 {
@@ -226,6 +235,11 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             let out = args.value("--out")?;
             let inputs = std::mem::take(&mut args.items);
             run::qr_decode(root, &inputs, out.as_deref())
+        }
+        "trace" => {
+            let out = args.value("--out")?;
+            let inputs = std::mem::take(&mut args.items);
+            trace::run(root, &inputs, out.as_deref())
         }
         "esp" => {
             let release = args.flag("--release");
@@ -361,6 +375,10 @@ fn clippy(root: &Path) -> Report {
                 "aid-term",
                 "-p",
                 "aid-qr",
+                "-p",
+                "aid-trace",
+                "-p",
+                "aid-mutfuzz",
                 "-p",
                 "aid-abi",
                 "-p",

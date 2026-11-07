@@ -65,7 +65,7 @@ impl Expected {
             Expected::Exception
         } else if names
             .iter()
-            .any(|n| matches!(*n, "panic" | "stackend" | "stackguard" | "lockrank"))
+            .any(|n| matches!(*n, "panic" | "stackend" | "stackguard" | "lockrank" | "deadlock"))
         {
             Expected::Panic
         } else {

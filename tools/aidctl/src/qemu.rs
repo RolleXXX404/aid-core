@@ -78,7 +78,13 @@ pub struct Machine {
     /// Снимки экрана (журнал QR-кодами, ADR 049): монитор QEMU на своём сокете, `screendump`
     /// с появления строки-триггера до строки конца.
     pub screenshots: Option<Screens>,
+    /// `-icount shift=0` (`ICOUNT`): время гостя детерминировано — инструкция за наносекунду
+    /// (калибровка ЦП-ядер без шума TCG, ADR 052).
+    pub icount: bool,
 }
+
+/// QEMU считает инструкции: 1 нс гостевого времени — одна инструкция.
+pub const ICOUNT: [&str; 2] = ["-icount", "shift=0"];
 
 /// Снимки экрана во время прогона.
 #[derive(Clone, Debug)]
@@ -187,6 +193,7 @@ impl Default for Machine {
             acpi: false,
             serial_input: &[],
             screenshots: None,
+            icount: false,
         }
     }
 }
@@ -249,6 +256,9 @@ impl Machine {
         .collect();
         if !self.reboot {
             args.push("-no-reboot".into());
+        }
+        if self.icount {
+            args.extend(ICOUNT.iter().map(|s| s.to_string()));
         }
         if let Some(uefi) = &self.uefi {
             // Ядро, пакет и параметры — на ESP; их грузит aid-boot.

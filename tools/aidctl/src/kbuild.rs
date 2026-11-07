@@ -29,7 +29,9 @@ pub fn build_loader(root: &Path, release: bool, r: &mut Report) -> Option<PathBu
             &util::jobs().to_string(),
         ])
         .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .arg("--config")
+        .arg(rustflags_config(root, UEFI_TARGET, &[]));
     if release {
         cmd.arg("--release");
     }
@@ -121,14 +123,64 @@ pub const PROGRAMS: [(&str, &str); 12] = [
     ("aid-vblk", "vblk"),
 ];
 
-/// `--config`, дописывающий флаги `-C` к rustflags цели из .cargo/config.toml (массивы
-/// конфигов cargo склеивает); `None` — дописывать нечего.
-fn rustflags_config(codegen: &[&str]) -> Option<String> {
-    if codegen.is_empty() {
-        return None;
+/// Строка TOML в кавычках.
+fn toml_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Переназначение путей (воспроизводимый образ без локальных путей, уроки LFD121): домашний
+/// каталог → `~`, корень проекта → `.`, исходники цепочки инструментов → `/rustc/<хэш>` (так их
+/// пишет сам дистрибутив Rust). Из нескольких подходящих rustc берёт последний — частные после
+/// общего.
+pub fn remap_flags(root: &Path) -> Vec<String> {
+    let mut flags = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        flags.push(format!("--remap-path-prefix={home}=~"));
     }
-    let flags: Vec<String> = codegen.iter().map(|f| format!("\"-C\", \"{f}\"")).collect();
-    Some(format!("target.{TARGET}.rustflags=[{}]", flags.join(", ")))
+    flags.push(format!("--remap-path-prefix={}=.", root.display()));
+    let rustc = |args: &[&str]| {
+        Command::new("rustc")
+            .args(args)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let sysroot = rustc(&["--print", "sysroot"]);
+    let hash = rustc(&["-vV"]).and_then(|v| {
+        v.lines().find_map(|l| l.strip_prefix("commit-hash: ").map(str::to_string))
+    });
+    if let (Some(sysroot), Some(hash)) = (sysroot, hash) {
+        flags.push(format!("--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc/{hash}"));
+    }
+    flags
+}
+
+/// `--config`, дописывающий к rustflags цели `target` из .cargo/config.toml (массивы конфигов
+/// cargo склеивает) флаги `-C` и переназначение путей.
+fn rustflags_config(root: &Path, target: &str, codegen: &[&str]) -> String {
+    let mut flags: Vec<String> = codegen.iter().map(|f| format!("\"-C\", \"{f}\"")).collect();
+    flags.extend(remap_flags(root).iter().map(|f| toml_str(f)));
+    format!("target.{target}.rustflags=[{}]", flags.join(", "))
+}
+
+/// Локальные пути в собранном (`AID-BLD-0007`): образ с ними невоспроизводим из другого
+/// каталога и выдаёт раскладку машины сборки.
+fn local_paths(root: &Path, what: &str, data: &[u8], r: &mut Report) {
+    let mut needles = vec![root.display().to_string()];
+    if let Ok(home) = std::env::var("HOME") {
+        needles.push(home);
+    }
+    let found: Vec<String> = needles
+        .iter()
+        .filter(|n| n.len() > 1)
+        .filter_map(|n| {
+            let count = data.windows(n.len()).filter(|w| *w == n.as_bytes()).count();
+            (count != 0).then(|| format!("«{n}»: {count}"))
+        })
+        .collect();
+    if !found.is_empty() {
+        r.error("AID-BLD-0007", format!("{what}: локальные пути в собранном")).details = found;
+    }
 }
 
 /// Собрать программы пространства пользователя (без флагов уровня ISA) и уложить их в
@@ -146,9 +198,7 @@ pub fn build_package(root: &Path, release: bool, r: &mut Report) -> Option<(Path
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS");
     // Программы — код уровня A0 для любого ЦП-ядра, в том числе Cortex-A53.
-    if let Some(flags) = rustflags_config(IsaLevel::A0.errata_codegen()) {
-        cmd.arg("--config").arg(flags);
-    }
+    cmd.arg("--config").arg(rustflags_config(root, TARGET, IsaLevel::A0.errata_codegen()));
     if release {
         cmd.arg("--release");
     }
@@ -247,9 +297,7 @@ pub fn build(root: &Path, level: IsaLevel, release: bool, r: &mut Report) -> Opt
     if !features.is_empty() {
         codegen.push(&feature_flag);
     }
-    if let Some(flags) = rustflags_config(&codegen) {
-        cmd.arg("--config").arg(flags);
-    }
+    cmd.arg("--config").arg(rustflags_config(root, TARGET, &codegen));
     let started = Instant::now();
     let Some(out) = util::capture(&mut cmd) else {
         r.error(
@@ -343,6 +391,7 @@ pub fn build(root: &Path, level: IsaLevel, release: bool, r: &mut Report) -> Opt
             return None;
         }
     };
+    local_paths(root, &format!("образ {}", level.name()), &flat, r);
     let header = match elf::image_header(&flat) {
         Ok(h) => h,
         Err(e) => {

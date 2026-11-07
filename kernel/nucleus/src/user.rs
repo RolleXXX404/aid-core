@@ -363,9 +363,36 @@ fn power(pid: u32, h: u64, op: u64) -> Result<[u64; 4], Error> {
     }
 }
 
+/// Вывод драйвера консоли (`CONSOLE_WRITE`, ADR 054): только в UART консоли и только по его
+/// `Mmio` с WRITE; байты копируются из памяти программы один раз.
+fn console_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    use aid_abi::console::WRITE_MAX;
+    let mmio = lookup(pid, a[0], ObjKind::Mmio, Rights::WRITE)?;
+    let e = crate::dev::info(mmio.obj.id).ok_or(Error::NotFound)?;
+    if e.dev.kind != aid_abi::device::UART_PL011 {
+        return Err(Error::NotSupported);
+    }
+    let len = usize::try_from(a[2]).ok().filter(|&l| l <= WRITE_MAX).ok_or(Error::InvalidArgs)?;
+    let mut buf = [0u8; WRITE_MAX];
+    read_user(pid, a[1], &mut buf[..len])?;
+    Ok([crate::console::el0_write(&buf[..len]) as u64, 0, 0, 0])
+}
+
+/// Буферы трассировки (`TRACE_INFO`, ADR 053): новый дескриптор объекта буфера — только для
+/// чтения и отображения (WRITE нет: отобразить на запись нельзя), ЦП-ядер, записей в кольце.
+fn trace_info(pid: u32, h: u64) -> Result<[u64; 4], Error> {
+    lookup(pid, h, ObjKind::Trace, Rights::READ)?;
+    let (id, cores, records) = crate::trace::info()?;
+    crate::vm::retain(id);
+    let rights = ROOT_RIGHTS.union(Rights::READ).union(Rights::MAP);
+    let [handle, ..] = grant_new(pid, ObjKind::MemObj, Some(id), rights)?;
+    Ok([handle, cores, records, 0])
+}
+
 /// Начальные capabilities корневой задачи: журнал, часы, топология, сам процесс, его
 /// главный поток, право распоряжаться процессорным временем, загрузочный пакет, устройства,
-/// DMA и питание (`Power` — только у init; дальше — тому, кому init его отдаст).
+/// DMA, питание и трассировка (`Power` и `Trace` — только у init; дальше — тому, кому init их
+/// отдаст).
 fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
     let p = process::get(pid).ok_or(Error::Internal)?;
     let mut cs = p.cspace.lock();
@@ -381,6 +408,7 @@ fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
         (ObjKind::Devices, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
         (ObjKind::Dma, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
         (ObjKind::Power, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
+        (ObjKind::Trace, 0, ROOT_RIGHTS.union(Rights::READ).union(Rights::MANAGE)),
     ] {
         let obj = ObjRef { kind, id };
         let h = cs.insert(Cap::new(obj, rights)).map_err(cap::to_abi)?;
@@ -509,7 +537,9 @@ fn page_fault(esr: u64, ec: u64, far: u64) -> bool {
         return false;
     };
     let write = ec == 0x24 && esr & (1 << 6) != 0;
-    crate::vm::fault(pid, far, write, ec == 0x20)
+    let handled = crate::vm::fault(pid, far, write, ec == 0x20);
+    crate::trace::trace!(vm::fault { pid, far, write, handled });
+    handled
 }
 
 /// FIQ, SError или исключение AArch32 из EL0 — процесс завершается.
@@ -558,6 +588,7 @@ fn fault(frame: *mut TrapFrame, ec: u64, elr: u64, far: u64) {
 
 /// Процесс завершился (последний поток ушёл, capabilities закрыты).
 pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
+    crate::trace::trace!(proc::exit { pid, code });
     let Some(init) = init().filter(|i| i.pid == pid) else {
         kprintln!(
             "процесс {pid} завершён с кодом {code}: закрыто дескрипторов {closed}, адресное пространство разобрано{}",
@@ -613,7 +644,7 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         process::live(),
         process::leaked_pages()
     );
-    kprintln!("@aid:vm memobjs={}", crate::vm::live());
+    kprintln!("@aid:vm memobjs={} wired={}", crate::vm::live(), crate::vm::wired());
     let (peak, size, core) = percore::stack_peaks();
     kprintln!("@aid:stack peak={peak} size={size} core={core}");
     kprintln!(
@@ -646,6 +677,7 @@ fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
         panic!("системный вызов без текущего потока");
     };
     let nr = aid_abi::ipc::syscall_nr(x8);
+    crate::trace::trace!(sys::enter { tid, nr });
     if waiting_call(nr) {
         waiting_syscall(frame, tid, pid, nr, x8, a);
         return;
@@ -694,6 +726,14 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::DEBUG_WRITE => debug_write(pid, a[0], a[1], a[2]),
         sys::SYSTEM_ARGS => system_args(pid, a[0], a[1]),
         sys::POWER => power(pid, a[0], a[1]),
+        sys::TRACE_INFO => trace_info(pid, a[0]),
+        sys::CONSOLE_WRITE => console_write(pid, a),
+        sys::TRACE_CONTROL => lookup(pid, a[0], ObjKind::Trace, Rights::MANAGE)
+            .and_then(|_| crate::trace::control(a[1], a[2], a[3]))
+            .map(|prev| [prev, 0, 0, 0]),
+        sys::TRACE_CONSUMED => lookup(pid, a[0], ObjKind::Trace, Rights::READ)
+            .and_then(|_| crate::trace::consumed(a[1], a[2]))
+            .map(|_| [0; 4]),
         sys::SYSTEM_INFO => Ok([
             u64::from(ABI_VERSION),
             features::HANDLES
@@ -722,7 +762,9 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
                 | features::PCI_BUS
                 | features::IPC_CAPS
                 | features::PORTS
-                | features::SYSTEM,
+                | features::SYSTEM
+                | features::TRACE
+                | features::CONSOLE,
             mm::state().granule.size(),
             0,
         ]),
@@ -1898,6 +1940,7 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         "процесс {child} ({name}): {} байт ELF, кадров {pages}, передано capabilities {n}, главный поток {tid}",
         elf.data.len()
     );
+    crate::trace::trace!(proc::spawn { pid: child, thread: tid });
     kprintln!("@aid:proc-spawn pid={child} name={name} caps={n} pages={pages} thread={tid}");
     Ok([ph.raw(), th.raw(), 0, 0])
 }

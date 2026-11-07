@@ -5,6 +5,8 @@ pub enum Json {
     Null,
     Bool(bool),
     Int(i64),
+    /// Числовой литерал как есть (дробные метки времени трассы в микросекундах).
+    Number(String),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -13,6 +15,11 @@ pub enum Json {
 impl Json {
     pub fn obj() -> Json {
         Json::Obj(Vec::new())
+    }
+
+    /// `value / 1000` с тремя знаками после точки (наносекунды → микросекунды).
+    pub fn thousandths(value: u64) -> Json {
+        Json::Number(format!("{}.{:03}", value / 1000, value % 1000))
     }
 
     /// Добавить поле (для `Obj`); удобно цепочкой.
@@ -49,6 +56,7 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Int(n) => out.push_str(&n.to_string()),
+            Json::Number(n) => out.push_str(n),
             Json::Str(s) => escape(s, out),
             Json::Arr(items) if items.is_empty() => out.push_str("[]"),
             Json::Obj(fields) if fields.is_empty() => out.push_str("{}"),

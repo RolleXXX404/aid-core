@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod calib;
 pub mod errata;
 pub mod features;
 pub mod idregs;
@@ -32,9 +33,9 @@ pub fn system_features(cores: &[IdRegs]) -> FeatureSet {
     })
 }
 
-/// Предварительные классы ЦП-ядер — до калибровки (веха M4) классы
-/// различаются по модели MIDR и конфигурации L2. Пишет номер класса каждого
-/// ЦП-ядра в `out` и возвращает число классов.
+/// Классы ЦП-ядер по декларации — модель MIDR и конфигурация L2 (раздел 4.4). Классы по
+/// замерам — `calib::measured_classes` (ADR 052); при шумном замере остаются эти. Пишет номер
+/// класса каждого ЦП-ядра в `out` и возвращает число классов.
 pub fn classify(cores: &[IdRegs], out: &mut [u8]) -> usize {
     let mut keys: [(u32, u64); 16] = [(0, 0); 16];
     let mut count = 0usize;

@@ -101,6 +101,7 @@ pub enum ObjKind {
     DmaDomain = obj::DMA_DOMAIN,
     Port = obj::PORT,
     Power = obj::POWER,
+    Trace = obj::TRACE,
 }
 
 impl ObjKind {

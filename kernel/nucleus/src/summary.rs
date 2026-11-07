@@ -147,19 +147,8 @@ fn print_psci_features() {
 
 /// Кластеров, в которых ЦП-ядра разных классов (опрошенные): топология противоречит регистрам.
 fn mixed_clusters(t: &smp::CpuTable) -> usize {
-    let mut first = [u8::MAX; smp::MAX_CORES];
-    let mut mixed = [false; smp::MAX_CORES];
-    for c in t.cpus().iter().filter(|c| c.state.ok()) {
-        let Some(slot) = first.get_mut(usize::from(c.cluster)) else {
-            continue;
-        };
-        if *slot == u8::MAX {
-            *slot = c.class;
-        } else if *slot != c.class {
-            mixed[usize::from(c.cluster)] = true;
-        }
-    }
-    mixed.iter().filter(|m| **m).count()
+    let probed = t.cpus().iter().filter(|c| c.state.ok());
+    aid_hwgraph::calib::mixed_groups(probed.map(|c| (c.cluster, c.class)))
 }
 
 fn print_cpus(s: &BootState) {
@@ -245,7 +234,7 @@ fn print_cpus(s: &BootState) {
             level.name()
         );
     }
-    kprintln!("Классы ЦП-ядер (предварительно — по MIDR и L2; калибровка в M4):");
+    kprintln!("Классы ЦП-ядер по декларации (модель MIDR и L2; по замерам — после калибровки):");
     for class in 0..s.classes {
         let mut members = t
             .cpus()
@@ -453,6 +442,7 @@ pub fn print_time() {
         crate::timer::callbacks(),
         crate::timer::pending()
     );
+    crate::trace::print_stats();
 }
 
 /// Вторичные ЦП-ядра в ядре.

@@ -146,6 +146,55 @@ global_asm!(
     "    msr fpcr, x1",
     "    msr fpsr, x2",
     "    ret",
+    // Микроядро калибровки FP (раздел 4.4): x0 (≥ 1) итераций по 8 независимых FMA двойной
+    // точности (цепочка на каждый аккумулятор, значения не меняются: x·1 + 0). Само разрешает
+    // FP (CPACR.FPEN) и возвращает прежнее значение, q0–q9 и FPSR сохраняет на стеке — для
+    // ленивого владельца FP (6.5) вызов прозрачен. Прерывания замаскированы вызывающим.
+    ".global aid_bench_fma",
+    "aid_bench_fma:",
+    "    mrs x9, cpacr_el1",
+    "    orr x10, x9, #(3 << 20)",
+    "    msr cpacr_el1, x10",
+    "    isb",
+    "    sub sp, sp, #176",
+    "    stp q0, q1, [sp, #0]",
+    "    stp q2, q3, [sp, #32]",
+    "    stp q4, q5, [sp, #64]",
+    "    stp q6, q7, [sp, #96]",
+    "    stp q8, q9, [sp, #128]",
+    "    mrs x11, fpsr",
+    "    str x11, [sp, #160]",
+    "    fmov d0, #1.0",
+    "    fmov d1, #1.0",
+    "    fmov d2, #1.0",
+    "    fmov d3, #1.0",
+    "    fmov d4, #1.0",
+    "    fmov d5, #1.0",
+    "    fmov d6, #1.0",
+    "    fmov d7, #1.0",
+    "    fmov d8, #1.0",
+    "    fmov d9, xzr",
+    "2:  fmadd d0, d0, d8, d9",
+    "    fmadd d1, d1, d8, d9",
+    "    fmadd d2, d2, d8, d9",
+    "    fmadd d3, d3, d8, d9",
+    "    fmadd d4, d4, d8, d9",
+    "    fmadd d5, d5, d8, d9",
+    "    fmadd d6, d6, d8, d9",
+    "    fmadd d7, d7, d8, d9",
+    "    subs x0, x0, #1",
+    "    b.ne 2b",
+    "    ldr x11, [sp, #160]",
+    "    msr fpsr, x11",
+    "    ldp q0, q1, [sp, #0]",
+    "    ldp q2, q3, [sp, #32]",
+    "    ldp q4, q5, [sp, #64]",
+    "    ldp q6, q7, [sp, #96]",
+    "    ldp q8, q9, [sp, #128]",
+    "    add sp, sp, #176",
+    "    msr cpacr_el1, x9",
+    "    isb",
+    "    ret",
     FP_CTRL = const offset_of!(crate::thread::FpState, fpcr),
 );
 
@@ -169,6 +218,7 @@ unsafe extern "C" {
     fn aid_resume_el2_su(frame: *mut TrapFrame) -> !;
     fn aid_fp_save(state: *mut crate::thread::FpState);
     fn aid_fp_restore(state: *const crate::thread::FpState);
+    fn aid_bench_fma(iters: u64);
     fn aid_relocate(delta: usize) -> usize;
     #[allow(clippy::too_many_arguments)]
     fn aid_mmu_on(
@@ -490,6 +540,198 @@ pub unsafe fn mmu_ttbr1(r: &MmuRegs, cont: usize, sp: usize, arg: usize) -> ! {
             options(noreturn, nostack),
         )
     }
+}
+
+/// Запустить счётчик тактов PMU на этом ЦП-ядре (калибровка, раздел 4.4): `false` — PMU нет
+/// (ID_AA64DFR0_EL1.PMUVer 0 или 0xF — свой у производителя). Счёт и в EL2: фильтр `NSH`, а в
+/// режиме H (ядро в EL2) ещё и снять `MDCR_EL2.HPMD` и `HCCD` (запреты счёта в EL2). Делитель
+/// `PMCR_EL0.D` (такт раз в 64) снимается: прошивка могла его оставить. Что такты — такты ядра,
+/// калибровка проверяет сама (зависимое сложение — один такт).
+pub fn pmu_cycles_start() -> bool {
+    let dfr0: u64;
+    // SAFETY: чтение ID-регистра.
+    unsafe { asm!("mrs {}, id_aa64dfr0_el1", out(reg) dfr0, options(nomem, nostack, preserves_flags)) };
+    let ver = (dfr0 >> 8) & 0xf;
+    if ver == 0 || ver == 0xf {
+        return false;
+    }
+    // SAFETY: регистры PMU этого ЦП-ядра; счётчик тактов ядро больше ни для чего не берёт.
+    unsafe {
+        if current_el() == 2 {
+            asm!(
+                "mrs {t}, mdcr_el2",
+                "bic {t}, {t}, #(1 << 17)", // HPMD
+                "bic {t}, {t}, #(1 << 23)", // HCCD
+                "msr mdcr_el2, {t}",
+                t = out(reg) _,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        asm!(
+            "msr pmccfiltr_el0, {filt}",
+            "mrs {t}, pmcr_el0",
+            "orr {t}, {t}, #1",          // E: счётчики включены
+            "bic {t}, {t}, #(1 << 3)",   // D: без делителя на 64
+            "msr pmcr_el0, {t}",
+            "msr pmcntenset_el0, {cyc}", // счётчик тактов (бит 31)
+            "isb",
+            filt = in(reg) 1u64 << 27,
+            cyc = in(reg) 1u64 << 31,
+            t = out(reg) _,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    true
+}
+
+/// Счётчик тактов PMU (после `pmu_cycles_start`).
+pub fn pmu_cycles() -> u64 {
+    let c: u64;
+    // SAFETY: чтение счётчика тактов; ISB — чтобы замер не обогнал код перед ним.
+    unsafe { asm!("isb", "mrs {}, pmccntr_el0", out(reg) c, options(nomem, nostack, preserves_flags)) };
+    c
+}
+
+/// Микроядро калибровки: `iters` (≥ 1) итераций по 8 зависимых сложений — цепочка, её время
+/// задаёт задержка АЛУ (≈ 1 такт на сложение у любого ядра): частота и задержка.
+pub fn bench_dep_add(iters: u64) {
+    // SAFETY: только регистры; цикл конечен (iters ≥ 1).
+    unsafe {
+        asm!(
+            "2:",
+            "add {a}, {a}, {b}",
+            "add {a}, {a}, {b}",
+            "add {a}, {a}, {b}",
+            "add {a}, {a}, {b}",
+            "add {a}, {a}, {b}",
+            "add {a}, {a}, {b}",
+            "add {a}, {a}, {b}",
+            "add {a}, {a}, {b}",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            n = inout(reg) iters.max(1) => _,
+            a = inout(reg) 0u64 => _,
+            b = in(reg) 1u64,
+            options(nomem, nostack)
+        )
+    };
+}
+
+/// Микроядро калибровки: `iters` (≥ 1) итераций по 8 независимых сложений — их время задаёт
+/// ширина исполнения (сколько АЛУ работают одновременно): производительность ядра.
+pub fn bench_indep_add(iters: u64) {
+    // SAFETY: только регистры; цикл конечен (iters ≥ 1).
+    unsafe {
+        asm!(
+            "2:",
+            "add {a0}, {a0}, {b}",
+            "add {a1}, {a1}, {b}",
+            "add {a2}, {a2}, {b}",
+            "add {a3}, {a3}, {b}",
+            "add {a4}, {a4}, {b}",
+            "add {a5}, {a5}, {b}",
+            "add {a6}, {a6}, {b}",
+            "add {a7}, {a7}, {b}",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            n = inout(reg) iters.max(1) => _,
+            a0 = inout(reg) 0u64 => _,
+            a1 = inout(reg) 0u64 => _,
+            a2 = inout(reg) 0u64 => _,
+            a3 = inout(reg) 0u64 => _,
+            a4 = inout(reg) 0u64 => _,
+            a5 = inout(reg) 0u64 => _,
+            a6 = inout(reg) 0u64 => _,
+            a7 = inout(reg) 0u64 => _,
+            b = in(reg) 1u64,
+            options(nomem, nostack)
+        )
+    };
+}
+
+/// Микроядро калибровки FP: `iters` итераций по 8 независимых FMA (`aid_bench_fma`).
+pub fn bench_fma(iters: u64) {
+    // SAFETY: функция сама разрешает и возвращает FP, сохраняет и восстанавливает свои регистры
+    // FP/SIMD и FPSR; стек — 176 байт, выровнен; цикл конечен (iters ≥ 1).
+    unsafe { aid_bench_fma(iters.max(1)) };
+}
+
+/// Микроядро калибровки ветвлений: `iters` (≥ 1) итераций по 9 предсказанных взятых ветвлений
+/// (8 условных вперёд через `nop` и обратное в цикл) — пропускная способность переходов.
+pub fn bench_branch(iters: u64) {
+    // SAFETY: только регистры и флаги; цикл конечен (iters ≥ 1).
+    unsafe {
+        asm!(
+            "2:",
+            "cbnz {b}, 3f",
+            "nop",
+            "3: cbnz {b}, 4f",
+            "nop",
+            "4: cbnz {b}, 5f",
+            "nop",
+            "5: cbnz {b}, 6f",
+            "nop",
+            "6: cbnz {b}, 7f",
+            "nop",
+            "7: cbnz {b}, 8f",
+            "nop",
+            "8: cbnz {b}, 9f",
+            "nop",
+            "9: cbnz {b}, 10f",
+            "nop",
+            "10: subs {n}, {n}, #1",
+            "b.ne 2b",
+            n = inout(reg) iters.max(1) => _,
+            b = in(reg) 1u64,
+            options(nomem, nostack)
+        )
+    };
+}
+
+/// Цепочка указателей для замера задержки загрузки из L1 (4 КиБ — меньше любого L1D): слово в
+/// начале каждой 64-байтной строки указывает на начало следующей, последняя — на первую.
+/// Строит её `bench_chase` сам (атомарными записями одних и тех же значений — построение с
+/// нескольких ЦП-ядер сразу безопасно), поэтому в ней только нули или указатели в неё же.
+pub struct Chain([AtomicUsize; Chain::WORDS]);
+
+impl Chain {
+    const WORDS: usize = 512;
+    const STRIDE: usize = 8;
+
+    pub const fn new() -> Self {
+        Self([const { AtomicUsize::new(0) }; Self::WORDS])
+    }
+}
+
+/// Микроядро калибровки памяти: `iters` (≥ 1) итераций по 8 зависимых загрузок по цепочке
+/// (обход указателей) — время задаёт задержка загрузки из L1.
+pub fn bench_chase(chain: &Chain, iters: u64) {
+    let words = &chain.0;
+    for i in (0..Chain::WORDS).step_by(Chain::STRIDE) {
+        let next = &words[(i + Chain::STRIDE) % Chain::WORDS];
+        words[i].store(core::ptr::from_ref(next) as usize, Ordering::Relaxed);
+    }
+    // SAFETY: каждое слово с шагом STRIDE только что записано этим ЦП-ядром указателем на
+    // такое же слово той же цепочки (другие ЦП-ядра пишут те же значения): обход не выходит из
+    // `chain`, которая жива (заимствована) на всё время цикла; загрузки — по 8 байт, выровнены.
+    unsafe {
+        asm!(
+            "2:",
+            "ldr {p}, [{p}]",
+            "ldr {p}, [{p}]",
+            "ldr {p}, [{p}]",
+            "ldr {p}, [{p}]",
+            "ldr {p}, [{p}]",
+            "ldr {p}, [{p}]",
+            "ldr {p}, [{p}]",
+            "ldr {p}, [{p}]",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            n = inout(reg) iters.max(1) => _,
+            p = inout(reg) words.as_ptr() as usize => _,
+            options(readonly, nostack)
+        )
+    };
 }
 
 /// VBAR текущего EL (в режиме H запись в VBAR_EL1 перенаправляется в VBAR_EL2).
@@ -851,6 +1093,40 @@ pub fn irq_save() -> u64 {
 pub fn irq_restore(daif: u64) {
     // SAFETY: восстанавливается ранее прочитанное значение.
     unsafe { asm!("msr daif, {}", in(reg) daif, options(nostack, preserves_flags)) };
+}
+
+/// Ждать события (WFE): SEV другого ЦП-ядра, событие потока таймера (`event_stream`) или
+/// прерывание. Ожидание всегда с проверкой срока по счётчику — без потока событий WFE может
+/// не проснуться.
+pub fn wait_event() {
+    // SAFETY: WFE лишь ждёт события; память не трогает, но обработчик может — без nomem.
+    unsafe { asm!("wfe", options(nostack, preserves_flags)) };
+}
+
+/// Разбудить ЦП-ядра, ждущие в WFE: записи до вызова видны им раньше события (DSB ISH, затем
+/// SEV).
+pub fn send_event() {
+    // SAFETY: барьер и SEV; память не трогают.
+    unsafe { asm!("dsb ish", "sev", options(nostack, preserves_flags)) };
+}
+
+/// Поток событий таймера этого ЦП-ядра (CNTKCTL_EL1.EVNTEN, в режиме H — CNTHCTL_EL2 с той же
+/// раскладкой полей): событие для WFE раз в 2^(`bit` + 1) тактов счётчика; `None` — выключить.
+pub fn event_stream(bit: Option<u32>) {
+    let (en, evnti) = bit.map_or((0u64, 0u64), |b| (1, u64::from(b.min(15))));
+    // SAFETY: только поля EVNTEN (бит 2), EVNTDIR (бит 3, 0 — переход 0→1) и EVNTI (биты 7:4).
+    unsafe {
+        asm!(
+            "mrs {t}, cntkctl_el1",
+            "bic {t}, {t}, #0xfc",
+            "orr {t}, {t}, {f}",
+            "msr cntkctl_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            f = in(reg) (en << 2) | (evnti << 4),
+            options(nomem, nostack, preserves_flags)
+        )
+    };
 }
 
 /// Ждать прерывания.

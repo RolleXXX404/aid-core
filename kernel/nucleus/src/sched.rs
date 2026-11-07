@@ -321,6 +321,9 @@ fn switch_to(cs: &mut CoreSched, next: u32, now: u64, rearm: bool) -> *mut TrapF
     percore::check_stack_end();
     if cs.current != Some(next) {
         percore::bump(&cs.stats.switches);
+        // Причина: 1 — выбор планировщика, 0 — передача места (IPC, `handoff`).
+        let prev = cs.current.unwrap_or(0);
+        crate::trace::trace!(sched::switch { prev, next, reason: u8::from(rearm) });
     }
     cs.since = now;
     sync_params(cs, next);

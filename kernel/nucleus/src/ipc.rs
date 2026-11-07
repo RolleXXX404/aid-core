@@ -597,6 +597,9 @@ fn send_ex(
     donate: bool,
 ) -> Result<Flow, Error> {
     let e = ep(ep_id).ok_or(Error::PeerClosed)?;
+    if reply {
+        crate::trace::trace!(ipc::call { client: me, endpoint: ep_id, fast: 0u8 });
+    }
     loop {
         let mut q = e.q.lock();
         let Some(mut r) = take_receiver(&mut q) else {
@@ -694,6 +697,7 @@ fn reply_part(me: u32, msg: &Msg, then_recv: bool) -> Result<(), Error> {
         }
     };
     let client = link.tid();
+    crate::trace::trace!(ipc::reply { server: me, client, fast: 0u8 });
     let donated = Link(t.donor.load(Ordering::Acquire)) == link;
     // Забрать можно только то самое ожидание: слот клиента мог уйти другому потоку.
     let Some(mut c) = wait::claim_link(link, wait::REPLY) else {
@@ -855,15 +859,18 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<*mut TrapFram
     if !q.senders.is_empty() {
         return None;
     }
-    let r = q.receivers.first()?;
+    // Сервер держит обработчик на каждом ЦП-ядре (11.1): вызов берёт ждущего на ЦП-ядре
+    // клиента, где бы он ни стоял в очереди (из ждущих там — последний пришедший, LIFO).
+    let r = q.receivers.find(|r| home(r) == Some(here.index()))?;
     let rt = thread::get(r)?;
-    if rt.home() != Some(here.index()) || !process::is_alive(rt.process.load(Ordering::Relaxed)) {
+    if !process::is_alive(rt.process.load(Ordering::Relaxed)) {
         return None;
     }
     let mut rc = wait::claim_local(r, wait::RECV)?;
-    q.receivers.pop_front();
+    q.receivers.remove(r);
     drop(q);
     // Получатель наш — дальше без отказов.
+    crate::trace::trace!(ipc::call { client: me, endpoint: obj.id, fast: 1u8 });
     let words = message_words(frame);
     deliver(rc.frame(), &Msg { info, words }, badge);
     let link = Link::new(me, wait::prepare(me, wait::REPLY, obj.id));
@@ -909,6 +916,7 @@ pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<*mut Tr
     // Клиент наш — дальше без отказов. Ответ — из регистров сервера, пока сервер не встал
     // в очередь получателей (тогда его кадр может забрать отправитель с другого ЦП-ядра).
     t.reply_to.store(Link::NONE.0, Ordering::Release);
+    crate::trace::trace!(ipc::reply { server: me, client, fast: 1u8 });
     let words = message_words(frame);
     deliver(cc.frame(), &Msg { info, words }, 0);
     wait::prepare(me, wait::RECV, obj.id);

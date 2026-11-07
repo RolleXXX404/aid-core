@@ -643,3 +643,62 @@ fn pptt_matches_cpus_by_madt_uid_not_by_order() {
     let mem = firmware(&[madt(&m), cix_pptt(), fadt(1)]);
     assert!(!parse(&mem.phys(), RSDP_AT).unwrap().has_topology());
 }
+
+/// Таблицы подряд (как `ACPI.BIN`) — по длинам из заголовков (недоверенным); XSDT строит
+/// `firmware`, DSDT мосту не нужна.
+fn split(blob: &[u8]) -> Vec<Vec<u8>> {
+    let mut tables = Vec::new();
+    let mut off = 0;
+    while off + HEADER <= blob.len() && tables.len() < 32 {
+        let len = u32_at(blob, off + 4) as usize;
+        if len < HEADER || off + len > blob.len() {
+            break;
+        }
+        if &blob[off..off + 4] != b"XSDT" && &blob[off..off + 4] != b"DSDT" {
+            tables.push(blob[off..off + len].to_vec());
+        }
+        off += len;
+    }
+    tables
+}
+
+/// Пересчитать суммы таблиц блоба (иначе мост отбросил бы почти всё на первой проверке); один
+/// вход из восьми — с суммами как есть.
+fn fix_sums(rng: &mut aid_mutfuzz::Rng, blob: &mut Vec<u8>) {
+    if rng.below(8) == 0 {
+        return;
+    }
+    let mut off = 0;
+    while off + HEADER <= blob.len() {
+        let len = u32_at(blob, off + 4) as usize;
+        if len < HEADER || off + len > blob.len() {
+            break;
+        }
+        fix_sum(&mut blob[off..off + len], 9);
+        off += len;
+    }
+}
+
+/// Мутационный фаззер (S6): таблицы прошивки — недоверенный ввод; разбор, сборка дерева и разбор
+/// дерева ядром (`aid-fdt`) не паникуют. Исходные — синтетика (QEMU, CIX, SMT) и, если дан,
+/// `ACPI.BIN` платы (`AID_ACPI_BIN`).
+#[test]
+fn mutational_fuzz_bridge_without_panic() {
+    let mut seeds: Vec<Vec<u8>> = [qemu_like(), cix_like(cix_pptt())].iter().map(|ts| ts.concat()).collect();
+    if let Ok(path) = std::env::var("AID_ACPI_BIN") {
+        seeds.push(std::fs::read(path).expect("ACPI.BIN"));
+    }
+    aid_mutfuzz::run("acpidt", &seeds, 3000, fix_sums, |blob| {
+        let mem = firmware(&split(blob));
+        let Ok(a) = parse(&mem.phys(), RSDP_AT) else {
+            return;
+        };
+        let mut out = vec![0u8; 64 << 10];
+        if let Ok(n) = a.build_dt(&mut out) {
+            let fdt = Fdt::new(&out[..n]).expect("мост строит разбираемое дерево");
+            for e in fdt.nodes() {
+                let _ = (e.node.reg().count(), e.node.compatible().count(), e.node.children().count());
+            }
+        }
+    });
+}

@@ -403,4 +403,22 @@ mod tests {
         short.truncate(100);
         assert!(Program::parse(&short).is_err());
     }
+
+    /// Мутационный фаззер (S6): ELF из пакета — недоверенный ввод.
+    #[test]
+    fn mutational_fuzz_never_panics() {
+        let seeds = vec![
+            build(PF_R | PF_X, &[(0x1_0008, R_AARCH64_RELATIVE, 0x40)], &[]),
+            build(PF_R | PF_X, &[(0x1_0008, R_AARCH64_RELATIVE, 0x40), (0x1_0010, R_AARCH64_RELATIVE, 0x80)], &[]),
+            build(PF_R | PF_W, &[], &[]),
+        ];
+        aid_mutfuzz::run("elf", &seeds, 3000, aid_mutfuzz::as_is, |b| {
+            if let Ok(p) = Program::parse(b) {
+                for s in p.segments() {
+                    let _ = p.file_bytes(s);
+                }
+                let _ = p.relocations().count();
+            }
+        });
+    }
 }

@@ -212,3 +212,45 @@ fn pci_ranges_parse_and_refuse_hostile_cells() {
     // Обрывок записи не читается.
     assert_eq!(pci_ranges(&v[..20], 2, 2).count(), 0);
 }
+
+/// Деревья QEMU virt (`-machine …,dumpdtb=`): GICv3 с ITS и 4 ЦП-ядрами, GICv2, с SMMUv3 и
+/// PCIe — богаче синтетики и такие, какие ядро разбирает на деле.
+const QEMU_DTBS: [&[u8]; 3] = [
+    include_bytes!("../testdata/virt-gicv3.dtb"),
+    include_bytes!("../testdata/virt-gicv2.dtb"),
+    include_bytes!("../testdata/virt-smmu.dtb"),
+];
+
+/// Обойти дерево целиком — всё, что ядро может спросить у недоверенного DT.
+fn walk(blob: &[u8]) {
+    let Ok(fdt) = Fdt::new(blob) else {
+        return;
+    };
+    let _ = (fdt.boot_cpuid(), fdt.total_size(), fdt.mem_reservations().count());
+    for e in fdt.nodes() {
+        let n = e.node;
+        let _ = (n.name(), n.base_name(), n.unit_address(), n.phandle(), n.is_enabled(), n.device_type());
+        let _ = (n.cells(), n.parent_cells(), n.reg().count(), n.compatible().count(), n.children().count());
+        for p in n.properties() {
+            let _ = (p.as_u32(), p.as_u64(), p.as_str(), p.strings().count(), p.cells().count());
+        }
+    }
+    let _ = (fdt.find_node("/cpus"), fdt.resolve("serial0"), fdt.find_compatible("arm,gic-v3"));
+    let _ = fdt.node_by_phandle(1);
+}
+
+/// Мутационный фаззер (S6): DT — недоверенный ввод, разбор и обход не паникуют ни на одной мутации.
+/// `AID_DTB=<файл>` — ещё одно исходное дерево (с платы).
+#[test]
+fn mutational_fuzz_walks_without_panic() {
+    let mut seeds = vec![qemu_virt_like()];
+    seeds.extend(QEMU_DTBS.iter().map(|d| d.to_vec()));
+    for d in QEMU_DTBS {
+        assert!(Fdt::new(d).is_ok(), "дерево QEMU разбирается");
+    }
+    // Дерево с платы (`\\AID\\BOARD.DTB` — построенное мостом ACPI → DT), если дано.
+    if let Ok(path) = std::env::var("AID_DTB") {
+        seeds.push(std::fs::read(path).expect("AID_DTB"));
+    }
+    aid_mutfuzz::run("fdt", &seeds, 4000, aid_mutfuzz::as_is, walk);
+}

@@ -418,18 +418,6 @@ impl WaitList {
         self.head.checked_sub(1)
     }
 
-    /// Убрать первый поток.
-    #[inline(always)]
-    pub fn pop_front(&mut self) -> Option<u32> {
-        let id = self.head.checked_sub(1)?;
-        self.head = next_of(id);
-        if self.tail == id + 1 {
-            self.tail = 0;
-        }
-        set_next(id, 0);
-        Some(id)
-    }
-
     pub fn push_back(&mut self, id: u32) {
         set_next(id, 0);
         match self.tail.checked_sub(1) {

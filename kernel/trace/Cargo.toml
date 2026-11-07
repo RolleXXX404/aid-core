@@ -1,0 +1,10 @@
+[package]
+name = "aid-trace"
+description = "AID: формат буферов трассировки без unsafe — раскладка, схемы событий, чтение с проверкой целостности"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+aid-mutfuzz = { path = "../../tools/mutfuzz" }

@@ -1745,6 +1745,259 @@ fn exception_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
     );
 }
 
+/// Буфер трассировки, отображённый только для чтения: слова — атомарно (их пишет ядро).
+struct TraceView {
+    base: u64,
+    len: usize,
+}
+
+impl aid_trace::Words for TraceView {
+    fn load(&self, off: usize) -> Option<u64> {
+        if !off.is_multiple_of(8) || off.checked_add(8)? > self.len {
+            return None;
+        }
+        // SAFETY: `base` отображён (чтение) на объект буфера длиной `len`, пока идёт проверка;
+        // слово выровнено на 8, ядро пишет его атомарно — и читаем атомарно.
+        let w = unsafe { AtomicU64::from_ptr((self.base as usize + off) as *mut u64) };
+        Some(w.load(Ordering::Acquire))
+    }
+}
+
+impl TraceView {
+    /// Номер следующей записи кольца ЦП-ядра (опубликован ядром в заголовке).
+    fn head(&self, l: &aid_trace::Layout, core: usize) -> u64 {
+        use aid_trace::Words;
+        self.load(l.ctl(core, aid_trace::hdr::CTL_HEAD)).unwrap_or(0)
+    }
+
+    /// ЦП-ядро, в кольце которого есть вызов-метка init (`TRACE_CONSUMED`).
+    fn find_mark(&self, l: &aid_trace::Layout) -> Option<usize> {
+        (0..l.cores).find(|&c| {
+            let mut seen = false;
+            aid_trace::recent(self, l, c, self.head(l, c), u64::from(l.records), |r| {
+                seen |= r.id == aid_trace::events::sys::enter.id && r.fields[1] == sys::TRACE_CONSUMED;
+            });
+            seen
+        })
+    }
+}
+
+/// Вызов-метка для трассировки: `TRACE_CONSUMED` с несуществующим ЦП-ядром (отказ), его
+/// делает только init.
+fn trace_mark(trace_h: u64) -> bool {
+    failed_with(syscall(sys::TRACE_CONSUMED, [trace_h, u64::MAX, 0, 0]), Error::InvalidArgs)
+}
+
+/// Трассировка (18.1, ADR 053): буфер ядра отображается только для чтения, заголовок и схемы —
+/// как в `aid_trace`; маска включает системные вызовы — метка init находится в кольце его
+/// ЦП-ядра; поток не переписывает непрочитанное, лишнее теряется со счётом, прочитанное
+/// освобождает место; права и аргументы проверяются. В конце — самописец, как был.
+fn trace_test(t: &mut Checks, trace_h: u64, proc_h: u64, total: u64) {
+    use aid_abi::trace::{ALL_CORES, MODE_RECORDER, MODE_STREAM};
+    use aid_trace::{Words, cat, hdr};
+    const VA: u64 = vm::MAP_BASE + (22 << 30);
+    let [st, mo, cores, records] = call1(sys::TRACE_INFO, trace_h);
+    let l = aid_trace::Layout { cores: cores as usize, records: records as u32 };
+    t.check(
+        "TRACE_INFO: буфер на все ЦП-ядра",
+        st == 0 && mo != 0 && cores == total && records.is_power_of_two(),
+    );
+    if st != 0 {
+        return;
+    }
+    let size = (l.size() as u64).next_multiple_of(vm::ALIGN);
+    t.check(
+        "буфер трассировки на запись не отображается",
+        failed_with(
+            aspace_map(proc_h, mo, VA, 0, size, vm::PROT_READ | vm::PROT_WRITE),
+            Error::AccessDenied,
+        ),
+    );
+    if !ok(aspace_map(proc_h, mo, VA, 0, size, vm::PROT_READ)) {
+        t.check("буфер трассировки отображён для чтения", false);
+        close(mo);
+        return;
+    }
+    let buf = TraceView { base: VA, len: l.size() };
+    let schemas = aid_trace::ALL_EVENTS.iter().enumerate().all(|(n, ev)| {
+        aid_trace::schema_words(n, ev).all(|(off, v)| buf.load(off) == Some(v))
+    });
+    t.check(
+        "заголовок буфера трассировки: раскладка и схемы событий — как в aid-trace",
+        aid_trace::Layout::from_header(&buf).is_some_and(|(h, freq)| h == l && freq != 0) && schemas,
+    );
+
+    let mask = cat::RECORDER | cat::SYSCALL;
+    let [st, prev, _, _] = syscall(sys::TRACE_CONTROL, [trace_h, ALL_CORES, mask, MODE_RECORDER]);
+    let marked = (0..3).all(|_| trace_mark(trace_h));
+    let core = buf.find_mark(&l);
+    t.check(
+        "TRACE_CONTROL: системные вызовы в кольце — метка init найдена",
+        st == 0 && prev == cat::RECORDER && marked && core.is_some(),
+    );
+    if let Some(c) = core {
+        let [st, ..] = syscall(sys::TRACE_CONTROL, [trace_h, c as u64, cat::SYSCALL, MODE_STREAM]);
+        let start = buf.head(&l, c);
+        let flooded = (0..records + 64).all(|_| trace_mark(trace_h));
+        let head = buf.head(&l, c);
+        let dropped = buf.load(l.ctl(c, hdr::CTL_DROPPED)).unwrap_or(0);
+        let first = aid_trace::read(&buf, &l, c, start);
+        let kept = first.is_some_and(|r| r.id == aid_trace::events::sys::enter.id);
+        let freed = ok(syscall(sys::TRACE_CONSUMED, [trace_h, c as u64, head, 0]));
+        let again = trace_mark(trace_h) && aid_trace::read(&buf, &l, c, head).is_some();
+        t.check(
+            "поток трассировки: непрочитанное не переписывается, лишнее теряется со счётом, прочитанное освобождает место",
+            st == 0
+                && flooded
+                && head - start <= records
+                && dropped > 0
+                && kept
+                && freed
+                && again,
+        );
+    }
+    let weak = new_handle(dup(trace_h, rights::READ));
+    let [st, weak_mo, _, _] = call1(sys::TRACE_INFO, weak);
+    t.check(
+        "трассировка: без MANAGE — ACCESS_DENIED; лишние биты маски, неизвестный режим и ЦП-ядро, прочитанное дальше записанного — INVALID_ARGS",
+        weak != 0
+            && st == 0
+            && failed_with(
+                syscall(sys::TRACE_CONTROL, [weak, ALL_CORES, cat::RECORDER, MODE_RECORDER]),
+                Error::AccessDenied,
+            )
+            && failed_with(
+                syscall(sys::TRACE_CONTROL, [trace_h, ALL_CORES, 1 << 40, MODE_RECORDER]),
+                Error::InvalidArgs,
+            )
+            && failed_with(
+                syscall(sys::TRACE_CONTROL, [trace_h, ALL_CORES, cat::RECORDER, 7]),
+                Error::InvalidArgs,
+            )
+            && failed_with(
+                syscall(sys::TRACE_CONTROL, [trace_h, cores, cat::RECORDER, MODE_RECORDER]),
+                Error::InvalidArgs,
+            )
+            && failed_with(syscall(sys::TRACE_CONSUMED, [trace_h, 0, u64::MAX, 0]), Error::InvalidArgs),
+    );
+    t.check(
+        "самописец восстановлен на всех ЦП-ядрах",
+        ok(syscall(sys::TRACE_CONTROL, [trace_h, ALL_CORES, cat::RECORDER, MODE_RECORDER])),
+    );
+    aspace_unmap(proc_h, VA, size);
+    for h in [weak_mo, weak, mo] {
+        close(h);
+    }
+}
+
+/// Сервер с обработчиком на каждом ЦП-ядре (11.1): вызовов на клиента.
+const PERCORE_CALLS: u64 = 8;
+/// ЦП-ядер в проверке не больше: обработчик и клиент на каждом — два стека.
+const PERCORE_MAX: u64 = 8;
+
+/// Обработчик сервера на ЦП-ядре `arg >> 32` (точка входа — младшие 32 бита): отвечает словом
+/// со своим ЦП-ядром; точка входа закрыта — выход 0.
+extern "C" fn percore_server(arg: u64) -> ! {
+    let (ep, core) = (arg & 0xffff_ffff, arg >> 32);
+    let mut r = ipc(sys::IPC_RECV, ep, 0, 0, [0; 7]);
+    loop {
+        if r.status != 0 {
+            exit(if r.status == Error::PeerClosed.status() { 0 } else { 1 })
+        }
+        r = ipc(sys::IPC_REPLY_RECV, ep, r.label(), 1, [core, 0, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// Клиент на ЦП-ядре `arg >> 32`: `PERCORE_CALLS` вызовов; код выхода — сколько ответов пришло
+/// не от обработчика своего ЦП-ядра (или с ошибкой).
+extern "C" fn percore_client(arg: u64) -> ! {
+    let (ep, core) = (arg & 0xffff_ffff, arg >> 32);
+    let wrong = (0..PERCORE_CALLS)
+        .filter(|&i| {
+            let r = ipc(sys::IPC_CALL, ep, i as u32, 1, [i, 0, 0, 0, 0, 0, 0]);
+            r.status != 0 || r.w[0] != core
+        })
+        .count();
+    exit(wrong as u64)
+}
+
+/// Поток `entry(arg)` на ЦП-ядре `core` со своим контекстом планирования и стеком `slot`.
+fn spawn_on(proc_h: u64, ctl_h: u64, slot: usize, entry: extern "C" fn(u64) -> !, arg: u64, core: u64) -> (u64, u64) {
+    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+    configure(ctl_h, sc, 1024, 3_000_000, 0, 0, core);
+    let top = STACKS[slot].0.get() as u64 + WORKER_STACK as u64;
+    let th = new_handle(syscall(sys::THREAD_CREATE, [proc_h, entry as *const () as u64, top, arg]));
+    syscall(sys::SCHEDCTX_BIND, [sc, th, 0, 0]);
+    call1(sys::THREAD_START, th);
+    (th, sc)
+}
+
+/// Сервер с обработчиком на каждом ЦП-ядре (11.1: синхронный IPC не пересекает ЦП-ядра на
+/// быстром пути). Обработчики ждут на одной точке входа, клиенты на тех же ЦП-ядрах зовут её:
+/// каждый ответ — от обработчика своего ЦП-ядра, и вызовы идут быстрым путём — по самописцу
+/// (`ipc.call fast=1` в кольце ЦП-ядра клиента; первый вызов может застать обработчик ещё не
+/// ждущим — обычный путь).
+fn percore_server_test(t: &mut Checks, clock: u64, trace_h: u64, proc_h: u64, ctl_h: u64, online: u64) {
+    use aid_trace::events;
+    const VA: u64 = vm::MAP_BASE + (22 << 30);
+    let n = online.clamp(1, PERCORE_MAX);
+    let [st, mo, cores, records] = call1(sys::TRACE_INFO, trace_h);
+    let l = aid_trace::Layout { cores: cores as usize, records: records as u32 };
+    let size = (l.size() as u64).next_multiple_of(vm::ALIGN);
+    if st != 0 || !ok(aspace_map(proc_h, mo, VA, 0, size, vm::PROT_READ)) {
+        t.check("серверы на каждом ЦП-ядре: буфер трассировки отображён", false);
+        close(mo);
+        return;
+    }
+    let buf = TraceView { base: VA, len: l.size() };
+    let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let start: [u64; PERCORE_MAX as usize] =
+        core::array::from_fn(|c| if (c as u64) < n { buf.head(&l, c) } else { 0 });
+    let mut handles = [0u64; 4 * PERCORE_MAX as usize];
+    for c in 0..n {
+        let i = c as usize;
+        let (th, sc) = spawn_on(proc_h, ctl_h, 2 * i, percore_server, ep | (c << 32), c);
+        (handles[4 * i], handles[4 * i + 1]) = (th, sc);
+    }
+    // Обработчики встают ждать раньше клиентов: иначе быстрого пути нет вовсе.
+    let t0 = now(clock);
+    while now(clock).saturating_sub(t0) < 50_000_000 {
+        call1(sys::THREAD_YIELD, 0);
+    }
+    for c in 0..n {
+        let i = c as usize;
+        let (th, sc) = spawn_on(proc_h, ctl_h, 2 * i + 1, percore_client, ep | (c << 32), c);
+        (handles[4 * i + 2], handles[4 * i + 3]) = (th, sc);
+    }
+    let clients: [u64; PERCORE_MAX as usize] = core::array::from_fn(|i| handles[4 * i + 2]);
+    let done = wait_dead(clock, &clients[..n as usize]);
+    let local = done && clients[..n as usize].iter().all(|&h| thread_code(h) == 0);
+    // Быстрых вызовов в кольце ЦП-ядра каждого клиента — не меньше всех, кроме первого.
+    let fast = (0..n as usize).all(|c| {
+        let mut calls = 0;
+        let head = buf.head(&l, c);
+        aid_trace::recent(&buf, &l, c, head, head - start[c], |r| {
+            if r.id == events::ipc::call.id && r.fields[2] == 1 {
+                calls += 1;
+            }
+        });
+        calls >= PERCORE_CALLS - 1
+    });
+    close(ep);
+    let servers: [u64; PERCORE_MAX as usize] = core::array::from_fn(|i| handles[4 * i]);
+    let stopped = wait_dead(clock, &servers[..n as usize])
+        && servers[..n as usize].iter().all(|&h| thread_code(h) == 0);
+    t.check(
+        "серверы на каждом ЦП-ядре: вызов обслуживает обработчик ЦП-ядра клиента, быстрым путём",
+        ep != 0 && local && fast && stopped,
+    );
+    for h in handles.iter().take(4 * n as usize) {
+        close(*h);
+    }
+    aspace_unmap(proc_h, VA, size);
+    close(mo);
+}
+
 fn aspace_map(proc_h: u64, mo: u64, va: u64, off: u64, len: u64, prot: u64) -> [u64; 4] {
     syscall8(sys::ASPACE_MAP, [proc_h, mo, va, off, len, prot, 0, 0])
 }
@@ -4095,6 +4348,10 @@ fn ring_submit_bound_test(
 
     // Опрос: одна заявка подана входом (голова SQ — 1), так что голова цепочки в последнем
     // месте SQ — последняя, 256-я, заявка первого прохода, а её конец — уже следующая.
+    // Проверка параллельная: конец цепочки попадает в SQ, только если подающий поток сдвинул
+    // хвост, пока идёт проход (иначе цепочку по ADR 031 законно откатывают). Под QEMU `-icount`
+    // ЦП-ядра исполняются по очереди, и проход целиком проходит без подающего потока — там
+    // проверку не гонять (кейс `calib-icount` — в режиме службы).
     let Some((rh, mo, mut r)) = ring_at(proc_h, POLL_RING_VA, POLL_RING_ENTRIES) else {
         t.check("предел подачи: кольцо создано", false);
         return;
@@ -4127,16 +4384,29 @@ fn ring_submit_bound_test(
     let feeder_done = fed && wait_dead(clock, &[feeder]);
     let off = ok(r.poll(ctl_h, ANY_CORE, 0));
     POLL_MODE.store(FEED_PLAIN, Ordering::Release);
+    let parts = [
+        ok(first),
+        popped,
+        laps,
+        POLL_SEEN.load(Ordering::Acquire),
+        !POLL_BAD.load(Ordering::Acquire),
+        feeder_done,
+        off,
+    ];
     t.check(
         "опрос: цепочка с UNDO на границе прохода дорабатывается, а не откатывается",
-        ok(first)
-            && popped
-            && laps
-            && POLL_SEEN.load(Ordering::Acquire)
-            && !POLL_BAD.load(Ordering::Acquire)
-            && feeder_done
-            && off,
+        parts.iter().all(|&p| p),
     );
+    if !parts.iter().all(|&p| p) {
+        // Какое из условий не выполнено и сколько кругов SQ прошло — для разбора провала.
+        let bits = parts.iter().rev().fold(0u64, |acc, &p| (acc << 1) | u64::from(p));
+        let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+        let head = u64::from(poll_sq_head().wrapping_sub(head0));
+        write_parts(
+            t.log,
+            &["@poll ok_bits=", decimal(bits, &mut a), " sq_advanced=", decimal(head, &mut b)],
+        );
+    }
     close(feeder);
     close(sc);
     ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
@@ -6285,6 +6555,41 @@ fn service_mode(log: u64, clock: u64, topo: u64, pkg: u64, devs: u64, dma: u64, 
     }
 }
 
+/// Вывод драйвера консоли через ядро (`CONSOLE_WRITE`, ADR 054): строка уходит в порт целиком
+/// (строки журнала ядра её не разрывают); без WRITE — `ACCESS_DENIED`, кусок длиннее предела —
+/// `INVALID_ARGS`, не тот объект — `WRONG_TYPE`. Без UART консоли в DT (путь ACPI без
+/// прерывания порта) проверять нечего.
+fn console_write_test(t: &mut Checks, log: u64, devs: u64) {
+    let Some((m, irq)) = claim_uart(devs) else {
+        write(log, "CONSOLE_WRITE: UART консоли как устройства нет — проверка пропущена");
+        return;
+    };
+    let line = "init: строка через CONSOLE_WRITE\n";
+    let [st, sent, _, _] = syscall(sys::CONSOLE_WRITE, [m, line.as_ptr() as u64, line.len() as u64, 0]);
+    let weak = new_handle(dup(m, rights::READ));
+    let big = [b'x'; aid_abi::console::WRITE_MAX + 1];
+    t.check(
+        "CONSOLE_WRITE: строка уходит в UART консоли целиком; без WRITE, больше предела, не тот объект — отказ",
+        st == 0
+            && sent == line.len() as u64
+            && failed_with(
+                syscall(sys::CONSOLE_WRITE, [weak, line.as_ptr() as u64, line.len() as u64, 0]),
+                Error::AccessDenied,
+            )
+            && failed_with(
+                syscall(sys::CONSOLE_WRITE, [m, big.as_ptr() as u64, big.len() as u64, 0]),
+                Error::InvalidArgs,
+            )
+            && failed_with(
+                syscall(sys::CONSOLE_WRITE, [log, line.as_ptr() as u64, line.len() as u64, 0]),
+                Error::WrongType,
+            ),
+    );
+    for h in [weak, irq, m] {
+        close(h);
+    }
+}
+
 /// Взять UART консоли (`device::UART_PL011`): регистры и прерывание.
 fn claim_uart(devs: u64) -> Option<(u64, u64)> {
     for i in 0..64 {
@@ -7194,7 +7499,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::RING_POLL != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
-            && feats & features::SYSTEM != 0,
+            && feats & features::SYSTEM != 0
+            && feats & features::TRACE != 0
+            && feats & features::CONSOLE != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);
@@ -7216,6 +7523,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let [s0, t0, _, _] = call1(sys::CLOCK_READ, clock);
     let [s1, t1, _, _] = call1(sys::CLOCK_READ, clock);
     t.check("CLOCK_READ", s0 == 0 && s1 == 0 && t1 >= t0);
+    trace_test(&mut t, u64::from(info.find(obj::TRACE).unwrap_or(0)), proc_h, total);
 
     // Дескриптор проверяется целиком: тип, номер, старшие биты регистра.
     t.check(
@@ -7385,6 +7693,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     // Домашнее ЦП-ядро — в x4 ответа THREAD_INFO.
     let main_core = ipc_raw(sys::THREAD_INFO, self_h, [0; 7]).w[3];
     ipc_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
+    let trace_h = u64::from(info.find(obj::TRACE).unwrap_or(0));
+    percore_server_test(&mut t, clock, trace_h, proc_h, ctl_h, online);
     abandon_test(&mut t, clock, proc_h);
     sync_test(&mut t, log, clock, proc_h, online);
     t.check("capability на загрузочный пакет", pkg_h != 0);
@@ -7419,6 +7729,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
     device_test(&mut t, log, devs_h, dma_h);
+    console_write_test(&mut t, log, devs_h);
     pci_bus_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     dma_domain_test(&mut t, log, clock, proc_h, devs_h);
     shared_sid_test(&mut t, log, devs_h);

@@ -57,6 +57,9 @@ static LOCK_ENABLED: AtomicBool = AtomicBool::new(false);
 static OWNER: AtomicU64 = AtomicU64::new(0);
 /// Сколько раз ждать блокировку, прежде чем печатать без неё.
 const LOCK_SPINS: u32 = 10_000_000;
+/// Драйвер консоли оставил в UART незаконченную строку (`el0_write`, ADR 054): строка ядра
+/// начнётся с перевода строки. Меняется под блокировкой консоли.
+static EL0_MID_LINE: AtomicBool = AtomicBool::new(false);
 
 /// Подключить PL011. Скорость уже настроила прошивка (как earlycon в Linux),
 /// поэтому делитель и формат кадра не трогаем.
@@ -339,14 +342,76 @@ pub fn freeze() {
     OWNER.store((arch::mpidr() & Mpidr::AFF_MASK) + 1, Ordering::Relaxed);
 }
 
+/// Строка ядра — с начала строки порта: драйвер консоли мог оставить свою незаконченной
+/// (приглашение оболочки ждёт ввода). Под блокировкой консоли.
+fn start_kernel_line() {
+    // Без RMW: печать бывает и до MMU (память Device, CLAUDE.md); под блокировкой — гонки нет.
+    if EL0_MID_LINE.load(Ordering::Relaxed) {
+        EL0_MID_LINE.store(false, Ordering::Relaxed);
+        let _ = Console.write_str("\n");
+    }
+}
+
 /// Напечатать одним куском под блокировкой (если она включена).
 pub fn write_fmt(args: fmt::Arguments<'_>) {
+    locked(|| {
+        start_kernel_line();
+        let _ = Console.write_fmt(args);
+    });
+}
+
+/// Вывод драйвера консоли в UART (`CONSOLE_WRITE`, ADR 054): под той же блокировкой, что и
+/// строки журнала ядра, — кусок драйвера и строка ядра не перемешиваются. Байты уже готовы к
+/// порту (`aid_term::Output`: `@` в начале строки экранирован — строку `@aid:` не подделать).
+/// Передано байт; порт не передаёт или консоль отдана завершающему ЦП-ядру — 0.
+pub fn el0_write(bytes: &[u8]) -> usize {
+    let base = PL011_BASE.load(Ordering::Relaxed);
+    if base == 0 || bytes.is_empty() {
+        return 0;
+    }
+    let mut sent = 0;
+    locked(|| {
+        for &b in bytes {
+            putc(base, b);
+        }
+        // Копия — в журнал в ОЗУ и на экран (журнал с платы — копия вывода в порт: QR,
+        // `LOG.TXT`; на плате без UART сеанс оболочки виден на HDMI): без `\r`, неполный знак
+        // UTF-8 на границе куска — «?».
+        for chunk in bytes.utf8_chunks() {
+            for part in chunk.valid().split('\r') {
+                mirror(part);
+            }
+            if !chunk.invalid().is_empty() {
+                mirror("?");
+            }
+        }
+        EL0_MID_LINE.store(bytes.last() != Some(&b'\n'), Ordering::Relaxed);
+        sent = if STALLS.load(Ordering::Relaxed) >= DEAD_AFTER { 0 } else { bytes.len() };
+    });
+    sent
+}
+
+/// Текст в журнал в ОЗУ и на экран (без UART: туда вывод драйвера уже ушёл).
+fn mirror(s: &str) {
+    let log = MEMLOG.load(Ordering::Relaxed);
+    if log != 0 {
+        memlog_append(log, s);
+    }
+    let fb = FB_BASE.load(Ordering::Relaxed);
+    if fb != 0 {
+        fb_write(fb, s);
+    }
+}
+
+/// Выполнить `f` под блокировкой консоли (если она включена); консоль отдана другому ЦП-ядру
+/// (`freeze`) — не выполнять.
+fn locked(f: impl FnOnce()) {
     let owner = OWNER.load(Ordering::Relaxed);
     if owner != 0 && owner != (arch::mpidr() & Mpidr::AFF_MASK) + 1 {
         return;
     }
     if !LOCK_ENABLED.load(Ordering::Acquire) {
-        let _ = Console.write_fmt(args);
+        f();
         return;
     }
     let saved = arch::irq_save();
@@ -363,7 +428,7 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
         }
         core::hint::spin_loop();
     }
-    let _ = Console.write_fmt(args);
+    f();
     if locked {
         LOCK.store(false, Ordering::Release);
     }

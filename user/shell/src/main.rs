@@ -33,6 +33,28 @@ fn out(console: u64, parts: &[&str]) {
     );
 }
 
+impl Shell {
+    /// Барьер вывода: пустое сообщение драйверу и ожидание пустого ответа (строки ввода в это
+    /// время отбрасываются: система выключается); не дольше `limit_ns`.
+    fn output_barrier(&self, limit_ns: u64) {
+        out(self.console, &[]);
+        let t0 = call1(sys::CLOCK_READ, self.clock)[1];
+        let (mut buf, mut none) = ([0u8; 64], [0u32; 1]);
+        while call1(sys::CLOCK_READ, self.clock)[1].saturating_sub(t0) < limit_ns {
+            let r = syscall8(
+                sys::CHANNEL_READ,
+                [self.console, buf.as_mut_ptr() as u64, buf.len() as u64, none.as_mut_ptr() as u64, 1, 0, 0, 0],
+            );
+            if r[0] == 0 && r[1] == 0 {
+                return;
+            }
+            if r[0] != 0 {
+                let _ = aid_sys::sleep(self.clock, 1_000_000);
+            }
+        }
+    }
+}
+
 struct Shell {
     console: u64,
     clock: u64,
@@ -56,10 +78,10 @@ impl Shell {
             ),
             "reboot" | "poweroff" if self.power != 0 => {
                 out(self.console, &["система: ", cmd, "\n"]);
-                // Дать драйверу консоли передать строку: после команды ядро выключает машину
-                // сразу, и вывод, ещё не ушедший в порт, пропал бы (а байты драйвера вклинились
-                // бы в итоговые строки ядра).
-                let _ = aid_sys::sleep(self.clock, 100_000_000);
+                // Барьер вывода (протокол консоли — `aid-term`): после команды ядро выключает
+                // машину сразу, и вывод, ещё не отданный устройству, пропал бы (а байты драйвера
+                // вклинились бы в итоговые строки ядра). Драйвер мёртв — ждать не дольше 2 с.
+                self.output_barrier(2_000_000_000);
                 let op = if cmd == "reboot" { power::REBOOT } else { power::OFF };
                 // Не возвращается при успехе; вернулся — отказ.
                 syscall(sys::POWER, [self.power, op, 0, 0]);

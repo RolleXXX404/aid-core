@@ -33,6 +33,8 @@ members = [
     "user/virtq",
     "user/term",
     "kernel/qr",
+    "kernel/trace",
+    "tools/mutfuzz",
     "tools/aidctl",
 ]
 # Ядро (nucleus) собирается только под aarch64-unknown-none-softfloat через aidctl;
@@ -54,6 +56,8 @@ default-members = [
     "user/virtq",
     "user/term",
     "kernel/qr",
+    "kernel/trace",
+    "tools/mutfuzz",
     "tools/aidctl",
 ]
 

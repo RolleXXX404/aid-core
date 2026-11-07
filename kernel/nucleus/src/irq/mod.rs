@@ -299,6 +299,9 @@ pub fn handle() {
         Driver::V2(g) => g.ack(),
         Driver::V3(g) => g.ack(),
     };
+    if !(SPECIAL..LPI_BASE).contains(&intid) {
+        crate::trace::trace!(irq::enter { intid });
+    }
     if intid >= LPI_BASE {
         handle_lpi(irq, raw, intid);
         return;

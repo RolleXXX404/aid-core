@@ -9,8 +9,9 @@
 //! клавиш) и отдаёт клиенту готовую строку с `\r` (как терминал по `Enter`): по нему оболочка
 //! знает, что строка уже отражена. Вывод — через `aid_term::Output`: `\n` → `\r\n`,
 //! управляющие байты отброшены, `@` в начале строки экранирован (строки `@aid:` — только у
-//! ядра). Устройство недоверенное: ожидание места в FIFO и разбор приёма за прерывание
-//! ограничены, порт, переставший передавать, выключается.
+//! ядра). В порт вывод уходит через ядро (`CONSOLE_WRITE`, ADR 054): тот же UART пишет журнал
+//! ядра, и ядро передаёт куски драйвера и свои строки, не перемешивая. Приём — регистры
+//! устройства напрямую; устройство недоверенное: разбор приёма за прерывание ограничен.
 
 #![no_std]
 #![no_main]
@@ -18,14 +19,13 @@
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use aid_abi::{Error, channel, obj, sys};
+use aid_abi::{Error, channel, console, obj, sys};
 use aid_sys::{call1, exit, new_handle, ok, start_info, syscall, syscall8, write};
 use aid_term::{ERASE, Editor, Input, Output};
 
 const DR: u64 = 0x000;
 const FR: u64 = 0x018;
 const FR_RXFE: u64 = 1 << 4;
-const FR_TXFF: u64 = 1 << 5;
 const IMSC: u64 = 0x038;
 const ICR: u64 = 0x044;
 /// Прерывания приёма и тайм-аута приёма.
@@ -37,10 +37,6 @@ const IRQ_BIT: u64 = 1;
 const CLIENT_BIT: u64 = 2;
 const CONTROL_BIT: u64 = 4;
 
-/// Опросов места в FIFO на символ: порт без тактирования не вешает драйвер.
-const TX_POLLS: u32 = 100_000;
-/// Подряд не переданных символов — и порт считается мёртвым (вывод выключается, как у ядра).
-const DEAD_AFTER: u32 = 4;
 /// Байт приёма за одно прерывание: устройство, вечно сообщающее «FIFO не пуст», не вешает
 /// драйвер; остаток поднимет прерывание снова.
 const RX_BURST: u32 = 64;
@@ -54,7 +50,6 @@ struct Dev {
     client: u64,
     editor: Editor,
     output: Output,
-    stalls: u32,
 }
 
 fn r32(mmio: u64, off: u64) -> u64 {
@@ -72,29 +67,39 @@ fn ch_write(end: u64, data: &[u8]) -> [u64; 4] {
     )
 }
 
-fn putc(d: &mut Dev, b: u8) {
-    if d.stalls >= DEAD_AFTER {
-        return;
+/// Байты в порт — через ядро (`CONSOLE_WRITE`, ADR 054): тот же UART пишет журнал ядра, и
+/// ядро не даёт их строкам перемешаться. Порт мёртв — ядро вернёт 0, вывод теряется (как у
+/// ядра).
+fn send(d: &Dev, bytes: &[u8]) {
+    if !bytes.is_empty() {
+        syscall(sys::CONSOLE_WRITE, [d.mmio, bytes.as_ptr() as u64, bytes.len() as u64, 0]);
     }
-    for _ in 0..TX_POLLS {
-        if r32(d.mmio, FR) & FR_TXFF == 0 {
-            w32(d.mmio, DR, u64::from(b));
-            d.stalls = 0;
-            return;
-        }
-    }
-    d.stalls += 1;
 }
 
-/// Текст в порт через фильтр вывода.
+/// Текст в порт через фильтр вывода: кусками до `console::WRITE_MAX`, по возможности —
+/// целыми строками (кусок ядро передаёт целиком; строку, длиннее куска, — частями).
 fn transmit(d: &mut Dev, data: &[u8]) {
+    let mut out = [0u8; console::WRITE_MAX];
+    let mut len = 0;
+    let mut line_end = 0;
     for &b in data {
-        let mut out = [0u8; 2];
-        let n = d.output.map(b, &mut out);
-        for &c in &out[..n] {
-            putc(d, c);
+        let mut mapped = [0u8; 2];
+        let n = d.output.map(b, &mut mapped);
+        if len + n > out.len() {
+            // Отдать до последней целой строки, остаток — в начало следующего куска.
+            let cut = if line_end != 0 { line_end } else { len };
+            send(d, &out[..cut]);
+            out.copy_within(cut..len, 0);
+            len -= cut;
+            line_end = 0;
+        }
+        out[len..len + n].copy_from_slice(&mapped[..n]);
+        len += n;
+        if b == b'\n' {
+            line_end = len;
         }
     }
+    send(d, &out[..len]);
 }
 
 /// Принятый байт: правка строки и эхо; `Enter` — строка клиенту.
@@ -102,11 +107,7 @@ fn receive(d: &mut Dev, b: u8) {
     match d.editor.feed(b) {
         Input::Nothing => {}
         Input::Echo(c) => transmit(d, &[c]),
-        Input::Erase => {
-            for &c in ERASE {
-                putc(d, c);
-            }
-        }
+        Input::Erase => send(d, ERASE),
         Input::Enter => {
             transmit(d, b"\n");
             let line = d.editor.line();
@@ -158,7 +159,6 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         client: u64::from(caps[2]),
         editor: Editor::new(),
         output: Output::new(),
-        stalls: 0,
     };
     MMIO.store(d.mmio, Ordering::Relaxed);
     let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
@@ -217,6 +217,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             }
             for &h in &caps[..r[2] as usize] {
                 call1(sys::HANDLE_CLOSE, u64::from(h));
+            }
+            // Барьер вывода (`aid_term::BARRIER`): всё прежнее уже в FIFO порта — ответить.
+            if r[1] == 0 {
+                ch_write(d.client, aid_term::BARRIER);
+                continue;
             }
             transmit(&mut d, &buf[..r[1] as usize]);
         }

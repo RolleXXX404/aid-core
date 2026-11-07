@@ -53,6 +53,9 @@ pub fn run() {
     if tests & bootargs::SELFTEST_LOCKRANK != 0 {
         lock_rank_violation();
     }
+    if tests & bootargs::SELFTEST_DEADLOCK != 0 {
+        deadlock();
+    }
     if tests & bootargs::SELFTEST_UNDEF != 0 {
         kprintln!("Самопроверка undef: ожидается отчёт о неопределённой инструкции");
         // SAFETY: UDF вызывает синхронное исключение; диспетчер завершит загрузку отчётом.
@@ -491,6 +494,20 @@ fn lock_rank_violation() {
     let low = LOW.lock();
     drop((low, high));
     kprintln!("@aid:selftest name=lockrank result=fail reason=\"нарушение порядка не поймано\"");
+}
+
+#[inline(never)]
+/// Заказанная взаимоблокировка (`aid.selftest=deadlock`): блокировка без ранга (порядок её не
+/// проверяет) берётся второй раз на том же ЦП-ядре — очередь стоит, детектор `lock::wait_turn`
+/// обязан паниковать через 2 с (кейс матрицы `lock-deadlock`).
+fn deadlock() {
+    use crate::lock::SpinLock;
+    static L: SpinLock<()> = SpinLock::new(());
+    kprintln!("Самопроверка deadlock: ожидается паника «очередь не продвигается»");
+    let first = L.lock();
+    let second = L.lock();
+    drop((second, first));
+    kprintln!("@aid:selftest name=deadlock result=fail reason=\"взаимоблокировка не поймана\"");
 }
 
 fn selftest_panic() -> ! {

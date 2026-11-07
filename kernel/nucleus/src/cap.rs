@@ -83,6 +83,7 @@ pub const fn counted(kind: ObjKind) -> bool {
             | ObjKind::Dma
             | ObjKind::SchedControl
             | ObjKind::Power
+            | ObjKind::Trace
     )
 }
 

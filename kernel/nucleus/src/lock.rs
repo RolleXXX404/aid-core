@@ -158,21 +158,33 @@ impl<T> SpinLock<T> {
     }
 
     /// Блокировка занята: ждать своей очереди (вне быстрого пути — без встраивания).
+    /// Взаимоблокировка — очередь не продвигается `DEADLOCK_SECS`: срок отсчитывается от
+    /// последней смены «обслуживается». Длинная очередь, которая движется (десятки ЦП-ядер на
+    /// одной блокировке, держатель без времени хоста под TCG), — конкуренция, а не взаимоблокировка.
     #[cold]
     #[inline(never)]
     fn wait_turn(&self, ticket: u32) {
         let mut spins = 0u32;
         let mut since = 0u64;
-        while self.serving.load(Ordering::Acquire) != ticket {
+        let mut seen = self.serving.load(Ordering::Relaxed);
+        loop {
+            let serving = self.serving.load(Ordering::Acquire);
+            if serving == ticket {
+                return;
+            }
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
+            if serving != seen {
+                (seen, since) = (serving, 0);
+            }
             if spins.is_multiple_of(4096) {
                 let now = arch::counter();
                 if since == 0 {
                     since = now;
                 } else if now - since > DEADLOCK_SECS * arch::counter_freq() {
                     panic!(
-                        "спин-блокировка: ожидание дольше {DEADLOCK_SECS} с — взаимоблокировка?"
+                        "спин-блокировка: очередь не продвигается {DEADLOCK_SECS} с (впереди {}) — взаимоблокировка?",
+                        ticket.wrapping_sub(serving)
                     );
                 }
             }

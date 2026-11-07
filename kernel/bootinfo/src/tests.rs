@@ -348,3 +348,29 @@ fn ramtest_stages_in_order() {
     );
     assert_eq!(RamTest::parse("warm"), None);
 }
+
+/// Мутационный фаззер (S6): BootInfo, заголовок журнала в ОЗУ (его могла затереть прошивка) и
+/// `PENDING.TXT` с тома — недоверенный ввод.
+#[test]
+fn mutational_fuzz_never_panics() {
+    let mut buf = [0u8; 512];
+    let n = build(&mut buf);
+    aid_mutfuzz::run("bootinfo", &[buf[..n].to_vec()], 3000, aid_mutfuzz::as_is, |b| {
+        if let Ok(i) = BootInfo::parse(b) {
+            let _ = (i.size(), i.flags(), i.dtb(), i.acpi_rsdp(), i.bundle(), i.cmdline(), i.rng_seed());
+            let _ = (i.entry_el(), i.framebuffer(), i.log(), i.regions().count());
+        }
+    });
+    aid_mutfuzz::run("memlog", &[memlog::header(100).to_vec()], 2000, aid_mutfuzz::as_is, |h| {
+        let _ = memlog::parse(h, 100);
+    });
+    let pending = b"0x40000000 0x100000 0x1234
+probe 0x50000000 0x2000
+ramtest uefi-warm
+".to_vec();
+    aid_mutfuzz::run("pending", &[pending], 3000, aid_mutfuzz::as_is, |f| {
+        if let Some(p) = memlog::parse_pending(f, 1 << 24, 1 << 20) {
+            let _ = p.probes().len();
+        }
+    });
+}

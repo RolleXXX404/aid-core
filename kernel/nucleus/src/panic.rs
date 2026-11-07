@@ -295,6 +295,10 @@ pub fn power(reboot: bool, pid: u32) -> ! {
 pub fn finish(ok: bool) -> ! {
     arch::irq_disable();
     crate::console::freeze();
+    // Хвост самописца (18.2): что делали ЦП-ядра перед паникой — и в журнал на плате (QR).
+    if !ok {
+        crate::trace::dump_tail(crate::percore::current_index());
+    }
     kprintln!("@aid:done status={}", if ok { "ok" } else { "panic" });
     let log = crate::console::memlog_active();
     if bootargs::halt_after_boot() {

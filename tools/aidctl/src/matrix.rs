@@ -42,6 +42,9 @@ pub struct Case {
     /// Журнал QR-кодами (`aid.qr=1`, ADR 049): снимки экрана собираются в журнал и сверяются с
     /// выводом в порт (`run::check_qr`).
     pub qr: bool,
+    /// `-icount shift=0` (`Machine::icount`): детерминированное время гостя — калибровка ЦП-ядер
+    /// без шума TCG (ADR 052).
+    pub icount: bool,
 }
 
 type Expect = (&'static str, &'static str, &'static str);
@@ -53,6 +56,10 @@ const BRK_OK: Expect = ("selftest", "result", "ok");
 const MMU_ON: Expect = ("mm", "mmu", "on");
 /// MMU включён рано, тождественной картой (ADR 050): иначе ядро до MMU шло бы без кэшей.
 const EARLY_MMU: Expect = ("mm", "early", "1");
+/// Калибровка ЦП-ядер (ADR 052) замерила все ЦП-ядра в сети: ни одно не промолчало.
+const CALIBRATED: Expect = ("hwmodel", "unmeasured", "0");
+/// Самописец (ADR 053) включён: буфер создан, категории самописца (`cat::RECORDER`).
+const RECORDER: Expect = ("trace-init", "mask", "0x1f");
 const G4K: Expect = ("mm", "granule", "4K");
 const G16K: Expect = ("mm", "granule", "16K");
 const KASLR_ON: Expect = ("mm", "kaslr", "on");
@@ -84,6 +91,8 @@ const PROCS_CLEAN: Expect = ("proc", "live", "0");
 const PAGES_CLEAN: Expect = ("proc", "leaked_pages", "0");
 /// Объекты памяти освобождены вместе с последними ссылками на них.
 const MEMOBJS_CLEAN: Expect = ("vm", "memobjs", "0");
+/// Закреплённых ядром объектов памяти — один: буфер трассировки (ADR 053).
+const TRACE_WIRED: Expect = ("vm", "wired", "1");
 /// Каналы освобождены вместе с последними capabilities на их концы.
 const CHANNELS_CLEAN: Expect = ("objs", "channels", "0");
 const TIMERS_CLEAN: Expect = ("objs", "timers", "0");
@@ -127,6 +136,7 @@ const BASE: Case = Case {
     mem_mib: 0,
     ramtest: false,
     qr: false,
+    icount: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -142,6 +152,8 @@ pub const CASES: &[Case] = &[
             ("hw", "vhe", "0"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             ("mm", "el", "1"),
             G4K,
             ("mm", "va_bits", "48"),
@@ -162,6 +174,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -184,6 +197,8 @@ pub const CASES: &[Case] = &[
             ("hw", "probed", "2"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             G4K,
             IRQ,
             TIMER_EL1,
@@ -198,6 +213,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -224,6 +240,8 @@ pub const CASES: &[Case] = &[
             ("hw", "probed", "4"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             G4K,
             IRQ,
             ("irq", "gic", "2"),
@@ -239,6 +257,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -263,6 +282,8 @@ pub const CASES: &[Case] = &[
             ("hw", "vhe", "1"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             ("mm", "el", "2"),
             G16K,
             ("mm", "va_bits", "47"),
@@ -282,6 +303,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -310,6 +332,8 @@ pub const CASES: &[Case] = &[
             ("platform", "its", "0x8080000"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             G16K,
             ("mm", "kaslr_src", "rndr"),
             IRQ,
@@ -325,6 +349,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -355,6 +380,8 @@ pub const CASES: &[Case] = &[
             ("hw", "mixed_clusters", "0"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             ("smp", "online", "8"),
             INIT_OK,
             OK,
@@ -372,6 +399,8 @@ pub const CASES: &[Case] = &[
             ("boot", "mode", "H"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             G4K,
             ("mm", "va_bits", "48"),
             IRQ,
@@ -385,6 +414,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -410,6 +440,8 @@ pub const CASES: &[Case] = &[
             ("hw", "sys_level", "A2"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             G16K,
             IRQ,
             TIMER_EL2,
@@ -424,6 +456,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -447,6 +480,8 @@ pub const CASES: &[Case] = &[
             NO_DROPS,
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -454,6 +489,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -484,6 +520,8 @@ pub const CASES: &[Case] = &[
             DMA_TESTED,
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -491,6 +529,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             PORTS_CLEAN,
             DMA_CLEAN,
             DMA_HELD_CLEAN,
@@ -522,6 +561,8 @@ pub const CASES: &[Case] = &[
             DMA_TESTED,
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -529,6 +570,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             PORTS_CLEAN,
             DMA_CLEAN,
             DMA_HELD_CLEAN,
@@ -554,6 +596,8 @@ pub const CASES: &[Case] = &[
             ),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -561,6 +605,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             PORTS_CLEAN,
             DMA_CLEAN,
             DMA_HELD_CLEAN,
@@ -594,6 +639,8 @@ pub const CASES: &[Case] = &[
             ),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             INIT_OK,
             INIT_SPOKE,
             CAPS_CLEAN,
@@ -601,6 +648,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             PORTS_CLEAN,
             DMA_CLEAN,
             DMA_HELD_CLEAN,
@@ -622,6 +670,8 @@ pub const CASES: &[Case] = &[
             FB_ON,
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             KASLR_ON,
             SMP_TEST,
             INIT_OK,
@@ -631,6 +681,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -662,6 +713,8 @@ pub const CASES: &[Case] = &[
             ("platform", "its", "0x8080000"),
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             SMP_TEST,
             INIT_OK,
             CAPS_CLEAN,
@@ -685,6 +738,8 @@ pub const CASES: &[Case] = &[
             FB_ON,
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             INIT_OK,
             CAPS_CLEAN,
             THREADS_CLEAN,
@@ -708,7 +763,7 @@ pub const CASES: &[Case] = &[
         ramtest: true,
         mem_mib: 6144,
         append: "aid.log=esp aid.ramtest=1",
-        expect: &[("handoff", "kind", "uefi"), MMU_ON, EARLY_MMU, INIT_OK, OK],
+        expect: &[("handoff", "kind", "uefi"), MMU_ON, EARLY_MMU, CALIBRATED, RECORDER, INIT_OK, OK],
         ..BASE
     },
     // Журнал QR-кодами на экране (ramfb): aidctl снимает экран монитором QEMU, собирает журнал
@@ -722,7 +777,7 @@ pub const CASES: &[Case] = &[
         esp_log: true,
         qr: true,
         append: "aid.log=esp aid.qr=1",
-        expect: &[("handoff", "kind", "uefi"), FB_ON, MMU_ON, EARLY_MMU, INIT_OK, OK],
+        expect: &[("handoff", "kind", "uefi"), FB_ON, MMU_ON, EARLY_MMU, CALIBRATED, RECORDER, INIT_OK, OK],
         ..BASE
     },
     Case {
@@ -732,6 +787,8 @@ pub const CASES: &[Case] = &[
         expect: &[
             MMU_ON,
             EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
             ("mm", "kaslr", "off"),
             ("mm", "offset", "0x0"),
             ("mm", "kva", "0xffffc00000000000"),
@@ -744,6 +801,7 @@ pub const CASES: &[Case] = &[
             PROCS_CLEAN,
             PAGES_CLEAN,
             MEMOBJS_CLEAN,
+            TRACE_WIRED,
             CHANNELS_CLEAN,
             TIMERS_CLEAN,
             RINGS_CLEAN,
@@ -812,16 +870,50 @@ pub const CASES: &[Case] = &[
                 "стек ядра переполнен: указатель стека в защитной странице",
             ),
             ("panic", "core", "0x1"),
+            // Хвост самописца — первым у паникующего ЦП-ядра: там звонки калибровки и просьбы.
+            ("trace", "core", "1"),
+            ("trace", "ev", "irq.enter"),
+            RECORDER,
             ("done", "status", "panic"),
         ],
         crash_symbol: Some("overflow_stack_at"),
+        ..BASE
+    },
+    // Калибровка ЦП-ядер под `-icount` (ADR 052): время гостя — инструкция за наносекунду, замер
+    // без шума TCG, и модель — по замерам: ЦП-ядра одинаковые — один класс, два кластера
+    // `cpu-map` без противоречий. Такты PMU в QEMU — не такты ядра: калибровка признаёт их
+    // подозрительными (частота 0). Режим службы: проверки init рассчитаны на параллельное
+    // исполнение ЦП-ядер (граница прохода опроса кольца), а `-icount` исполняет их по очереди.
+    Case {
+        name: "calib-icount",
+        cpu: "cortex-a76",
+        smp: 4,
+        clusters: 2,
+        icount: true,
+        service: Some(&run::SERVICE),
+        expect: &[
+            MMU_ON,
+            EARLY_MMU,
+            CALIBRATED,
+            RECORDER,
+            ("hwmodel", "source", "measured"),
+            ("hwmodel", "classes", "1"),
+            ("hwmodel", "split", "0"),
+            ("hwmodel", "merged", "0"),
+            ("hwmodel", "mixed_clusters", "0"),
+            ("hwmodel", "noise_max", "0"),
+            ("class", "mhz", "0"),
+            ("calib", "pmu", "suspect"),
+            ("power", "op", "off"),
+            OK,
+        ],
         ..BASE
     },
     Case {
         name: "service-uart",
         smp: 2,
         service: Some(&run::SERVICE),
-        expect: &[MMU_ON, EARLY_MMU, ("power", "op", "off"), OK],
+        expect: &[MMU_ON, EARLY_MMU, CALIBRATED, RECORDER, ("power", "op", "off"), OK],
         ..BASE
     },
     // Перезагрузка с журналом на ESP: ядро — тёплый сброс с меткой `STATE_REBOOT`, загрузчик
@@ -842,6 +934,19 @@ pub const CASES: &[Case] = &[
             ("power", "op", "off"),
             OK,
         ],
+        ..BASE
+    },
+    // Детектор взаимоблокировки (lock::wait_turn): очередь стоит — паника; движущаяся длинная
+    // очередь (64 ЦП-ядра под TCG) — нет (кейс `a53-64-cores`).
+    Case {
+        name: "lock-deadlock",
+        smp: 1,
+        selftest: "deadlock",
+        expect: &[
+            ("panic", "msg", "спин-блокировка: очередь не продвигается 2 с (впереди 1) — взаимоблокировка?"),
+            ("done", "status", "panic"),
+        ],
+        crash_symbol: Some("selftest::deadlock"),
         ..BASE
     },
     Case {

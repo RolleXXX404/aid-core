@@ -319,4 +319,21 @@ mod tests {
             Err(PkgError::DuplicateName)
         );
     }
+
+    /// Мутационный фаззер (S6): пакет с тома или из `-initrd` — недоверенный ввод.
+    #[test]
+    fn mutational_fuzz_never_panics() {
+        let seeds = vec![sample(), build(&[("a", Kind::Data, b"")]).unwrap()];
+        aid_mutfuzz::run("bootpkg", &seeds, 3000, aid_mutfuzz::as_is, |b| {
+            if let Ok(p) = Package::parse(b) {
+                for i in 0..=p.len() {
+                    let _ = p.get(i);
+                }
+                for e in p.entries() {
+                    let _ = p.find(e.name);
+                }
+                let _ = p.find("init");
+            }
+        });
+    }
 }

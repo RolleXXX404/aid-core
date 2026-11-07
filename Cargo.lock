@@ -11,6 +11,7 @@ name = "aid-acpidt"
 version = "0.1.0"
 dependencies = [
  "aid-fdt",
+ "aid-mutfuzz",
 ]
 
 [[package]]
@@ -25,10 +26,16 @@ dependencies = [
 [[package]]
 name = "aid-bootinfo"
 version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
 
 [[package]]
 name = "aid-bootpkg"
 version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
 
 [[package]]
 name = "aid-cap"
@@ -56,6 +63,9 @@ dependencies = [
 [[package]]
 name = "aid-elf"
 version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
 
 [[package]]
 name = "aid-fbcon"
@@ -64,6 +74,9 @@ version = "0.1.0"
 [[package]]
 name = "aid-fdt"
 version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
 
 [[package]]
 name = "aid-fuzz"
@@ -84,6 +97,7 @@ dependencies = [
  "aid-abi",
  "aid-launch",
  "aid-sys",
+ "aid-trace",
 ]
 
 [[package]]
@@ -97,6 +111,10 @@ dependencies = [
 
 [[package]]
 name = "aid-mm"
+version = "0.1.0"
+
+[[package]]
+name = "aid-mutfuzz"
 version = "0.1.0"
 
 [[package]]
@@ -116,6 +134,7 @@ dependencies = [
  "aid-sched",
  "aid-sync",
  "aid-time",
+ "aid-trace",
 ]
 
 [[package]]
@@ -184,6 +203,13 @@ version = "0.1.0"
 [[package]]
 name = "aid-time"
 version = "0.1.0"
+
+[[package]]
+name = "aid-trace"
+version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
 
 [[package]]
 name = "aid-uart"

@@ -9,6 +9,7 @@
 
 mod arch;
 mod bootargs;
+mod calib;
 mod cap;
 mod channel;
 mod console;
@@ -44,6 +45,7 @@ mod smp;
 mod summary;
 mod thread;
 mod timer;
+mod trace;
 mod user;
 mod vm;
 mod wait;
@@ -417,9 +419,14 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     }
     summary::print_irq();
     summary::stage("irq");
+    // Самописец (ADR 053) — до вторичных ЦП-ядер: их прерывания и просьбы тоже в нём.
+    trace::init();
     let smp = smp::start_secondaries(state.mode, secondary_main);
     summary::stage("smp");
     summary::print_smp(&smp);
+    // Классы ЦП-ядер по измерениям (ADR 052): вторичные ЦП-ядра в сети и принимают просьбы.
+    calib::run_all();
+    summary::stage("calib");
     // Эрраты ЦП-ядер (aid_hwgraph::errata): на плате с Cortex-A520 видно, затронута ли
     // ревизия, — обход выбирает себе каждое ЦП-ядро (arch::vectors).
     let spec_unpriv = smp::table()

@@ -356,6 +356,22 @@ fn transmit(d: &mut Dev, mut data: &[u8]) -> bool {
     true
 }
 
+/// Дождаться, пока устройство вернёт все буферы передачи (барьер вывода). Устройство
+/// недоверенное (S5): не вернуло за `TX_WAITS` уступок ЦП-ядра — `false`, как в `transmit`.
+fn tx_idle(d: &mut Dev) -> bool {
+    for _ in 0..=TX_WAITS {
+        if !drain_tx(d) {
+            return false;
+        }
+        if d.tx_free.iter().all(|&f| f) {
+            return true;
+        }
+        call1(sys::THREAD_YIELD, 0);
+    }
+    d.tx_stalled = true;
+    false
+}
+
 /// Устройство нарушило протокол очереди: остановить; остановилось — выход.
 fn corrupt(d: &Dev, n: u64, ctl: u64, log: u64) -> ! {
     write(
@@ -536,6 +552,15 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 break;
             }
             let len = r[1] as usize;
+            // Барьер вывода (протокол — `aid-term`): ответить, когда устройство забрало все
+            // буферы передачи.
+            if len == 0 {
+                if !tx_idle(&mut d) {
+                    corrupt(&d, n, ctl, log);
+                }
+                ch_write(d.client, &[]);
+                continue;
+            }
             if !transmit(&mut d, &buf[..len]) {
                 corrupt(&d, n, ctl, log);
             }

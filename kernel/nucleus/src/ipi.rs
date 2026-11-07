@@ -41,6 +41,7 @@ struct Pending {
     poll: [AtomicU64; RING_WORDS],
     stack_mark: [AtomicU64; 1],
     stack_probe: [AtomicU64; 1],
+    calibrate: [AtomicU64; 1],
 }
 
 impl Pending {
@@ -54,6 +55,7 @@ impl Pending {
             poll: [const { AtomicU64::new(0) }; RING_WORDS],
             stack_mark: [const { AtomicU64::new(0) }; 1],
             stack_probe: [const { AtomicU64::new(0) }; 1],
+            calibrate: [const { AtomicU64::new(0) }; 1],
         }
     }
 }
@@ -82,6 +84,8 @@ pub enum Work {
     StackMark,
     /// Самопроверка `stackguard`: переполнить свой стек ядра (номер — 0).
     StackProbe,
+    /// Калибровка: замерить себя (`calib::measure_here`, номер — 0).
+    Calibrate,
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static PONGS: AtomicU64 = AtomicU64::new(0);
@@ -133,6 +137,7 @@ pub fn send(to: usize, msg: Message) -> Result<(), &'static str> {
 /// Попросить ЦП-ядро `to` сделать `work` с объектом `id` (потоком — на его домашнем
 /// ЦП-ядре). Не ждёт и не отказывает: просьба, уже ждущая разбора, сливается с новой.
 pub fn post(to: usize, work: Work, id: u32) {
+    crate::trace::trace!(ipi::post { to, work, id });
     let (Some(p), Some(mailbox)) = (PENDING.get(to), MAILBOXES.get(to)) else {
         return;
     };
@@ -145,6 +150,7 @@ pub fn post(to: usize, work: Work, id: u32) {
         Work::Poll => &p.poll,
         Work::StackMark => &p.stack_mark,
         Work::StackProbe => &p.stack_probe,
+        Work::Calibrate => &p.calibrate,
     };
     let Some(word) = set.get(id as usize / 64) else {
         return;
@@ -205,6 +211,7 @@ fn on_doorbell(_intid: u32) {
     drain(&p.poll, |_| {});
     drain(&p.stack_mark, percore::measure_stack);
     drain(&p.stack_probe, |id| crate::selftest::overflow_own_stack(id));
+    drain(&p.calibrate, crate::calib::measure_here);
 }
 
 pub fn pongs() -> u64 {

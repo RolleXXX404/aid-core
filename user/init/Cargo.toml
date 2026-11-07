@@ -16,3 +16,4 @@ bench = false
 aid-abi = { path = "../../abi" }
 aid-launch = { path = "../launch" }
 aid-sys = { path = "../sys" }
+aid-trace = { path = "../../kernel/trace" }

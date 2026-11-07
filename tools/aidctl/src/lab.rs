@@ -21,12 +21,10 @@ use aid_abi::sys;
 use aid_hwgraph::IsaLevel;
 
 use crate::json::Json;
-use crate::qemu::{self, Event, Machine, Outcome};
+use crate::qemu::{self, Event, ICOUNT, Machine, Outcome};
 use crate::report::Report;
 use crate::{kbuild, run, util};
 
-/// QEMU считает инструкции: 1 нс гостевого времени — одна инструкция.
-const ICOUNT: [&str; 2] = ["-icount", "shift=0"];
 
 /// Начало адресов ядра: всё ниже — код EL0.
 const KERNEL_VA: u64 = 0xffff_0000_0000_0000;

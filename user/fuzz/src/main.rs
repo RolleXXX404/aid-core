@@ -50,7 +50,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 51] = [
+const CALLS: [u64; 55] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -75,6 +75,10 @@ const CALLS: [u64; 51] = [
     sys::WAKE_ADDR,
     sys::PROCESS_INFO,
     sys::SYSTEM_ARGS,
+    sys::TRACE_INFO,
+    sys::TRACE_CONTROL,
+    sys::TRACE_CONSUMED,
+    sys::CONSOLE_WRITE,
     sys::PROCESS_CREATE,
     sys::HANDLE_GIVE,
     sys::MEMOBJ_CREATE,
@@ -575,7 +579,7 @@ fn one_call(r: &mut Rng, buf: u64, strict: bool) {
     let nr = CALLS
         .get(i)
         .copied()
-        .unwrap_or(sys::POWER + 1 + r.below(64));
+        .unwrap_or(sys::CONSOLE_WRITE + 1 + r.below(64));
     let (a, info) = build_args(r, buf, nr);
     let ret = syscall8(nr | info, a);
     bump(&N_CALLS);

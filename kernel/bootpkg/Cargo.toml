@@ -9,3 +9,6 @@ publish.workspace = true
 [features]
 # Сборка пакета (aidctl на хосте).
 std = []
+
+[dev-dependencies]
+aid-mutfuzz = { path = "../../tools/mutfuzz" }

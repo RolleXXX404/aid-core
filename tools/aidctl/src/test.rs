@@ -14,7 +14,7 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
-pub const HOST_CRATES: [&str; 17] = [
+pub const HOST_CRATES: [&str; 19] = [
     "aid-abi",
     "aid-bootinfo",
     "aid-fbcon",
@@ -31,6 +31,8 @@ pub const HOST_CRATES: [&str; 17] = [
     "aid-virtq",
     "aid-term",
     "aid-qr",
+    "aid-trace",
+    "aid-mutfuzz",
     "aidctl",
 ];
 
@@ -153,7 +155,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             },
             // Цепочка проверки ОЗУ — несколько перезагрузок прошивки до ядра; показ QR — страницы
             // по кругу.
-            timeout: Duration::from_secs(if case.ramtest || case.qr { 400 } else { 90 }),
+            timeout: Duration::from_secs(if case.ramtest || case.qr || case.icount { 400 } else { 90 }),
             mem_mib: if case.mem_mib != 0 {
                 case.mem_mib
             } else {
@@ -176,6 +178,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             edu_pair: case.edu_pair,
             reboot: case.esp_log,
             acpi: case.acpi,
+            icount: case.icount,
             ..Machine::default()
         };
         // Файлы консоли и диска не созданы — кейс провален, а не тихо без проверок сервисов
