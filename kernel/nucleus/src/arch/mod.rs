@@ -713,16 +713,23 @@ impl Chain {
     pub const fn new() -> Self {
         Self([const { AtomicUsize::new(0) }; Self::WORDS])
     }
+
+    /// Связать строки в кольцо (одни и те же значения при каждом вызове) и вернуть адрес слова
+    /// `at` (кратно `STRIDE`, по модулю длины) — начала обхода.
+    fn build(&self, at: usize) -> usize {
+        let words = &self.0;
+        for i in (0..Self::WORDS).step_by(Self::STRIDE) {
+            let next = &words[(i + Self::STRIDE) % Self::WORDS];
+            words[i].store(core::ptr::from_ref(next) as usize, Ordering::Relaxed);
+        }
+        core::ptr::from_ref(&words[(at - at % Self::STRIDE) % Self::WORDS]) as usize
+    }
 }
 
 /// Микроядро калибровки памяти: `iters` (≥ 1) итераций по 8 зависимых загрузок по цепочке
 /// (обход указателей) — время задаёт задержка загрузки из L1.
 pub fn bench_chase(chain: &Chain, iters: u64) {
-    let words = &chain.0;
-    for i in (0..Chain::WORDS).step_by(Chain::STRIDE) {
-        let next = &words[(i + Chain::STRIDE) % Chain::WORDS];
-        words[i].store(core::ptr::from_ref(next) as usize, Ordering::Relaxed);
-    }
+    let start = chain.build(0);
     // SAFETY: каждое слово с шагом STRIDE только что записано этим ЦП-ядром указателем на
     // такое же слово той же цепочки (другие ЦП-ядра пишут те же значения): обход не выходит из
     // `chain`, которая жива (заимствована) на всё время цикла; загрузки — по 8 байт, выровнены.
@@ -740,7 +747,52 @@ pub fn bench_chase(chain: &Chain, iters: u64) {
             "subs {n}, {n}, #1",
             "b.ne 2b",
             n = inout(reg) iters.max(1) => _,
-            p = inout(reg) words.as_ptr() as usize => _,
+            p = inout(reg) start => _,
+            options(readonly, nostack)
+        )
+    };
+}
+
+/// Микроядро калибровки параллелизма загрузок (ADR 052b): `iters` (≥ 1) итераций по 16
+/// загрузок — четыре независимые цепочки (та же цепочка с четырёх мест), каждая — подряд
+/// блоком из четырёх зависимых загрузок. Упорядоченное ядро встаёт на второй загрузке блока (её
+/// адрес — итог первой) и до следующей цепочки не доходит: около ¾ задержки L1 на загрузку.
+/// Внеочередное видит следующие цепочки в окне и ведёт их разом — около четверти. Чередовать
+/// цепочки нельзя: тогда параллелизм выстраивает порядок команд, и неблокирующие загрузки
+/// упорядоченного ядра (A520) его используют (седьмой запуск на плате).
+pub fn bench_chase_par(chain: &Chain, iters: u64) {
+    let quarter = Chain::WORDS / 4;
+    let start = chain.build(0);
+    let at = |k: usize| start + k * quarter * core::mem::size_of::<usize>();
+    // SAFETY: как в bench_chase — слова с шагом STRIDE указывают на такие же слова той же
+    // цепочки, четыре начала — её слова (четверти длины кратны STRIDE); загрузки по 8 байт,
+    // выровнены; `chain` заимствована на всё время цикла.
+    unsafe {
+        asm!(
+            "2:",
+            "ldr {p0}, [{p0}]",
+            "ldr {p0}, [{p0}]",
+            "ldr {p0}, [{p0}]",
+            "ldr {p0}, [{p0}]",
+            "ldr {p1}, [{p1}]",
+            "ldr {p1}, [{p1}]",
+            "ldr {p1}, [{p1}]",
+            "ldr {p1}, [{p1}]",
+            "ldr {p2}, [{p2}]",
+            "ldr {p2}, [{p2}]",
+            "ldr {p2}, [{p2}]",
+            "ldr {p2}, [{p2}]",
+            "ldr {p3}, [{p3}]",
+            "ldr {p3}, [{p3}]",
+            "ldr {p3}, [{p3}]",
+            "ldr {p3}, [{p3}]",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            n = inout(reg) iters.max(1) => _,
+            p0 = inout(reg) at(0) => _,
+            p1 = inout(reg) at(1) => _,
+            p2 = inout(reg) at(2) => _,
+            p3 = inout(reg) at(3) => _,
             options(readonly, nostack)
         )
     };

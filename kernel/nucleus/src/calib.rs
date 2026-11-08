@@ -3,34 +3,26 @@
 //! прерывания замаскированы, ≈ 1 мс на ЦП-ядро; по очереди — чтобы замер не делил с соседями
 //! питание и общий кэш). Микроядра на ассемблере (отладочная сборка их не искажает): зависимые
 //! сложения — частота по тактам PMU против системного таймера и проверка самих тактов (сложение
-//! — один такт), независимые сложения, FMA, обход указателей в L1, взятые ветвления — вектор
-//! производительности. Каждое микроядро — `REPS` повторов: в замер идёт лучший, шум — медиана
+//! — один такт), независимые сложения, FMA, обход указателей в L1, взятые ветвления и
+//! параллелизм загрузок (четыре цепочки в L1 подряд блоками зависимых загрузок, ADR 052b) —
+//! вектор производительности. Каждое микроядро — `REPS` повторов: в замер идёт лучший, шум — медиана
 //! против лучшего (один сбитый повтор шума не делает), по каждому микроядру отдельно.
 //! Классы, ёмкость, расхождения с декларацией — `aid_hwgraph::calib`.
 #![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use aid_hwgraph::calib::{self, BRANCH, DIM_NAMES, DIMS, FP, INT, MEM, Sample, UNMEASURED};
+use aid_hwgraph::calib::{self, BRANCH, DIM_NAMES, DIMS, FP, INT, MEM, MLP, Sample, UNMEASURED};
 
 use crate::smp::MAX_CORES;
 use crate::{arch, kprintln, percore, smp};
 
-/// Итераций микроядра (по 8–9 операций): десятки микросекунд на ЦП-ядре в гигагерцах.
+/// Итераций микроядра (по 8–16 операций): десятки–сотни микросекунд на ЦП-ядре в гигагерцах.
 const ITERS: u64 = 20_000;
 /// Повторов каждого микроядра.
 const REPS: usize = 5;
 /// Сколько ждать замера одного ЦП-ядра (TCG в QEMU медленный).
 const WAIT_S: u64 = 2;
-/// Такты PMU — такты ядра, только если замеры по ним физически правдоподобны (× 100): зависимое
-/// сложение — 0,90..1,25 такта (задержка АЛУ любого ядра Arm — такт), независимые — не медленнее
-/// зависимых, FMA и взятых ветвлений — не меньше 0,25 за такт, загрузка из L1 — 2..10 тактов.
-/// Иначе такты считает не ядро (QEMU — по виртуальным часам) и частота неизвестна.
-const DEP_CPA_OK: core::ops::RangeInclusive<u32> = 90..=125;
-const INT_PC_MIN: u32 = 95;
-const FP_PC_MIN: u32 = 25;
-const MEM_LAT_OK: core::ops::RangeInclusive<u32> = 200..=1000;
-const BR_PC_MIN: u32 = 25;
 
 /// Состояние PMU в замере.
 const PMU_ABSENT: u32 = 0;
@@ -57,7 +49,8 @@ struct Slot {
     plausible: AtomicU32,
     /// Тактов на зависимое сложение × 100.
     dep_cpa: AtomicU32,
-    /// По составляющим: операций за такт × 100 (у памяти — тактов на загрузку × 100).
+    /// По составляющим: операций за такт × 100 (у памяти и параллелизма загрузок — тактов на
+    /// загрузку × 100).
     per_cycle: [AtomicU32; DIMS],
     /// По составляющим: операций за микросекунду.
     perf: [AtomicU32; DIMS],
@@ -89,6 +82,7 @@ enum Kernel {
     Fma,
     Chase,
     Branch,
+    ChasePar,
 }
 
 impl Kernel {
@@ -99,12 +93,14 @@ impl Kernel {
             Kernel::Fma => arch::bench_fma(iters),
             Kernel::Chase => arch::bench_chase(&CHAIN, iters),
             Kernel::Branch => arch::bench_branch(iters),
+            Kernel::ChasePar => arch::bench_chase_par(&CHAIN, iters),
         }
     }
 
     fn ops(self) -> u64 {
         match self {
             Kernel::Branch => 9 * ITERS,
+            Kernel::ChasePar => 16 * ITERS,
             _ => 8 * ITERS,
         }
     }
@@ -146,7 +142,13 @@ pub fn measure_here(_: u32) {
     // — такт (архитектурно), так что такты любого замера — его время в «сложениях цепочки».
     let cycles = |ns: u64, cyc: u64| if pmu { cyc } else { ns * dep_ops / dep_ns };
     let dep_cpa = (cycles(dep_ns, dep_cyc) * 100 / dep_ops) as u32;
-    let kinds = [(INT, Kernel::Add), (FP, Kernel::Fma), (MEM, Kernel::Chase), (BRANCH, Kernel::Branch)];
+    let kinds = [
+        (INT, Kernel::Add),
+        (FP, Kernel::Fma),
+        (MEM, Kernel::Chase),
+        (BRANCH, Kernel::Branch),
+        (MLP, Kernel::ChasePar),
+    ];
     let mut pc = [0u32; DIMS];
     for (dim, k) in kinds {
         let (ns, cyc, n) = best_of(k, pmu);
@@ -154,17 +156,13 @@ pub fn measure_here(_: u32) {
         slot.perf[dim].store((k.ops() * 1000 / ns) as u32, Ordering::Relaxed);
         let cyc = cycles(ns, cyc);
         pc[dim] = match dim {
-            MEM => cyc * 100 / k.ops(),
+            MEM | MLP => cyc * 100 / k.ops(),
             _ => (k.ops() * 100).checked_div(cyc).unwrap_or(0),
         } as u32;
     }
     // Правдоподобие — и для тактов PMU, и для часов-цепочки: остальные замеры в её тактах тоже
-    // должны выглядеть как у настоящего ядра (L1 — 2..10 тактов, FMA и ветвления — от 0,25).
-    let plausible = DEP_CPA_OK.contains(&dep_cpa)
-        && pc[INT] >= INT_PC_MIN
-        && pc[FP] >= FP_PC_MIN
-        && MEM_LAT_OK.contains(&pc[MEM])
-        && pc[BRANCH] >= BR_PC_MIN;
+    // должны выглядеть как у настоящего ядра (`calib::plausible`, хост-тесты).
+    let plausible = calib::plausible(dep_cpa, &pc);
     let state = match (present, pmu, plausible) {
         (false, _, _) => PMU_ABSENT,
         (true, false, _) => PMU_UNDESCRIBED,
@@ -274,7 +272,7 @@ pub fn run_all(pmu_described: bool) {
     }
     if implausible != 0 {
         kprintln!(
-            "Аномалия: замеров, неправдоподобных для настоящего ЦП-ядра (такты, FMA, L1, ветвления) — {implausible}: в классы по замерам они не идут"
+            "Аномалия: замеров, неправдоподобных для настоящего ЦП-ядра (такты, FMA, L1, ветвления, параллелизм загрузок) — {implausible}: в классы по замерам они не идут"
         );
     }
     let declared_classes = t.cpus().iter().map(|c| usize::from(c.class) + 1).max().unwrap_or(0);
@@ -304,16 +302,16 @@ pub fn run_all(pmu_described: bool) {
     }
     kprintln!("Классы ЦП-ядер по измерениям ({}; ёмкость 0..1024 от самого быстрого):", m.count);
     for (k, cl) in m.classes[..m.count].iter().enumerate() {
-        let [int, fp, mem, br] = cl.perf;
+        let [int, fp, mem, br, mlp] = cl.perf;
         kprintln!(
-            "  класс {k}: ЦП-ядер {}, ёмкость {}, {} МГц; за мкс: сложений {int}, FMA {fp}, загрузок из L1 {mem}, ветвлений {br} (по декларации — класс {})",
+            "  класс {k}: ЦП-ядер {}, ёмкость {}, {} МГц; за мкс: сложений {int}, FMA {fp}, загрузок из L1 {mem}, ветвлений {br}, загрузок из четырёх цепочек {mlp} (по декларации — класс {})",
             cl.cores,
             cl.capacity,
             cl.mhz,
             cl.declared
         );
         kprintln!(
-            "@aid:class n={k} cores={} capacity={} mhz={} int={int} fp={fp} mem={mem} br={br} declared={}",
+            "@aid:class n={k} cores={} capacity={} mhz={} int={int} fp={fp} mem={mem} br={br} mlp={mlp} declared={}",
             cl.cores,
             cl.capacity,
             cl.mhz,
@@ -350,10 +348,10 @@ fn print_core(i: usize, c: &smp::Cpu, slot: &Slot, s: &Sample, class: Option<u8>
     };
     let clock = if slot.clock_pmu.load(Ordering::Relaxed) != 0 { "pmu" } else { "chain" };
     let pc = |d: usize| Hundredths(slot.per_cycle[d].load(Ordering::Relaxed));
-    let [int, fp, mem, br] = s.perf;
+    let [int, fp, mem, br, mlp] = s.perf;
     let class = Class(class);
     kprintln!(
-        "@aid:calib core={i} mpidr={:#x} declared={} class={class} pmu={pmu} clock={clock} mhz={} dep_cpa={} {}_pc={} {}_pc={} {}_lat={} {}_pc={} int={int} fp={fp} mem={mem} br={br} noise={}/{}/{}/{}/{}",
+        "@aid:calib core={i} mpidr={:#x} declared={} class={class} pmu={pmu} clock={clock} mhz={} dep_cpa={} {}_pc={} {}_pc={} {}_lat={} {}_pc={} {}_lat={} int={int} fp={fp} mem={mem} br={br} mlp={mlp} noise={}/{}/{}/{}/{}/{}",
         c.mpidr.0,
         c.class,
         s.mhz,
@@ -366,11 +364,14 @@ fn print_core(i: usize, c: &smp::Cpu, slot: &Slot, s: &Sample, class: Option<u8>
         pc(MEM),
         DIM_NAMES[BRANCH],
         pc(BRANCH),
+        DIM_NAMES[MLP],
+        pc(MLP),
         s.mhz_noise,
         s.noise[INT],
         s.noise[FP],
         s.noise[MEM],
-        s.noise[BRANCH]
+        s.noise[BRANCH],
+        s.noise[MLP]
     );
 }
 

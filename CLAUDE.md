@@ -118,7 +118,10 @@
   Калибровка ЦП-ядер (ADR 052, 052a): PMU — только описанный прошивкой (`Platform::pmu`: узел DT
   PMU, на пути ACPI — из прерывания PMU в GICC, смещение 20); без него — часы-цепочка зависимых
   сложений (`clock=chain`), `aid.pmu=off` проверяет этот путь в QEMU. `calib::run_all` после SMP, до самопроверок; ЦП-ядра — по
-  очереди (`ipi::Work::Calibrate`), микроядра — `arch::bench_*`, классы —
+  очереди (`ipi::Work::Calibrate`), микроядра — `arch::bench_*` (пять составляющих: `int fp mem br
+  mlp`; `mlp` — четыре цепочки L1 подряд блоками зависимых загрузок, ADR 052b: вперемежку их
+  перекрывает и упорядоченное A520; правдоподобие —
+  `aid_hwgraph::calib::plausible`), классы —
   `aid_hwgraph::calib::measured_classes` (хост-тесты и мутации). Такты PMU — только после проверки
   правдоподобия (`pmu=ok|suspect|absent`); шум выше `NOISE_CAP_PCT` — `source=declared`. Загрузочное
   ЦП-ядро ждёт в WFE (SEV замеряемого, срок — `arch::event_stream`), а не в цикле: под `-icount`

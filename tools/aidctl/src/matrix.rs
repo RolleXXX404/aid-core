@@ -880,7 +880,7 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     // Калибровка ЦП-ядер под `-icount` (ADR 052, 052a): время гостя — инструкция за наносекунду,
-    // замер без шума (`noise=0/0/0/0/0`), но нефизичный (FMA не медленнее сложения, L1 — такт):
+    // замер без шума (`noise=0/0/0/0/0/0`), но нефизичный (FMA не медленнее сложения, L1 — такт):
     // такты PMU признаны подозрительными, и неправдоподобный замер в классы не идёт — классы по
     // декларации (`reason=implausible`). Сама классификация — хост-тесты `aid_hwgraph::calib`
     // (и на числах платы). Режим службы: проверки init рассчитаны на параллельное исполнение
@@ -903,7 +903,7 @@ pub const CASES: &[Case] = &[
             ("hwmodel", "implausible", "4"),
             ("calib", "pmu", "suspect"),
             ("calib", "clock", "pmu"),
-            ("calib", "noise", "0/0/0/0/0"),
+            ("calib", "noise", "0/0/0/0/0/0"),
             ("power", "op", "off"),
             OK,
         ],
@@ -923,7 +923,7 @@ pub const CASES: &[Case] = &[
             CALIBRATED,
             ("calib", "pmu", "undescribed"),
             ("calib", "clock", "chain"),
-            ("calib", "noise", "0/0/0/0/0"),
+            ("calib", "noise", "0/0/0/0/0/0"),
             ("hwmodel", "source", "declared"),
             ("hwmodel", "reason", "implausible"),
             ("hwmodel", "implausible", "2"),

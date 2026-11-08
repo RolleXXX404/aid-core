@@ -1,7 +1,10 @@
 //! Классы ЦП-ядер по измерениям (раздел 4.4, ADR 052). Калибровка при загрузке даёт для
 //! каждого ЦП-ядра частоту (счётчик тактов PMU против системного таймера) и вектор
 //! производительности: независимые целочисленные сложения, независимые FMA, зависимые загрузки
-//! из L1 (обход указателей), предсказанные взятые ветвления — операций за микросекунду.
+//! из L1 (обход указателей), предсказанные взятые ветвления и параллелизм загрузок (четыре
+//! независимые цепочки подряд блоками зависимых загрузок: внеочередное ядро находит следующие
+//! цепочки само и ведёт их разом, упорядоченное встаёт на каждом блоке) — операций за
+//! микросекунду.
 //! ЦП-ядра, у которых частота и все составляющие в пределах допуска, — один класс; допуск
 //! расширяется на шум замера (разброс повторов) своей составляющей, чтобы шум не плодил классы.
 //! Составляющая, шум которой выше потолка, класс не различает — из сравнения и ёмкости она
@@ -17,9 +20,11 @@ pub const INT: usize = 0;
 pub const FP: usize = 1;
 pub const MEM: usize = 2;
 pub const BRANCH: usize = 3;
-pub const DIMS: usize = 4;
+/// Параллелизм загрузок: сокрытие задержки внеочередным исполнением (ADR 052b).
+pub const MLP: usize = 4;
+pub const DIMS: usize = 5;
 /// Имена составляющих в журнале.
-pub const DIM_NAMES: [&str; DIMS] = ["int", "fp", "mem", "br"];
+pub const DIM_NAMES: [&str; DIMS] = ["int", "fp", "mem", "br", "mlp"];
 
 /// Замер одного ЦП-ядра.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +46,22 @@ impl Sample {
     pub fn measured(&self) -> bool {
         self.perf.iter().any(|&v| v != 0)
     }
+}
+
+/// Такты PMU (или часов-цепочки) — такты ядра, только если замеры в них физически
+/// правдоподобны (значения × 100): зависимое сложение — 0,90..1,25 такта (задержка АЛУ любого
+/// ядра Arm — такт), независимые — не медленнее зависимых, FMA и взятых ветвлений — не меньше
+/// 0,25 за такт, загрузка из L1 — 2..10 тактов, загрузка из четырёх цепочек блоками —
+/// 0,25..12 (четыре порта загрузки у самого широкого ядра; у упорядоченного — около ¾
+/// задержки L1). Иначе такты считает не ядро (QEMU — по виртуальным часам или по инструкциям).
+/// `per_cycle` — операций за такт, а у `MEM` и `MLP` — тактов на загрузку.
+pub fn plausible(dep_cpa: u32, per_cycle: &[u32; DIMS]) -> bool {
+    (90..=125).contains(&dep_cpa)
+        && per_cycle[INT] >= 95
+        && per_cycle[FP] >= 25
+        && (200..=1000).contains(&per_cycle[MEM])
+        && per_cycle[BRANCH] >= 25
+        && (25..=1200).contains(&per_cycle[MLP])
 }
 
 /// Классов по замерам не больше.
@@ -136,16 +157,22 @@ fn used_dims(excluded: &[bool; DIMS]) -> [bool; DIMS] {
 }
 
 /// Сводный балл вектора по составляющим `used`: среднее геометрическое (нуль считается
-/// единицей — ЦП-ядро без вида операций сильно теряет, но балл не обнуляется).
+/// единицей — ЦП-ядро без вида операций сильно теряет, но балл не обнуляется). Произведение пяти
+/// u32 не помещается в u128 — насыщается: балл только упорядочивает, а такие замеры (больше
+/// 2^25 операций за мкс) неправдоподобны.
 fn score(perf: &[u32; DIMS], used: &[bool; DIMS]) -> u64 {
     let n = used.iter().filter(|&&u| u).count().max(1) as u32;
-    let prod = perf.iter().zip(used).filter(|(_, u)| **u).fold(1u128, |p, (&v, _)| p * u128::from(v.max(1)));
+    let prod = perf
+        .iter()
+        .zip(used)
+        .filter(|(_, u)| **u)
+        .fold(1u128, |p, (&v, _)| p.saturating_mul(u128::from(v.max(1))));
     root(prod, n)
 }
 
 /// Отношение составляющей к лучшему классу (Q16) не больше 256: класс может обгонять лучший в
-/// одной составляющей (у лучшего там нет микроядра — единица), а произведение четырёх
-/// неограниченных отношений переполнило бы u128.
+/// одной составляющей (у лучшего там нет микроядра — единица), а произведение пяти
+/// неограниченных отношений переполнило бы u128 (ограниченных — не больше 2^120).
 const RATIO_MAX: u128 = 256 << 16;
 
 /// Ёмкость `perf` относительно `best` по составляющим `used`: 1024 × среднее геометрическое
@@ -276,17 +303,24 @@ mod tests {
     use super::*;
 
     /// Ядро с частотой `mhz`, шириной целочисленного АЛУ `int` (сложений за такт), FMA `fp` за
-    /// такт, задержкой L1 `l1` тактов и `br` взятых ветвлений за такт.
-    fn core(declared: u8, mhz: u32, int: u32, fp: u32, l1: u32, br: u32) -> Sample {
-        Sample { declared, mhz, perf: [mhz * int, mhz * fp, mhz / l1, mhz * br], noise: [0; DIMS], mhz_noise: 0 }
+    /// такт, задержкой L1 `l1` тактов, `br` взятых ветвлений за такт и `par` цепочками загрузок,
+    /// которые оно ведёт разом (внеочередное — 4, упорядоченное — 1).
+    fn core(declared: u8, mhz: u32, int: u32, fp: u32, l1: u32, br: u32, par: u32) -> Sample {
+        Sample {
+            declared,
+            mhz,
+            perf: [mhz * int, mhz * fp, mhz / l1, mhz * br, mhz * par / l1],
+            noise: [0; DIMS],
+            mhz_noise: 0,
+        }
     }
 
     fn a720(mhz: u32) -> Sample {
-        core(0, mhz, 4, 2, 4, 2)
+        core(0, mhz, 4, 2, 4, 2, 4)
     }
 
     fn a520(mhz: u32) -> Sample {
-        core(1, mhz, 3, 1, 3, 1)
+        core(1, mhz, 3, 1, 3, 1, 1)
     }
 
     fn classes(v: &[Sample]) -> (Model, Vec<u8>) {
@@ -304,8 +338,8 @@ mod tests {
         assert_eq!((m.count, m.unmeasured, m.split, m.merged), (2, 0, false, false));
         assert_eq!((m.classes[0].cores, m.classes[0].capacity, m.classes[0].declared), (8, 1024, 0));
         assert_eq!((m.classes[1].cores, m.classes[1].declared), (4, 1));
-        // A520/A720: (0.519 · 0.346 · 0.923 · 0.346)^(1/4) ≈ 0.483 → ≈ 494.
-        assert!((485..505).contains(&m.classes[1].capacity), "{}", m.classes[1].capacity);
+        // A520/A720: (0.519 · 0.346 · 0.923 · 0.346 · 0.231)^(1/5) ≈ 0.421 → ≈ 431.
+        assert!((422..440).contains(&m.classes[1].capacity), "{}", m.classes[1].capacity);
         assert!(cls[2..6].iter().all(|&c| c == 1));
         assert!(cls[..2].iter().chain(&cls[6..]).all(|&c| c == 0));
         assert_eq!(m.classes[0].mhz, 2603);
@@ -329,16 +363,19 @@ mod tests {
     #[test]
     fn one_differing_component_splits_a_class() {
         // Те же частота и целочисленная ширина, но вдвое меньше FMA за такт — другой класс.
-        let narrow = core(0, 2000, 4, 1, 4, 2);
-        let (m, cls) = classes(&[core(0, 2000, 4, 2, 4, 2), narrow]);
+        let narrow = core(0, 2000, 4, 1, 4, 2, 4);
+        let (m, cls) = classes(&[core(0, 2000, 4, 2, 4, 2, 4), narrow]);
         assert_eq!((m.count, m.split), (2, true));
         assert_eq!(cls, [0, 1]);
-        // 1024 / 2^(1/4) ≈ 861: проигрыш в одной составляющей из четырёх.
-        assert!((858..=862).contains(&m.classes[1].capacity), "{}", m.classes[1].capacity);
+        // 1024 / 2^(1/5) ≈ 891: проигрыш в одной составляющей из пяти.
+        assert!((889..=893).contains(&m.classes[1].capacity), "{}", m.classes[1].capacity);
         // Микроядра FP нет (0) — не тот же класс, что с ним.
-        let mut no_fp = core(0, 2000, 4, 2, 4, 2);
+        let mut no_fp = core(0, 2000, 4, 2, 4, 2, 4);
         no_fp.perf[FP] = 0;
-        assert_eq!(classes(&[core(0, 2000, 4, 2, 4, 2), no_fp]).0.count, 2);
+        assert_eq!(classes(&[core(0, 2000, 4, 2, 4, 2, 4), no_fp]).0.count, 2);
+        // Внеочередное и упорядоченное при прочих равных — разные классы.
+        let in_order = core(0, 2000, 4, 2, 4, 2, 1);
+        assert_eq!(classes(&[core(0, 2000, 4, 2, 4, 2, 4), in_order]).0.count, 2);
     }
 
     #[test]
@@ -379,8 +416,8 @@ mod tests {
         let mk = |br: u32| Sample {
             declared: 0,
             mhz: 2000,
-            perf: [8000, 4000, 500, br],
-            noise: [0, 0, 0, 40],
+            perf: [8000, 4000, 500, br, 2000],
+            noise: [0, 0, 0, 40, 0],
             mhz_noise: 0,
         };
         let (m, cls) = classes(&[mk(1500), mk(2200)]);
@@ -400,15 +437,16 @@ mod tests {
     #[test]
     fn noisy_component_is_excluded_not_the_whole_model() {
         // Пятый запуск на Orange Pi 6 Plus (LOG-QR-5): A720 на 1500 МГц — ветвления скачут
-        // (1623..2142 за мкс, шум до 32 %), остальное точно; A520 на 1800 МГц.
+        // (1623..2142 за мкс, шум до 32 %), остальное точно; A520 на 1800 МГц. Параллелизма
+        // загрузок тогда не мерили — здесь оценка (тест о шуме, а не о нём).
         let a720 = |br: u32, noise: u8| Sample {
             declared: 0,
             mhz: 1500,
-            perf: [5200, 2990, 373, br],
-            noise: [0, 0, 0, noise],
+            perf: [5200, 2990, 373, br, 1200],
+            noise: [0, 0, 0, noise, 0],
             mhz_noise: 0,
         };
-        let a520 = Sample { declared: 1, mhz: 1800, perf: [3194, 3587, 446, 1798], noise: [0; DIMS], mhz_noise: 0 };
+        let a520 = Sample { declared: 1, mhz: 1800, perf: [3194, 3587, 446, 1798, 450], noise: [0; DIMS], mhz_noise: 0 };
         let mut v = vec![
             a720(2068, 27),
             a720(1623, 2),
@@ -422,16 +460,65 @@ mod tests {
         v.splice(2..2, [a520; 4]);
         let (m, cls) = classes(&v);
         assert!(m.reliable());
-        assert_eq!(m.excluded, [false, false, false, true]);
+        assert_eq!(m.excluded, [false, false, false, true, false]);
         assert!(m.freq_used);
         assert_eq!((m.count, m.split, m.merged, m.noise_max), (2, false, false, 0));
         assert_eq!((m.classes[0].cores, m.classes[1].cores), (8, 4));
         assert!(cls[2..6].iter().all(|&c| c == cls[2]) && cls[0] != cls[2]);
-        // Ёмкость — по целым, FMA и L1 (ветвления исключены): A720 ≈ (1,63 · 0,83 · 0,84)^(1/3)
-        // от A520 по вектору — A720 впереди по сложениям, A520 по FMA и L1 на своей частоте.
+        // Ёмкость — по целым, FMA, L1 и параллелизму загрузок (ветвления исключены): A720
+        // впереди по сложениям и параллелизму, A520 — по FMA и L1 на своей частоте.
         let fastest = &m.classes[0];
         assert_eq!(fastest.capacity, 1024);
         assert!(m.classes[1].capacity < 1024);
+    }
+
+    #[test]
+    fn in_order_core_loses_capacity_on_latency_hiding() {
+        // Восьмой запуск на Orange Pi 6 Plus (LOG-QR-8, средние классов): по четырём узким
+        // составляющим A520 на 1800 МГц не хуже A720 на 1500 МГц. Пятая — параллелизм загрузок:
+        // четыре независимые цепочки в L1 подряд блоками по четыре зависимые загрузки.
+        // Внеочередное A720 ведёт их разом (1,00 такта на загрузку при задержке 4), упорядоченное
+        // A520 встаёт на каждом блоке (3,25 такта): 1498 против 553 за мкс.
+        let a720 = Sample { declared: 0, mhz: 1499, perf: [5107, 2991, 374, 2031, 1498], noise: [0; DIMS], mhz_noise: 0 };
+        let a520 = Sample { declared: 1, mhz: 1800, perf: [3196, 3590, 449, 1619, 553], noise: [0; DIMS], mhz_noise: 0 };
+        let mut v = vec![a720; 8];
+        v.splice(2..2, [a520; 4]);
+        let (m, cls) = classes(&v);
+        assert_eq!((m.count, m.split, m.merged), (2, false, false));
+        assert!(cls[2..6].iter().all(|&c| c == 1) && cls[..2].iter().all(|&c| c == 0));
+        assert_eq!(m.classes[0].capacity, 1024);
+        // (0,626 · 1,200 · 1,201 · 0,797 · 0,369)^(1/5) ≈ 0,767 → 785, как на плате.
+        assert_eq!(m.classes[1].capacity, 785);
+        assert_eq!(m.classes[1].perf[MLP], 553);
+        // Чередующиеся цепочки с использованием за загрузкой (первый вариант микроядра, седьмой
+        // запуск) A520 перекрыл сам — 1,49 такта против 1,25 у A720, 1205 против 1198 за мкс:
+        // такая составляющая классы не разводит, ёмкость A520 — почти 1024 (на плате — 1021).
+        let interleaved = |perf: [u32; DIMS], declared: u8, mhz: u32| Sample { declared, mhz, perf, noise: [0; DIMS], mhz_noise: 0 };
+        let mut v = vec![interleaved([5094, 2991, 374, 1653, 1198], 0, 1499); 8];
+        v.splice(2..2, [interleaved([3196, 3590, 449, 1798, 1205], 1, 1799); 4]);
+        assert_eq!(classes(&v).0.classes[1].capacity, 1021);
+    }
+
+    #[test]
+    fn plausibility_of_real_and_emulated_cores() {
+        // Восьмой запуск: A720 и A520 по тактам PMU (× 100).
+        let a720 = [341, 199, 400, 142, 100];
+        let a520 = [177, 199, 400, 89, 325];
+        assert!(plausible(100, &a720) && plausible(100, &a520));
+        // QEMU `-icount`: такт на инструкцию — L1 за такт, FMA как сложение.
+        assert!(!plausible(100, &[100, 100, 100, 100, 92]));
+        // Каждая граница — сама по себе.
+        assert!(!plausible(89, &a720) && !plausible(126, &a720) && plausible(90, &a720) && plausible(125, &a720));
+        let with = |d: usize, v: u32| {
+            let mut pc = a720;
+            pc[d] = v;
+            plausible(100, &pc)
+        };
+        assert!(!with(INT, 94) && with(INT, 95));
+        assert!(!with(FP, 24) && with(FP, 25));
+        assert!(!with(MEM, 199) && with(MEM, 200) && with(MEM, 1000) && !with(MEM, 1001));
+        assert!(!with(BRANCH, 24) && with(BRANCH, 25));
+        assert!(!with(MLP, 24) && with(MLP, 25) && with(MLP, 1200) && !with(MLP, 1201));
     }
 
     #[test]
@@ -491,7 +578,7 @@ mod tests {
         // Самое быстрое ЦП-ядро ведёт класс A, но его соседи на 5 % медленнее, и среднее A ниже,
         // чем у класса B с другим вектором (≈ 99): B — класс 0, номера ЦП-ядер перенумерованы.
         let flat = |v: u32| Sample { declared: 0, mhz: 0, perf: [v; DIMS], noise: [0; DIMS], mhz_noise: 0 };
-        let b = Sample { declared: 1, mhz: 0, perf: [120, 80, 100, 100], noise: [0; DIMS], mhz_noise: 0 };
+        let b = Sample { declared: 1, mhz: 0, perf: [120, 80, 100, 100, 100], noise: [0; DIMS], mhz_noise: 0 };
         let v = [flat(100), flat(95), flat(95), flat(95), flat(95), flat(95), b];
         let (m, cls) = classes(&v);
         assert_eq!(m.count, 2);
@@ -518,16 +605,18 @@ mod tests {
         assert_eq!(root(16, 4), 2);
         assert_eq!(root(u128::from(u32::MAX).pow(4), 4), u64::from(u32::MAX));
         let all = [true; DIMS];
-        assert_eq!(score(&[16, 1, 1, 1], &all), 2);
-        assert_eq!(score(&[0, 0, 0, 16], &all), 2, "нуль считается единицей");
-        assert_eq!(score(&[16, 1, 1, 1000], &[true, true, true, false]), 2, "исключённая не считается");
-        assert_eq!(capacity(&[1, 1, 1, 1], &[2, 2, 2, 2], &all), 512);
-        assert_eq!(capacity(&[1, 1, 1, 9], &[2, 2, 2, 1], &[true, true, true, false]), 512);
+        assert_eq!(score(&[32, 1, 1, 1, 1], &all), 2);
+        assert_eq!(score(&[0, 0, 0, 0, 32], &all), 2, "нуль считается единицей");
+        assert_eq!(score(&[16, 1, 1, 1, 1000], &[true, true, true, true, false]), 2, "исключённая не считается");
+        // Произведение пяти u32 переполнило бы u128 — насыщается, без паники.
+        assert_eq!(score(&[u32::MAX; DIMS], &all), root(u128::MAX, 5));
+        assert_eq!(capacity(&[1; DIMS], &[2; DIMS], &all), 512);
+        assert_eq!(capacity(&[1, 1, 1, 9, 1], &[2, 2, 2, 1, 2], &[true, true, true, false, true]), 512);
         assert_eq!(used_dims(&[true; DIMS]), all, "исключены все — считать по всем");
         // Крайние значения — без переполнения: обгон лучшего ограничен, ёмкость — не выше 1024.
-        assert_eq!(capacity(&[u32::MAX; DIMS], &[1, 1, 1, 1], &all), 1024);
-        // 256 × (1/65536)³ (каждое отношение — не меньше одной 65536-й): ≈ 0,001 → 1.
-        assert_eq!(capacity(&[u32::MAX, 1, 1, 1], &[1, u32::MAX, u32::MAX, u32::MAX], &all), 1);
+        assert_eq!(capacity(&[u32::MAX; DIMS], &[1; DIMS], &all), 1024);
+        // (256 × (1/65536)⁴)^(1/5) (каждое отношение — не меньше одной 65536-й): ≈ 0,0004 → 0.
+        assert_eq!(capacity(&[u32::MAX, 1, 1, 1, 1], &[1, u32::MAX, u32::MAX, u32::MAX, u32::MAX], &all), 0);
         assert_eq!(capacity(&[0; DIMS], &[u32::MAX; DIMS], &all), 0);
     }
 
