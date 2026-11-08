@@ -32,6 +32,12 @@ const CMDLINE: &str = "\\AID\\CMDLINE.TXT";
 const LOG_FLAG: &str = "aid.log=esp";
 const PENDING: &str = "\\AID\\PENDING.TXT";
 const LOG: &str = "\\AID\\LOG.TXT";
+/// Работа кончилась (журнал сохранён) или загрузка отказала: пока файл есть, загрузчик ядро не
+/// запускает, а стоит с сообщением. Прошивка CIX P1 на выключение и на возврат в неё
+/// перезагружает машину — без этого отказ или ранний сброс ядра шли бы по кругу (на плате ОЗУ
+/// при сбросе обнуляется, журнал прошлого запуска пропадает, и ядро запускалось бы снова).
+const STOP: &str = "\\AID\\STOP.TXT";
+const STOP_TEXT: &[u8] = b"AID: the previous run is over - its report is \\AID\\LOG.TXT. While this file exists aid-boot does not start the kernel again (the firmware may reboot instead of powering off). Delete it to boot again.\n";
 const BOARD_DTB: &str = "\\AID\\BOARD.DTB";
 /// Таблицы ACPI прошивки подряд (XSDT и всё, на что она ссылается) — разбор на хосте.
 const BOARD_ACPI: &str = "\\AID\\ACPI.BIN";
@@ -103,7 +109,11 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
         Ok(ready) => ready.start(efi),
         Err(status) => {
             // Не возвращаться в прошивку: иная (CIX P1) тогда перезагружает машину и снова
-            // запускает загрузчик — отказ по кругу. Сообщение — прочесть, машину — выключить.
+            // запускает загрузчик — отказ по кругу. Сообщение — прочесть, машину — выключить;
+            // `STOP.TXT` остановит следующий запуск, если прошивка вместо выключения перезагрузит.
+            if let Ok(root) = efi.boot_volume() {
+                let _ = root.write(STOP, &[STOP_TEXT]);
+            }
             efi.print("aid-boot: boot failed; powering off in 30 seconds\n");
             efi.stall(FAIL_PAUSE_US);
             let _ = efi.shutdown();
@@ -131,6 +141,9 @@ struct Ready {
 fn prepare(efi: &Efi) -> Result<Ready, Status> {
     efi.disable_watchdog();
     let root = efi.boot_volume()?;
+    if root.exists(STOP) {
+        stop_here(efi);
+    }
     // Параметры и `PENDING.TXT` — без выделения памяти: участки прошлого запуска ещё не заняты.
     let mut cmd = [0u8; 4096];
     let cmd_len = root.read_small(CMDLINE, &mut cmd).unwrap_or(0);
@@ -639,6 +652,9 @@ fn settle_pending(efi: &Efi, root: &uefi::Dir) -> Result<Settled, Status> {
         return Ok(Settled::Log(true));
     }
     efi.print("aid-boot: kernel log saved to \\AID\\LOG.TXT; powering off\n");
+    if root.write(STOP, &[STOP_TEXT]).is_err() {
+        efi.print("aid-boot: could not write \\AID\\STOP.TXT - if the firmware reboots, the kernel starts again\n");
+    }
     efi.stall(3_000_000);
     let status = efi.shutdown();
     efi.print("aid-boot: the firmware did not power off - returning to it\n");
@@ -657,6 +673,19 @@ fn ramtest_write(efi: &Efi, path: &str, root: &uefi::Dir, text: &[u8]) {
 /// Цепочка проверки ОЗУ уже прошла: есть `RT-DONE.TXT`.
 fn ramtest_done(root: &uefi::Dir) -> bool {
     root.exists(RAMTEST_DONE)
+}
+
+/// Прошлый запуск кончился (`STOP.TXT`): ядро не запускать — сообщение на экране, попытка
+/// выключить, а если прошивка не выключает, стоять (сторож UEFI уже выключен), а не
+/// перезагружаться по кругу.
+fn stop_here(efi: &Efi) -> ! {
+    efi.print("aid-boot: \\AID\\STOP.TXT - the previous run is over, its report is \\AID\\LOG.TXT; the kernel is not started again. Delete \\AID\\STOP.TXT to boot again. Powering off\n");
+    efi.stall(10_000_000);
+    let _ = efi.shutdown();
+    efi.print("aid-boot: the firmware did not power off - staying here; switch the board off by hand\n");
+    loop {
+        efi.stall(60_000_000);
+    }
 }
 
 /// Конец цепочки проверки ОЗУ.

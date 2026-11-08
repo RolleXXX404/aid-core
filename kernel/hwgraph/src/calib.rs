@@ -3,7 +3,10 @@
 //! производительности: независимые целочисленные сложения, независимые FMA, зависимые загрузки
 //! из L1 (обход указателей), предсказанные взятые ветвления — операций за микросекунду.
 //! ЦП-ядра, у которых частота и все составляющие в пределах допуска, — один класс; допуск
-//! расширяется на шум замера (разброс повторов), чтобы шум не плодил классы. Классы упорядочены
+//! расширяется на шум замера (разброс повторов) своей составляющей, чтобы шум не плодил классы.
+//! Составляющая, шум которой выше потолка, класс не различает — из сравнения и ёмкости она
+//! исключается (на Orange Pi 6 Plus так скачут ветвления у A720), а не обесценивает остальные;
+//! модель недостоверна, только если не осталось ни одной пригодной. Классы упорядочены
 //! по ёмкости (0 — самый быстрый); ёмкость — 0..=1024, среднее геометрическое отношений
 //! составляющих к самому быстрому классу (как сводный балл наборов тестов).
 //! Измерение важнее декларации (4.1): класс по MIDR и L2 (`classify`) — декларация; её
@@ -28,8 +31,10 @@ pub struct Sample {
     /// Операций за микросекунду по составляющим; все нули — замера нет (ЦП-ядро не ответило),
     /// ноль в одной — микроядра этого вида у ЦП-ядра нет.
     pub perf: [u32; DIMS],
-    /// Шум замера: разброс повторов, процентов.
-    pub noise_pct: u8,
+    /// Шум замера по составляющим: разброс повторов, процентов.
+    pub noise: [u8; DIMS],
+    /// Шум частоты (замера, по которому она посчитана), процентов.
+    pub mhz_noise: u8,
 }
 
 impl Sample {
@@ -73,8 +78,20 @@ pub struct Model {
     pub split: bool,
     /// Разные декларированные классы по замерам неотличимы.
     pub merged: bool,
-    /// Наибольший шум замера среди ЦП-ядер, процентов.
+    /// Наибольший шум среди пригодных составляющих (и частоты), процентов.
     pub noise_max: u8,
+    /// Составляющие, исключённые из сравнения и ёмкости: шум у какого-то ЦП-ядра выше потолка.
+    pub excluded: [bool; DIMS],
+    /// Частота сравнивается (известна и не шумит выше потолка у всех ЦП-ядер с замером).
+    pub freq_used: bool,
+}
+
+impl Model {
+    /// Замер различает классы: есть замеры, и осталась хоть одна пригодная составляющая или
+    /// частота.
+    pub fn reliable(&self) -> bool {
+        self.count > 0 && (self.excluded.iter().any(|&e| !e) || self.freq_used)
+    }
 }
 
 /// `a` и `b` отличаются больше `tol_pct` процентов (от большего).
@@ -82,14 +99,21 @@ fn differ(a: u64, b: u64, tol_pct: u64) -> bool {
     a.abs_diff(b) * 100 > tol_pct * a.max(b)
 }
 
-/// Замеры `a` и `b` — один класс.
-fn same_class(a: &Sample, b: &Sample) -> bool {
-    let tol = TOLERANCE_PCT + u64::from(a.noise_pct.max(b.noise_pct)).min(NOISE_CAP_PCT);
-    let freq = a.mhz == 0 || b.mhz == 0 || !differ(u64::from(a.mhz), u64::from(b.mhz), tol);
-    freq && a.perf.iter().zip(&b.perf).all(|(&x, &y)| match (x, y) {
+/// Допуск для пары замеров с шумом `a` и `b` (не выше потолка — иначе составляющая исключена).
+fn tolerance(a: u8, b: u8) -> u64 {
+    TOLERANCE_PCT + u64::from(a.max(b)).min(NOISE_CAP_PCT)
+}
+
+/// Замеры `a` и `b` — один класс (по пригодным составляющим модели `m`).
+fn same_class(a: &Sample, b: &Sample, m: &Model) -> bool {
+    let freq = !m.freq_used
+        || a.mhz == 0
+        || b.mhz == 0
+        || !differ(u64::from(a.mhz), u64::from(b.mhz), tolerance(a.mhz_noise, b.mhz_noise));
+    freq && (0..DIMS).filter(|&d| !m.excluded[d]).all(|d| match (a.perf[d], b.perf[d]) {
         (0, 0) => true,
         (0, _) | (_, 0) => false,
-        _ => !differ(u64::from(x), u64::from(y), tol),
+        (x, y) => !differ(u64::from(x), u64::from(y), tolerance(a.noise[d], b.noise[d])),
     })
 }
 
@@ -106,10 +130,17 @@ fn root(x: u128, n: u32) -> u64 {
     lo
 }
 
-/// Сводный балл вектора: среднее геометрическое составляющих (нуль считается единицей —
-/// ЦП-ядро без вида операций сильно теряет, но балл не обнуляется).
-fn score(perf: &[u32; DIMS]) -> u64 {
-    root(perf.iter().fold(1u128, |p, &v| p * u128::from(v.max(1))), DIMS as u32)
+/// Пригодные составляющие (`used`); исключены все — все (балл и ёмкость тогда хоть грубые).
+fn used_dims(excluded: &[bool; DIMS]) -> [bool; DIMS] {
+    if excluded.iter().all(|&e| e) { [true; DIMS] } else { excluded.map(|e| !e) }
+}
+
+/// Сводный балл вектора по составляющим `used`: среднее геометрическое (нуль считается
+/// единицей — ЦП-ядро без вида операций сильно теряет, но балл не обнуляется).
+fn score(perf: &[u32; DIMS], used: &[bool; DIMS]) -> u64 {
+    let n = used.iter().filter(|&&u| u).count().max(1) as u32;
+    let prod = perf.iter().zip(used).filter(|(_, u)| **u).fold(1u128, |p, (&v, _)| p * u128::from(v.max(1)));
+    root(prod, n)
 }
 
 /// Отношение составляющей к лучшему классу (Q16) не больше 256: класс может обгонять лучший в
@@ -117,26 +148,41 @@ fn score(perf: &[u32; DIMS]) -> u64 {
 /// неограниченных отношений переполнило бы u128.
 const RATIO_MAX: u128 = 256 << 16;
 
-/// Ёмкость `perf` относительно `best`: 1024 × среднее геометрическое отношений (Q16 на
-/// составляющую — точнее, чем отношение округлённых баллов).
-fn capacity(perf: &[u32; DIMS], best: &[u32; DIMS]) -> u16 {
-    let prod = perf.iter().zip(best).fold(1u128, |p, (&v, &b)| {
-        p * ((u128::from(v.max(1)) << 16) / u128::from(b.max(1))).clamp(1, RATIO_MAX)
+/// Ёмкость `perf` относительно `best` по составляющим `used`: 1024 × среднее геометрическое
+/// отношений (Q16 на составляющую — точнее, чем отношение округлённых баллов).
+fn capacity(perf: &[u32; DIMS], best: &[u32; DIMS], used: &[bool; DIMS]) -> u16 {
+    let n = used.iter().filter(|&&u| u).count().max(1) as u32;
+    let prod = (0..DIMS).filter(|&d| used[d]).fold(1u128, |p, d| {
+        p * ((u128::from(perf[d].max(1)) << 16) / u128::from(best[d].max(1))).clamp(1, RATIO_MAX)
     });
-    ((u64::from(root(prod, DIMS as u32) as u32) * 1024) >> 16).min(1024) as u16
+    ((u64::from(root(prod, n) as u32) * 1024) >> 16).min(1024) as u16
 }
 
 /// Классы по замерам: `class_of[i]` — класс `samples[i]` (`UNMEASURED` — без замера).
 pub fn measured_classes(samples: &[Sample], class_of: &mut [u8]) -> Model {
     let mut m = Model::default();
     let n = samples.len().min(class_of.len()).min(256);
+    // Что пригодно: составляющая — если шум ни у одного ЦП-ядра не выше потолка; частота —
+    // если известна у всех и тоже не шумит.
+    let measured = || samples[..n].iter().filter(|s| s.measured());
+    let cap = NOISE_CAP_PCT as u8;
+    for d in 0..DIMS {
+        m.excluded[d] = measured().any(|s| s.noise[d] > cap);
+    }
+    m.freq_used = measured().next().is_some() && measured().all(|s| s.mhz != 0 && s.mhz_noise <= cap);
+    for s in measured() {
+        let used = (0..DIMS).filter(|&d| !m.excluded[d]).map(|d| s.noise[d]);
+        let freq = if m.freq_used { s.mhz_noise } else { 0 };
+        m.noise_max = m.noise_max.max(used.max().unwrap_or(0)).max(freq);
+    }
+    let used = used_dims(&m.excluded);
     // Порядок — от лучшего балла: представитель класса — его первое (самое быстрое) ЦП-ядро.
     let mut order = [0u16; 256];
     for (i, o) in order[..n].iter_mut().enumerate() {
         *o = i as u16;
     }
     // Без кучи — нестабильная сортировка; номер ЦП-ядра в ключе делает порядок однозначным.
-    order[..n].sort_unstable_by_key(|&i| (core::cmp::Reverse(score(&samples[usize::from(i)].perf)), i));
+    order[..n].sort_unstable_by_key(|&i| (core::cmp::Reverse(score(&samples[usize::from(i)].perf, &used)), i));
     let mut rep = [Sample::default(); MAX_CLASSES];
     let mut sums = [(0u64, [0u64; DIMS]); MAX_CLASSES];
     for &i in &order[..n] {
@@ -146,8 +192,7 @@ pub fn measured_classes(samples: &[Sample], class_of: &mut [u8]) -> Model {
             m.unmeasured += 1;
             continue;
         }
-        m.noise_max = m.noise_max.max(s.noise_pct);
-        let c = match (0..m.count).find(|&c| same_class(&rep[c], &s)) {
+        let c = match (0..m.count).find(|&c| same_class(&rep[c], &s, &m)) {
             Some(c) => c,
             None if m.count < MAX_CLASSES => {
                 rep[m.count] = s;
@@ -173,9 +218,9 @@ pub fn measured_classes(samples: &[Sample], class_of: &mut [u8]) -> Model {
         }
     }
     // Ёмкость — от класса с лучшим средним баллом; классы — по убыванию ёмкости.
-    let best = m.classes[..m.count].iter().map(|c| c.perf).max_by_key(score).unwrap_or_default();
+    let best = m.classes[..m.count].iter().map(|c| c.perf).max_by_key(|p| score(p, &used)).unwrap_or_default();
     for cl in &mut m.classes[..m.count] {
-        cl.capacity = capacity(&cl.perf, &best);
+        cl.capacity = capacity(&cl.perf, &best, &used);
     }
     let mut rank = [0u8; MAX_CLASSES];
     for (r, slot) in rank.iter_mut().enumerate() {
@@ -233,7 +278,7 @@ mod tests {
     /// Ядро с частотой `mhz`, шириной целочисленного АЛУ `int` (сложений за такт), FMA `fp` за
     /// такт, задержкой L1 `l1` тактов и `br` взятых ветвлений за такт.
     fn core(declared: u8, mhz: u32, int: u32, fp: u32, l1: u32, br: u32) -> Sample {
-        Sample { declared, mhz, perf: [mhz * int, mhz * fp, mhz / l1, mhz * br], noise_pct: 0 }
+        Sample { declared, mhz, perf: [mhz * int, mhz * fp, mhz / l1, mhz * br], noise: [0; DIMS], mhz_noise: 0 }
     }
 
     fn a720(mhz: u32) -> Sample {
@@ -314,17 +359,79 @@ mod tests {
             let mut s = a720(1000);
             s.mhz = 0;
             s.perf = s.perf.map(|v| v * (100 + k) / 100);
-            s.noise_pct = noise;
+            s.noise = [noise; DIMS];
             s
         };
         let v = [noisy(0, 10), noisy(6, 10), noisy(12, 10)];
         let (m, _) = classes(&v);
-        assert_eq!((m.count, m.noise_max), (1, 10));
+        assert_eq!((m.count, m.noise_max, m.reliable()), (1, 10, true));
         assert!(classes(&[noisy(0, 0), noisy(6, 0), noisy(12, 0)]).0.count > 1);
-        // Шум выше потолка не сливает вдвое разные ЦП-ядра.
-        let mut slow = noisy(0, 200);
-        slow.perf = slow.perf.map(|v| v / 2);
-        assert_eq!(classes(&[noisy(0, 200), slow]).0.count, 2);
+        // Шум выше потолка во всём и частоты нет — замер ничего не различает: недостоверен.
+        let (m, _) = classes(&[noisy(0, 200), noisy(50, 200)]);
+        assert!(!m.reliable());
+        assert_eq!(m.excluded, [true; DIMS]);
+    }
+
+    #[test]
+    fn excluded_component_does_not_split_and_frequency_alone_is_enough() {
+        // Ветвления шумят выше потолка и расходятся сильнее расширенного допуска (1500 и 2200 —
+        // 32 %): исключённые, они класс не делят.
+        let mk = |br: u32| Sample {
+            declared: 0,
+            mhz: 2000,
+            perf: [8000, 4000, 500, br],
+            noise: [0, 0, 0, 40],
+            mhz_noise: 0,
+        };
+        let (m, cls) = classes(&[mk(1500), mk(2200)]);
+        assert_eq!((m.count, m.excluded[BRANCH]), (1, true));
+        assert_eq!(cls, [0, 0]);
+        // Все составляющие шумят, но частота точна — она одна и различает: достоверно.
+        let only_freq = |mhz: u32| Sample { declared: 0, mhz, perf: [1000; DIMS], noise: [60; DIMS], mhz_noise: 0 };
+        let (m, _) = classes(&[only_freq(2600), only_freq(1800)]);
+        assert!(m.reliable() && m.freq_used);
+        assert_eq!(m.count, 2);
+        // Замеров нет — и частоты нет, и модель недостоверна.
+        let (m, _) = classes(&[Sample::default()]);
+        assert!(!m.freq_used && !m.reliable());
+        assert!(!classes(&[]).0.reliable());
+    }
+
+    #[test]
+    fn noisy_component_is_excluded_not_the_whole_model() {
+        // Пятый запуск на Orange Pi 6 Plus (LOG-QR-5): A720 на 1500 МГц — ветвления скачут
+        // (1623..2142 за мкс, шум до 32 %), остальное точно; A520 на 1800 МГц.
+        let a720 = |br: u32, noise: u8| Sample {
+            declared: 0,
+            mhz: 1500,
+            perf: [5200, 2990, 373, br],
+            noise: [0, 0, 0, noise],
+            mhz_noise: 0,
+        };
+        let a520 = Sample { declared: 1, mhz: 1800, perf: [3194, 3587, 446, 1798], noise: [0; DIMS], mhz_noise: 0 };
+        let mut v = vec![
+            a720(2068, 27),
+            a720(1623, 2),
+            a720(1860, 16),
+            a720(2065, 27),
+            a720(1723, 4),
+            a720(1867, 16),
+            a720(2142, 32),
+            a720(1662, 0),
+        ];
+        v.splice(2..2, [a520; 4]);
+        let (m, cls) = classes(&v);
+        assert!(m.reliable());
+        assert_eq!(m.excluded, [false, false, false, true]);
+        assert!(m.freq_used);
+        assert_eq!((m.count, m.split, m.merged, m.noise_max), (2, false, false, 0));
+        assert_eq!((m.classes[0].cores, m.classes[1].cores), (8, 4));
+        assert!(cls[2..6].iter().all(|&c| c == cls[2]) && cls[0] != cls[2]);
+        // Ёмкость — по целым, FMA и L1 (ветвления исключены): A720 ≈ (1,63 · 0,83 · 0,84)^(1/3)
+        // от A520 по вектору — A720 впереди по сложениям, A520 по FMA и L1 на своей частоте.
+        let fastest = &m.classes[0];
+        assert_eq!(fastest.capacity, 1024);
+        assert!(m.classes[1].capacity < 1024);
     }
 
     #[test]
@@ -373,7 +480,7 @@ mod tests {
     fn fastest_core_leads_its_class() {
         // 100, 96, 92 при допуске 5 %: от самого быстрого — {100, 96} и {92}; от медленного
         // вышло бы {92, 96} и {100}.
-        let flat = |v: u32| Sample { declared: 0, mhz: 0, perf: [v; DIMS], noise_pct: 0 };
+        let flat = |v: u32| Sample { declared: 0, mhz: 0, perf: [v; DIMS], noise: [0; DIMS], mhz_noise: 0 };
         let (m, cls) = classes(&[flat(92), flat(100), flat(96)]);
         assert_eq!(cls, [1, 0, 0]);
         assert_eq!((m.classes[0].cores, m.classes[1].cores), (2, 1));
@@ -383,8 +490,8 @@ mod tests {
     fn class_numbers_follow_capacity_of_averages() {
         // Самое быстрое ЦП-ядро ведёт класс A, но его соседи на 5 % медленнее, и среднее A ниже,
         // чем у класса B с другим вектором (≈ 99): B — класс 0, номера ЦП-ядер перенумерованы.
-        let flat = |v: u32| Sample { declared: 0, mhz: 0, perf: [v; DIMS], noise_pct: 0 };
-        let b = Sample { declared: 1, mhz: 0, perf: [120, 80, 100, 100], noise_pct: 0 };
+        let flat = |v: u32| Sample { declared: 0, mhz: 0, perf: [v; DIMS], noise: [0; DIMS], mhz_noise: 0 };
+        let b = Sample { declared: 1, mhz: 0, perf: [120, 80, 100, 100], noise: [0; DIMS], mhz_noise: 0 };
         let v = [flat(100), flat(95), flat(95), flat(95), flat(95), flat(95), b];
         let (m, cls) = classes(&v);
         assert_eq!(m.count, 2);
@@ -410,14 +517,18 @@ mod tests {
         assert_eq!(root(15, 4), 1);
         assert_eq!(root(16, 4), 2);
         assert_eq!(root(u128::from(u32::MAX).pow(4), 4), u64::from(u32::MAX));
-        assert_eq!(score(&[16, 1, 1, 1]), 2);
-        assert_eq!(score(&[0, 0, 0, 16]), 2, "нуль считается единицей");
-        assert_eq!(capacity(&[1, 1, 1, 1], &[2, 2, 2, 2]), 512);
+        let all = [true; DIMS];
+        assert_eq!(score(&[16, 1, 1, 1], &all), 2);
+        assert_eq!(score(&[0, 0, 0, 16], &all), 2, "нуль считается единицей");
+        assert_eq!(score(&[16, 1, 1, 1000], &[true, true, true, false]), 2, "исключённая не считается");
+        assert_eq!(capacity(&[1, 1, 1, 1], &[2, 2, 2, 2], &all), 512);
+        assert_eq!(capacity(&[1, 1, 1, 9], &[2, 2, 2, 1], &[true, true, true, false]), 512);
+        assert_eq!(used_dims(&[true; DIMS]), all, "исключены все — считать по всем");
         // Крайние значения — без переполнения: обгон лучшего ограничен, ёмкость — не выше 1024.
-        assert_eq!(capacity(&[u32::MAX; DIMS], &[1, 1, 1, 1]), 1024);
+        assert_eq!(capacity(&[u32::MAX; DIMS], &[1, 1, 1, 1], &all), 1024);
         // 256 × (1/65536)³ (каждое отношение — не меньше одной 65536-й): ≈ 0,001 → 1.
-        assert_eq!(capacity(&[u32::MAX, 1, 1, 1], &[1, u32::MAX, u32::MAX, u32::MAX]), 1);
-        assert_eq!(capacity(&[0; DIMS], &[u32::MAX; DIMS]), 0);
+        assert_eq!(capacity(&[u32::MAX, 1, 1, 1], &[1, u32::MAX, u32::MAX, u32::MAX], &all), 1);
+        assert_eq!(capacity(&[0; DIMS], &[u32::MAX; DIMS], &all), 0);
     }
 
     #[test]

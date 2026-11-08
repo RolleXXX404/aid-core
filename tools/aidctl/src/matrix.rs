@@ -879,11 +879,12 @@ pub const CASES: &[Case] = &[
         crash_symbol: Some("overflow_stack_at"),
         ..BASE
     },
-    // Калибровка ЦП-ядер под `-icount` (ADR 052): время гостя — инструкция за наносекунду, замер
-    // без шума TCG, и модель — по замерам: ЦП-ядра одинаковые — один класс, два кластера
-    // `cpu-map` без противоречий. Такты PMU в QEMU — не такты ядра: калибровка признаёт их
-    // подозрительными (частота 0). Режим службы: проверки init рассчитаны на параллельное
-    // исполнение ЦП-ядер (граница прохода опроса кольца), а `-icount` исполняет их по очереди.
+    // Калибровка ЦП-ядер под `-icount` (ADR 052, 052a): время гостя — инструкция за наносекунду,
+    // замер без шума (`noise=0/0/0/0/0`), но нефизичный (FMA не медленнее сложения, L1 — такт):
+    // такты PMU признаны подозрительными, и неправдоподобный замер в классы не идёт — классы по
+    // декларации (`reason=implausible`). Сама классификация — хост-тесты `aid_hwgraph::calib`
+    // (и на числах платы). Режим службы: проверки init рассчитаны на параллельное исполнение
+    // ЦП-ядер (граница прохода опроса кольца), а `-icount` исполняет их по очереди.
     Case {
         name: "calib-icount",
         cpu: "cortex-a76",
@@ -896,14 +897,36 @@ pub const CASES: &[Case] = &[
             EARLY_MMU,
             CALIBRATED,
             RECORDER,
-            ("hwmodel", "source", "measured"),
+            ("hwmodel", "source", "declared"),
+            ("hwmodel", "reason", "implausible"),
             ("hwmodel", "classes", "1"),
-            ("hwmodel", "split", "0"),
-            ("hwmodel", "merged", "0"),
-            ("hwmodel", "mixed_clusters", "0"),
-            ("hwmodel", "noise_max", "0"),
-            ("class", "mhz", "0"),
+            ("hwmodel", "implausible", "4"),
             ("calib", "pmu", "suspect"),
+            ("calib", "clock", "pmu"),
+            ("calib", "noise", "0/0/0/0/0"),
+            ("power", "op", "off"),
+            OK,
+        ],
+        ..BASE
+    },
+    // Путь без описанного PMU (ADR 052a): `aid.pmu=off` — PMU не трогается, часы замера —
+    // цепочка зависимых сложений. Под `-icount` загрузка из L1 выходит за такт — неправдоподобно,
+    // классы по декларации, но путь — тот.
+    Case {
+        name: "calib-icount-nopmu",
+        cpu: "cortex-a76",
+        smp: 2,
+        icount: true,
+        append: "aid.pmu=off",
+        service: Some(&run::SERVICE),
+        expect: &[
+            CALIBRATED,
+            ("calib", "pmu", "undescribed"),
+            ("calib", "clock", "chain"),
+            ("calib", "noise", "0/0/0/0/0"),
+            ("hwmodel", "source", "declared"),
+            ("hwmodel", "reason", "implausible"),
+            ("hwmodel", "implausible", "2"),
             ("power", "op", "off"),
             OK,
         ],

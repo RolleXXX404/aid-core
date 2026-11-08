@@ -528,7 +528,8 @@ pub fn asid_used(asid: u16) -> bool {
     with(|s| Ok(s.asids[asid as usize / 64] & (1 << (asid % 64)) != 0)).unwrap_or(false)
 }
 
-/// Занятых ASID — по ним видно, что удержанные домены не множатся.
+/// Занятых ASID — по ним видно, что удержанные домены не множатся (самопроверка удержания).
+#[cfg(debug_assertions)]
 pub fn asids_in_use() -> usize {
     with(|s| Ok(s.asids.iter().map(|w| w.count_ones() as usize).sum())).unwrap_or(0)
 }

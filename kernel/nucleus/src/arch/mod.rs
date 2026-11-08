@@ -548,11 +548,7 @@ pub unsafe fn mmu_ttbr1(r: &MmuRegs, cont: usize, sp: usize, arg: usize) -> ! {
 /// `PMCR_EL0.D` (такт раз в 64) снимается: прошивка могла его оставить. Что такты — такты ядра,
 /// калибровка проверяет сама (зависимое сложение — один такт).
 pub fn pmu_cycles_start() -> bool {
-    let dfr0: u64;
-    // SAFETY: чтение ID-регистра.
-    unsafe { asm!("mrs {}, id_aa64dfr0_el1", out(reg) dfr0, options(nomem, nostack, preserves_flags)) };
-    let ver = (dfr0 >> 8) & 0xf;
-    if ver == 0 || ver == 0xf {
+    if !pmu_present() {
         return false;
     }
     // SAFETY: регистры PMU этого ЦП-ядра; счётчик тактов ядро больше ни для чего не берёт.
@@ -582,6 +578,17 @@ pub fn pmu_cycles_start() -> bool {
         );
     }
     true
+}
+
+/// PMU по ID-регистрам (ID_AA64DFR0_EL1.PMUVer не 0 и не 0xF). Наличие — не разрешение:
+/// трогать его — только если прошивка его описала (`Platform::pmu`), иначе доступ может
+/// перехватываться в EL3 (ADR 052).
+pub fn pmu_present() -> bool {
+    let dfr0: u64;
+    // SAFETY: чтение ID-регистра.
+    unsafe { asm!("mrs {}, id_aa64dfr0_el1", out(reg) dfr0, options(nomem, nostack, preserves_flags)) };
+    let ver = (dfr0 >> 8) & 0xf;
+    ver != 0 && ver != 0xf
 }
 
 /// Счётчик тактов PMU (после `pmu_cycles_start`).

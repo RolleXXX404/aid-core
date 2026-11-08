@@ -103,7 +103,9 @@
   test -p aid-acpidt -- --ignored real_board`. Без `cpu-map` ядро угадывает кластеры по MPIDR
   (`aid_hwgraph::topology`, DynamIQ — Aff1 номер ядра); `@aid:hw topo=…`, `mixed_clusters`;
   запасной путь в QEMU — `aid.cpumap=off` (кейс `mpidr-2-clusters`).
-  Калибровка ЦП-ядер (ADR 052): `calib::run_all` после SMP, до самопроверок; ЦП-ядра — по
+  Калибровка ЦП-ядер (ADR 052, 052a): PMU — только описанный прошивкой (`Platform::pmu`: узел DT
+  PMU, на пути ACPI — из прерывания PMU в GICC, смещение 20); без него — часы-цепочка зависимых
+  сложений (`clock=chain`), `aid.pmu=off` проверяет этот путь в QEMU. `calib::run_all` после SMP, до самопроверок; ЦП-ядра — по
   очереди (`ipi::Work::Calibrate`), микроядра — `arch::bench_*`, классы —
   `aid_hwgraph::calib::measured_classes` (хост-тесты и мутации). Такты PMU — только после проверки
   правдоподобия (`pmu=ok|suspect|absent`); шум выше `NOISE_CAP_PCT` — `source=declared`. Загрузочное
@@ -137,6 +139,9 @@
   занимаются до любых своих выделений (`Dir::read_small` для `PENDING.TXT`/`CMDLINE.TXT`).
   Проверка без ядра — `aid.ramtest=1` (этапы сброса, файлы `RT-*.TXT`, каждый пишется один раз:
   перезапись растущего файла в QEMU vvfat портит данные; кейс `uefi-ramtest-6g`, `AID-TST-0011`).
+  После сохранения журнала и после отказа загрузки `aid-boot` пишет `\AID\STOP.TXT`: пока он
+  есть, ядро не запускается (сообщение, выключение, иначе стоять) — CIX P1 на выключение
+  перезагружает, и без этого был бы круг. Перед новым запуском на плате `STOP.TXT` удалить.
   Конец работы ядра — через страж (`panic::finish_ok`, `power`, `watchdog_end`), консоль —
   только завершающему ЦП-ядру (`console::freeze`); сброс — с отчётом `@aid:reset call=… ret=…`;
   `aid.pause=<с>` — пауза перед концом работы (фото экрана на плате без UART).

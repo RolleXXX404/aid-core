@@ -620,6 +620,8 @@ fn real_board_tables() {
             [vec![0xa00, 0xb00], vec![0x0, 0x100, 0x200, 0x300], vec![0x400, 0x500], vec![0x600, 0x700], vec![0x800, 0x900]]
         );
         assert_eq!(its, Some((0x0e05_0000, 0x2_0000)));
+        // PMU прошивка CIX описывает: прерывание 23 (PPI 7) у всех ЦП-ядер — узел есть.
+        assert_eq!(pmu_node(&dtb), Some(vec![1, 7, 4]));
     }
 }
 
@@ -701,4 +703,41 @@ fn mutational_fuzz_bridge_without_panic() {
             }
         }
     });
+}
+
+/// GICC с прерыванием PMU (Performance Interrupt GSIV, смещение 20).
+fn gicc_pmu(mpidr: u64, gsiv: u32) -> Vec<u8> {
+    let mut e = gicc(mpidr, 0, 0);
+    e[20..24].copy_from_slice(&gsiv.to_le_bytes());
+    e
+}
+
+/// Узел PMU в дереве моста: (совместимость, ячейки interrupts).
+fn pmu_node(dtb: &[u8]) -> Option<Vec<u32>> {
+    let fdt = Fdt::new(dtb).unwrap();
+    let n = fdt.find_compatible("arm,armv8-pmuv3")?;
+    Some(n.property("interrupts").map(|p| p.cells().collect()).unwrap_or_default())
+}
+
+#[test]
+fn pmu_node_only_when_every_cpu_describes_it() {
+    // QEMU: у всех GICC прерывание PMU 23 (PPI 7) — узел есть, уровень.
+    let mut m = vec![gicd(0x0800_0000, 3), gicr(0x080a_0000, 0x0f6_0000)];
+    m.extend((0..4).map(|i| gicc_pmu(i, 23)));
+    let with = vec![madt(&m), gtdt([(29, 2), (30, 2), (27, 2), (26, 2)]), fadt(1)];
+    assert_eq!(pmu_node(&dt(&firmware(&with))), Some(vec![1, 7, 4]));
+    // Поле 0 у всех (синтетика CIX без PMU) — прошивка PMU не отдаёт, узла нет (ядро PMU не
+    // трогает).
+    assert_eq!(pmu_node(&dt(&firmware(&cix_like(cix_pptt())))), None);
+    // Описан не у всех ЦП-ядер — тоже нет.
+    let mut part = vec![gicd(0x0800_0000, 3), gicr(0x080a_0000, 0x0f6_0000)];
+    part.extend((0..3).map(|i| gicc_pmu(i, 23)));
+    part.push(gicc_pmu(3, 0));
+    let partial = vec![madt(&part), gtdt([(29, 2), (30, 2), (27, 2), (26, 2)]), fadt(1)];
+    assert_eq!(pmu_node(&dt(&firmware(&partial))), None);
+    // Разные номера (SPI на ЦП-ядро) — узел есть, но без общего прерывания.
+    let mut spi = vec![gicd(0x0800_0000, 3), gicr(0x080a_0000, 0x0f6_0000)];
+    spi.extend((0..4).map(|i| gicc_pmu(i, 100 + i as u32)));
+    let spis = vec![madt(&spi), gtdt([(29, 2), (30, 2), (27, 2), (26, 2)]), fadt(1)];
+    assert_eq!(pmu_node(&dt(&firmware(&spis))), Some(vec![]));
 }

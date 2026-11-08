@@ -56,6 +56,9 @@ const SELFTEST_DEFAULT: u32 =
 /// `aid.cpumap=off` (отладочное ядро): `cpu-map` из DT не брать — кластеры по MPIDR
 /// (`aid_hwgraph::topology`): так QEMU, всегда дающий `cpu-map`, проверяет запасной путь.
 const CPUMAP_OFF: u32 = 1 << 23;
+/// `aid.pmu=off`: PMU не трогать, даже если прошивка его описала (калибровка — по цепочке
+/// сложений, ADR 052): так QEMU проверяет путь платы, где PMU не описан.
+const PMU_OFF: u32 = 1 << 22;
 /// `aid.init=service`: init в режиме службы (оболочка, без проверок и без выключения).
 const SERVICE: u32 = 1 << 24;
 /// `aid.coherent=off`: считать DMA всех устройств некогерентным (проверка запрета, ADR 041).
@@ -124,6 +127,7 @@ pub fn parse(args: &str) {
             }
             "aid.init" if value == "service" => flags |= SERVICE,
             "aid.cpumap" if value == "off" && cfg!(debug_assertions) => flags |= CPUMAP_OFF,
+            "aid.pmu" if value == "off" => flags |= PMU_OFF,
             "aid.halt" if value == "1" => flags |= HALT,
             "aid.halt" => flags &= !HALT,
             "aid.smmu" if value == "off" => flags |= SMMU_OFF,
@@ -209,6 +213,11 @@ pub fn qr_log() -> bool {
 /// `aid.cpumap=off`: топология — по MPIDR, без `cpu-map`.
 pub fn cpumap_off() -> bool {
     FLAGS.load(Ordering::Relaxed) & CPUMAP_OFF != 0
+}
+
+/// `aid.pmu=off`: PMU не трогать (ADR 052).
+pub fn pmu_off() -> bool {
+    FLAGS.load(Ordering::Relaxed) & PMU_OFF != 0
 }
 
 /// `aid.init=service`: система работает, пока её не выключат (веха M-b).

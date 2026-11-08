@@ -425,7 +425,7 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     summary::stage("smp");
     summary::print_smp(&smp);
     // Классы ЦП-ядер по измерениям (ADR 052): вторичные ЦП-ядра в сети и принимают просьбы.
-    calib::run_all();
+    calib::run_all(state.platform.pmu);
     summary::stage("calib");
     // Эрраты ЦП-ядер (aid_hwgraph::errata): на плате с Cortex-A520 видно, затронута ли
     // ревизия, — обход выбирает себе каждое ЦП-ядро (arch::vectors).

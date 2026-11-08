@@ -62,6 +62,11 @@ pub struct Acpi {
     uart: Option<(u64, u32)>,
     uart_from: &'static str,
     psci: Option<bool>,
+    /// PMU из GICC (Performance Interrupt GSIV, смещение 20): `Some(Some(gsiv))` — у всех включённых ЦП-ядер
+    /// одно и то же, `Some(None)` — у всех есть, но разные (SPI на ЦП-ядро), `None` — хоть у
+    /// одного нет: прошивка PMU не отдаёт, и ядро его не трогает (доступ может перехватываться).
+    pmu: Option<Option<u32>>,
+    pmu_seen: bool,
 }
 
 fn u16_at(b: &[u8], off: usize) -> u16 {
@@ -113,6 +118,8 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
         gicr_span: None,
         redist: (0, 0),
         timers: [(0, 0); 4],
+        pmu: None,
+        pmu_seen: false,
         uart: None,
         uart_from: "",
         psci: None,
@@ -252,6 +259,14 @@ impl Acpi {
             match kind {
                 // GICC: включённые ЦП-ядра (флаг 0), MPIDR, интерфейс GICv2, редистрибьютор.
                 0x0b if len >= 76 && u32_at(e, 12) & 1 != 0 => {
+                    let gsiv = u32_at(e, 20);
+                    self.pmu = match (self.pmu_seen, self.pmu, gsiv) {
+                        (_, _, 0) | (true, None, _) => None,
+                        (false, _, g) => Some(Some(g)),
+                        (true, Some(Some(prev)), g) if prev == g => Some(Some(g)),
+                        (true, Some(_), _) => Some(None),
+                    };
+                    self.pmu_seen = true;
                     let mpidr = u64_at(e, 68) & 0xff_00ff_ffff;
                     if self.ncpus < MAX_CPUS && !self.cpus[..self.ncpus].contains(&mpidr) {
                         self.cpus[self.ncpus] = mpidr;
@@ -509,6 +524,17 @@ impl Acpi {
         }
         w.cells("interrupts", &irqs);
         w.end();
+
+        // PMU — только описанный прошивкой у каждого ЦП-ядра (ADR 052): без узла ядро его не
+        // трогает. Общий PPI — в `interrupts` (уровень).
+        if let Some(gsiv) = self.pmu {
+            w.begin("pmu");
+            w.strs("compatible", &["arm,armv8-pmuv3"]);
+            if let Some(g) = gsiv.filter(|g| (16..32).contains(g)) {
+                w.cells("interrupts", &[1, g - 16, 4]);
+            }
+            w.end();
+        }
 
         if let Some((base, gsiv)) = self.uart {
             w.begin(name.at("serial@", base).as_str());

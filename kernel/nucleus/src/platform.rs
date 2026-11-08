@@ -178,6 +178,10 @@ pub struct Platform {
     pub mem_count: usize,
     pub gic: Option<Gic>,
     pub timer: bool,
+    /// PMU описан прошивкой (узел DT `arm,armv8-pmuv3` или `arm,…-pmu`; на пути ACPI — из
+    /// прерывания PMU в GICC): без этого ядро PMU не трогает — доступ может перехватываться в
+    /// EL3 (ADR 052; Orange Pi 6 Plus PMU не описывает).
+    pub pmu: bool,
     pub timer_irqs: TimerIrqs,
     pub uart: Option<u64>,
     pub psci: Option<Conduit>,
@@ -326,6 +330,11 @@ pub fn discover(fdt: &Fdt<'static>) -> Platform {
         mem_count,
         gic: find_gic(fdt),
         timer: fdt.find_compatible("arm,armv8-timer").is_some(),
+        pmu: fdt.nodes().map(|e| e.node).any(|n| {
+            n.is_enabled()
+                && n.compatible()
+                    .any(|c| c == "arm,armv8-pmuv3" || (c.starts_with("arm,") && c.ends_with("-pmu")))
+        }),
         timer_irqs: timer_irqs(fdt),
         uart,
         psci,
