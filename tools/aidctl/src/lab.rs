@@ -78,6 +78,8 @@ fn metrics(out: &Outcome) -> Vec<(&'static str, u64)> {
         ("ring32", num(ring, "enter32_ns")),
         ("sys32", num(ring, "sys32_ns")),
         ("fixed32", num(ring, "fixed32_ns")),
+        ("ipccap", num(out.event("@ipccap"), "call_ns")),
+        ("ringipc", num(out.event("@ringipc"), "call_ns")),
         ("fast", num(kernel, "fast")),
         ("slow", num(kernel, "slow")),
     ] {
@@ -151,7 +153,9 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
     }
     let m = metrics(&out);
     let get = |key: &str| m.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-    for key in ["ipc", "ipcx", "ring32", "sys32", "fixed32", "fast", "slow"] {
+    for key in [
+        "ipc", "ipcx", "ring32", "sys32", "fixed32", "ipccap", "ringipc", "fast", "slow",
+    ] {
         if get(key).is_none() {
             r.error("AID-LAB-0002", format!("в выводе нет метрики «{key}»"));
         }
@@ -198,6 +202,19 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
                 delta.abs()
             )
             .replace('.', ","),
+        );
+    }
+    if let (Some(cap), Some(ring)) = (get("ipccap"), get("ringipc")) {
+        r.ok(
+            "IPC: обычный путь и кольцо",
+            format!(
+                "круг с capability туда и обратно между процессами — {}{}; IPC_CALL из кольца \
+                 потоку-серверу — {}{}",
+                instructions(cap),
+                versus(&base, "ipccap", cap, 1),
+                instructions(ring),
+                versus(&base, "ringipc", ring, 1)
+            ),
         );
     }
     if let (Some(fast), Some(slow)) = (get("fast"), get("slow")) {
@@ -249,6 +266,10 @@ pub enum Scenario {
     Ipc,
     /// Вход в кольцо с 32 операциями (замер init) и цикл EL0 до следующего входа.
     Ring,
+    /// Круг вызова с capability туда и обратно между процессами (обычный путь IPC).
+    IpcCap,
+    /// Круг `IPC_CALL` из кольца потоку-серверу.
+    RingIpc,
 }
 
 impl Scenario {
@@ -256,6 +277,8 @@ impl Scenario {
         match s {
             "ipc" => Some(Scenario::Ipc),
             "ring" => Some(Scenario::Ring),
+            "ipccap" => Some(Scenario::IpcCap),
+            "ringipc" => Some(Scenario::RingIpc),
             _ => None,
         }
     }
@@ -264,6 +287,8 @@ impl Scenario {
         match self {
             Scenario::Ipc => "круг IPC (call → reply_recv)",
             Scenario::Ring => "вход в кольцо с 32 операциями и цикл EL0",
+            Scenario::IpcCap => "круг вызова с capability между процессами",
+            Scenario::RingIpc => "круг IPC_CALL из кольца потоку-серверу",
         }
     }
 
@@ -272,6 +297,8 @@ impl Scenario {
         match self {
             Scenario::Ipc => Anchor::Kernel("aid_user_exception"),
             Scenario::Ring => Anchor::Init("aid_init::bench_ring_enter"),
+            Scenario::IpcCap => Anchor::Init("aid_init::bench_cap_call"),
+            Scenario::RingIpc => Anchor::Init("aid_init::bench_ring_call"),
         }
     }
 
@@ -283,16 +310,17 @@ impl Scenario {
                 "(*(unsigned long *)($x0 + 64) & 0xffff) == {}",
                 sys::IPC_CALL
             )),
-            Scenario::Ring => None,
+            Scenario::Ring | Scenario::IpcCap | Scenario::RingIpc => None,
         }
     }
 
     /// Сколько срабатываний пропустить, чтобы путь был прогрет: IPC — внутри первого
-    /// ping-pong из 2000 кругов, кольцо — 9 кругов замера из 64 (окно — 10-й).
+    /// ping-pong из 2000 кругов, кольцо — 9 кругов замера из 64 (окно — 10-й), замеры обычного
+    /// пути и IPC в кольце — 9 из 200.
     fn skip(self) -> u32 {
         match self {
             Scenario::Ipc => 1000,
-            Scenario::Ring => 9,
+            Scenario::Ring | Scenario::IpcCap | Scenario::RingIpc => 9,
         }
     }
 
@@ -301,7 +329,7 @@ impl Scenario {
     fn entries(self) -> u32 {
         match self {
             Scenario::Ipc => 2,
-            Scenario::Ring => 1,
+            Scenario::Ring | Scenario::IpcCap | Scenario::RingIpc => 1,
         }
     }
 }
@@ -481,13 +509,24 @@ fn source_lines(root: &Path, elf: &Path, pcs: &[u64]) -> HashMap<u64, String> {
             continue;
         }
         expect_function = true;
-        if result.contains_key(&pc) || !line.starts_with(&prefix) {
+        if result.contains_key(&pc) {
             continue;
         }
-        let place = line[prefix.len()..].split(" (").next().unwrap_or("");
-        result.insert(pc, format!("{place} ({})", short_name(&function)));
+        if let Some(place) = project_place(line, &prefix) {
+            result.insert(pc, format!("{place} ({})", short_name(&function)));
+        }
     }
     result
+}
+
+/// «файл:строка» из строки `addr2line`, если файл — проекта: путь от корня (`prefix`) или
+/// относительный (`./…`: так rustc пишет файлы членов workspace); пометка
+/// «(discriminator N)» отбрасывается.
+fn project_place<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let rel = line
+        .strip_prefix(prefix)
+        .or_else(|| line.strip_prefix("./"))?;
+    rel.split(" (").next()
 }
 
 /// Короткое имя функции: `Тип::метод` или `модуль::функция` — без путей крейтов и
@@ -822,6 +861,8 @@ pub fn trace(
             match scenario {
                 Scenario::Ipc => "ipc",
                 Scenario::Ring => "ring",
+                Scenario::IpcCap => "ipccap",
+                Scenario::RingIpc => "ringipc",
             },
         )
         .with("build", if release { "release" } else { "debug" })
@@ -889,8 +930,28 @@ mod tests {
     }
 
     #[test]
+    fn project_places() {
+        let prefix = "/w/AID Core/";
+        // Член workspace rustc пишет относительным путём, сторонний код — абсолютным.
+        assert_eq!(
+            project_place("./kernel/nucleus/src/ipc.rs:873 (discriminator 2)", prefix),
+            Some("kernel/nucleus/src/ipc.rs:873")
+        );
+        assert_eq!(
+            project_place("/w/AID Core/kernel/sched/src/lib.rs:316", prefix),
+            Some("kernel/sched/src/lib.rs:316")
+        );
+        assert_eq!(project_place("/rustc/58cf/library/core/src/cell.rs:516", prefix), None);
+        assert_eq!(project_place("??:0", prefix), None);
+    }
+
+    #[test]
     fn scenario_conditions() {
         assert_eq!(Scenario::parse("ring"), Some(Scenario::Ring));
+        assert_eq!(Scenario::parse("ipccap"), Some(Scenario::IpcCap));
+        assert_eq!(Scenario::parse("ringipc"), Some(Scenario::RingIpc));
+        assert_eq!(Scenario::parse("x"), None);
+        assert_eq!(Scenario::RingIpc.condition(), None);
         assert!(
             Scenario::Ipc
                 .condition()

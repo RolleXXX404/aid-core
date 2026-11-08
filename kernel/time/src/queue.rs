@@ -1,6 +1,7 @@
-//! Очередь таймеров одного ЦП-ядра. Ёмкость фиксирована (без выделения памяти),
-//! операции линейные по числу таймеров — для десятков записей это быстрее кучи;
-//! иерархическое колесо для тысяч грубых таймеров — следующий шаг (раздел 13.2).
+//! Очередь таймеров одного ЦП-ядра. Ёмкость фиксирована (без выделения памяти), записи лежат
+//! плотно, в порядке постановки: операции линейные по числу *поставленных* таймеров, а не по
+//! ёмкости (их на ЦП-ядре обычно единицы — срез, таймауты; AID Labs H16). Иерархическое колесо
+//! для тысяч грубых таймеров — следующий шаг (раздел 13.2).
 
 pub const CAPACITY: usize = 128;
 
@@ -22,8 +23,9 @@ pub struct Timer<T> {
 pub struct Full;
 
 pub struct TimerQueue<T: Copy> {
+    /// Записи `..count` заняты (в порядке постановки); за ними — свободные (там может лежать
+    /// старое значение: его никто не читает, вставка перезаписывает).
     items: [Option<Timer<T>>; CAPACITY],
-    /// Занятых записей.
     count: usize,
     next_id: u32,
 }
@@ -51,6 +53,26 @@ impl<T: Copy> TimerQueue<T> {
         self.count == 0
     }
 
+    /// Занятые записи.
+    fn live(&self) -> impl Iterator<Item = (usize, &Timer<T>)> {
+        self.items[..self.count.min(CAPACITY)]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.as_ref().map(|t| (i, t)))
+    }
+
+    /// Убрать запись `i`, сохранив порядок остальных.
+    fn remove_at(&mut self, i: usize) {
+        let n = self.count.min(CAPACITY);
+        if i >= n {
+            return;
+        }
+        for j in i..n - 1 {
+            self.items[j] = self.items[j + 1];
+        }
+        self.count = n - 1;
+    }
+
     pub fn insert(
         &mut self,
         deadline: u64,
@@ -58,10 +80,10 @@ impl<T: Copy> TimerQueue<T> {
         period: u64,
         payload: T,
     ) -> Result<TimerId, Full> {
-        let slot = self.items.iter().position(Option::is_none).ok_or(Full)?;
+        let slot = self.items.get_mut(self.count).ok_or(Full)?;
         let id = TimerId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.items[slot] = Some(Timer {
+        *slot = Some(Timer {
             id,
             deadline,
             slack,
@@ -73,14 +95,10 @@ impl<T: Copy> TimerQueue<T> {
     }
 
     pub fn cancel(&mut self, id: TimerId) -> bool {
-        match self
-            .items
-            .iter_mut()
-            .find(|t| t.is_some_and(|t| t.id == id))
-        {
-            Some(slot) => {
-                *slot = None;
-                self.count -= 1;
+        let found = self.live().find(|(_, t)| t.id == id).map(|(i, _)| i);
+        match found {
+            Some(i) => {
+                self.remove_at(i);
                 true
             }
             None => false,
@@ -89,46 +107,49 @@ impl<T: Copy> TimerQueue<T> {
 
     /// Снять все таймеры, чья нагрузка подходит под `f`; сколько снято.
     pub fn cancel_where(&mut self, mut f: impl FnMut(&T) -> bool) -> usize {
-        let mut n = 0;
-        for slot in &mut self.items {
-            if slot.as_ref().is_some_and(|t| f(&t.payload)) {
-                *slot = None;
-                n += 1;
+        let n = self.count.min(CAPACITY);
+        let mut kept = 0;
+        for i in 0..n {
+            let Some(t) = self.items[i] else {
+                continue;
+            };
+            if !f(&t.payload) {
+                self.items[kept] = Some(t);
+                kept += 1;
             }
         }
-        self.count -= n;
-        n
+        self.count = kept;
+        n - kept
     }
 
     /// Когда должен сработать аппаратный таймер: самый ранний «крайний срок»
     /// (дедлайн + допуск). К этому моменту истекут все таймеры с дедлайном не
     /// позже — они обработаются за одно прерывание.
     pub fn next_fire(&self) -> Option<u64> {
-        self.items
-            .iter()
-            .flatten()
-            .map(|t| t.deadline.saturating_add(t.slack))
+        self.live()
+            .map(|(_, t)| t.deadline.saturating_add(t.slack))
             .min()
     }
 
-    /// Истёкший к `now` таймер с самым ранним дедлайном; периодический тут же
-    /// возвращается в очередь со следующим сроком (без дрейфа: от дедлайна, не от now).
+    /// Истёкший к `now` таймер с самым ранним дедлайном (из равных — раньше поставленный);
+    /// периодический тут же получает следующий срок на своём месте (без дрейфа: от дедлайна,
+    /// не от now).
     pub fn pop_expired(&mut self, now: u64) -> Option<Timer<T>> {
-        let (i, _) = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| t.map(|t| (i, t.deadline)))
-            .filter(|&(_, d)| d <= now)
-            .min_by_key(|&(_, d)| d)?;
-        let timer = self.items[i].take()?;
+        let mut best: Option<(usize, u64)> = None;
+        for (i, t) in self.live() {
+            if t.deadline <= now && best.is_none_or(|(_, d)| t.deadline < d) {
+                best = Some((i, t.deadline));
+            }
+        }
+        let (i, _) = best?;
+        let timer = self.items[i]?;
         if timer.period > 0 {
             self.items[i] = Some(Timer {
                 deadline: timer.deadline.saturating_add(timer.period),
                 ..timer
             });
         } else {
-            self.count -= 1;
+            self.remove_at(i);
         }
         Some(timer)
     }
@@ -191,6 +212,88 @@ mod tests {
             assert_ne!(t.payload, 1);
         }
         assert!(q.is_empty());
+    }
+
+    /// Эталон: таймеры в порядке постановки; истёкший — самый ранний дедлайн, при равных —
+    /// раньше поставленный.
+    #[derive(Default)]
+    struct Model {
+        items: Vec<Timer<u32>>,
+    }
+
+    impl Model {
+        fn next_fire(&self) -> Option<u64> {
+            self.items.iter().map(|t| t.deadline.saturating_add(t.slack)).min()
+        }
+
+        fn pop_expired(&mut self, now: u64) -> Option<Timer<u32>> {
+            let mut best: Option<usize> = None;
+            for (i, t) in self.items.iter().enumerate() {
+                if t.deadline <= now && best.is_none_or(|b| t.deadline < self.items[b].deadline) {
+                    best = Some(i);
+                }
+            }
+            let i = best?;
+            let t = self.items[i];
+            if t.period > 0 {
+                self.items[i].deadline = t.deadline.saturating_add(t.period);
+            } else {
+                self.items.remove(i);
+            }
+            Some(t)
+        }
+    }
+
+    #[test]
+    fn random_operations_match_model() {
+        let mut q = TimerQueue::new();
+        let mut m = Model::default();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut now = 0u64;
+        for step in 0..20_000u32 {
+            match rand() % 7 {
+                // Сроки из узкого окна: равных дедлайнов много — проверяется порядок.
+                0..=2 => {
+                    let (d, s) = (now + rand() % 8, rand() % 3);
+                    let p = if rand() % 5 == 0 { 1 + rand() % 4 } else { 0 };
+                    match q.insert(d, s, p, step) {
+                        Ok(id) => m.items.push(Timer { id, deadline: d, slack: s, period: p, payload: step }),
+                        Err(Full) => assert_eq!(m.items.len(), CAPACITY),
+                    }
+                }
+                3 if !m.items.is_empty() => {
+                    let i = (rand() % m.items.len() as u64) as usize;
+                    let id = m.items.remove(i).id;
+                    assert!(q.cancel(id));
+                    assert!(!q.cancel(id), "второй раз — нечего снимать");
+                }
+                4 => {
+                    let k = rand() % 5;
+                    let before = m.items.len();
+                    m.items.retain(|t| u64::from(t.payload) % 5 != k);
+                    let n = q.cancel_where(|&p| u64::from(p) % 5 == k);
+                    assert_eq!(n, before - m.items.len());
+                }
+                _ => {
+                    now += rand() % 4;
+                    loop {
+                        let (a, b) = (q.pop_expired(now), m.pop_expired(now));
+                        assert_eq!(a.map(|t| (t.id, t.deadline, t.payload)), b.map(|t| (t.id, t.deadline, t.payload)));
+                        if a.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            assert_eq!(q.len(), m.items.len());
+            assert_eq!(q.next_fire(), m.next_fire(), "шаг {step}");
+        }
     }
 
     #[test]

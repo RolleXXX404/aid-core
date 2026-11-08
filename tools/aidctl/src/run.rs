@@ -98,13 +98,28 @@ pub struct RunOptions {
 pub const QR_TRIGGER: &str = "@aid:qr ";
 pub const QR_STOP: &[&str] = &["@aid:reset", "aid.pause:", "Журнал — в ОЗУ", "PSCI SYSTEM_OFF"];
 
-/// Снимки экрана для журнала QR-кодами: каталог `dir` (пересоздаётся) и сокет монитора в нём.
+/// Сокет монитора QEMU для каталога снимков `dir`: в нём самом, а если путь не влезает в
+/// `sun_path` (108 байт с завершающим нулём — QEMU тогда не запускается; так бывает у глубокого
+/// worktree) — во временном каталоге `tmp`, с номером процесса `pid` и именем каталога.
+fn monitor_socket(dir: &Path, tmp: &Path, pid: u32) -> PathBuf {
+    let inside = dir.join("monitor.sock");
+    if inside.as_os_str().len() < 108 {
+        return inside;
+    }
+    let name = dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    tmp.join(format!("aidctl-{pid}-{name}.sock"))
+}
+
+/// Снимки экрана для журнала QR-кодами: каталог `dir` (пересоздаётся) и сокет монитора
+/// (`monitor_socket`).
 pub fn qr_screens(dir: &Path) -> qemu::Screens {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::create_dir_all(dir);
+    let socket = monitor_socket(dir, &std::env::temp_dir(), std::process::id());
+    let _ = std::fs::remove_file(&socket);
     qemu::Screens {
         dir: dir.to_path_buf(),
-        socket: dir.join("monitor.sock"),
+        socket,
         trigger: QR_TRIGGER,
         stop: QR_STOP,
         every: std::time::Duration::from_millis(700),
@@ -1010,6 +1025,26 @@ pub fn check_console(root: &Path, console: &Option<(PathBuf, PathBuf)>, r: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_socket_fits_sun_path() {
+        let tmp = Path::new("/tmp");
+        // Короткий корень (основное дерево) — сокет в каталоге снимков.
+        let short = Path::new("/home/u/AID Core/target/aidctl/qr-uefi-qr");
+        assert_eq!(monitor_socket(short, tmp, 7), short.join("monitor.sock"));
+        // Глубокий worktree: путь в каталоге длиннее sun_path (108 байт с нулём) — сокет во
+        // временном каталоге, с номером процесса и именем каталога.
+        let long = Path::new(
+            "/home/miku7/projects/AID Core/.claude/worktrees/agent-a6c8af15e85fafde8/target/aidctl/qr-uefi-qr",
+        );
+        let s = monitor_socket(long, tmp, 7);
+        assert_eq!(s, Path::new("/tmp/aidctl-7-qr-uefi-qr.sock"));
+        assert!(s.as_os_str().len() < 108);
+        // Ровно на пределе: 107 байт — ещё в каталоге, 108 — уже нет.
+        let edge = |n: usize| PathBuf::from(format!("/{}", "d".repeat(n - "/monitor.sock".len() - 1)));
+        assert_eq!(monitor_socket(&edge(107), tmp, 1), edge(107).join("monitor.sock"));
+        assert_ne!(monitor_socket(&edge(108), tmp, 1), edge(108).join("monitor.sock"));
+    }
 
     #[test]
     fn levels_and_args() {

@@ -33,10 +33,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use aid_abi::Error;
 use aid_abi::ipc::MsgInfo;
-use aid_cap::{Cap, CapError, Handle, ObjKind, Objects, Rights};
+use aid_cap::{Cap, Handle, ObjKind, Objects, Rights};
 
 use crate::arch::TrapFrame;
-use crate::cap::{self, OBJECTS};
+use crate::cap;
 use crate::lock::SpinLock;
 use crate::process::Ident;
 use crate::ring::{self, NoBuffer, Origin, Outcome};
@@ -352,13 +352,11 @@ pub fn check(pid: u32, msg: &Msg) -> Result<(), Error> {
     }
     let words = &msg.words[msg.cap_words()];
     let mut cs = cspace(pid).ok_or(Error::Internal)?.lock();
-    let mut objs = OBJECTS.lock();
+    // Без копии capability и без `OBJECTS` у capability без цепочки отзыва (AID Labs, H19).
+    let mut objs = cap::LazyObjects::new();
     for (i, &w) in words.iter().enumerate() {
         let h = Handle::from_raw(w).ok_or(Error::InvalidHandle)?;
-        let c = cs.resolve(h, &mut *objs).map_err(cap::to_abi)?;
-        if !c.rights.contains(Rights::TRANSFER) {
-            return Err(cap::to_abi(CapError::AccessDenied));
-        }
+        cs.check(h, Rights::TRANSFER, &mut objs).map_err(cap::to_abi)?;
         if words[..i].contains(&w) {
             return Err(Error::InvalidArgs);
         }
@@ -378,35 +376,45 @@ fn give(from: Ident, to: Ident, msg: &mut Msg) {
     if msg.info.caps == 0 {
         return;
     }
-    let orig = *msg;
     let range = msg.cap_words();
     let n = range.len();
-    let mut caps = [Cap::NULL; aid_abi::ipc::CAPS_MAX as usize];
-    let took = n <= caps.len() && hide_caps(from, &orig.words[range.clone()], &mut caps[..n]);
+    // Только номера capabilities отправителя, а не всё сообщение: при отказе `strip` обнулит их
+    // слова (и номера, которые успела записать вставка), прочие слова вставка не трогает. Копии
+    // capabilities — `Option`: пустой массив — без заполнения 4 × `Cap` (AID Labs, H19).
+    let mut handles = [0u64; CAPS];
+    let mut caps: [Option<Cap>; CAPS] = [None; CAPS];
+    let took = n <= CAPS && {
+        for (h, &w) in handles.iter_mut().zip(&msg.words[range.clone()]) {
+            *h = w;
+        }
+        hide_caps(from, &handles[..n], &mut caps[..n])
+    };
     if took && insert_caps(to, &caps[..n], &mut msg.words[range]) {
         return;
     }
     if took {
-        let mut objs = OBJECTS.lock();
-        for c in &caps[..n] {
+        let mut objs = cap::LazyObjects::new();
+        for c in caps[..n].iter().flatten() {
             objs.release(c.obj);
         }
         drop(objs);
-        unhide(from, &orig);
+        unhide_handles(from, &handles[..n]);
     }
-    *msg = orig;
     msg.strip();
 }
 
+/// Capabilities в сообщении не больше.
+const CAPS: usize = aid_abi::ipc::CAPS_MAX as usize;
+
 /// Скрыть capabilities `words` у отправителя — все или ни одной — и взять на их объекты по
 /// ссылке для копий.
-fn hide_caps(from: Ident, words: &[u64], caps: &mut [Cap]) -> bool {
+fn hide_caps(from: Ident, words: &[u64], caps: &mut [Option<Cap>]) -> bool {
     with_cspace(from, |cs| {
-        let mut objs = OBJECTS.lock();
+        let mut objs = cap::LazyObjects::new();
         for (k, &w) in words.iter().enumerate() {
             // Повтор не найдётся: первый такой же номер уже скрыт.
-            match cs.hide(handle_of(w), Rights::TRANSFER, &mut *objs) {
-                Ok(c) => caps[k] = c,
+            match cs.hide(handle_of(w), Rights::TRANSFER, &mut objs) {
+                Ok(c) => caps[k] = Some(c),
                 Err(_) => {
                     for &u in &words[..k] {
                         cs.unhide(handle_of(u));
@@ -415,7 +423,7 @@ fn hide_caps(from: Ident, words: &[u64], caps: &mut [Cap]) -> bool {
                 }
             }
         }
-        for c in caps.iter() {
+        for c in caps.iter().flatten() {
             objs.retain(c.obj);
         }
         true
@@ -424,7 +432,7 @@ fn hide_caps(from: Ident, words: &[u64], caps: &mut [Cap]) -> bool {
 }
 
 /// Положить копии `caps` в CSpace процесса `to` — все или ни одной; их номера — в `words`.
-fn insert_caps(to: Ident, caps: &[Cap], words: &mut [u64]) -> bool {
+fn insert_caps(to: Ident, caps: &[Option<Cap>], words: &mut [u64]) -> bool {
     let Some(p) = process::get(to.pid) else {
         return false;
     };
@@ -434,10 +442,10 @@ fn insert_caps(to: Ident, caps: &[Cap], words: &mut [u64]) -> bool {
         return false;
     }
     for (k, c) in caps.iter().enumerate() {
-        match cs.insert(*c) {
-            Ok(h) => words[k] = h.raw(),
+        match c.map(|c| cs.insert(c)) {
+            Some(Ok(h)) => words[k] = h.raw(),
             // Место проверено выше; на всякий случай — откат вставленного.
-            Err(_) => {
+            _ => {
                 for &w in &words[..k] {
                     let _ = cs.remove(handle_of(w));
                 }
@@ -450,8 +458,13 @@ fn insert_caps(to: Ident, caps: &[Cap], words: &mut [u64]) -> bool {
 
 /// Отправителю снова видны capabilities сообщения `orig` (скрытые `give`).
 fn unhide(from: Ident, orig: &Msg) {
+    unhide_handles(from, &orig.words[orig.cap_words()]);
+}
+
+/// Отправителю снова видны capabilities с номерами `handles` (скрытые `give`).
+fn unhide_handles(from: Ident, handles: &[u64]) {
     with_cspace(from, |cs| {
-        for &w in &orig.words[orig.cap_words()] {
+        for &w in handles {
             cs.unhide(handle_of(w));
         }
     });
@@ -464,9 +477,9 @@ fn commit(from: Ident, orig: &Msg, out: &Msg) {
         return;
     }
     with_cspace(from, |cs| {
-        let mut objs = OBJECTS.lock();
+        let mut objs = cap::LazyObjects::new();
         for &w in &orig.words[orig.cap_words()] {
-            cs.drop_hidden(handle_of(w), &mut *objs);
+            cs.drop_hidden(handle_of(w), &mut objs);
         }
     });
 }
@@ -479,7 +492,7 @@ fn abort(from: Ident, to: Ident, orig: &Msg, out: &Msg) {
         return;
     }
     with_cspace(to, |cs| {
-        let mut objs = OBJECTS.lock();
+        let mut objs = cap::LazyObjects::new();
         for &w in &out.words[out.cap_words()] {
             if let Ok(c) = cs.remove(handle_of(w)) {
                 objs.release(c.obj);
@@ -861,16 +874,19 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<*mut TrapFram
     }
     // Сервер держит обработчик на каждом ЦП-ядре (11.1): вызов берёт ждущего на ЦП-ядре
     // клиента, где бы он ни стоял в очереди (из ждущих там — последний пришедший, LIFO).
-    let r = q.receivers.find(|r| home(r) == Some(here.index()))?;
+    // Найденного отцепляем по его предшественнику, без второго прохода: очередь под той же
+    // блокировкой и занята заёмом `found` (AID Labs, H13).
+    let found = q.receivers.find_mut(|r| home(r) == Some(here.index()))?;
+    let r = found.id();
     let rt = thread::get(r)?;
     if !process::is_alive(rt.process.load(Ordering::Relaxed)) {
         return None;
     }
     let mut rc = wait::claim_local(r, wait::RECV)?;
-    q.receivers.remove(r);
+    found.unlink();
     drop(q);
     // Получатель наш — дальше без отказов.
-    crate::trace::trace!(ipc::call { client: me, endpoint: obj.id, fast: 1u8 });
+    crate::trace::trace!(here => ipc::call { client: me, endpoint: obj.id, fast: 1u8 });
     let words = message_words(frame);
     deliver(rc.frame(), &Msg { info, words }, badge);
     let link = Link::new(me, wait::prepare(me, wait::REPLY, obj.id));
@@ -916,7 +932,7 @@ pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<*mut Tr
     // Клиент наш — дальше без отказов. Ответ — из регистров сервера, пока сервер не встал
     // в очередь получателей (тогда его кадр может забрать отправитель с другого ЦП-ядра).
     t.reply_to.store(Link::NONE.0, Ordering::Release);
-    crate::trace::trace!(ipc::reply { server: me, client, fast: 1u8 });
+    crate::trace::trace!(here => ipc::reply { server: me, client, fast: 1u8 });
     let words = message_words(frame);
     deliver(cc.frame(), &Msg { info, words }, 0);
     wait::prepare(me, wait::RECV, obj.id);

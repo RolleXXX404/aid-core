@@ -107,8 +107,7 @@ impl Mapper {
     fn leaf_entry<S: TableStore>(&self, store: &S, va: u64) -> Option<(u64, usize, u32, u64)> {
         let g = self.granule;
         let mut table = self.root;
-        for level in g.start_level(self.va_bits)..=3 {
-            let idx = g.index(va, level, self.va_bits);
+        for (level, idx) in g.walk(va, self.va_bits) {
             let d = store.read(table, idx);
             if !pte::is_valid(d) {
                 return None;

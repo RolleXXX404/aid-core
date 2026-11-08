@@ -94,6 +94,11 @@ global_asm!(
     MAX_CORES = const crate::smp::MAX_CORES,
 );
 
+// memcpy и memset ядра — парами ldp/stp, доступы выровнены по размеру (годятся и до MMU):
+// сильные символы вместо слабых обобщённых из compiler_builtins (AID Labs, H22). Проверка —
+// самопроверка `mem` (selftest.rs).
+global_asm!(include_str!("mem.S"));
+
 // Сохранение и восстановление FP/SIMD (раздел 6.5). Ядро собрано softfloat и само этих
 // регистров не трогает; инструкции разрешены только здесь.
 global_asm!(

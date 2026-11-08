@@ -77,6 +77,22 @@ pub fn run() {
             ),
         }
     }
+    if tests & bootargs::SELFTEST_MEM != 0 {
+        let result = mem_check();
+        match result {
+            Ok(()) => kprintln!(
+                "Самопроверка mem: memcpy и memset ядра совпали с эталоном на всех сдвигах и длинах"
+            ),
+            Err(why) => kprintln!("Самопроверка mem: ОШИБКА — {why}"),
+        }
+        match result {
+            Ok(()) => kprintln!("@aid:selftest name=mem result=ok"),
+            Err(why) => kprintln!(
+                "@aid:selftest name=mem result=fail reason={}",
+                Quoted(why)
+            ),
+        }
+    }
     if tests & bootargs::SELFTEST_IRQ != 0 {
         match irq_check() {
             Ok(late_us) => {
@@ -516,6 +532,69 @@ fn selftest_panic() -> ! {
 
 /// Блоки разных порядков: узор в первом и последнем слове каждого (настоящая память,
 /// без пересечений), списание с пула, возврат, двойное освобождение, инварианты.
+/// Буфер самопроверки `mem`: выровнен, чтобы сдвиги 0..7 дали все остатки по модулю 8.
+#[repr(C, align(16))]
+struct MemBuf([u8; MEM_BUF]);
+const MEM_BUF: usize = 512;
+/// Охранный байт вокруг области: копия и заполнение его не трогают.
+const MEM_GUARD: u8 = 0xa5;
+/// Длины сверх 0..=40: около пар `ldp/stp` (64, 128) и длинная.
+const MEM_LONG: [usize; 7] = [63, 64, 65, 127, 128, 129, 300];
+
+/// Первые `n` байт — охранные.
+fn mem_guard(buf: &mut [u8; MEM_BUF], n: usize) {
+    for b in buf.iter_mut().take(n) {
+        *b = MEM_GUARD;
+    }
+}
+
+/// Первые `n` байт совпали с `want(i)`.
+fn mem_verify(buf: &[u8; MEM_BUF], n: usize, want: impl Fn(usize) -> u8) -> bool {
+    buf.iter().take(n).enumerate().all(|(i, &b)| b == want(i))
+}
+
+/// Самопроверка `mem` (AID Labs, H22): memcpy и memset ядра (`arch/mem.S`) — против эталона
+/// на всех сдвигах приёмника и источника (0..7: выровненный путь, побайтная голова и сборка
+/// сдвигами) и длинах 0..=40 и `MEM_LONG`; байты за областью не тронуты. Копия и заполнение
+/// с длиной, известной только при исполнении, — вызовы `memcpy` и `memset`.
+fn mem_check() -> Result<(), &'static str> {
+    let mut src = MemBuf([0; MEM_BUF]);
+    let mut dst = MemBuf([0; MEM_BUF]);
+    for (i, b) in src.0.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(131).wrapping_add(7);
+    }
+    let src = src;
+    for len in (0..=40).chain(MEM_LONG) {
+        // Длина — значение времени исполнения: иначе компилятор встроил бы копию сам.
+        let len = core::hint::black_box(len);
+        for d in 0..8 {
+            let (end, window) = (d + len, d + len + 16);
+            mem_guard(&mut dst.0, window);
+            let c = (len as u8) ^ 0x3c;
+            dst.0[d..end].fill(c);
+            let set = |i: usize| if (d..end).contains(&i) { c } else { MEM_GUARD };
+            if !mem_verify(&dst.0, window, set) {
+                return Err("memset: байт не тот или задет соседний");
+            }
+            for s in 0..8 {
+                mem_guard(&mut dst.0, window);
+                dst.0[d..end].copy_from_slice(&src.0[s..s + len]);
+                let copied = |i: usize| {
+                    if (d..end).contains(&i) {
+                        src.0[s + i - d]
+                    } else {
+                        MEM_GUARD
+                    }
+                };
+                if !mem_verify(&dst.0, window, copied) {
+                    return Err("memcpy: байт не тот или задет соседний");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn frames_check() -> Result<(), &'static str> {
     let pool = frames::get().kernel_pool;
     let shift = frames::get().shift;

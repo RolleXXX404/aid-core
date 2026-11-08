@@ -273,3 +273,28 @@ fn mutational_fuzz_reader_never_panics() {
         }
     });
 }
+
+#[test]
+fn writer_cursor_matches_reader_offsets() {
+    // Писатель ядра адресует записи без деления: смещения — те же, что у читателя, на всех
+    // раскладках, которые даёт `fit`, и для номеров далеко за кругом кольца.
+    for cores in [1usize, 2, 3, 12, 64, 128] {
+        for max in [64 << 10, 256 << 10, 2 << 20] {
+            let Some(l) = Layout::fit(cores, max) else {
+                continue;
+            };
+            let last = u64::from(l.records) - 1;
+            for core in [0, cores / 2, cores - 1] {
+                let r = l.ring(core).expect("записей — степень двойки, ЦП-ядро в раскладке");
+                for index in [0u64, 1, 15, 16, last, last + 1, 1 << 40, u64::MAX] {
+                    assert_eq!(r.record(index), l.record(core, index), "{l:?} {core} {index}");
+                }
+            }
+            // ЦП-ядра вне раскладки — кольца нет.
+            assert!(l.ring(cores).is_none());
+        }
+    }
+    // Не степень двойки (раскладку собрали руками) — кольца нет.
+    assert!(Layout { cores: 1, records: 1000 }.ring(0).is_none());
+    assert!(Layout { cores: 1, records: 0 }.ring(0).is_none());
+}

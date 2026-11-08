@@ -47,6 +47,11 @@ impl Clock {
     /// Наносекунды → тики (с округлением вверх: таймер не сработает раньше срока; при
     /// частоте выше 1 ГГц огромный срок насыщается, а не обрезается до малого).
     pub const fn ticks(&self, ns: u64) -> u64 {
+        // Произведение помещается в u64 (сроки до минут при частотах до ГГц) — аппаратное
+        // деление; иначе — точная формула u128 (вызов деления на ≈100 инструкций; AID Labs H17).
+        if let Some(p) = ns.checked_mul(self.freq) {
+            return p.div_ceil(1_000_000_000);
+        }
         let t = (ns as u128 * self.freq as u128).div_ceil(1_000_000_000);
         if t > u64::MAX as u128 {
             u64::MAX
@@ -82,5 +87,34 @@ mod tests {
         assert_eq!(g.ns(u64::MAX), u64::MAX);
         let fast = Clock::new(2_000_000_000);
         assert_eq!(fast.ticks(u64::MAX), u64::MAX, "насыщение, а не обрезка");
+    }
+
+    /// Прежняя формула (деление u128): быстрый путь обязан давать то же до бита.
+    fn ticks_u128(freq: u64, ns: u64) -> u64 {
+        let t = (ns as u128 * freq as u128).div_ceil(1_000_000_000);
+        u64::try_from(t).unwrap_or(u64::MAX)
+    }
+
+    #[test]
+    fn ticks_match_wide_formula() {
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for freq in [1, 19_200_000, 24_000_000, 62_500_000, 1_000_000_000, 2_000_000_000, 3_999_999_999] {
+            let c = Clock::new(freq);
+            // Граница быстрого пути: произведение ровно у предела u64 и сразу за ним.
+            let edge = u64::MAX / freq;
+            for ns in [0, 1, 999_999_999, 1_000_000_000, edge - 1, edge, edge.saturating_add(1), u64::MAX] {
+                assert_eq!(c.ticks(ns), ticks_u128(freq, ns), "{freq} {ns}");
+            }
+            for _ in 0..20_000 {
+                let ns = rand() >> (rand() % 64);
+                assert_eq!(c.ticks(ns), ticks_u128(freq, ns), "{freq} {ns}");
+            }
+        }
     }
 }

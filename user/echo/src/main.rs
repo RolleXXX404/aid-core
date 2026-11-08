@@ -22,6 +22,9 @@ const LABEL_CAPS: u32 = 0xffff_0003;
 const LABEL_KEEP: u32 = 0xffff_0004;
 /// Занять свою CSpace копиями журнала до отказа; x1 ответа — сколько копий вышло.
 const LABEL_FILL: u32 = 0xffff_0005;
+/// Вернуть пришедшие capabilities ответом сразу, ничего с ними не делая: круг замера обычного
+/// пути IPC с переносом (AID Labs).
+const LABEL_BOUNCE: u32 = 0xffff_0006;
 
 /// Пришедшие capabilities: сколько и каких типов (биты `1 << obj`). Уведомлению с номером
 /// `i` среди них — сигнал `1 << i`: так видно, что объект в руках сервера тот самый.
@@ -83,6 +86,15 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 let mut w = [n as u64, kinds, 0, 0, 0, 0, 0];
                 w[2..2 + back].copy_from_slice(&r.w[at..at + back]);
                 r = ipc_caps(sys::IPC_REPLY_RECV, ep, label + 1, 2, back as u8, w);
+            }
+            LABEL_BOUNCE => {
+                let at = usize::from(r.words()).min(r.w.len());
+                let n = usize::from(r.caps())
+                    .min(r.w.len() - at)
+                    .min(usize::from(aid_abi::ipc::CAPS_MAX));
+                let mut w = [0u64; 7];
+                w[..n].copy_from_slice(&r.w[at..at + n]);
+                r = ipc_caps(sys::IPC_REPLY_RECV, ep, LABEL_BOUNCE + 1, 0, n as u8, w);
             }
             LABEL_FILL => {
                 let mut n = 0;

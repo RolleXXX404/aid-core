@@ -32,6 +32,27 @@ const W0: u64 = WEIGHT_DEFAULT as u64;
 /// Когда `V` перерастает этот порог, виртуальное время сдвигается к нулю.
 const REBASE_AT: u64 = 1 << 62;
 
+/// `a · b / d` с насыщением: произведение помещается в u64 (для `ns · W0` — до 2^54 нс) —
+/// аппаратное деление, иначе точная формула u128 (её деление — вызов на ≈100 инструкций; AID
+/// Labs H18). Результат тот же до бита.
+#[inline]
+fn mul_div_sat(a: u64, b: u64, d: u64) -> u64 {
+    match a.checked_mul(b) {
+        Some(p) => p / d,
+        None => u64::try_from(u128::from(a) * u128::from(b) / u128::from(d)).unwrap_or(u64::MAX),
+    }
+}
+
+/// `n / d`, младшие 64 бита частного (как `as u64`): `n` помещается в u64 — аппаратное деление
+/// (AID Labs H18).
+#[inline]
+fn div_wide(n: u128, d: u64) -> u64 {
+    match u64::try_from(n) {
+        Ok(n) => n / d,
+        Err(_) => (n / u128::from(d)) as u64,
+    }
+}
+
 /// Сущность планирования. Нулевая — пустая: вне очереди, вес не задан.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entity {
@@ -99,8 +120,7 @@ impl Entity {
 
     /// Виртуальное время за `ns` реального исполнения.
     fn vdelta(&self, ns: u64) -> u64 {
-        let v = u128::from(ns) * u128::from(W0) / u128::from(self.weight);
-        u64::try_from(v).unwrap_or(u64::MAX)
+        mul_div_sat(ns, W0, u64::from(self.weight))
     }
 
     /// Предел отставания: два среза, в единицах `w · v`.
@@ -157,7 +177,7 @@ impl RunQueue {
         if self.sum_w == 0 {
             self.idle_v
         } else {
-            (self.sum_wv / u128::from(self.sum_w)) as u64
+            div_wide(self.sum_wv, self.sum_w)
         }
     }
 
@@ -292,8 +312,7 @@ impl RunQueue {
     pub fn slice_left_ns(&self, store: &impl Store, id: u32) -> u64 {
         let e = store.entity(id);
         let dv = e.deadline.saturating_sub(e.vruntime);
-        let ns = u128::from(dv) * u128::from(e.weight) / u128::from(W0);
-        u64::try_from(ns).unwrap_or(u64::MAX)
+        mul_div_sat(dv, u64::from(e.weight), W0)
     }
 
     /// Вытесняет ли поставленная в очередь `new` исполняемую `curr`: `new` подходит и
@@ -567,6 +586,43 @@ mod tests {
         let first = rq.pick(&s).unwrap();
         rq.yield_entity(&mut s, first);
         assert_ne!(rq.pick(&s), Some(first), "уступивший не выбран снова");
+    }
+
+    /// Прежние формулы (деление u128): быстрые пути обязаны давать то же до бита.
+    fn mul_div_u128(a: u64, b: u64, d: u64) -> u64 {
+        u64::try_from(u128::from(a) * u128::from(b) / u128::from(d)).unwrap_or(u64::MAX)
+    }
+
+    #[test]
+    fn arithmetic_matches_wide_formulas() {
+        let mut seed = 0xdead_beef_cafe_f00du64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let edge = u64::MAX / W0;
+        for (a, b, d) in [
+            (0, W0, 1),
+            (edge, W0, 16),
+            (edge + 1, W0, 16),
+            (u64::MAX, W0, u64::from(WEIGHT_MIN)),
+            (u64::MAX, u64::from(WEIGHT_MAX), W0),
+        ] {
+            assert_eq!(mul_div_sat(a, b, d), mul_div_u128(a, b, d), "{a} {b} {d}");
+        }
+        for _ in 0..50_000 {
+            let a = rand() >> (rand() % 64);
+            let b = [W0, u64::from(WEIGHT_MIN), u64::from(WEIGHT_MAX), rand() % 70_000 + 1][(rand() % 4) as usize];
+            let d = [W0, u64::from(WEIGHT_MIN), u64::from(WEIGHT_MAX), rand() % 70_000 + 1][(rand() % 4) as usize];
+            assert_eq!(mul_div_sat(a, b, d), mul_div_u128(a, b, d), "{a} {b} {d}");
+            let n = (u128::from(rand()) << (rand() % 65)) | u128::from(rand());
+            let w = rand() >> (rand() % 64) | 1;
+            assert_eq!(div_wide(n, w), (n / u128::from(w)) as u64, "{n} {w}");
+        }
+        assert_eq!(div_wide(u128::from(u64::MAX), 1), u64::MAX);
+        assert_eq!(div_wide(u128::from(u64::MAX) + 1, 2), 1 << 63);
     }
 
     #[test]

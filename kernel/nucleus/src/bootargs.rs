@@ -35,6 +35,8 @@ pub const SELFTEST_PORTS: u32 = 1 << 12;
 pub const SELFTEST_LOCKRANK: u32 = 1 << 13;
 /// Заказанная взаимоблокировка: очередь блокировки стоит — детектор обязан паниковать.
 pub const SELFTEST_DEADLOCK: u32 = 1 << 14;
+/// memcpy и memset ядра (arch/mem.S) против эталона на всех сдвигах и длинах (AID Labs H22).
+pub const SELFTEST_MEM: u32 = 1 << 15;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -49,10 +51,16 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_STACKGUARD
     | SELFTEST_PORTS
     | SELFTEST_LOCKRANK
-    | SELFTEST_DEADLOCK;
+    | SELFTEST_DEADLOCK
+    | SELFTEST_MEM;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
-const SELFTEST_DEFAULT: u32 =
-    SELFTEST_BRK | SELFTEST_FRAMES | SELFTEST_IRQ | SELFTEST_TIMERS | SELFTEST_SMP | SELFTEST_PORTS;
+const SELFTEST_DEFAULT: u32 = SELFTEST_BRK
+    | SELFTEST_FRAMES
+    | SELFTEST_MEM
+    | SELFTEST_IRQ
+    | SELFTEST_TIMERS
+    | SELFTEST_SMP
+    | SELFTEST_PORTS;
 /// `aid.cpumap=off` (отладочное ядро): `cpu-map` из DT не брать — кластеры по MPIDR
 /// (`aid_hwgraph::topology`): так QEMU, всегда дающий `cpu-map`, проверяет запасной путь.
 const CPUMAP_OFF: u32 = 1 << 23;
@@ -117,6 +125,7 @@ pub fn parse(args: &str) {
                         "ports" => SELFTEST_PORTS,
                         "lockrank" => SELFTEST_LOCKRANK,
                         "deadlock" => SELFTEST_DEADLOCK,
+                        "mem" => SELFTEST_MEM,
                         "none" | "" => 0,
                         other => {
                             kprintln!("Предупреждение: неизвестная самопроверка «{other}»");

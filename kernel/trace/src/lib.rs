@@ -255,6 +255,19 @@ impl Layout {
         HEADER + core * self.stride() + (index % u64::from(self.records)) as usize * RECORD
     }
 
+    /// Адресация записей кольца ЦП-ядра `core` для писателя (ядро): без деления на число
+    /// записей. `None` — ЦП-ядра нет в раскладке или записей не степень двойки (такую
+    /// раскладку `fit` не даёт, `from_header` не принимает).
+    pub fn ring(&self, core: usize) -> Option<RingAddr> {
+        if core >= self.cores || !self.records.is_power_of_two() {
+            return None;
+        }
+        Some(RingAddr {
+            base: HEADER + core * self.stride(),
+            mask: u64::from(self.records) - 1,
+        })
+    }
+
     /// Смещение слова `field` (`hdr::CTL_*`) блока управления ЦП-ядра.
     pub fn ctl(&self, core: usize, field: usize) -> usize {
         hdr::CTL + core * hdr::CTL_SIZE + field
@@ -290,6 +303,24 @@ impl Layout {
             && words.load(hdr::DATA)? == HEADER as u64
             && words.load(hdr::STRIDE)? == l.stride() as u64;
         sane.then_some((l, words.load(hdr::FREQ)?))
+    }
+}
+
+/// Адресация записей кольца одного ЦП-ядра писателем (`Layout::ring`): те же смещения, что
+/// `Layout::record`, — маской вместо деления (горячий путь записи, AID Labs H12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingAddr {
+    /// Смещение записи 0 кольца.
+    pub base: usize,
+    /// Записей в кольце − 1 (записей — степень двойки).
+    pub mask: u64,
+}
+
+impl RingAddr {
+    /// Смещение записи `index` (как `Layout::record`).
+    #[inline(always)]
+    pub fn record(&self, index: u64) -> usize {
+        self.base + (index & self.mask) as usize * RECORD
     }
 }
 

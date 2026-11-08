@@ -214,36 +214,30 @@ pub fn commit(id: u32, bytes: u64, out: &mut [usize]) -> Result<usize, Error> {
     Ok(n)
 }
 
-/// Закреплённый объект памяти, доступный ядру словами (буферы трассировки, ADR 053): все
-/// страницы выделены (`commit`), объект держится ссылкой, которую `wire` берёт и никогда не
-/// отдаёт, — страницы живут, пока живёт ядро. Слова — только атомарные: тот же объект
-/// отображается в EL0 (только чтение), и его могут читать другие ЦП-ядра.
+/// Закреплённый объект памяти, доступный ядру словами (буферы трассировки, ADR 053): страницы
+/// — один пробег смежных кадров (`wire`), объект держится ссылкой, которую `wire` берёт и
+/// никогда не отдаёт, — страницы живут, пока живёт ядро. Смежность даёт адрес слова без
+/// поиска страницы: запись самописца на горячем пути IPC — база плюс смещение (AID Labs, H12).
+/// Слова — только атомарные: тот же объект отображается в EL0 (только чтение), и его могут
+/// читать другие ЦП-ядра.
 pub struct Wired {
-    /// Кадр-таблица объекта (физический адрес): адреса страниц в ней не меняются, пока объект
-    /// жив, а он жив всегда.
-    table: u64,
+    /// Адрес первого байта объекта в линейном отображении.
+    base: usize,
     len: usize,
-    shift: u32,
 }
 
 impl Wired {
-    /// Строка из 8 слов по смещению `off` (выровнено на 64 и внутри объекта): строка не
-    /// пересекает страницу (страница — не меньше 4 КиБ).
+    /// Строка из 8 слов по смещению `off` (выровнено на 64 и внутри объекта).
+    #[inline(always)]
     pub fn line(&self, off: usize) -> Option<&'static [AtomicU64; 8]> {
         if !off.is_multiple_of(64) || off.checked_add(64)? > self.len {
             return None;
         }
-        // SAFETY: ячейка кадра-таблицы закреплённого объекта (индекс — внутри закреплённых
-        // страниц); `wire` выделил все эти страницы, и адреса в таблице больше не меняются.
-        let pa = unsafe { slot(self.table, off >> self.shift).read_volatile() };
-        if pa == 0 {
-            return None;
-        }
-        let va = mm::phys_to_virt(pa as usize) + (off & ((1usize << self.shift) - 1));
-        // SAFETY: страница выделена и живёт, пока жив объект, а он закреплён навсегда; адрес — в
-        // линейном отображении ядра (RW, Normal WB), выровнен на 64, строка целиком в странице;
-        // к памяти обращаются только атомарно (ядро и читатели в EL0).
-        Some(unsafe { &*(va as *const [AtomicU64; 8]) })
+        // SAFETY: страницы объекта — смежные кадры, выделенные `wire` и живущие, пока жив объект,
+        // а он закреплён навсегда; адрес — в линейном отображении ядра (RW, Normal WB),
+        // выровнен на 64, строка целиком внутри объекта; к памяти обращаются только атомарно
+        // (ядро и читатели в EL0).
+        Some(unsafe { &*((self.base + off) as *const [AtomicU64; 8]) })
     }
 
     /// Слово по смещению `off` (выровнено на 8, внутри объекта).
@@ -255,10 +249,12 @@ impl Wired {
     }
 }
 
-/// Закрепить первые `bytes` байт объекта `id` (`bytes` кратно 64): выделить страницы и взять
-/// ссылку, которую ядро не отдаёт.
+/// Закрепить первые `bytes` байт объекта `id` (`bytes` кратно 64), у которого ещё нет страниц:
+/// выделить их одним пробегом смежных кадров (`frames::alloc_run`, каждый кадр — свой, как у
+/// любого объекта) и взять ссылку, которую ядро не отдаёт. Смежных кадров нет — `NO_MEMORY`
+/// (буфер трассировки закрепляется при загрузке, сразу после запуска аллокатора кадров).
 pub fn wire(id: u32, bytes: u64) -> Result<Wired, Error> {
-    if !bytes.is_multiple_of(64) {
+    if !bytes.is_multiple_of(64) || bytes == 0 {
         return Err(Error::InvalidArgs);
     }
     let (size, _) = info(id)?;
@@ -266,15 +262,34 @@ pub fn wire(id: u32, bytes: u64) -> Result<Wired, Error> {
         return Err(Error::OutOfRange);
     }
     let g = granule();
-    for i in 0..bytes.div_ceil(g) as usize {
-        page(id, i)?;
-    }
+    let n = bytes.div_ceil(g) as usize;
+    let o = obj(id)?;
+    let pa = {
+        let _g = o.lock.lock();
+        let table = o.table.load(Ordering::Relaxed);
+        // SAFETY: ячейки кадра-таблицы живого объекта (индексы — меньше его страниц: `bytes` не
+        // больше размера); читаем под блокировкой выделения страниц.
+        if (0..n).any(|i| unsafe { slot(table, i).read_volatile() } != 0) {
+            return Err(Error::BadState);
+        }
+        let pa = frames::alloc_run(n as u64, frames::get().kernel_pool)
+            .map_err(|_| Error::NoMemory)?;
+        // SAFETY: пробег из `n` кадров только что выдан и отображён линейно (RW); ячейки
+        // кадра-таблицы — как выше, под блокировкой выделения.
+        unsafe {
+            core::ptr::write_bytes(mm::phys_to_virt(pa as usize) as *mut u8, 0, n * g as usize);
+            for i in 0..n {
+                slot(table, i).write_volatile(pa + i as u64 * g);
+            }
+        }
+        o.committed.fetch_add(n as u32, Ordering::Relaxed);
+        pa
+    };
     retain(id);
-    obj(id)?.wired.store(1, Ordering::Relaxed);
+    o.wired.store(1, Ordering::Relaxed);
     Ok(Wired {
-        table: obj(id)?.table.load(Ordering::Relaxed),
+        base: mm::phys_to_virt(pa as usize),
         len: bytes as usize,
-        shift: g.trailing_zeros(),
     })
 }
 

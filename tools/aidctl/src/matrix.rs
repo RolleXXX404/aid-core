@@ -122,7 +122,7 @@ const BASE: Case = Case {
     gic: 3,
     el2: true,
     level: None,
-    selftest: "brk,frames,irq,timers,smp,ports",
+    selftest: "brk,frames,mem,irq,timers,smp,ports",
     append: "",
     expect: &[],
     crash_symbol: None,
@@ -507,7 +507,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "smmu-edu",
         smp: 2,
-        selftest: "brk,frames,irq,timers,smp,ports,smmu",
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
         smmu: true,
         expect: &[
             (
@@ -547,7 +547,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "smmu-shared-sid",
         smp: 2,
-        selftest: "brk,frames,irq,timers,smp,ports,smmu",
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
         smmu: true,
         edu_pair: true,
         debug_only: true,
@@ -585,7 +585,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "smmu-off",
         smp: 2,
-        selftest: "brk,frames,irq,timers,smp,ports",
+        selftest: "brk,frames,mem,irq,timers,smp,ports",
         smmu: true,
         append: "aid.smmu=off",
         expect: &[

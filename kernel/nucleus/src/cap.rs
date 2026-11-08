@@ -2,13 +2,14 @@
 //! отзыватели и аудит отказов (10.8). Логика прав — в крейте `aid-cap` (без unsafe).
 
 #![forbid(unsafe_code)]
+use core::cell::OnceCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use aid_abi::Error;
 use aid_cap::{CSpace, CapError, ObjKind, ObjRef, Objects, Revokers};
 
 use crate::arch::Nospec;
-use crate::lock::SpinLock;
+use crate::lock::{Guard, SpinLock};
 use crate::{channel, dev, ipc, ktimer, notify, process, ring, schedctx, thread, vm};
 
 /// Слотов в CSpace процесса. Пока плоская таблица; радикс-дерево (10.1) — когда
@@ -144,6 +145,54 @@ pub fn release_held(obj: ObjRef) {
 pub static OBJECTS: SpinLock<KernelObjects> =
     SpinLock::ranked(crate::lock::rank::OBJECTS, KernelObjects::new());
 
+/// Таблица объектов по требованию (AID Labs, H19): счётчики обычных объектов атомарны
+/// (`retain_object`/`release_object` — те же функции, что зовёт `KernelObjects`), а `OBJECTS`
+/// берётся, только когда нужна таблица отзывателей: эпоха звена цепочки отзыва или счётчик
+/// самого отзывателя. Взятая держится до конца, как держалась бы с начала. Порядок блокировок
+/// прежний — под CSpace: объявлять после заёма CSpace, чтобы `OBJECTS` отпускалась раньше неё.
+pub struct LazyObjects {
+    table: OnceCell<Guard<'static, KernelObjects>>,
+}
+
+impl LazyObjects {
+    pub const fn new() -> LazyObjects {
+        LazyObjects {
+            table: OnceCell::new(),
+        }
+    }
+
+    fn with_table<R>(&mut self, f: impl FnOnce(&mut KernelObjects) -> R) -> R {
+        if self.table.get().is_none() {
+            let _ = self.table.set(OBJECTS.lock());
+        }
+        match self.table.get_mut() {
+            Some(g) => f(g),
+            // Недостижимо: ячейку только что заполнили, а блокировку никто, кроме неё, не держит.
+            None => f(&mut OBJECTS.lock()),
+        }
+    }
+}
+
+impl Objects for LazyObjects {
+    fn retain(&mut self, obj: ObjRef) {
+        match obj.kind {
+            ObjKind::Revoker => self.with_table(|t| t.retain(obj)),
+            _ => retain_object(obj),
+        }
+    }
+
+    fn release(&mut self, obj: ObjRef) {
+        match obj.kind {
+            ObjKind::Revoker => self.with_table(|t| t.release(obj)),
+            _ => release_object(obj),
+        }
+    }
+
+    fn revoker_epoch(&self, id: u32) -> Option<u32> {
+        self.table.get_or_init(|| OBJECTS.lock()).revoker_epoch(id)
+    }
+}
+
 /// Счётчики аудита (10.8): отказы по причинам.
 pub struct Audit {
     pub invalid: AtomicU64,
@@ -218,6 +267,7 @@ pub fn defer_release(obj: ObjRef) {
     d.items[i] = obj;
     d.len += 1;
     DEFERRED_LEN.store(d.len, Ordering::Release);
+    note_pending();
 }
 
 /// Разбор с командами устройству и ожиданием (домен DMA, вектор прерывания) ждёт отложенной
@@ -232,6 +282,7 @@ pub static TEARDOWN_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// с `TEARDOWN_ACTIVE`: забравший отметку виден ждущему.
 pub fn note_teardown() {
     TEARDOWN.store(true, Ordering::SeqCst);
+    note_pending();
 }
 
 /// Забрать отметку отложенного разбора.
@@ -239,10 +290,28 @@ pub fn take_teardown() -> bool {
     TEARDOWN.swap(false, Ordering::SeqCst)
 }
 
-/// Ждут ли отложенные освобождения или разбор. Чтение отметки — подсказка (синхронизирует
-/// `swap`), поэтому Relaxed: горячий путь (AID Labs H9).
-pub fn deferred_pending() -> bool {
-    DEFERRED_LEN.load(Ordering::Acquire) != 0 || TEARDOWN.load(Ordering::Relaxed)
+/// Есть отложенная работа любого вида — освобождения, разбор (`note_teardown`), процессы-сироты
+/// (`process::release`): одна отметка на все, и проверка после каждого вызова и операции кольца
+/// — одно слово (AID Labs, H9 и H14). Писатель ставит её после своей записи (Release),
+/// разборщик снимает до разбора (`take_pending`, AcqRel): отметка бывает лишней (холостой
+/// разбор), но не теряется — запись, сделанная до снятой отметки, видна разбору.
+static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Отложенная работа поставлена (после её записи).
+pub fn note_pending() {
+    PENDING.store(true, Ordering::Release);
+}
+
+/// Ждёт ли отложенная работа. Подсказка (синхронизирует `take_pending`), поэтому Relaxed:
+/// горячий путь.
+#[inline(always)]
+pub fn work_pending() -> bool {
+    PENDING.load(Ordering::Relaxed)
+}
+
+/// Снять отметку перед разбором: всё, что поставлено до неё, разбор увидит.
+pub fn take_pending() -> bool {
+    PENDING.swap(false, Ordering::AcqRel)
 }
 
 /// Разобрать отложенные освобождения; звать без блокировок.

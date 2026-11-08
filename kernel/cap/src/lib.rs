@@ -535,6 +535,16 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
         Ok(self.slots[i].cap)
     }
 
+    /// Дескриптор жив, не отозван и даёт права `need` — без копии самой capability (посылка
+    /// IPC проверяет capabilities сообщения, забирает их доставка; AID Labs H19).
+    pub fn check(&mut self, h: Handle, need: Rights, objs: &mut impl Objects) -> Result<(), CapError> {
+        let i = self.live_slot(h, objs)?;
+        if !self.slots[i].cap.rights.contains(need) {
+            return Err(CapError::AccessDenied);
+        }
+        Ok(())
+    }
+
     /// Главная проверка каждого вызова: дескриптор жив, не отозван, тип и права верны.
     pub fn lookup(
         &mut self,
@@ -861,6 +871,36 @@ mod tests {
             None,
             "цепочку отзыва сверяет только обычный путь"
         );
+    }
+
+    #[test]
+    fn check_matches_resolve_and_rights() {
+        let mut cs = CSpace::<16>::new();
+        let mut objs = Objs::default();
+        let h = objs.grant(
+            &mut cs,
+            LOG,
+            Rights::WRITE.union(Rights::TRANSFER).union(Rights::DUPLICATE),
+        );
+        let weak = objs.grant(&mut cs, LOG, Rights::WRITE);
+        assert_eq!(cs.check(h, Rights::TRANSFER, &mut objs), Ok(()));
+        assert_eq!(cs.check(weak, Rights::TRANSFER, &mut objs), Err(CapError::AccessDenied));
+        assert_eq!(cs.check(Handle(0), Rights::NONE, &mut objs), Err(CapError::InvalidHandle));
+        // Скрытую не находит, как `resolve`.
+        cs.hide(h, Rights::TRANSFER, &mut objs).unwrap();
+        assert_eq!(cs.check(h, Rights::NONE, &mut objs), Err(CapError::InvalidHandle));
+        cs.unhide(h);
+        // Отозванная — `Revoked`, слот освобождён и ссылка отпущена (ленивая чистка, как у
+        // `resolve`).
+        let rh = objs.new_revoker(&mut cs);
+        let via = cs.mint(h, r::SAME, 0, Some(rh), &mut objs).unwrap();
+        assert_eq!(cs.check(via, Rights::TRANSFER, &mut objs), Ok(()));
+        let refs = objs.log_refs();
+        let rv = cs.get(rh).unwrap().obj.id;
+        objs.revokers.revoke(rv);
+        assert_eq!(cs.check(via, Rights::TRANSFER, &mut objs), Err(CapError::Revoked));
+        assert_eq!(objs.log_refs(), refs - 1, "ссылка отозванной отпущена");
+        assert_eq!(cs.check(via, Rights::NONE, &mut objs), Err(CapError::InvalidHandle));
     }
 
     #[test]

@@ -427,17 +427,20 @@ fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
 /// освобождения, которые нельзя было сделать под блокировками CSpace и таблицы
 /// объектов, и процессы без последней capability.
 ///
-/// Проверка — встроенная (три атомарных слова), разбор — отдельной функцией: после каждой
-/// операции кольца и каждого вызова работы обычно нет (AID Labs, H9).
+/// Проверка — встроенная (одно слово, `cap::work_pending`), разбор — отдельной функцией: после
+/// каждой операции кольца и каждого вызова работы обычно нет (AID Labs, H9 и H14).
 #[inline(always)]
 pub fn deferred_work() {
-    if cap::deferred_pending() || process::orphans_pending() {
+    if cap::work_pending() {
         deferred_slow();
     }
 }
 
+/// Разбор: отметка снимается до него — поставленное позже разберёт следующий; разбираются все
+/// виды работы, даже если отметку снял другой ЦП-ядро (он разбирает параллельно).
 #[inline(never)]
 fn deferred_slow() {
+    cap::take_pending();
     cap::drain_deferred();
     run_teardowns();
     process::reap();
@@ -478,7 +481,7 @@ fn current() -> Option<(u32, u32)> {
 pub fn fast_syscall(frame: *mut TrapFrame) -> Option<*mut TrapFrame> {
     // SAFETY: кадр текущего потока этого ЦП-ядра; поток в ядре, других ссылок на кадр нет.
     let f = unsafe { &*frame };
-    if (f.esr >> 26) & 0x3f != 0x15 || cap::deferred_pending() || process::orphans_pending() {
+    if (f.esr >> 26) & 0x3f != 0x15 || cap::work_pending() {
         return None;
     }
     let nr = aid_abi::ipc::syscall_nr(f.x[8]);
@@ -1144,9 +1147,17 @@ pub fn ring_op(
 /// вызова — нули), затем слова данных и номера capabilities. Capabilities проверяются сразу
 /// (`ipc::check`), забирает их доставка.
 fn ring_msg(pid: u32, va: u64) -> Result<ipc::Msg, Error> {
-    let mut head = [0u8; 8];
-    read_user(pid, va, &mut head)?;
-    let head = u64::from_le_bytes(head);
+    // Метка и слова — одним обходом таблиц: из страницы `va` берётся сразу весь блок, сколько
+    // его в ней (лишние байты той же страницы безвредны — она отображена); остаток блока за
+    // границей страницы — как прежде, только нужный (AID Labs, H21).
+    let mut raw = [0u8; aid_abi::ring::MSG_BYTES as usize];
+    let mut got = read_user_page(pid, va, &mut raw)?;
+    if got < 8 {
+        let at = va.checked_add(got as u64).ok_or(Error::OutOfRange)?;
+        read_user(pid, at, &mut raw[got..8])?;
+        got = 8;
+    }
+    let head = u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]);
     let info = MsgInfo::decode(head)
         .filter(|_| head & 0xffff == 0)
         .ok_or(Error::InvalidArgs)?;
@@ -1155,10 +1166,12 @@ fn ring_msg(pid: u32, va: u64) -> Result<ipc::Msg, Error> {
     if n > words.len() {
         return Err(Error::InvalidArgs);
     }
-    let mut raw = [0u8; 56];
-    let words_at = va.checked_add(8).ok_or(Error::OutOfRange)?;
-    read_user(pid, words_at, &mut raw[..8 * n])?;
-    for (w, b) in words.iter_mut().zip(raw.as_chunks::<8>().0).take(n) {
+    let need = 8 + 8 * n;
+    if got < need {
+        let at = va.checked_add(got as u64).ok_or(Error::OutOfRange)?;
+        read_user(pid, at, &mut raw[got..need])?;
+    }
+    for (w, b) in words.iter_mut().zip(raw[8..].as_chunks::<8>().0).take(n) {
         *w = u64::from_le_bytes(*b);
     }
     let msg = ipc::Msg { info, words };
@@ -1356,8 +1369,8 @@ fn waiting_call(nr: u64) -> bool {
 fn waiting(tid: u32, pid: u32, nr: u64, x8: u64, a: [u64; 8]) -> Result<Flow, Error> {
     let msg = || -> Result<ipc::Msg, Error> {
         let info = MsgInfo::decode(x8).ok_or(Error::InvalidArgs)?;
-        let mut words = [0u64; 7];
-        words.copy_from_slice(&a[1..8]);
+        // Поэлементно: копия среза — вызов `memcpy`, дороже самих семи слов.
+        let words = [a[1], a[2], a[3], a[4], a[5], a[6], a[7]];
         let m = ipc::Msg { info, words };
         // Capabilities сообщения проверяются при посылке (у ответа — до траты права
         // ответа); забирает их доставка.
@@ -1472,6 +1485,27 @@ pub fn read_user(pid: u32, va: u64, buf: &mut [u8]) -> Result<(), Error> {
         // пересекает её границу; dst[off..off + n] — внутри buf.
         unsafe { core::ptr::copy_nonoverlapping(src, dst.add(off), n) };
     })
+}
+
+/// Прочитать из памяти процесса `pid` начало `buf` — не дальше конца страницы `va` (один
+/// обход таблиц); сколько байт прочитано (хотя бы один, если `buf` не пуст).
+fn read_user_page(pid: u32, va: u64, buf: &mut [u8]) -> Result<usize, Error> {
+    let mm = mm::state();
+    let g = mm.granule.size();
+    if va >= 1 << mm.va_bits {
+        return Err(Error::OutOfRange);
+    }
+    let n = ((g - va % g) as usize).min(buf.len());
+    if n == 0 {
+        return Ok(0);
+    }
+    let dst = buf.as_mut_ptr();
+    crate::vm::with_user_page(pid, va, false, |src| {
+        // SAFETY: src — страница EL0 процесса в линейном отображении, `n` байт от `va` не
+        // выходят за её конец; dst[..n] — внутри buf.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+    })?;
+    Ok(n)
 }
 
 /// Записать байты в память процесса `pid` (только в записываемые страницы EL0).

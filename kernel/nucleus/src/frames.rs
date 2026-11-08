@@ -116,6 +116,23 @@ pub fn alloc(order: usize, pool: u16) -> Result<u64, AllocError> {
     })
 }
 
+/// `n` смежных кадров (пробег) из пула `pool`: каждый возвращается отдельно — `free(pa, 0, …)`,
+/// как страница объекта памяти (`Buddy::alloc_run`).
+pub fn alloc_run(n: u64, pool: u16) -> Result<u64, AllocError> {
+    let shift = get().shift;
+    let bytes = n.checked_mul(1u64 << shift).ok_or(AllocError::NoMemory)?;
+    with_state(|s| {
+        s.pools.charge(pool, bytes).map_err(AllocError::Pool)?;
+        match s.buddy.alloc_run(n) {
+            Some(pfn) => Ok(pfn << shift),
+            None => {
+                let _ = s.pools.uncharge(pool, bytes);
+                Err(AllocError::NoMemory)
+            }
+        }
+    })
+}
+
 /// Вернуть блок тому же пулу.
 pub fn free(pa: u64, order: usize, pool: u16) -> Result<(), FreeError> {
     let shift = get().shift;

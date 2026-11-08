@@ -138,6 +138,30 @@ impl<'a> Buddy<'a> {
         Some(pfn)
     }
 
+    /// Выделить `n` смежных кадров (пробег) — каждый отдельным блоком порядка 0, то есть
+    /// освобождаемым по одному (так отдаёт страницы объект памяти). Берётся блок 2^k с
+    /// наименьшим k, вмещающий `n`, и дробится; хвост сверх `n` сразу возвращается со
+    /// слиянием. `None` — `n` = 0 или столько смежных кадров нет (тогда ничего не занято).
+    pub fn alloc_run(&mut self, n: u64) -> Option<u64> {
+        if n == 0 {
+            return None;
+        }
+        let order = n.checked_next_power_of_two()?.trailing_zeros() as usize;
+        if order >= self.max_order {
+            return None;
+        }
+        let pfn = self.alloc(order)?;
+        let head = self.index(pfn)?;
+        for m in &mut self.meta[head..head + (1 << order)] {
+            m.state = FrameState::Used;
+            m.order = 0;
+        }
+        for k in n..(1 << order) {
+            let _ = self.free(pfn + k, 0);
+        }
+        Some(pfn)
+    }
+
     /// Вернуть блок, выданный [`Buddy::alloc`] с тем же порядком.
     pub fn free(&mut self, pfn: u64, order: usize) -> Result<(), FreeError> {
         if order >= self.max_order {
@@ -337,6 +361,40 @@ mod tests {
             b.free(p, 2).unwrap();
         }
         assert_eq!(b.free_blocks(2), 4, "слияние не выходит за max_order");
+        b.check().unwrap();
+    }
+
+    #[test]
+    fn run_of_frames_is_contiguous_and_freed_one_by_one() {
+        let mut meta = vec![FrameMeta::RESERVED; 1024];
+        let mut b = buddy(&mut meta);
+        b.add_free(BASE, 1024);
+        // 18 кадров (буфер трассировки одного ЦП-ядра при 4K): из блока 32 хвост 14 — назад.
+        let p = b.alloc_run(18).unwrap();
+        assert_eq!(b.free_frames(), 1024 - 18, "хвост блока вернулся сразу");
+        b.check().unwrap();
+        // Хвост слился обратно: блок 512 занят только первой половиной (32 кадра дробились).
+        assert_eq!(b.alloc(9).map(|q| q != p), Some(true));
+        // Каждый кадр пробега — свой блок порядка 0: освобождается по одному (`MemObj`).
+        for k in 0..18 {
+            if k % 2 == 0 {
+                assert_eq!(b.free(p + k, 1), Err(FreeError::NotAllocated), "не блок порядка 1");
+            }
+            b.free(p + k, 0).unwrap();
+        }
+        assert_eq!(b.free(p, 0), Err(FreeError::NotAllocated), "двойное освобождение");
+        b.check().unwrap();
+        assert_eq!(b.free_frames(), 1024 - 512);
+        // Ровно степень двойки — без хвоста; ноль и больше max_order — отказ.
+        let q = b.alloc_run(16).unwrap();
+        assert_eq!(b.free_frames(), 1024 - 512 - 16);
+        for k in 0..16 {
+            b.free(q + k, 0).unwrap();
+        }
+        assert_eq!(b.alloc_run(0), None);
+        assert_eq!(b.alloc_run(1 << MAX_ORDER), None);
+        assert_eq!(b.alloc_run(513), None, "1024 подряд нет — половина занята");
+        assert_eq!(b.free_frames(), 1024 - 512, "отказ ничего не съел");
         b.check().unwrap();
     }
 

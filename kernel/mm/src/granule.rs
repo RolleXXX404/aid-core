@@ -81,6 +81,22 @@ impl Granule {
         ((va >> shift) & ((1u64 << bits) - 1)) as usize
     }
 
+    /// Уровни и индексы записей для VA — от верхнего уровня до 3, как `index` на каждом, но
+    /// геометрия (верхний уровень, сдвиг, маска) считается один раз: обход таблиц — горячий
+    /// путь чтения и записи памяти программ ядром (AID Labs, H20).
+    #[inline]
+    pub fn walk(self, va: u64, va_bits: u32) -> Walk {
+        let level = self.start_level(va_bits);
+        let shift = self.level_shift(level);
+        Walk {
+            va,
+            level,
+            shift,
+            mask: (1u64 << (va_bits - shift)) - 1,
+            step: self.bits_per_level(),
+        }
+    }
+
     /// Поле TCR.TG0 (кодировки TG0 и TG1 у Arm разные).
     pub const fn tcr_tg0(self) -> u64 {
         match self {
@@ -95,6 +111,33 @@ impl Granule {
             Granule::K4 => 0b10 << 30,
             Granule::K16 => 0b01 << 30,
         }
+    }
+}
+
+/// Обход уровней таблиц для одного VA (`Granule::walk`): (уровень, индекс записи).
+#[derive(Clone, Copy, Debug)]
+pub struct Walk {
+    va: u64,
+    level: u32,
+    shift: u32,
+    mask: u64,
+    /// Битов индекса на уровень.
+    step: u32,
+}
+
+impl Iterator for Walk {
+    type Item = (u32, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<(u32, usize)> {
+        if self.level > 3 {
+            return None;
+        }
+        let item = (self.level, ((self.va >> self.shift) & self.mask) as usize);
+        self.level += 1;
+        self.shift = self.shift.wrapping_sub(self.step);
+        self.mask = (1u64 << self.step) - 1;
+        Some(item)
     }
 }
 
@@ -133,6 +176,29 @@ mod tests {
         // 48 бит с 16K — 4 уровня, у верхнего всего 2 записи.
         assert_eq!((g.levels(48), g.start_level(48)), (4, 0));
         assert_eq!(g.index(0xffff_8000_0000_0000, 0, 48), 1);
+    }
+
+    #[test]
+    fn walk_indices_match_per_level_index() {
+        let mut seed = 0x5851_f42d_4c95_7f2du64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (g, bits) in [(Granule::K4, 36..=48), (Granule::K16, 36..=48)] {
+            for va_bits in bits {
+                for _ in 0..500 {
+                    let va = rand();
+                    let want: Vec<(u32, usize)> = (g.start_level(va_bits)..=3)
+                        .map(|level| (level, g.index(va, level, va_bits)))
+                        .collect();
+                    let got: Vec<(u32, usize)> = g.walk(va, va_bits).collect();
+                    assert_eq!(got, want, "{g:?} {va_bits} {va:#x}");
+                }
+            }
+        }
     }
 
     #[test]

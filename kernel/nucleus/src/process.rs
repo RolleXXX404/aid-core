@@ -359,16 +359,12 @@ pub fn release(pid: u32) {
         p.state.store(FREE, Ordering::Release);
     } else {
         ORPHANS.fetch_or(1 << pid, Ordering::AcqRel);
+        crate::cap::note_pending();
     }
 }
 
 /// Процессы без ссылок и без потоков — ждут разбора.
 static ORPHANS: AtomicU64 = AtomicU64::new(0);
-
-/// Ждут ли разбора процессы-сироты.
-pub fn orphans_pending() -> bool {
-    ORPHANS.load(Ordering::Acquire) != 0
-}
 
 /// Разобрать процессы-сироты; звать без блокировок (конец системного вызова).
 pub fn reap() {

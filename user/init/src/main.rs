@@ -1173,6 +1173,10 @@ fn spawn_echo_process(pkg: u64, ctl_h: u64, ep: u64, log: u64, core: u64) -> (u6
 const LABEL_CAPS: u32 = 0xffff_0003;
 const LABEL_KEEP: u32 = 0xffff_0004;
 const LABEL_FILL: u32 = 0xffff_0005;
+/// Echo возвращает пришедшие capabilities ответом сразу — круг замера (AID Labs).
+const LABEL_BOUNCE: u32 = 0xffff_0006;
+/// Кругов в замерах обычного пути IPC и IPC в кольце.
+const BENCH_ROUNDS: u64 = 200;
 
 /// Статус `IPC_SEND` потока `cap_sender` (`u64::MAX` — ещё не вернулся).
 static CAP_SEND: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -1190,6 +1194,13 @@ extern "C" fn cap_sender(arg: u64) -> ! {
     );
     CAP_SEND.store(r.status as u64, Ordering::Release);
     exit(0)
+}
+
+/// Вызов замера с capability к echo (`LABEL_BOUNCE`) — отдельной функцией: её адрес в образе
+/// init — точка входа окна `aidctl lab trace ipccap` (AID Labs).
+#[inline(never)]
+fn bench_cap_call(ep: u64, cap: u64) -> IpcRet {
+    ipc_caps(sys::IPC_CALL, ep, LABEL_BOUNCE, 0, 1, [cap, 0, 0, 0, 0, 0, 0])
 }
 
 /// Вызов к echo, пока он жив. Сервер уходит, только если вызов не удался (или по
@@ -1379,6 +1390,69 @@ fn ipc_caps_test(
             && CAP_SEND.load(Ordering::Acquire) == 0,
     );
     close(s3);
+
+    // Capability с цепочкой отзыва и сам отзыватель — туда и обратно между процессами: отзыв
+    // действует на вернувшуюся копию, отозванную не послать, отзыватель после поездки
+    // отзывает (таблица отзывателей нужна переносу только для них, AID Labs H19).
+    let rv = new_handle(call1(sys::REVOKER_CREATE, 0));
+    let granted = new_handle(mint(clock, rights::READ | rights::TRANSFER, 0, rv));
+    let trip = |up: &mut bool, h: u64| -> Option<u64> {
+        if !*up {
+            return None;
+        }
+        let r = bench_cap_call(client, h);
+        *up = r.status == 0;
+        (*up && r.label() == LABEL_BOUNCE + 1 && r.caps() == 1).then_some(r.w[0])
+    };
+    let back = trip(&mut up, granted).unwrap_or(0);
+    let alive = ok(inspect(back)) && failed_with(inspect(granted), Error::InvalidHandle);
+    call1(sys::REVOKE, rv);
+    t.check(
+        "IPC: capability с цепочкой отзыва туда и обратно — жива, отзыв её убивает",
+        alive && failed_with(inspect(back), Error::InvalidHandle),
+    );
+    let stale = new_handle(mint(clock, rights::READ | rights::TRANSFER, 0, rv));
+    call1(sys::REVOKE, rv);
+    t.check(
+        "IPC: отозванную capability не послать — INVALID_HANDLE",
+        bench_cap_call(client, stale).status == Error::InvalidHandle.status(),
+    );
+    let rv_back = trip(&mut up, rv).unwrap_or(0);
+    let fresh = new_handle(mint(clock, rights::READ, 0, rv_back));
+    t.check(
+        "IPC: отзыватель туда и обратно — отзывает",
+        fresh != 0 && ok(call1(sys::REVOKE, rv_back)) && failed_with(inspect(fresh), Error::InvalidHandle),
+    );
+    for h in [back, stale, fresh, rv_back] {
+        close(h);
+    }
+
+    // Замер (AID Labs): круг вызова с одной capability туда и обратно между процессами на одном
+    // ЦП-ядре — обычный путь IPC с переносом в обе стороны (проверка, give, commit).
+    let mut ball = new_handle(dup(clock, rights::READ | rights::TRANSFER));
+    let mut bounced = ball != 0;
+    let t0 = now(clock);
+    for _ in 0..BENCH_ROUNDS {
+        if !up {
+            bounced = false;
+            break;
+        }
+        let r = bench_cap_call(client, ball);
+        up = r.status == 0;
+        if !up || r.label() != LABEL_BOUNCE + 1 || r.caps() != 1 {
+            bounced = false;
+            break;
+        }
+        ball = r.w[0];
+    }
+    let cap_ns = (now(clock) - t0) / BENCH_ROUNDS;
+    t.check(
+        "IPC: capability туда и обратно между процессами — круги замера",
+        bounced && inspect(ball)[1] == u64::from(obj::CLOCK),
+    );
+    close(ball);
+    let mut c = [0u8; 20];
+    write_parts(log, &["@ipccap call_ns=", decimal(cap_ns, &mut c)]);
 
     // У получателя нет места: сообщение уходит без capabilities, они у отправителя (объект
     // памяти: лишняя ссылка на него осталась бы в счётчике объектов ядра).
@@ -2556,6 +2630,19 @@ fn channel_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
     );
     close(th);
     close(c);
+    // Capability из уничтоженного сообщения отпускается отложенно — в конце того же вызова
+    // (11.2): конец канала, лежавший только в очереди закрытой пары, закрыт к возврату из
+    // закрытия, и его пара сразу видит PEER_CLOSED (отметка отложенной работы, AID Labs H14).
+    let [_, e, f, _] = call1(sys::CHANNEL_CREATE, 0);
+    let [_, g, h, _] = call1(sys::CHANNEL_CREATE, 0);
+    let moved = ok(ch_write(g, b"end", &[e as u32]));
+    close(g);
+    close(h);
+    t.check(
+        "capability из уничтоженного сообщения отпущена в конце вызова",
+        moved && failed_with(ch_read(f, &mut buf, &mut caps, 0), Error::PeerClosed),
+    );
+    close(f);
     // Сбой записи дескрипторов (массив в памяти только для чтения): сообщение остаётся
     // целым, а capability не раздваивается — слотов CSpace после всего столько же.
     let before = free_slots(clock);
@@ -2749,6 +2836,14 @@ fn sqe(op: u64, flags: u16, user_data: u64, args: [u64; 6]) -> ring::Sqe {
 #[inline(never)]
 fn bench_ring_enter(r: &Ring) {
     r.enter(32, 32, 0);
+}
+
+/// Подача `IPC_CALL` замера из кольца и ожидание его завершения — отдельной функцией: её
+/// адрес в образе init — точка входа окна `aidctl lab trace ringipc` (AID Labs).
+#[inline(never)]
+fn bench_ring_call(r: &mut Ring, ep: u64, msg: u64, ud: u64) {
+    r.push(&sqe(sys::IPC_CALL, 0, ud, [ep, msg, 0, 0, 0, 0]));
+    r.enter(1, 1, 0);
 }
 
 fn clock_sqe(h: u64, flags: u16, user_data: u64) -> ring::Sqe {
@@ -3365,6 +3460,35 @@ fn ring_ipc_test(
         take_msg(&mut r, 1)
             .is_some_and(|(i, w, _, _)| i == info(42, 7) && w == [2, 3, 4, 1, 1, 1, 0]),
     );
+    // Замер (AID Labs): круг IPC_CALL из кольца потоку-серверу на том же ЦП-ядре — подача,
+    // доставка, ответ в буфер группы, завершение, возврат буфера.
+    let mut answered = true;
+    let t0 = now(clock);
+    for i in 0..BENCH_ROUNDS {
+        let ud = 0x1000 + i;
+        bench_ring_call(&mut r, ep, m.as_ptr() as u64, ud);
+        answered &= take_msg(&mut r, ud).is_some();
+    }
+    let ring_ns = (now(clock) - t0) / BENCH_ROUNDS;
+    t.check("IPC_CALL из кольца: круги замера", answered);
+    // Сообщение на границе страницы: метка поперёк границы, слова — сразу за ней на следующей
+    // странице и поперёк границы. Ядро читает блок из первой страницы одним обходом таблиц, а
+    // остаток — со следующей (AID Labs, H21); граница 32 КиБ кратна любой грануле.
+    let edge = bufs + (32 << 10);
+    let across = [4u64, 8, 24].iter().all(|&back| {
+        let at = edge - back;
+        // SAFETY: [at, at + 64) — внутри объекта буферов `bmo`, отображённого на чтение и
+        // запись (64 КиБ с `bufs`); группы буферов кончаются задолго до 32 КиБ.
+        unsafe { core::ptr::copy_nonoverlapping(m.as_ptr().cast::<u8>(), at as *mut u8, 64) };
+        let ud = 0x2000 + back;
+        r.push(&sqe(sys::IPC_CALL, 0, ud, [ep, at, 0, 0, 0, 0]));
+        r.enter(1, 1, 0);
+        take_msg(&mut r, ud)
+            .is_some_and(|(i, w, _, _)| i == info(42, 7) && w == [2, 3, 4, 1, 1, 1, 0])
+    });
+    t.check("IPC_CALL из кольца: сообщение поперёк границы страницы", across);
+    let mut c = [0u8; 20];
+    write_parts(log, &["@ringipc call_ns=", decimal(ring_ns, &mut c)]);
     // Ждущий ответа вызов держит цепочку: следующее звено — после ответа.
     r.push(&sqe(
         sys::IPC_CALL,

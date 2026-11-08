@@ -436,6 +436,19 @@ impl WaitList {
         self.head = id + 1;
     }
 
+    /// Отцепить поток `id`, стоящий за `prev` (номер + 1; 0 — `id` первый), со следующим `next`.
+    #[inline(always)]
+    fn unlink(&mut self, prev: u32, id: u32, next: u32) {
+        match prev.checked_sub(1) {
+            Some(p) => set_next(p, next),
+            None => self.head = next,
+        }
+        if self.tail == id + 1 {
+            self.tail = prev;
+        }
+        set_next(id, 0);
+    }
+
     /// Забрать первый поток, для которого `claim` вернёт токен (`wait::claim` и пр.), и
     /// убрать его из очереди.
     pub fn take_claim<C>(&mut self, mut claim: impl FnMut(u32) -> Option<C>) -> Option<C> {
@@ -444,14 +457,7 @@ impl WaitList {
         while let Some(id) = cur.checked_sub(1) {
             let next = next_of(id);
             if let Some(token) = claim(id) {
-                match prev.checked_sub(1) {
-                    Some(p) => set_next(p, next),
-                    None => self.head = next,
-                }
-                if self.tail == id + 1 {
-                    self.tail = prev;
-                }
-                set_next(id, 0);
+                self.unlink(prev, id, next);
                 return Some(token);
             }
             prev = cur;
@@ -467,14 +473,7 @@ impl WaitList {
         while let Some(id) = cur.checked_sub(1) {
             let next = next_of(id);
             if take(id) {
-                match prev.checked_sub(1) {
-                    Some(p) => set_next(p, next),
-                    None => self.head = next,
-                }
-                if self.tail == id + 1 {
-                    self.tail = prev;
-                }
-                set_next(id, 0);
+                self.unlink(prev, id, next);
                 return Some(id);
             }
             prev = cur;
@@ -495,8 +494,50 @@ impl WaitList {
         None
     }
 
+    /// Как `find`, но найденного можно убрать из очереди без второго прохода (`Found::unlink`):
+    /// пока `Found` жив, очередь занята заёмом и не меняется (быстрый путь IPC, AID Labs H13).
+    #[inline(always)]
+    pub fn find_mut(&mut self, mut pred: impl FnMut(u32) -> bool) -> Option<Found<'_>> {
+        let mut prev = 0u32;
+        let mut cur = self.head;
+        while let Some(id) = cur.checked_sub(1) {
+            if pred(id) {
+                return Some(Found {
+                    list: self,
+                    prev,
+                    id,
+                });
+            }
+            prev = cur;
+            cur = next_of(id);
+        }
+        None
+    }
+
     /// Убрать поток `id`, если он здесь.
     pub fn remove(&mut self, id: u32) -> bool {
         self.take_first(|t| t == id).is_some()
+    }
+}
+
+/// Поток, найденный в очереди (`WaitList::find_mut`), и его предшественник. Очередь занята
+/// заёмом, пока жив `Found`, — предшественник не устареет.
+pub struct Found<'a> {
+    list: &'a mut WaitList,
+    /// Предшественник: номер + 1, 0 — найденный первый.
+    prev: u32,
+    id: u32,
+}
+
+impl Found<'_> {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Убрать найденный поток из очереди.
+    #[inline(always)]
+    pub fn unlink(self) {
+        let next = next_of(self.id);
+        self.list.unlink(self.prev, self.id, next);
     }
 }
