@@ -295,8 +295,10 @@ pub fn control(core: u64, mask: u64, mode: u64) -> Result<u64, Error> {
     }
     let range = match core {
         abi::ALL_CORES => 0..b.layout.cores,
-        c if (c as usize) < b.layout.cores => c as usize..c as usize + 1,
-        _ => return Err(Error::InvalidArgs),
+        c => match crate::arch::index_nospec(c, b.layout.cores) {
+            Some(c) => c..c + 1,
+            None => return Err(Error::InvalidArgs),
+        },
     };
     let mut prev = None;
     for c in range {
@@ -320,9 +322,7 @@ pub fn control(core: u64, mask: u64, mode: u64) -> Result<u64, Error> {
 /// `TRACE_CONSUMED`: поток прочитан до номера `upto` (не включая).
 pub fn consumed(core: u64, upto: u64) -> Result<(), Error> {
     let b = BUF.get().ok_or(Error::NotSupported)?;
-    let ring = usize::try_from(core)
-        .ok()
-        .filter(|&c| c < b.layout.cores)
+    let ring = crate::arch::index_nospec(core, b.layout.cores)
         .and_then(|c| RINGS.get(c))
         .ok_or(Error::InvalidArgs)?;
     if upto > ring.head.load(Ordering::Acquire) {

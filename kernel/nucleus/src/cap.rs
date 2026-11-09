@@ -236,7 +236,7 @@ pub fn to_abi(e: CapError) -> Error {
         CapError::WrongType => (&AUDIT.wrong_type, Error::WrongType),
         CapError::AccessDenied => (&AUDIT.denied, Error::AccessDenied),
         CapError::Full | CapError::TooDeep => (&AUDIT.other, Error::NoResources),
-        CapError::AlreadyBadged => (&AUDIT.other, Error::BadState),
+        CapError::AlreadyBadged | CapError::Closed => (&AUDIT.other, Error::BadState),
         CapError::InvalidRights => (&AUDIT.other, Error::InvalidArgs),
     };
     counter.fetch_add(1, Ordering::Relaxed);

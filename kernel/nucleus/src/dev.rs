@@ -31,6 +31,7 @@ use aid_abi::Error;
 use aid_abi::device::{PCI, PCI_HOST, REGION_SHIFT};
 
 use crate::irq::its;
+use crate::kprintln;
 use crate::lock::SpinLock;
 use crate::mmio::Mmio;
 use crate::pcie::{self, Bdf, Ecam};
@@ -149,7 +150,32 @@ fn publish(e: Entry) -> Option<u32> {
 /// до запуска init, на одном ЦП-ядре (ioremap меняет таблицы ядра). Функции PCIe добавит
 /// сервис шины. Сколько записей.
 pub fn init(p: &Platform, io: &Io) -> usize {
-    for d in p.devices.iter().take(p.device_count) {
+    let mut devices = p.devices;
+    let present = p.device_count.min(devices.len());
+    // Заказанное совпадение линий (отладочное ядро, `aid.spi_alias=<k>`): устройство `k` — на
+    // SPI устройства `k − 1`, как в DT с двумя узлами на одной линии (AUD2-01).
+    if let Some(k) = crate::bootargs::spi_alias().filter(|&k| k >= 1 && k < present) {
+        devices[k].intid = devices[k - 1].intid;
+    }
+    // Линии из DT — недоверенный ввод: устройство на линии ядра или на SPI устройства раньше
+    // по списку драйверам не отдаётся (AUD2-01).
+    let mut lines = [0u32; crate::platform::MAX_DEVICES];
+    for (l, d) in lines.iter_mut().zip(&devices[..present]) {
+        *l = d.intid;
+    }
+    let mut kernel = [0u32; 64];
+    let k = irq::kernel_lines(&mut kernel);
+    let rejected = aid_hwgraph::irqlines::conflicts(&lines[..present], &kernel[..k]);
+    for (n, d) in devices.iter().take(present).enumerate() {
+        if rejected & (1 << n) != 0 {
+            kprintln!(
+                "Устройство {:#x}: SPI {} уже занят (ядром или другим устройством) — драйверам не отдаётся",
+                d.base,
+                d.intid
+            );
+            kprintln!("@aid:irq-conflict base={:#x} intid={}", d.base, d.intid);
+            continue;
+        }
         let mut regions = [Region::NONE; REGIONS];
         regions[0] = Region {
             base: d.base,
@@ -208,8 +234,12 @@ pub fn count() -> usize {
     NEXT.load(Ordering::Acquire).min(MAX)
 }
 
+/// Запись устройства `i` (номер — от программы: `DEVICE_INFO`, `DEVICE_CLAIM`, AUD-05).
 pub fn info(i: u32) -> Option<Entry> {
-    ENTRIES.get(i as usize)?.get().copied()
+    ENTRIES
+        .get(crate::arch::index_nospec(u64::from(i), ENTRIES.len())?)?
+        .get()
+        .copied()
 }
 
 /// Мост PCIe `h` (самопроверка SMMU, MSI, регистрация функций).
@@ -337,8 +367,7 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
 /// Область `r` устройства (`MMIO_REGION`): база и размер (0 — области нет).
 pub fn region(i: u32, r: u64) -> Result<(u64, u64), Error> {
     let e = info(i).ok_or(Error::NotFound)?;
-    let reg = usize::try_from(r)
-        .ok()
+    let reg = crate::arch::index_nospec(r, e.regions.len())
         .and_then(|r| e.regions.get(r))
         .ok_or(Error::InvalidArgs)?;
     Ok((reg.base, reg.size))
@@ -385,7 +414,8 @@ pub fn claim(i: u32, trusted: bool) -> Result<Option<u32>, Error> {
     if e.bridge.is_none() && e.regions.iter().any(|r| r.size != 0 && r.va == 0) {
         return Err(Error::NotSupported);
     }
-    let mut c = CLAIMS[i as usize].lock();
+    let slot = crate::arch::index_nospec(u64::from(i), CLAIMS.len()).ok_or(Error::NotFound)?;
+    let mut c = CLAIMS[slot].lock();
     if !c.free() {
         return Err(Error::Busy);
     }
@@ -539,7 +569,7 @@ fn teardown_irq(i: u32) {
             its::unmap_vector(v);
         } else if e.dev.intid >= 32 {
             // Линии нет (INTID 0 у функции PCI и моста) — снимать нечего: 0 — это SGI.
-            irq::user_unbind(e.dev.intid);
+            irq::user_unbind(e.dev.intid, i);
         }
         on_free(i, &c);
         target
@@ -737,7 +767,7 @@ pub fn irq_bind(i: u32, target: Target) -> Result<Option<Target>, Error> {
     }
     // Тип линии — из DT. Для фронта драйвер обязан привязать прерывание до того, как
     // устройство сможет его поднять: фронт, пришедший до включения линии, не повторится.
-    irq::user_bind(e.dev.intid, e.dev.edge, target).map_err(|_| Error::NoResources)?;
+    irq::user_bind(e.dev.intid, e.dev.edge, target, i)?;
     Ok(c.target.replace(target))
 }
 
@@ -764,7 +794,7 @@ fn enable_msi(pci: &Pci, domain: Option<u32>) -> Result<its::Vector, Error> {
 pub fn irq_ack(i: u32) -> Result<(), Error> {
     let e = info(i).ok_or(Error::NotFound)?;
     if e.pci.is_none() && e.dev.intid >= 32 {
-        irq::user_ack(e.dev.intid);
+        irq::user_ack(e.dev.intid, i);
     }
     Ok(())
 }

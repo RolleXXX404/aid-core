@@ -74,7 +74,12 @@ const ENDPOINT_RIGHTS: Rights = ROOT_RIGHTS
 /// Права capability нового уведомления.
 const NOTIFY_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::SIGNAL).union(Rights::WAIT);
 /// Права объекта памяти, нужные для адреса DMA: отображение в устройство на чтение и запись.
+/// `DMA_ADDR`: закрепляет объект по праву `Dma` (доверенный DMA, 12.5 — драйвер в TCB), поэтому
+/// `MANAGE` на объекте не нужно — супервизор отдаёт драйверу память очередей без него.
 const DMA_RIGHTS: Rights = Rights::MAP.union(Rights::READ).union(Rights::WRITE);
+/// Закрепить объект памяти кольцом или доменом DMA (AUD-07): страницы отдаются ядру или
+/// устройству, возврат памяти и уменьшение объекта больше невозможны — распоряжение объектом.
+const PIN_RIGHTS: Rights = Rights::READ.union(Rights::WRITE).union(Rights::MANAGE);
 /// Права capability нового объекта памяти: W и X проверяются у каждого отображения; MANAGE —
 /// вернуть память и сменить размер (`MEMOBJ_DECOMMIT`, `MEMOBJ_COMMIT`, `MEMOBJ_RESIZE`).
 const MEMOBJ_RIGHTS: Rights = ROOT_RIGHTS
@@ -690,7 +695,7 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         percore::total(|c| &c.ipc_slow)
     );
     kprintln!(
-        "@aid:objs channels={} timers={} rings={} sleeps={} polls={} dma_domains={} dma_held={} ports={}",
+        "@aid:objs channels={} timers={} rings={} sleeps={} polls={} dma_domains={} dma_held={} ports={} its_held={}",
         crate::channel::live(),
         crate::ktimer::live(),
         crate::ring::live(),
@@ -698,7 +703,8 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         crate::ring::polled(),
         crate::dma::live(),
         crate::dma::held().0 + crate::dma::held().1 as usize,
-        port::live()
+        port::live(),
+        crate::irq::its::held()
     );
     kprintln!(
         "@aid:devices claimed={} irqs={}",
@@ -844,7 +850,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::CHANNEL_BIND => channel_bind(pid, a),
         sys::TIMER_CREATE => timer_create(pid, a),
         sys::TIMER_SET => lookup(pid, a[0], ObjKind::Timer, Rights::MANAGE)
-            .and_then(|c| crate::ktimer::set(c.obj.id, a[1], a[2], a[3]))
+            .and_then(|c| crate::ktimer::set(pid, c.obj.id, a[1], a[2], a[3]))
             .map(|_| [0; 4]),
         sys::DEVICE_INFO => lookup(pid, a[0], ObjKind::Devices, Rights::INSPECT).and_then(|_| {
             let i = u32::try_from(a[1]).map_err(|_| Error::NotFound)?;
@@ -919,9 +925,17 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::MEMOBJ_INFO => lookup(pid, a[0], ObjKind::MemObj, Rights::INSPECT)
             .and_then(|c| crate::vm::info(c.obj.id))
             .map(|(size, present, committed)| [size, present, committed, 0]),
-        sys::MEMOBJ_DECOMMIT => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
-            .and_then(|c| crate::vm::decommit(c.obj.id, a[1], a[2]))
-            .map(|()| [0; 4]),
+        sys::MEMOBJ_DECOMMIT => {
+            // Заказанная пауза (x3) — только отладочное ядро.
+            let pause = match a[3] {
+                0 => false,
+                aid_abi::decommit_fault::PAUSE if cfg!(debug_assertions) => true,
+                _ => return Err(Error::NotSupported),
+            };
+            lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
+                .and_then(|c| crate::vm::decommit(c.obj.id, a[1], a[2], pause))
+                .map(|()| [0; 4])
+        }
         sys::MEMOBJ_COMMIT => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
             .and_then(|c| crate::vm::commit(c.obj.id, a[1], a[2]))
             .map(|()| [0; 4]),
@@ -1073,7 +1087,7 @@ pub fn ring_op(
             if a[1] == 0 {
                 return Op::Done(0, [0, 0]);
             }
-            match crate::ring::arm_sleep(origin, a[1]) {
+            match crate::ring::arm_sleep(pid, origin, a[1]) {
                 Ok(()) => Op::Wait(0),
                 Err(e) => Op::fail(e),
             }
@@ -1579,11 +1593,16 @@ pub fn write_user(pid: u32, va: u64, bytes: &[u8]) -> Result<(), Error> {
 }
 
 /// Объект вида `kind` в квоте пула процесса `pid` (ADR 057): `create` выдаёт номер слота.
+/// Разбираемому процессу объект не создаётся (его CSpace capability не примет, AUD-04);
+/// проверка без блокировки — ранний отказ, решает вставка (`insert_new`), а она откатывает.
 fn charged(
     pid: u32,
     kind: crate::pool::Kind,
     create: impl FnOnce() -> Result<u32, Error>,
 ) -> Result<u32, Error> {
+    if !accepts_caps(pid) {
+        return Err(Error::BadState);
+    }
     crate::pool::charged(crate::pool::of_process(pid), kind, create)
 }
 
@@ -1624,13 +1643,29 @@ fn pool_info(pid: u32, h: u64, which: u64) -> Result<[u64; 4], Error> {
     match which {
         0 => Ok([info.limit, info.used, info.soft, info.peak]),
         k => {
-            let k = usize::try_from(k - 1).map_err(|_| Error::InvalidArgs)?;
-            match (info.quota.get(k), info.objs.get(k)) {
-                (Some(&q), Some(&o)) => Ok([u64::from(q), u64::from(o), 0, 0]),
-                _ => Err(Error::InvalidArgs),
-            }
+            // Вид — от программы: индекс в таблицы квот (AUD-05).
+            let k = crate::arch::index_nospec(k - 1, info.quota.len().min(info.objs.len()))
+                .ok_or(Error::InvalidArgs)?;
+            Ok([u64::from(info.quota[k]), u64::from(info.objs[k]), 0, 0])
         }
     }
+}
+
+/// Процесс `pid` ещё принимает capabilities (не разбирается).
+fn accepts_caps(pid: u32) -> bool {
+    process::get(pid).is_some_and(process::Process::accepts_caps)
+}
+
+/// Положить новую capability в CSpace процесса `pid` (под её блокировкой). Разбираемому
+/// процессу — отказ (`accepts_caps`); очищенная разбором CSpace отказала бы и сама
+/// (`CapError::Closed`): иначе проход опроса кольца клал бы capabilities, которые унаследует
+/// следующий процесс в слоте (AUD-04). На отказе объект отпускает вызывающий — откат: квота и
+/// деньги возвращаются пулу.
+fn insert_new(cs: &mut crate::cap::KCSpace, pid: u32, cap: Cap) -> Result<Handle, CapError> {
+    if !accepts_caps(pid) {
+        return Err(CapError::Closed);
+    }
+    cs.insert(cap)
 }
 
 /// Новый объект ядра с capability на него у процесса `pid`.
@@ -1639,7 +1674,7 @@ fn grant_new(pid: u32, kind: ObjKind, id: Option<u32>, rights: Rights) -> Result
     let obj = ObjRef { kind, id };
     let mut cs = cspace(pid).lock();
     let mut objs = OBJECTS.lock();
-    match cs.insert(Cap::new(obj, rights)) {
+    match insert_new(&mut cs, pid, Cap::new(obj, rights)) {
         Ok(h) => Ok([h.raw(), 0, 0, 0]),
         Err(e) => {
             objs.release(obj);
@@ -1841,7 +1876,7 @@ fn revoker_create(pid: u32) -> Result<[u64; 4], Error> {
         kind: ObjKind::Revoker,
         id,
     };
-    match cs.insert(Cap::new(obj, REVOKER_RIGHTS)) {
+    match insert_new(&mut cs, pid, Cap::new(obj, REVOKER_RIGHTS)) {
         Ok(h) => Ok([h.raw(), 0, 0, 0]),
         Err(e) => {
             objs.release(obj);
@@ -1887,7 +1922,7 @@ fn thread_create(pid: u32, a: [u64; 4]) -> Result<[u64; 4], Error> {
         kind: ObjKind::Thread,
         id: tid,
     };
-    match cs.insert(Cap::new(obj, THREAD_RIGHTS)) {
+    match insert_new(&mut cs, pid, Cap::new(obj, THREAD_RIGHTS)) {
         Ok(h) => Ok([h.raw(), u64::from(tid), 0, 0]),
         Err(e) => {
             objs.release(obj);
@@ -1941,7 +1976,7 @@ fn schedctx_create(pid: u32) -> Result<[u64; 4], Error> {
         kind: ObjKind::SchedCtx,
         id,
     };
-    match cs.insert(Cap::new(obj, THREAD_RIGHTS)) {
+    match insert_new(&mut cs, pid, Cap::new(obj, THREAD_RIGHTS)) {
         Ok(h) => Ok([h.raw(), 0, 0, 0]),
         Err(e) => {
             objs.release(obj);
@@ -2310,7 +2345,7 @@ fn process_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     };
     let mut cs = cspace(pid).lock();
     let mut objs = OBJECTS.lock();
-    match cs.insert(Cap::new(obj, THREAD_RIGHTS)) {
+    match insert_new(&mut cs, pid, Cap::new(obj, THREAD_RIGHTS)) {
         Ok(h) => {
             objs.retain(obj);
             kprintln!("@aid:proc-create pid={child} name={name}");
@@ -2432,8 +2467,8 @@ fn channel_create(pid: u32) -> Result<[u64; 4], Error> {
         kind: ObjKind::Channel,
         id,
     };
-    match cs.insert(Cap::new(obj(e0), CHANNEL_RIGHTS)) {
-        Ok(h0) => match cs.insert(Cap::new(obj(e1), CHANNEL_RIGHTS)) {
+    match insert_new(&mut cs, pid, Cap::new(obj(e0), CHANNEL_RIGHTS)) {
+        Ok(h0) => match insert_new(&mut cs, pid, Cap::new(obj(e1), CHANNEL_RIGHTS)) {
             Ok(h1) => Ok([h0.raw(), h1.raw(), 0, 0]),
             Err(e) => {
                 let _ = cs.close(h0, &mut *objs);
@@ -2620,9 +2655,7 @@ fn ring_register(pid: u32, ring: u64, slot: u64, h: u64) -> Result<[u64; 4], Err
     // слот.
     let _nesting = (h != 0).then(|| nest::LOCK.lock());
     let ring = lookup(pid, ring, ObjKind::Ring, Rights::WRITE)?;
-    let slot = usize::try_from(slot)
-        .ok()
-        .filter(|&s| (s as u64) < aid_abi::ring::FIXED_MAX)
+    let slot = crate::arch::index_nospec(slot, aid_abi::ring::FIXED_MAX as usize)
         .ok_or(Error::InvalidArgs)?;
     let copy = if h == 0 {
         None
@@ -2662,8 +2695,7 @@ fn ring_poll(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     let target = if a[2] == aid_abi::ANY_CORE {
         None
     } else {
-        let core = usize::try_from(a[2])
-            .ok()
+        let core = crate::arch::index_nospec(a[2], smp::MAX_CORES)
             .filter(|&c| {
                 percore::get(c).is_some_and(|core| core.online.load(Ordering::Acquire) != 0)
                     && percore::data_of(c).is_some()
@@ -2682,7 +2714,10 @@ fn ring_poll(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
 
 fn ring_create(pid: u32, mo: u64, entries: u64) -> Result<[u64; 4], Error> {
     let entries = u32::try_from(entries).map_err(|_| Error::InvalidArgs)?;
-    let mo = lookup(pid, mo, ObjKind::MemObj, Rights::READ.union(Rights::WRITE))?;
+    // Страницы кольца отдаются ядру — объект закрепляется навсегда (возврат памяти и уменьшение
+    // — `BAD_STATE`): это распоряжение объектом, нужно `MANAGE` (AUD-07). Получатель общей
+    // памяти без `MANAGE` владельца так не обезоружит.
+    let mo = lookup(pid, mo, ObjKind::MemObj, PIN_RIGHTS)?;
     // Квота — до ссылки на объект памяти: отказ квоты ничего не держит (ADR 057).
     let pool = crate::pool::of_process(pid);
     crate::pool::take(pool, Quota::Ring)?;
@@ -2726,20 +2761,28 @@ fn device_claim(pid: u32, devs: u64, index: u64, dma: u64) -> Result<[u64; 4], E
     };
     let mut cs = cspace(pid).lock();
     let mut objs = OBJECTS.lock();
-    if cs.capacity() - cs.count() < 2 + usize::from(domain.is_some()) {
+    // Разбираемому процессу (его CSpace закрыта, AUD-04) или без места — откат взятия.
+    let refused = if cs.is_closed() || !accepts_caps(pid) {
+        Some(Error::BadState)
+    } else if cs.capacity() - cs.count() < 2 + usize::from(domain.is_some()) {
+        Some(Error::NoResources)
+    } else {
+        None
+    };
+    if let Some(e) = refused {
         drop(cs);
         objs.release(mmio);
         objs.release(irq);
         if let Some(d) = domain {
             objs.release(d);
         }
-        return Err(Error::NoResources);
+        return Err(e);
     }
     let rights = ROOT_RIGHTS
         .union(Rights::READ)
         .union(Rights::WRITE)
         .union(Rights::MANAGE);
-    // Место проверено: вставки не откажут.
+    // Место и открытость CSpace проверены под её блокировкой: вставки не откажут.
     let hm = cs.insert(Cap::new(mmio, rights)).map_err(cap::to_abi)?;
     let hi = cs.insert(Cap::new(irq, rights)).map_err(cap::to_abi)?;
     let hd = match domain {
@@ -2797,7 +2840,8 @@ fn dma_map(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     if prot & !(read | write) != 0 || prot & read == 0 {
         return Err(Error::InvalidArgs);
     }
-    let mut need = Rights::MAP.union(Rights::READ);
+    // Страницы отдаются устройству — объект закрепляется (AUD-07): `MANAGE`, как у кольца.
+    let mut need = Rights::MAP.union(Rights::READ).union(Rights::MANAGE);
     if prot & write != 0 {
         need = need.union(Rights::WRITE);
     }

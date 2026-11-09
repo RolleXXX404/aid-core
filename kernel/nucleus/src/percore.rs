@@ -11,16 +11,23 @@ use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use aid_time::TimerQueue;
 
 use crate::smp::MAX_CORES;
 use crate::{arch, frames, mm, sched, timer};
+
+pub const START_WAIT: u32 = 0;
+pub const START_ARRIVED: u32 = 1;
+pub const START_CANCELLED: u32 = 2;
 
 pub struct PerCore {
     pub mpidr: AtomicU64,
     pub stack_lo: AtomicUsize,
     pub stack_hi: AtomicUsize,
     pub online: AtomicU32,
+    /// Встреча при запуске (AUD2-03): `START_WAIT` → вторичное ЦП-ядро, войдя в Rust,
+    /// ставит `START_ARRIVED`; загрузочное, не дождавшись, — `START_CANCELLED` (CAS: решает
+    /// первый). Опоздавшее ЦП-ядро, найдя отмену, паркуется, а не входит в планировщик.
+    pub start: AtomicU32,
     /// Пробуждений из простоя.
     pub wakeups: AtomicU64,
     /// Готовых потоков с этим домашним ЦП-ядром (включая исполняемый) — по ней
@@ -47,12 +54,29 @@ pub struct PerCore {
 }
 
 impl PerCore {
+    /// Вторичное ЦП-ядро вошло в Rust (MMU включён — CAS разрешён): `false` — загрузочное уже
+    /// отказалось его ждать (паркуйся).
+    pub fn arrive(&self) -> bool {
+        self.start
+            .compare_exchange(START_WAIT, START_ARRIVED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Загрузочное ЦП-ядро больше не ждёт: `false` — вторичное успело прийти (ждать его
+    /// «в сети» дальше).
+    pub fn cancel_start(&self) -> bool {
+        self.start
+            .compare_exchange(START_WAIT, START_CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
     const fn new() -> PerCore {
         PerCore {
             mpidr: AtomicU64::new(0),
             stack_lo: AtomicUsize::new(0),
             stack_hi: AtomicUsize::new(0),
             online: AtomicU32::new(0),
+            start: AtomicU32::new(START_WAIT),
             wakeups: AtomicU64::new(0),
             load: AtomicU32::new(0),
             switches: AtomicU64::new(0),
@@ -393,7 +417,7 @@ fn reentered(owner: usize) -> ! {
 
 /// Тяжёлые данные ЦП-ядра.
 pub struct CoreData {
-    pub timers: CoreLocal<TimerQueue<(timer::Callback, u64)>>,
+    pub timers: CoreLocal<timer::Timers>,
     pub sched: CoreLocal<sched::CoreSched>,
 }
 
@@ -412,7 +436,7 @@ pub fn attach_data(index: usize) -> Result<(), &'static str> {
     // размера хватает (order_for).
     unsafe {
         ptr.write(CoreData {
-            timers: CoreLocal::new(index, TimerQueue::new()),
+            timers: CoreLocal::new(index, timer::Timers::new()),
             sched: CoreLocal::new(index, sched::CoreSched::new(core)),
         })
     };

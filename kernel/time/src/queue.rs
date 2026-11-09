@@ -95,14 +95,14 @@ impl<T: Copy> TimerQueue<T> {
     }
 
     pub fn cancel(&mut self, id: TimerId) -> bool {
-        let found = self.live().find(|(_, t)| t.id == id).map(|(i, _)| i);
-        match found {
-            Some(i) => {
-                self.remove_at(i);
-                true
-            }
-            None => false,
-        }
+        self.take(id).is_some()
+    }
+
+    /// Снять таймер `id` и вернуть его запись (владельцу — свой учёт); нет такого — `None`.
+    pub fn take(&mut self, id: TimerId) -> Option<Timer<T>> {
+        let (i, t) = self.live().find(|(_, t)| t.id == id).map(|(i, t)| (i, *t))?;
+        self.remove_at(i);
+        Some(t)
     }
 
     /// Снять все таймеры, чья нагрузка подходит под `f`; сколько снято.
@@ -133,7 +133,8 @@ impl<T: Copy> TimerQueue<T> {
 
     /// Истёкший к `now` таймер с самым ранним дедлайном (из равных — раньше поставленный);
     /// периодический тут же получает следующий срок на своём месте (без дрейфа: от дедлайна,
-    /// не от now).
+    /// не от now) — первый в будущем: пропущенные сроки (долгий участок с замаскированными
+    /// прерываниями) не догоняются подряд в одном прерывании (AUD2-06), фаза сохраняется.
     pub fn pop_expired(&mut self, now: u64) -> Option<Timer<T>> {
         let mut best: Option<(usize, u64)> = None;
         for (i, t) in self.live() {
@@ -144,8 +145,15 @@ impl<T: Copy> TimerQueue<T> {
         let (i, _) = best?;
         let timer = self.items[i]?;
         if timer.period > 0 {
+            let mut next = timer.deadline.saturating_add(timer.period);
+            if next <= now {
+                // Отстал больше чем на период: следующий срок — первый после `now` (деление —
+                // только на этом редком пути).
+                let behind = (now - next) / timer.period + 1;
+                next = next.saturating_add(behind.saturating_mul(timer.period));
+            }
             self.items[i] = Some(Timer {
-                deadline: timer.deadline.saturating_add(timer.period),
+                deadline: next,
                 ..timer
             });
         } else {
@@ -158,6 +166,19 @@ impl<T: Copy> TimerQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUD2-06: периодический таймер, отставший на много периодов, срабатывает один раз, и
+    /// следующий срок — первый после `now` на прежней фазе.
+    #[test]
+    fn periodic_timer_does_not_catch_up() {
+        let mut q = TimerQueue::new();
+        q.insert(100, 0, 10, 'p').unwrap();
+        assert!(q.pop_expired(1_005).is_some());
+        assert!(q.pop_expired(1_005).is_none(), "пропущенные сроки не догоняются");
+        assert_eq!(q.next_fire(), Some(1_010), "фаза: 100 + 10·k");
+        assert!(q.pop_expired(1_010).is_some());
+        assert_eq!(q.next_fire(), Some(1_020));
+    }
 
     #[test]
     fn order_and_coalescing() {
@@ -236,7 +257,13 @@ mod tests {
             let i = best?;
             let t = self.items[i];
             if t.period > 0 {
-                self.items[i].deadline = t.deadline.saturating_add(t.period);
+                // Первый срок после `now` на прежней фазе (AUD2-06) — перебором, независимо от
+                // формулы очереди.
+                let mut next = t.deadline.saturating_add(t.period);
+                while next <= now && next != u64::MAX {
+                    next = next.saturating_add(t.period);
+                }
+                self.items[i].deadline = next;
             } else {
                 self.items.remove(i);
             }

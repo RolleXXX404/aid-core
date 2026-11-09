@@ -76,6 +76,7 @@ global_asm!(
     SB_ENTRY = const offset_of!(SecondaryBoot, entry),
     SB_STACK = const offset_of!(SecondaryBoot, stack),
     SB_INDEX = const offset_of!(SecondaryBoot, index),
+    SB_DELAY = const offset_of!(SecondaryBoot, delay),
     CPTR_EL2_INIT = const 0x33ff,
     SPSR_EL1H_MASKED = const 0x3c5,
 );
@@ -240,6 +241,15 @@ unsafe extern "C" {
     static aid_vectors_el2: u8;
     static aid_vectors_el1_su: u8;
     static aid_vectors_el2_su: u8;
+    static aid_vectors_el1_bhb: u8;
+    static aid_vectors_el2_bhb: u8;
+    static aid_vectors_el1_clr: u8;
+    static aid_vectors_el2_clr: u8;
+    static aid_vectors_el1_fws: u8;
+    static aid_vectors_el2_fws: u8;
+    static aid_vectors_el1_fwh: u8;
+    static aid_vectors_el2_fwh: u8;
+    static aid_mitig_arg: [AtomicU64; crate::smp::MAX_CORES + 1];
     static __rodata_start: u8;
     static __data_start: u8;
     static __image_end: u8;
@@ -431,14 +441,116 @@ pub fn image_sections() -> [(usize, usize); 3] {
     [(base, rodata), (rodata, data), (data, end)]
 }
 
-/// Таблица векторов текущего режима для этого ЦП-ядра: EL2 (режим H) или EL1 (режимы K и
-/// E), с обходом эрраты спекулятивной непривилегированной загрузки, если она у него есть.
-pub fn vectors(el2: bool) -> usize {
-    match (el2, spec_unpriv_load()) {
-        (true, false) => (&raw const aid_vectors_el2) as usize,
-        (false, false) => (&raw const aid_vectors_el1) as usize,
-        (true, true) => (&raw const aid_vectors_el2_su) as usize,
-        (false, true) => (&raw const aid_vectors_el1_su) as usize,
+/// Выбор митигации Spectre v2 / BHB ЦП-ядра `index` (AUD3-01): код варианта входа (0 — без,
+/// 1 — цикл, 2 — CLRBHB, 3 — прошивка), состояния v2 и BHB для журнала (`State`), K или номер
+/// функции. 0xff — ещё не выбрано.
+static MITIG_ENTRY: [core::sync::atomic::AtomicU8; crate::smp::MAX_CORES] =
+    [const { core::sync::atomic::AtomicU8::new(0xff) }; crate::smp::MAX_CORES];
+static MITIG_V2: [core::sync::atomic::AtomicU8; crate::smp::MAX_CORES] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; crate::smp::MAX_CORES];
+static MITIG_BHB: [core::sync::atomic::AtomicU8; crate::smp::MAX_CORES] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; crate::smp::MAX_CORES];
+
+/// Выбрать митигацию входа из EL0 этого ЦП-ядра (ЦП-ядро `index` — текущее): профиль по MIDR и
+/// ID-регистрам (`aid_hwgraph::mitigations`), прошивку спрашивать только когда профиль её
+/// требует, и только по SMCCC с обнаружением (`psci::smccc_arch_available`).
+/// `su` — у ЦП-ядра вариант эрраты `_su` (вход без митигации): нужная митигация тогда честно
+/// записывается незакрытой (затронутые эрратой Cortex-A520/A510 в таблице BHB Arm не числятся —
+/// так бывает только с `aid.errata=spec-unpriv` в QEMU).
+fn select_mitigation(index: usize, su: bool) -> aid_hwgraph::mitigations::Choice {
+    use aid_hwgraph::mitigations::{self as m, Bhb, Entry, State};
+    let r = read_id_regs();
+    let need = m::need(aid_hwgraph::Midr(r.midr), r.pfr0, r.mmfr1, r.isar2);
+    let wa1 = !su && need.v2_firmware && psci::smccc_arch_available(m::WORKAROUND_1);
+    let wa3 = !su
+        && matches!(need.bhb, Bhb::Firmware | Bhb::Unknown)
+        && !need.clrbhb
+        && psci::smccc_arch_available(m::WORKAROUND_3);
+    let mut c = m::choose(need, wa1, wa3);
+    if su && c.entry != Entry::Plain {
+        let off = |s: State| if s == State::On { State::Unmitigated } else { s };
+        c = m::Choice { entry: Entry::Plain, v2: off(c.v2), bhb: off(c.bhb) };
+    }
+    let (loops, arg) = match c.entry {
+        Entry::Loop(k) => (true, u64::from(k)),
+        Entry::Firmware(fid) => (false, u64::from(fid)),
+        Entry::Plain | Entry::Clrbhb => (false, 0),
+    };
+    // SAFETY: таблица из ассемблера — массив атомарных слов (8 байт, выровнен); запись — своя
+    // для этого ЦП-ядра, читает её только вход из EL0 этого же ЦП-ядра.
+    let args = unsafe { &aid_mitig_arg };
+    if let Some(a) = args.get(index + 1) {
+        a.store(arg, Ordering::Relaxed);
+    }
+    // Запись 0 (TPIDR ещё не задан): наибольший K таблицы Arm — цикл не бывает нулевым.
+    if loops {
+        args[0].store(132, Ordering::Relaxed);
+    }
+    let state = |s: m::State| s as u8;
+    if let (Some(v), Some(b)) = (MITIG_V2.get(index), MITIG_BHB.get(index)) {
+        v.store(state(c.v2), Ordering::Relaxed);
+        b.store(state(c.bhb), Ordering::Relaxed);
+    }
+    c
+}
+
+/// Записать вариант входа, который ЦП-ядро `index` действительно поставило (по выбранной
+/// таблице векторов, а не по намерению): журнал показывает то, что исполняется.
+fn record_entry(index: usize, code: u8) {
+    if let Some(e) = MITIG_ENTRY.get(index) {
+        e.store(code, Ordering::Release);
+    }
+}
+
+/// Выбранная митигация ЦП-ядра `index`: (вариант входа, K или номер функции, v2, BHB) — для
+/// журнала (`@aid:mitigations`); `None` — ещё не выбрана.
+pub fn mitigation(index: usize) -> Option<(u8, u64, u8, u8)> {
+    let e = MITIG_ENTRY.get(index)?.load(Ordering::Acquire);
+    if e == 0xff {
+        return None;
+    }
+    // SAFETY: как в `select_mitigation`: массив атомарных слов из ассемблера.
+    let arg = unsafe { &aid_mitig_arg }.get(index + 1).map_or(0, |a| a.load(Ordering::Relaxed));
+    Some((e, arg, MITIG_V2.get(index)?.load(Ordering::Relaxed), MITIG_BHB.get(index)?.load(Ordering::Relaxed)))
+}
+
+/// Таблица векторов текущего режима для этого ЦП-ядра (`index` — его номер): EL2 (режим H) или
+/// EL1 (режимы K и E), с обходом эрраты спекулятивной непривилегированной загрузки, если она у
+/// него есть, иначе — с митигацией Spectre v2 / BHB на входе из EL0 (AUD3-01). Обе разом не
+/// нужны: затронутые эрратой Cortex-A520/A510 в таблице Spectre-BHB Arm не числятся.
+pub fn vectors(el2: bool, index: usize) -> usize {
+    let su = spec_unpriv_load();
+    let c = select_mitigation(index, su);
+    if su {
+        record_entry(index, 0);
+        return if el2 {
+            (&raw const aid_vectors_el2_su) as usize
+        } else {
+            (&raw const aid_vectors_el1_su) as usize
+        };
+    }
+    use aid_hwgraph::mitigations::Entry;
+    let smc = psci::conduit() == Some(psci::Conduit::Smc);
+    record_entry(
+        index,
+        match c.entry {
+            Entry::Plain => 0,
+            Entry::Loop(_) => 1,
+            Entry::Clrbhb => 2,
+            Entry::Firmware(_) => 3,
+        },
+    );
+    match (c.entry, el2) {
+        (Entry::Plain, true) => (&raw const aid_vectors_el2) as usize,
+        (Entry::Plain, false) => (&raw const aid_vectors_el1) as usize,
+        (Entry::Loop(_), true) => (&raw const aid_vectors_el2_bhb) as usize,
+        (Entry::Loop(_), false) => (&raw const aid_vectors_el1_bhb) as usize,
+        (Entry::Clrbhb, true) => (&raw const aid_vectors_el2_clr) as usize,
+        (Entry::Clrbhb, false) => (&raw const aid_vectors_el1_clr) as usize,
+        (Entry::Firmware(_), true) if smc => (&raw const aid_vectors_el2_fws) as usize,
+        (Entry::Firmware(_), true) => (&raw const aid_vectors_el2_fwh) as usize,
+        (Entry::Firmware(_), false) if smc => (&raw const aid_vectors_el1_fws) as usize,
+        (Entry::Firmware(_), false) => (&raw const aid_vectors_el1_fwh) as usize,
     }
 }
 
@@ -991,6 +1103,21 @@ impl aid_cap::IndexGuard for Nospec {
             )
         };
         r
+    }
+}
+
+/// Индекс из ввода программы в таблицу ядра из `len` записей (раздел 6.9, AUD-05): вне
+/// таблицы — `None`; внутри — индекс после `Nospec::clamp` (`CMP + CSEL + CSDB`): ЦП-ядро,
+/// спекулятивно прошедшее мимо неверно предсказанной проверки, читает запись 0, а не память за
+/// таблицей. Всякий индекс от программы (аргумент вызова, поле заявки кольца) в таблицу ядра вне
+/// CSpace — только через эту функцию (CSpace маскирует свой индекс сама, `aid_cap::CSpace`).
+#[inline(always)]
+pub fn index_nospec(i: u64, len: usize) -> Option<usize> {
+    let i = usize::try_from(i).ok()?;
+    if i < len {
+        Some(<Nospec as aid_cap::IndexGuard>::clamp(i, len))
+    } else {
+        None
     }
 }
 

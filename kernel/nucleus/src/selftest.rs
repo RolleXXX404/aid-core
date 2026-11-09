@@ -94,15 +94,15 @@ pub fn run() {
         }
     }
     if tests & bootargs::SELFTEST_IRQ != 0 {
-        match irq_check() {
-            Ok(late_us) => {
+        match irq_check().and_then(|late| its_fault_paths().map(|its| (late, its))) {
+            Ok((late_us, its)) => {
                 kprintln!(
-                    "Самопроверка irq: таймер (INTID {}) пришёл через GICv{}, опоздание {late_us} мкс",
+                    "Самопроверка irq: таймер (INTID {}) пришёл через GICv{}, опоздание {late_us} мкс; ITS: {its}",
                     timer::intid(),
                     irq::version()
                 );
                 kprintln!(
-                    "@aid:selftest name=irq result=ok latency_us={late_us} handled={} spurious={}",
+                    "@aid:selftest name=irq result=ok latency_us={late_us} handled={} spurious={} its={its}",
                     irq::handled(),
                     irq::spurious()
                 );
@@ -327,6 +327,45 @@ fn new_faults(before: u64, sid: u32, iova: u64, page: u64) -> usize {
 /// SMMU (12.5): устройство edu на PCIe делает DMA через домен. Чтение памяти и запись в
 /// неё по отображённому IOVA доходят; по неотображённому и после снятия отображения —
 /// отказ трансляции в очереди событий, а память не тронута.
+/// Пути отказа ITS (AUD2-02, отладочное ядро): заведение вектора, которое ITS «не исполнил» и
+/// откат которого тоже не подтвердился, — отказ, а ITT и LPI удержаны (не отдаются следующему);
+/// следующий вектор заводится на другом LPI и снимается как обычно. ITS нет — `absent`.
+fn its_fault_paths() -> Result<&'static str, &'static str> {
+    use crate::irq::its;
+    if !its::running() {
+        return Ok("absent");
+    }
+    if !cfg!(debug_assertions) {
+        return Ok("release");
+    }
+    #[cfg(debug_assertions)]
+    {
+        // DeviceID — последний в таблице устройств: функций PCI с ним нет.
+        let dev = its::last_device().ok_or("нет DeviceID")?;
+        let held = its::held();
+        its::inject_failures(2);
+        let failed = its::map_vector(dev);
+        its::inject_failures(0);
+        let Err(_) = failed else {
+            return Err("ITS: вектор заведён, хотя команды не подтверждены");
+        };
+        if its::held() != held + 1 {
+            return Err("ITS: неподтверждённый откат не удержал ITT и LPI");
+        }
+        let lost = its::last_held_lpi().ok_or("ITS: нет удержанного LPI")?;
+        let v = its::map_vector(dev).map_err(|_| "ITS: вектор после отказа не заведён")?;
+        let reused = v.lpi == lost;
+        its::unmap_vector(v);
+        if reused {
+            return Err("ITS: удержанный LPI выдан снова");
+        }
+        if its::held() != held + 1 {
+            return Err("ITS: подтверждённое снятие удержало вектор");
+        }
+    }
+    Ok("held")
+}
+
 fn smmu_check() -> Result<SmmuReport, &'static str> {
     // Ниже 2^28: маска DMA у edu.
     const IOVA: u64 = 0x10_0000;

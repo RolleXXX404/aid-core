@@ -11,7 +11,7 @@ use aid_hwgraph::BootMode;
 use crate::arch::psci::{self, Conduit};
 use crate::arch::{self, aid_probe_entry, aid_secondary_entry};
 use crate::racy::RacyCell;
-use crate::{frames, mm, percore};
+use crate::{frames, kprintln, mm, percore};
 
 /// Предел ЦП-ядер в M0 (статические таблицы; динамические появятся в M1).
 pub const MAX_CORES: usize = 128;
@@ -375,19 +375,31 @@ pub struct SecondaryBoot {
     /// Вершина стека (VA).
     pub stack: u64,
     pub index: u64,
+    /// Заказанная задержка входа, тики счётчика (`aid.smp_delay`, отладочное ядро): ЦП-ядро
+    /// ждёт её до чтения остальных полей — так проверяется опоздавшее ЦП-ядро (AUD2-03).
+    pub delay: u64,
 }
 
-static SECONDARY: RacyCell<SecondaryBoot> = RacyCell::new(SecondaryBoot {
-    mode: 0,
-    mair: 0,
-    tcr: 0,
-    ttbr0: 0,
-    ttbr1: 0,
-    sctlr: 0,
-    entry: 0,
-    stack: 0,
-    index: 0,
-});
+impl SecondaryBoot {
+    const ZERO: SecondaryBoot = SecondaryBoot {
+        mode: 0,
+        mair: 0,
+        tcr: 0,
+        ttbr0: 0,
+        ttbr1: 0,
+        sctlr: 0,
+        entry: 0,
+        stack: 0,
+        index: 0,
+        delay: 0,
+    };
+}
+
+/// Блок параметров — свой у каждого ЦП-ядра (AUD2-03): ЦП-ядро, опоздавшее дольше срока,
+/// читает свой блок, а не параметры следующего (общий блок перезаписывался — два ЦП-ядра на
+/// одном стеке). Нули — в .bss.
+static SECONDARY: [RacyCell<SecondaryBoot>; MAX_CORES] =
+    [const { RacyCell::new(SecondaryBoot::ZERO) }; MAX_CORES];
 
 /// Стек вторичного ЦП-ядра (ровно размер слота окна стеков, ADR 039).
 const STACK_BYTES: u64 = aid_mm::layout::STACK_SIZE;
@@ -405,6 +417,9 @@ pub fn boot_index() -> usize {
 pub struct SmpResult {
     pub online: usize,
     pub failed: usize,
+    /// ЦП-ядер, чьи стеки и данные удержаны навсегда (AUD2-04): CPU_ON принят, а в сети ЦП-ядро
+    /// не появилось — оно ещё может прийти (и запарковаться) на них.
+    pub held: usize,
 }
 
 /// Запустить опрошенные вторичные ЦП-ядра в ядро — по одному, ожидая каждое.
@@ -417,28 +432,36 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
         .next_power_of_two()
         .trailing_zeros() as usize;
     let second = arch::counter_freq().max(1);
-    let ctx = SECONDARY.get();
     let mut result = SmpResult {
         online: 1,
         failed: 0,
+        held: 0,
     };
     for (i, cpu) in table().cpus().iter().enumerate() {
         if cpu.state != ProbeState::Probed {
             continue;
         }
-        let (Some(core), Ok(pa)) = (percore::get(i), frames::alloc(order, pool)) else {
+        let (Some(core), Some(ctx)) = (percore::get(i), SECONDARY.get(i).map(RacyCell::get)) else {
             result.failed += 1;
             continue;
         };
-        if percore::attach_data(i).is_err() {
+        // До `CPU_ON` ЦП-ядро заведомо не исполняет ничего нашего: на отказах здесь кадры
+        // возвращаются (AUD2-04).
+        let Ok(pa) = frames::alloc(order, pool) else {
             result.failed += 1;
             continue;
-        }
+        };
+        let Ok(spare) = frames::alloc(overflow_order, pool) else {
+            let _ = frames::free(pa, order, pool);
+            result.failed += 1;
+            continue;
+        };
         // Стек — в окне стеков, над неотображённой защитной половиной; запасной стек для
         // отчёта о переполнении — в линейном отображении (ADR 039).
-        let (Some((lo, hi)), Ok(spare)) =
-            (mm::map_stack(i, pa), frames::alloc(overflow_order, pool))
-        else {
+        let mapped = percore::attach_data(i).ok().and_then(|()| mm::map_stack(i, pa));
+        let Some((lo, hi)) = mapped else {
+            let _ = frames::free(pa, order, pool);
+            let _ = frames::free(spare, overflow_order, pool);
             result.failed += 1;
             continue;
         };
@@ -450,6 +473,11 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
         core.stack_lo.store(lo, Ordering::Relaxed);
         core.stack_hi.store(hi, Ordering::Relaxed);
         core.online.store(0, Ordering::Release);
+        core.start.store(percore::START_WAIT, Ordering::Release);
+        let delay = match crate::bootargs::smp_delay() {
+            Some(k) if k == i => second + second / 2,
+            _ => 0,
+        };
         let boot = SecondaryBoot {
             mode: match mode {
                 BootMode::Vhe => 0,
@@ -464,8 +492,10 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
             entry: entry as usize as u64,
             stack: hi as u64,
             index: i as u64,
+            delay,
         };
-        // SAFETY: предыдущее ЦП-ядро уже в сети и SECONDARY больше не читает.
+        // SAFETY: блок этого ЦП-ядра; его ещё не запускали (CPU_ON — ниже), читает блок только
+        // оно.
         unsafe { ctx.write(boot) };
         // Вторичное ЦП-ядро прочитает это с выключенным MMU — мимо кэша.
         arch::dcache_clean(
@@ -474,18 +504,43 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
         );
         let entry_pa = mm::image_phys(aid_secondary_entry as *const () as usize);
         if psci::cpu_on(cpu.mpidr, entry_pa, mm::image_phys(ctx as usize)) != psci::SUCCESS {
+            // Отказ CPU_ON не гарантирует, что ЦП-ядро выключено (ALREADY_ON, ON_PENDING), а
+            // стек уже в окне стеков ядра: удержать (AUD2-04).
             result.failed += 1;
+            result.held += 1;
             continue;
         }
-        let deadline = arch::counter() + second;
-        while core.online.load(Ordering::Acquire) == 0 && arch::counter() < deadline {
-            core::hint::spin_loop();
-        }
-        if core.online.load(Ordering::Acquire) != 0 {
+        let online = |extra: u64| {
+            let deadline = arch::counter() + extra;
+            while core.online.load(Ordering::Acquire) == 0 && arch::counter() < deadline {
+                core::hint::spin_loop();
+            }
+            core.online.load(Ordering::Acquire) != 0
+        };
+        // Не пришло за секунду — отменить встречу. Отмена принята — ЦП-ядро, если ещё придёт,
+        // запаркуется на своём (удержанном) стеке; не принята — оно уже в Rust: ждать «в сети».
+        if online(second) || (!core.cancel_start() && online(second)) {
             result.online += 1;
         } else {
             result.failed += 1;
+            result.held += 1;
         }
     }
     result
+}
+
+/// Вторичное ЦП-ядро вошло в Rust: `true` — встреча состоялась; `false` — загрузочное ЦП-ядро
+/// его уже не ждёт (опоздало): дальше только парковка (`park_late`).
+pub fn arrive(index: usize) -> bool {
+    percore::get(index).is_some_and(percore::PerCore::arrive)
+}
+
+/// Опоздавшее ЦП-ядро: отчёт и вечное ожидание с замаскированными прерываниями — в
+/// планировщик оно не входит, стек и данные его удержаны загрузочным (AUD2-03).
+pub fn park_late(index: usize) -> ! {
+    kprintln!("ЦП-ядро {index} пришло после срока — запарковано");
+    kprintln!("@aid:smp-late index={index}");
+    loop {
+        arch::wait_event();
+    }
 }

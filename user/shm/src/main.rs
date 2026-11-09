@@ -3,7 +3,8 @@
 //! родителем в первые 4 КиБ, кладёт сумму в слово по смещению 8 КиБ и отвечает суммой.
 //!
 //! Затем — общая память и `MANAGE` (ADR 057): родитель передаёт capability на тот же объект без
-//! `MANAGE`; программа проверяет, что `MEMOBJ_DECOMMIT`, `MEMOBJ_COMMIT` и `MEMOBJ_RESIZE` с ней
+//! `MANAGE`; программа проверяет, что `MEMOBJ_DECOMMIT`, `MEMOBJ_COMMIT`, `MEMOBJ_RESIZE` и
+//! закрепление кольцом (`RING_CREATE`, AUD-07) с ней
 //! отказывают (`ACCESS_DENIED`), а отображение работает. Родитель возвращает память объекта;
 //! копия ядра из отображения программы — `WOULD_FAULT`, прямое обращение — исключение (ядро
 //! завершает процесс с кодом −11): освобождённых кадров программа не видит.
@@ -64,6 +65,13 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         && denied(syscall(sys::MEMOBJ_COMMIT, [weak, 0, a, 0]))
         && denied(syscall(sys::MEMOBJ_RESIZE, [weak, 2 * a, 0, 0]))
         && call_info(weak)[1] == a;
+    // Закрепить чужой объект кольцом (страницы кольца отдаются ядру — объект больше не вернул
+    // бы память) без MANAGE нельзя (AUD-07); вышло — кольцо закрыто, но объект уже закреплён.
+    let ring = syscall(sys::RING_CREATE, [weak, 16, 0, 0]);
+    if ring[0] == 0 {
+        syscall(sys::HANDLE_CLOSE, [ring[1], 0, 0, 0]);
+    }
+    let no_manage = no_manage && denied(ring);
     // SAFETY: отображение ещё на месте (родитель вернёт память только после этого сообщения).
     let still = unsafe { words.add(1024).read_volatile() } == sum;
     // Родитель вернёт память объекта, пока ждёт этот вызов, и ответит.

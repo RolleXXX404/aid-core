@@ -11,6 +11,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use aid_time::queue::CAPACITY;
 use aid_time::{Clock, TimerId, TimerQueue};
 
+use crate::process::MAX_PROCESSES;
+
 use crate::platform::Platform;
 use crate::racy::InitCell;
 use crate::{arch, irq, percore};
@@ -38,6 +40,48 @@ impl Class {
             Class::User => CAPACITY / 4 * 3,
             Class::Kernel => CAPACITY - 1,
             Class::Slice => CAPACITY,
+        }
+    }
+}
+
+/// Гарантированный минимум пользовательских записей очереди ЦП-ядра у каждого процесса
+/// (AUD-06): сумма минимумов (8 × 8 = 64) не больше предела класса (96), так что одному
+/// процессу достаётся не больше 96 − 7 × 8 = 40 записей на ЦП-ядро, пока соседи не набрали
+/// своих минимумов (`aid_time::share::admit`).
+const USER_FLOOR: usize = Class::User.limit() / MAX_PROCESSES * 2 / 3;
+const _: () = assert!(USER_FLOOR * MAX_PROCESSES <= Class::User.limit() && USER_FLOOR >= 1);
+
+/// Запись очереди: обработчик, его аргумент и владелец (номер процесса + 1; 0 — ядро).
+#[derive(Clone, Copy)]
+pub struct Entry {
+    callback: Callback,
+    arg: u64,
+    owner: u8,
+}
+
+/// Очередь таймеров ЦП-ядра и учёт пользовательских записей по процессам (AUD-06).
+pub struct Timers {
+    q: TimerQueue<Entry>,
+    /// Пользовательских записей в очереди у процесса.
+    user: [u16; MAX_PROCESSES],
+}
+
+impl Timers {
+    pub const fn new() -> Timers {
+        Timers {
+            q: TimerQueue::new(),
+            user: [0; MAX_PROCESSES],
+        }
+    }
+
+    /// Запись ушла из очереди (сработала однократная, снята): снять её с владельца.
+    fn forget(&mut self, e: &Entry) {
+        if let Some(n) = usize::from(e.owner)
+            .checked_sub(1)
+            .and_then(|pid| self.user.get_mut(pid))
+        {
+            debug_assert!(*n > 0, "учёт таймеров процесса ушёл в минус");
+            *n = n.saturating_sub(1);
         }
     }
 }
@@ -80,7 +124,7 @@ pub fn now_ns() -> u64 {
 }
 
 /// Очередь текущего ЦП-ядра (IRQ замаскированы на время `f`).
-fn with_queue<R>(f: impl FnOnce(&mut TimerQueue<(Callback, u64)>) -> R) -> R {
+fn with_queue<R>(f: impl FnOnce(&mut Timers) -> R) -> R {
     percore::data().timers.with(f)
 }
 
@@ -100,7 +144,8 @@ pub fn add_with(
     add_class(Class::Kernel, after_ns, slack_ns, period_ns, callback, arg)
 }
 
-/// Таймер класса `class` через `after_ns`; `None` — квота класса на этом ЦП-ядре исчерпана.
+/// Таймер класса `class` (ядра или среза) через `after_ns`; `None` — квота класса на этом
+/// ЦП-ядре исчерпана. Таймер с аргументом от программы — `add_user`.
 pub fn add_class(
     class: Class,
     after_ns: u64,
@@ -109,19 +154,41 @@ pub fn add_class(
     callback: Callback,
     arg: u64,
 ) -> Option<TimerId> {
-    let c = clock();
-    let deadline = arch::counter().saturating_add(c.ticks(after_ns));
-    add_at(
-        class,
-        deadline,
-        c.ticks(slack_ns),
-        c.ticks(period_ns),
-        callback,
-        arg,
-    )
+    debug_assert!(class != Class::User, "таймер программы — add_user (владелец)");
+    add_owned(class, 0, after_ns, slack_ns, period_ns, callback, arg)
 }
 
-/// Таймер на значение счётчика `deadline` (допуск и период — в тиках).
+/// Таймер программы процесса `pid` (таймаут ожидания, объект-таймер, сон и срок заявки
+/// кольца) через `after_ns`: в пользовательской квоте ЦП-ядра и в доле процесса (AUD-06).
+/// `None` — нет места в квоте или доля процесса исчерпана.
+pub fn add_user(
+    pid: u32,
+    after_ns: u64,
+    slack_ns: u64,
+    period_ns: u64,
+    callback: Callback,
+    arg: u64,
+) -> Option<TimerId> {
+    let owner = u8::try_from(pid.checked_add(1)?).ok()?;
+    add_owned(Class::User, owner, after_ns, slack_ns, period_ns, callback, arg)
+}
+
+fn add_owned(
+    class: Class,
+    owner: u8,
+    after_ns: u64,
+    slack_ns: u64,
+    period_ns: u64,
+    callback: Callback,
+    arg: u64,
+) -> Option<TimerId> {
+    let c = clock();
+    let deadline = arch::counter().saturating_add(c.ticks(after_ns));
+    let entry = Entry { callback, arg, owner };
+    insert(class, deadline, c.ticks(slack_ns), c.ticks(period_ns), entry)
+}
+
+/// Таймер ядра на значение счётчика `deadline` (допуск и период — в тиках).
 pub fn add_at(
     class: Class,
     deadline: u64,
@@ -130,28 +197,54 @@ pub fn add_at(
     callback: Callback,
     arg: u64,
 ) -> Option<TimerId> {
-    with_queue(|q| {
-        if q.len() >= class.limit() {
+    debug_assert!(class != Class::User, "таймер программы — add_user (владелец)");
+    insert(class, deadline, slack, period, Entry { callback, arg, owner: 0 })
+}
+
+fn insert(class: Class, deadline: u64, slack: u64, period: u64, e: Entry) -> Option<TimerId> {
+    with_queue(|t| {
+        if t.q.len() >= class.limit() {
             return None;
         }
-        let id = q.insert(deadline, slack, period, (callback, arg)).ok()?;
-        reprogram(q);
+        let pid = usize::from(e.owner).checked_sub(1);
+        if let Some(pid) = pid {
+            let used = t.user.iter().map(|&n| usize::from(n)).sum::<usize>();
+            debug_assert!(used <= t.q.len());
+            if !aid_time::share::admit(&t.user, pid, class.limit(), USER_FLOOR) {
+                return None;
+            }
+        }
+        let id = t.q.insert(deadline, slack, period, e).ok()?;
+        if let Some(n) = pid.and_then(|pid| t.user.get_mut(pid)) {
+            *n += 1;
+        }
+        reprogram(&t.q);
         Some(id)
     })
 }
 
 pub fn cancel(id: TimerId) -> bool {
-    with_queue(|q| {
-        let found = q.cancel(id);
-        reprogram(q);
-        found
+    with_queue(|t| {
+        let found = t.q.take(id);
+        if let Some(timer) = &found {
+            t.forget(&timer.payload);
+        }
+        reprogram(&t.q);
+        found.is_some()
     })
 }
 
 /// Снять таймеры этого ЦП-ядра, подходящие под `f`; сколько снято.
-pub fn cancel_where(f: impl FnMut(&(Callback, u64)) -> bool) -> usize {
-    with_queue(|q| {
-        let n = q.cancel_where(f);
+pub fn cancel_where(mut f: impl FnMut(&(Callback, u64)) -> bool) -> usize {
+    with_queue(|t| {
+        let Timers { q, user } = t;
+        let n = q.cancel_where(|e| {
+            let hit = f(&(e.callback, e.arg));
+            if hit && let Some(c) = usize::from(e.owner).checked_sub(1).and_then(|p| user.get_mut(p)) {
+                *c = c.saturating_sub(1);
+            }
+            hit
+        });
         reprogram(q);
         n
     })
@@ -159,10 +252,10 @@ pub fn cancel_where(f: impl FnMut(&(Callback, u64)) -> bool) -> usize {
 
 /// Сколько таймеров ждёт.
 pub fn pending() -> usize {
-    with_queue(|q| q.len())
+    with_queue(|t| t.q.len())
 }
 
-fn reprogram(q: &TimerQueue<(Callback, u64)>) {
+fn reprogram(q: &TimerQueue<Entry>) {
     match q.next_fire() {
         Some(at) => arm(at),
         None => disarm(),
@@ -175,12 +268,18 @@ fn on_irq(_intid: u32) {
         percore::bump(&core.timer_irqs);
     }
     let now = arch::counter();
-    while let Some(t) = with_queue(|q| q.pop_expired(now)) {
+    while let Some(fired) = with_queue(|t| {
+        let fired = t.q.pop_expired(now)?;
+        // Периодический остаётся в очереди (новый срок) — его запись всё ещё за владельцем.
+        if fired.period == 0 {
+            t.forget(&fired.payload);
+        }
+        Some(fired)
+    }) {
         CALLBACKS.fetch_add(1, Ordering::Relaxed);
-        let (callback, arg) = t.payload;
-        callback(t.id, arg);
+        (fired.payload.callback)(fired.id, fired.payload.arg);
     }
-    with_queue(|q| reprogram(q));
+    with_queue(|t| reprogram(&t.q));
 }
 
 fn arm(deadline: u64) {

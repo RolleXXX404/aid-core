@@ -41,6 +41,23 @@ static CONDUIT: AtomicU8 = AtomicU8::new(0);
 static RESET2: AtomicU8 = AtomicU8::new(0);
 static MEMPROT: AtomicU8 = AtomicU8::new(0);
 
+/// SMCCC (DEN0028): версия соглашения и свойства архитектурных вызовов.
+pub const SMCCC_VERSION: u32 = 0x8000_0000;
+pub const SMCCC_ARCH_FEATURES: u32 = 0x8000_0001;
+
+/// Прошивка подтвердила архитектурный вызов `fid` (`SMCCC_ARCH_WORKAROUND_1/3`, AUD3-01):
+/// цепочка обнаружения без вызовов неизвестного — PSCI ≥ 1.0 → `PSCI_FEATURES(SMCCC_VERSION)`
+/// → `SMCCC_VERSION` ≥ 1.1 → `SMCCC_ARCH_FEATURES(fid)` = 0. Иначе — `false`, вызова нет.
+pub fn smccc_arch_available(fid: u32) -> bool {
+    if conduit().is_none() || version().is_none_or(|v| v < (1, 0)) {
+        return false;
+    }
+    if !advertised(SMCCC_VERSION) || call(SMCCC_VERSION, 0, 0, 0) < 0x1_0001 {
+        return false;
+    }
+    call(SMCCC_ARCH_FEATURES, u64::from(fid), 0, 0) == SUCCESS
+}
+
 /// Объявлена ли функция `fid` (`PSCI_FEATURES`).
 fn advertised(fid: u32) -> bool {
     call(PSCI_FEATURES, u64::from(fid), 0, 0) >= 0

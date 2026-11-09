@@ -65,8 +65,13 @@ pub struct MemObj {
     refs: AtomicU32,
     /// Пул, с которого списан объект (`pool::NONE` — объект ядра: кадры из запаса ядра).
     pool: AtomicU32,
-    /// Страниц (гранул) в объекте.
+    /// Страниц (гранул) в объекте. Меняется только под блокировкой индекса (`resize`), вместе с
+    /// `committed`: `committed ≤ pages` под ней всегда.
     pages: AtomicU64,
+    /// Страниц, доступных новым отображениям: `pages`, а пока идёт уменьшение — новый размер.
+    /// `map` сверяет его под блокировкой регионов процесса, `resize` ставит его до обхода
+    /// регионов (`tail_mapped`): регион за концом объекта не переживает уменьшение (AUD-01).
+    limit: AtomicU64,
     /// Кадров страниц сейчас.
     present: AtomicU64,
     /// Оплаченных страниц (кроме `GONE`).
@@ -89,6 +94,7 @@ impl MemObj {
             refs: AtomicU32::new(0),
             pool: AtomicU32::new(0),
             pages: AtomicU64::new(0),
+            limit: AtomicU64::new(0),
             present: AtomicU64::new(0),
             committed: AtomicU64::new(0),
             pinned: AtomicBool::new(false),
@@ -238,6 +244,7 @@ pub fn create(owner: u16, size: u64) -> Result<u32, Error> {
     };
     *o.tree.lock() = Some(tree);
     o.pages.store(pages, Ordering::Relaxed);
+    o.limit.store(pages, Ordering::Relaxed);
     o.present.store(0, Ordering::Relaxed);
     o.committed.store(pages, Ordering::Relaxed);
     o.pinned.store(false, Ordering::Relaxed);
@@ -349,18 +356,36 @@ fn destroy(id: u32, o: &MemObj) {
     let mut nodes = Nodes::of(o);
     let mut batch = Batch::new(owner == pool::NONE);
     let tree = o.tree.lock().take();
-    let pages = o.pages.load(Ordering::Relaxed);
+    // Деньги — по самому индексу: не оплачены ровно записи `GONE` (их не больше страниц
+    // индекса — вычитание без переполнения по построению); счётчики объекта сверяются с ним.
+    let (mut pages, mut unpaid, mut framed) = (0, 0, 0);
     if let Some(t) = tree {
+        pages = t.pages();
         t.destroy(&mut nodes, |e| {
+            if e == GONE {
+                unpaid += 1;
+                return;
+            }
+            // Ссылок нет — возврата памяти (`DYING`) идти не может.
+            debug_assert_eq!(e & DYING_BIT, 0, "DYING в разбираемом объекте памяти");
             let pa = frame_of(e);
             if pa != 0 {
+                framed += 1;
                 batch.push(pa);
             }
         });
     }
     batch.flush();
+    debug_assert_eq!(
+        (pages, pages - unpaid, framed),
+        (
+            o.pages.load(Ordering::Relaxed),
+            o.committed.load(Ordering::Relaxed),
+            o.present.load(Ordering::Relaxed)
+        ),
+        "учёт объекта памяти {id} расходится с индексом (страниц, оплачено, кадров)"
+    );
     // Деньги — после кадров: списанное всегда обеспечено свободными кадрами.
-    let unpaid = pages - o.committed.load(Ordering::Relaxed);
     let bytes = price(pages).map_or(0, |b| b - unpaid * granule());
     o.present.store(0, Ordering::Relaxed);
     o.committed.store(0, Ordering::Relaxed);
@@ -374,6 +399,10 @@ fn destroy(id: u32, o: &MemObj) {
 /// Кадр страницы `index` под блокировкой индекса; оплаченной без кадра — выделить нулевую.
 /// Не оплачена или снимается — `BAD_STATE`.
 fn page_in(o: &MemObj, tree: &PageTree, index: u64) -> Result<u64, Error> {
+    // За текущим размером — отказ, даже пока индекс ещё не обрезан (`resize`, AUD-01).
+    if index >= o.pages.load(Ordering::Relaxed) {
+        return Err(Error::OutOfRange);
+    }
     let mut nodes = Nodes::of(o);
     let e = tree.get(&nodes, index).ok_or(Error::OutOfRange)?;
     if e & (GONE | DYING_BIT) != 0 {
@@ -401,15 +430,25 @@ fn page(id: u32, index: u64) -> Result<u64, Error> {
     with_tree(id, |o, t| page_in(o, t, index))
 }
 
-/// Размер, занятая кадрами и оплаченная память объекта, байт.
+/// Размер, занятая кадрами и оплаченная память объекта, байт: снимок под блокировкой индекса
+/// (счётчики меняются под ней же, поэтому оплачено не больше размера).
 pub fn info(id: u32) -> Result<(u64, u64, u64), Error> {
-    let o = obj(id)?;
     let g = granule();
-    Ok((
-        o.pages.load(Ordering::Relaxed) * g,
-        o.present.load(Ordering::Relaxed) * g,
-        o.committed.load(Ordering::Relaxed) * g,
-    ))
+    with_tree(id, |o, _| {
+        Ok((
+            o.pages.load(Ordering::Relaxed) * g,
+            o.present.load(Ordering::Relaxed) * g,
+            o.committed.load(Ordering::Relaxed) * g,
+        ))
+    })
+}
+
+/// Учёт объекта под блокировкой индекса: оплачено не больше размера (AUD-01).
+fn check_paid(o: &MemObj) {
+    debug_assert!(
+        o.committed.load(Ordering::Relaxed) <= o.pages.load(Ordering::Relaxed),
+        "объект памяти: оплачено больше размера"
+    );
 }
 
 /// Адрес для устройства (DMA) байта `offset` объекта: страница выделяется, если её ещё
@@ -418,8 +457,10 @@ pub fn info(id: u32) -> Result<(u64, u64, u64), Error> {
 pub fn dma_addr(id: u32, offset: u64) -> Result<u64, Error> {
     let g = granule();
     with_tree(id, |o, t| {
+        // Закрепление — вместе с выдачей страницы и только на успехе (отказ — без изменений).
+        let pa = page_in(o, t, offset / g)?;
         o.pinned.store(true, Ordering::Relaxed);
-        page_in(o, t, offset / g)
+        Ok(pa)
     })
     .map(|pa| pa + offset % g)
 }
@@ -437,16 +478,20 @@ pub fn pin_pages(id: u32, bytes: u64, out: &mut [usize]) -> Result<usize, Error>
         if n > out.len() {
             return Err(Error::OutOfRange);
         }
-        o.pinned.store(true, Ordering::Relaxed);
         for (i, slot) in out.iter_mut().enumerate().take(n) {
             *slot = mm::phys_to_virt(page_in(o, t, i as u64)? as usize);
         }
+        // Под той же блокировкой индекса, что выдача страниц: возврат памяти либо видит
+        // закрепление, либо уже пометил страницы (тогда `page_in` отказал выше).
+        o.pinned.store(true, Ordering::Relaxed);
         Ok(n)
     })
 }
 
-/// Диапазон страниц `[off, off + len)` объекта размером `size`: кратно `vm::ALIGN`, внутри.
-fn page_range(off: u64, len: u64, size: u64) -> Result<(u64, u64), Error> {
+/// Диапазон страниц `[off, off + len)` объекта из `pages` страниц: кратно `vm::ALIGN`, внутри.
+/// Размер — под блокировкой индекса (`o.pages`), а не прочитанный до неё.
+fn page_range(off: u64, len: u64, pages: u64) -> Result<(u64, u64), Error> {
+    let size = pages * granule();
     let aligned = |v: u64| v.is_multiple_of(abi::ALIGN);
     if len == 0 || !aligned(off) || !aligned(len) {
         return Err(Error::InvalidArgs);
@@ -475,31 +520,77 @@ fn mark_gone(o: &MemObj, t: &PageTree, start: u64, end: u64) -> (u64, u64) {
 }
 
 /// Снять отображения байт `[off, off + len)` объекта `id` во всех процессах: под блокировкой
-/// регионов каждого — записи таблиц, сброс TLB (ADR 056); вынутые таблицы — после него.
-fn unmap_everywhere(id: u32, off: u64, len: u64) {
+/// регионов каждого — записи таблиц, сброс TLB (ADR 056) и возврат вынутых таблиц (AUD-02).
+///
+/// Процессы здесь чужие, и ни ссылки, ни `Ident` на них нет: всё, что касается процесса в
+/// порции, — под одной блокировкой его регионов (регион сверяется заново в каждой порции).
+/// Пока у него есть регион, слот, корень, ASID и пул — его:
+/// разбор снимает регионы под этой же блокировкой раньше `free_aspace`, а пул отвязывается ещё
+/// позже. Поэтому таблицы уходят тому пулу, с которого списаны, и списываются с кадров этого
+/// процесса до того, как `free_aspace` сверит их (иначе — ложный `leaked_pages`, деньги чужому
+/// пулу или никому). Закрепление (`pin_aspace`) здесь не нужно и не годится: у процесса в
+/// разборе (закрепление отказало бы) отображение снимать обязательно — закрепившие его раньше
+/// ещё копируют в его память, и кадр, оставленный в его таблицах, ушёл бы в пул под ними.
+///
+/// `pause` — заказанная пауза после каждого задетого процесса (`aid_abi::decommit_fault`,
+/// только отладочное ядро): окно, в которое процесс успевает разобраться.
+fn unmap_everywhere(id: u32, off: u64, len: u64, pause: bool) {
     let end = off + len;
     for pid in 0..MAX_PROCESSES as u32 {
         let Ok(lock) = regions(pid) else {
             continue;
         };
-        let mut retired = Retired::new();
-        {
-            let rs = lock.lock();
-            let mut hit = false;
-            for r in rs.iter().filter(|r| r.used && r.obj == id) {
+        let mut hit = false;
+        for k in 0..MAX_REGIONS {
+            // Порциями по `STEP_BUDGET` шагов (AUD-03): между ними регион могли снять (или
+            // поставить на его место новый — номер отображения другой); тогда его страниц из
+            // диапазона больше нет — новые отображения возвращаемых страниц не получат.
+            let mut resume: Option<(u32, u64)> = None;
+            loop {
+                let mut retired = Retired::new();
+                let rs = lock.lock();
+                let r = rs[k];
+                if !r.used || r.obj != id || resume.is_some_and(|(v, _)| v != r.version) {
+                    break;
+                }
                 let (lo, hi) = (off.max(r.offset), end.min(r.offset + r.len));
                 if lo >= hi {
-                    continue;
+                    break;
                 }
-                let va = r.start + (lo - r.offset);
-                let _ = process::mapper(pid).unmap(&mut store(pid), va, hi - lo, &mut retired);
-                hit = true;
-            }
-            if hit {
+                let (va, size) = (r.start + (lo - r.offset), hi - lo);
+                let from = resume.map_or(0, |(_, next)| next);
+                let next = match process::mapper(pid).unmap_part(
+                    &mut store(pid),
+                    va,
+                    size,
+                    from,
+                    STEP_BUDGET,
+                    &mut retired,
+                ) {
+                    Ok((next, _)) => next,
+                    // Блоков в регионах нет (ставятся только страницы).
+                    Err(_) => {
+                        debug_assert!(false, "блок в регионе процесса {pid}");
+                        size
+                    }
+                };
                 arch::tlb_flush_asid(process::asid(pid));
+                free_retired(pid, &mut retired);
+                drop(rs);
+                hit = true;
+                if next >= size {
+                    break;
+                }
+                resume = Some((r.version, next));
             }
         }
-        free_retired(pid, &mut retired);
+        if cfg!(debug_assertions) && pause && hit {
+            let until = arch::counter()
+                .saturating_add(arch::counter_freq() * aid_abi::decommit_fault::PAUSE_MS / 1000);
+            while arch::counter() < until {
+                core::hint::spin_loop();
+            }
+        }
     }
 }
 
@@ -536,25 +627,26 @@ fn exclusive<R>(o: &MemObj, f: impl FnOnce() -> Result<R, Error>) -> Result<R, E
 
 /// Вернуть память `[off, off + len)` объекта (`MEMOBJ_DECOMMIT`): кадры — в пул программ, деньги
 /// — пулу объекта, отображения сняты во всех процессах. Закреплённый объект — `BAD_STATE`.
-pub fn decommit(id: u32, off: u64, len: u64) -> Result<(), Error> {
+pub fn decommit(id: u32, off: u64, len: u64, pause: bool) -> Result<(), Error> {
     let o = obj(id)?;
     exclusive(o, || {
-        let (size, _, _) = info(id)?;
-        let (start, end) = page_range(off, len, size)?;
-        let (paid, framed) = with_tree(id, |o, t| {
+        let (start, end, paid, framed) = with_tree(id, |o, t| {
+            let (start, end) = page_range(off, len, o.pages.load(Ordering::Relaxed))?;
             if o.pinned.load(Ordering::Relaxed) {
                 return Err(Error::BadState);
             }
-            Ok(mark_gone(o, t, start, end))
+            let (paid, framed) = mark_gone(o, t, start, end);
+            o.committed.fetch_sub(paid, Ordering::Relaxed);
+            check_paid(o);
+            Ok((start, end, paid, framed))
         })?;
         if framed != 0 {
-            unmap_everywhere(id, off, len);
+            unmap_everywhere(id, off, len, pause);
             let g = o.tree.lock();
             if let Some(t) = g.as_ref() {
                 drop_dying(o, t, start, end);
             }
         }
-        o.committed.fetch_sub(paid, Ordering::Relaxed);
         pool::refund(o.pool(), paid * granule());
         Ok(())
     })
@@ -562,11 +654,13 @@ pub fn decommit(id: u32, off: u64, len: u64) -> Result<(), Error> {
 
 /// Снова зафиксировать `[off, off + len)` (`MEMOBJ_COMMIT`): оплатить возвращённые страницы —
 /// всё или ничего (`NO_MEMORY` у лимита пула); диапазон с возвращаемыми сейчас страницами —
-/// `BUSY` (их ещё снимает чужой `decommit`).
+/// `BUSY` (их ещё снимает чужой `decommit`). Один шаг под блокировкой индекса, и размер —
+/// под ней же: хвост, который уменьшение уже пометило (и `pages` уже меньше), — за размером,
+/// в оплату он не вернётся (AUD-01). С `decommit` фиксация сходится и в его середине: он
+/// снимает оплату при пометке, она возвращает её за `GONE`, `drop_dying` трогает только `DYING`.
 pub fn commit(id: u32, off: u64, len: u64) -> Result<(), Error> {
-    let (size, _, _) = info(id)?;
-    let (start, end) = page_range(off, len, size)?;
     with_tree(id, |o, t| {
+        let (start, end) = page_range(off, len, o.pages.load(Ordering::Relaxed))?;
         let mut nodes = Nodes::of(o);
         let (mut gone, mut busy) = (0u64, false);
         t.update(&mut nodes, start, end, |_, e| {
@@ -586,6 +680,7 @@ pub fn commit(id: u32, off: u64, len: u64) -> Result<(), Error> {
         pool::charge(o.pool(), gone * granule())?;
         t.update(&mut nodes, start, end, |_, e| if e == GONE { 0 } else { e });
         o.committed.fetch_add(gone, Ordering::Relaxed);
+        check_paid(o);
         Ok(())
     })
 }
@@ -604,6 +699,12 @@ fn tail_mapped(id: u32, off: u64) -> bool {
 /// Сменить размер (`MEMOBJ_RESIZE`): рост — оплата новых страниц и узлов (`NO_MEMORY`),
 /// уменьшение — возврат хвоста, как `decommit`; отображённый хвост или закреплённый объект —
 /// `BAD_STATE`. Ответ — новый размер, байт.
+///
+/// Уменьшение: сначала `limit` (новые отображения хвоста — `BUSY`), затем обход регионов
+/// (`tail_mapped`), затем под одной блокировкой индекса — проверка закрепления, пометка хвоста,
+/// `committed` и `pages` (с этого момента `page_in` хвоста — отказ); отображения хвоста сняты,
+/// кадры — в пул, индекс обрезан (в хвосте только `GONE`), деньги — последними. Отказ
+/// возвращает `limit` — до первого изменения объекта.
 pub fn resize(id: u32, size: u64) -> Result<u64, Error> {
     let pages = pages_of(size)?;
     let o = obj(id)?;
@@ -625,33 +726,51 @@ fn resize_exclusive(id: u32, o: &MemObj, pages: u64) -> Result<u64, Error> {
         }
         o.committed.fetch_add(pages - old, Ordering::Relaxed);
         o.pages.store(pages, Ordering::Relaxed);
+        o.limit.store(pages, Ordering::Relaxed);
+        check_paid(o);
         return Ok(pages * g);
     }
     if pages == old {
         return Ok(pages * g);
     }
+    let refuse = |e: Error| {
+        o.limit.store(old, Ordering::Relaxed);
+        Err(e)
+    };
+    // До обхода регионов: `map`, разминувшийся с обходом, увидит новый предел (оба — под
+    // блокировкой регионов того процесса).
+    o.limit.store(pages, Ordering::Relaxed);
     if tail_mapped(id, pages * g) {
-        return Err(Error::BadState);
+        return refuse(Error::BadState);
     }
-    let (paid, framed) = with_tree(id, |o, t| {
+    let marked = with_tree(id, |o, t| {
         if o.pinned.load(Ordering::Relaxed) {
             return Err(Error::BadState);
         }
-        let marked = mark_gone(o, t, pages, old);
-        // Новые отображения хвоста не встанут (размер меньше), страницы хвоста не выдаются.
+        let (paid, framed) = mark_gone(o, t, pages, old);
+        // Страницы хвоста больше не выдаются (`page_in` сверяет `pages`), оплата хвоста снята.
+        o.committed.fetch_sub(paid, Ordering::Relaxed);
         o.pages.store(pages, Ordering::Relaxed);
-        Ok(marked)
-    })?;
+        check_paid(o);
+        Ok((paid, framed))
+    });
+    let (paid, framed) = match marked {
+        Ok(m) => m,
+        Err(e) => return refuse(e),
+    };
     if framed != 0 {
-        unmap_everywhere(id, pages * g, (old - pages) * g);
+        unmap_everywhere(id, pages * g, (old - pages) * g, false);
     }
     let mut gl = o.tree.lock();
     if let Some(t) = gl.as_mut() {
         drop_dying(o, t, pages, old);
-        t.resize(&mut Nodes::of(o), pages, |_| {});
+        // В хвосте после `drop_dying` — только `GONE`: кадр туда не ставит ни `page_in` (индекс
+        // за размером), ни `commit` (`exclusive`), так что обрезка кадров не теряет.
+        t.resize(&mut Nodes::of(o), pages, |e| {
+            debug_assert_eq!(e, GONE, "кадр в отрезаемом хвосте объекта памяти");
+        });
     }
     drop(gl);
-    o.committed.fetch_sub(paid, Ordering::Relaxed);
     pool::refund(o.pool(), paid * g + (cost(old)? - cost(pages)?) - (old - pages) * g);
     Ok(pages * g)
 }
@@ -761,7 +880,29 @@ struct Region {
     /// Номер отображения (`map`): отличает регион от снятого и отображённого заново на том
     /// же месте — откат цепочки кольца снимает только свой (`unmap_exact`).
     version: u32,
+    /// Идущая порциями операция над регионом (`OP_*`, AUD-03): вторая — `BUSY`.
+    op: u8,
 }
+
+/// Операций над регионом нет.
+const OP_IDLE: u8 = 0;
+/// `POPULATE`: страницы ставятся порциями; отказы страниц региона идут как обычно.
+const OP_POPULATE: u8 = 1;
+/// Снятие: записи стираются порциями; отказы страниц региона его уже не видят.
+const OP_UNMAP: u8 = 2;
+/// Смена прав: записи меняются порциями, запись региона — уже новая (отказ ставит страницу с
+/// новыми правами).
+const OP_PROTECT: u8 = 3;
+
+/// Шагов обхода таблиц (страница или перешагнутая дыра — `Mapper::unmap_part`,
+/// `protect_part`) за одно взятие блокировки регионов (AUD-03). Порция — не больше 128 записей
+/// дважды (проверка и запись) и обрезка не больше 128 таблиц последнего уровня с предками
+/// (≤ 128 × 4 × записей таблицы чтений), плюс сброс TLB по ASID: при 4K — до ≈ 260 тыс. чтений
+/// (доли миллисекунды на железе, единицы миллисекунд в TCG) — постоянная, а не размер региона.
+const STEP_BUDGET: usize = 128;
+/// Страниц `POPULATE` за одно взятие блокировки регионов: каждая — кадр с обнулением (32 × 16
+/// КиБ = 512 КиБ при 16K) и, может быть, таблицы; ≈ 0,1 мс на железе, единицы миллисекунд в TCG.
+const POPULATE_CHUNK: u64 = 32;
 
 impl Region {
     const EMPTY: Region = Region {
@@ -773,10 +914,12 @@ impl Region {
         prot: 0,
         max_prot: 0,
         version: 0,
+        op: OP_IDLE,
     };
 
+    /// Адрес в регионе, который принимает страницы (снимаемый — уже нет).
     fn contains(&self, va: u64) -> bool {
-        self.used && va >= self.start && va - self.start < self.len
+        self.used && self.op != OP_UNMAP && va >= self.start && va - self.start < self.len
     }
 }
 
@@ -847,7 +990,9 @@ fn install(pid: u32, mapper: &Mapper, r: &Region, va: u64) -> Result<(), Error> 
 /// Вернуть пулу таблицы процесса `pid`, вынутые из его дерева, и списать их с кадров процесса
 /// (парно с `install`). Звать только после сброса TLB по его ASID (`arch::tlb_flush_asid`):
 /// до него адрес таблицы мог жить в кэше обхода таблиц любого ЦП-ядра, где идут потоки
-/// процесса, и обход по нему после повторной выдачи кадра пошёл бы по чужим данным.
+/// процесса, и обход по нему после повторной выдачи кадра пошёл бы по чужим данным. Процесс
+/// `pid` не должен смениться и дойти до `free_aspace` раньше: свой (закреплён вызовом или это его
+/// разбор) — после блокировки регионов, чужой — под ней (`unmap_everywhere`).
 fn free_retired(pid: u32, retired: &mut Retired) {
     if retired.is_empty() {
         return;
@@ -884,11 +1029,18 @@ pub fn map(
     if va < abi::MAP_BASE || end > abi::MAP_END {
         return Err(Error::OutOfRange);
     }
-    let (size, _, _) = info(obj_id)?;
-    if offset.checked_add(len).is_none_or(|e| e > size) {
+    let o = obj(obj_id)?;
+    let obj_end = offset.checked_add(len).ok_or(Error::OutOfRange)?;
+    let mut rs = regions(pid)?.lock();
+    // Размер — под блокировкой регионов: уменьшение ставит `limit` до обхода регионов, так что
+    // либо обход увидит этот регион (уменьшение — `BAD_STATE`), либо здесь виден новый предел.
+    let g = granule();
+    if obj_end > o.pages.load(Ordering::Relaxed) * g {
         return Err(Error::OutOfRange);
     }
-    let mut rs = regions(pid)?.lock();
+    if obj_end > o.limit.load(Ordering::Relaxed) * g {
+        return Err(Error::Busy);
+    }
     if rs
         .iter()
         .any(|r| r.used && va < r.start + r.len && r.start < end)
@@ -907,27 +1059,94 @@ pub fn map(
         prot,
         max_prot,
         version,
+        op: if flags & abi::POPULATE != 0 { OP_POPULATE } else { OP_IDLE },
     };
-    if flags & abi::POPULATE != 0 {
-        let (r, mapper, g) = (rs[i], process::mapper(pid), granule());
-        let mut page_va = va;
-        while page_va < end {
+    if flags & abi::POPULATE == 0 {
+        return Ok(version);
+    }
+    // `POPULATE` — порциями по `POPULATE_CHUNK` страниц с отпусканием блокировки (AUD-03).
+    // Регион занят (`OP_POPULATE`): снять его или сменить права — `BUSY`, а разбор процесса
+    // ждёт закрепления его адресного пространства этим вызовом, так что между порциями регион
+    // на месте (сверка `version`).
+    let mapper = process::mapper(pid);
+    let mut page_va = va;
+    loop {
+        let r = rs[i];
+        let mut n = 0;
+        while page_va < end && n < POPULATE_CHUNK {
             if let Err(e) = install(pid, &mapper, &r, page_va) {
-                // Не вышло целиком — региона нет вовсе. Сброс TLB — под блокировкой, как в
-                // `unmap_where`.
-                let mut retired = Retired::new();
-                let _ = mapper.unmap(&mut store(pid), va, len, &mut retired);
-                rs[i].used = false;
-                arch::tlb_flush_asid(process::asid(pid));
+                // Не вышло целиком — региона нет вовсе: снять поставленное (порциями).
+                rs[i].op = OP_UNMAP;
                 drop(rs);
-                free_retired(pid, &mut retired);
-                release(obj_id);
+                if unmap_region(pid, i, version).is_ok() {
+                    release(obj_id);
+                }
                 return Err(e);
             }
             page_va += g;
+            n += 1;
+        }
+        if page_va >= end {
+            rs[i].op = OP_IDLE;
+            return Ok(version);
+        }
+        drop(rs);
+        rs = regions(pid)?.lock();
+        if !(rs[i].used && rs[i].version == version) {
+            debug_assert!(false, "регион, который заполняет POPULATE, снят");
+            return Err(Error::Internal);
         }
     }
-    Ok(version)
+}
+
+/// Снять отображения региона `i` (его `op` — `OP_UNMAP`, поставлен под блокировкой регионов)
+/// порциями по `STEP_BUDGET` шагов с отпусканием блокировки между ними и освободить запись
+/// региона; ответ — номер объекта (ссылку отпускает вызывающий). Пока идёт снятие, регион
+/// занят: отказы страниц его не видят (`contains`), снять его или сменить права — `BUSY`,
+/// отобразить на его месте — `ALREADY_EXISTS`. Каждая порция сбрасывает TLB ещё под
+/// блокировкой (ADR 056), вынутые таблицы — пулу процесса после неё: процесс свой (закреплён
+/// вызовом или это его разбор). Отказ (блок в регионе — по построению не бывает: регион ставит
+/// только страницы) — регион остаётся, `INTERNAL`.
+fn unmap_region(pid: u32, i: usize, version: u32) -> Result<u32, Error> {
+    let lock = regions(pid)?;
+    let mut from = 0;
+    loop {
+        let mut retired = Retired::new();
+        let mut rs = lock.lock();
+        let r = rs[i];
+        debug_assert!(r.used && r.version == version && r.op == OP_UNMAP);
+        let part = process::mapper(pid).unmap_part(
+            &mut store(pid),
+            r.start,
+            r.len,
+            from,
+            STEP_BUDGET,
+            &mut retired,
+        );
+        let next = match part {
+            Ok((next, _)) => next,
+            Err(_) => {
+                debug_assert!(false, "блок в регионе процесса {pid}");
+                rs[i].op = OP_IDLE;
+                arch::tlb_flush_asid(process::asid(pid));
+                drop(rs);
+                free_retired(pid, &mut retired);
+                return Err(Error::Internal);
+            }
+        };
+        let done = next >= r.len;
+        if done {
+            rs[i].used = false;
+            rs[i].op = OP_IDLE;
+        }
+        arch::tlb_flush_asid(process::asid(pid));
+        drop(rs);
+        free_retired(pid, &mut retired);
+        if done {
+            return Ok(r.obj);
+        }
+        from = next;
+    }
 }
 
 /// Снять регион `[va, va + len)` целиком.
@@ -945,55 +1164,84 @@ pub fn unmap_exact(pid: u32, va: u64, len: u64, version: u32) -> Result<(), Erro
 /// под блокировкой регионов: отпусти её раньше — отказ страницы на другом ЦП-ядре поставил бы
 /// на место вынутой таблицы новую до сброса, и в кэше обхода ещё жила бы прежняя (смена
 /// действительной записи без break-before-make). Кадры таблиц — в пул после сброса, кадры
-/// страниц — с последней ссылкой на объект (`release`).
+/// страниц — с последней ссылкой на объект (`release`). Порциями (`unmap_region`, AUD-03);
+/// регион, над которым идёт другая операция, — `BUSY`.
 fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), Error> {
-    let mut retired = Retired::new();
-    let obj_id = {
+    let (i, version) = {
         let mut rs = regions(pid)?.lock();
-        let r = rs
+        let (i, r) = rs
             .iter_mut()
-            .find(|r| {
+            .enumerate()
+            .find(|(_, r)| {
                 r.used && r.start == va && r.len == len && version.is_none_or(|v| r.version == v)
             })
             .ok_or(Error::NotFound)?;
-        // Отказ (`WouldSplit`: блоков в регионах нет) ничего не меняет — `unmap` всё или ничего.
-        process::mapper(pid)
-            .unmap(&mut store(pid), va, len, &mut retired)
-            .map_err(|_| Error::Internal)?;
-        r.used = false;
-        arch::tlb_flush_asid(process::asid(pid));
-        r.obj
+        if r.op != OP_IDLE {
+            return Err(Error::Busy);
+        }
+        r.op = OP_UNMAP;
+        (i, r.version)
     };
-    free_retired(pid, &mut retired);
+    let obj_id = unmap_region(pid, i, version)?;
     release(obj_id);
     Ok(())
 }
 
-/// Сменить права региона целиком (не шире данных при отображении). Всё или ничего: записи
-/// таблиц меняются все разом или ни одна, запись региона — только после них; TLB
-/// сбрасывается на любом исходе, так что права в таблицах, в TLB и в регионе не
-/// расходятся.
+/// Сменить права региона целиком (не шире данных при отображении). Порциями по `STEP_BUDGET`
+/// шагов с отпусканием блокировки (AUD-03): запись региона получает новые права сразу (отказ
+/// страницы между порциями ставит её уже с ними), записи таблиц меняются порцию за порцией, TLB
+/// сбрасывается после каждой — к возврату права в таблицах, в TLB и в регионе одни. Отказа
+/// части нет по построению (регион ставит только страницы, блоков в нём нет); регион, над
+/// которым идёт другая операция, — `BUSY`.
 pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
-    let mut rs = regions(pid)?.lock();
-    let r = rs
-        .iter_mut()
-        .find(|r| r.used && r.start == va && r.len == len)
-        .ok_or(Error::NotFound)?;
-    check_prot(prot, r.max_prot)?;
-    let (mapper, mut s, g) = (process::mapper(pid), store(pid), granule());
-    let exec = prot & abi::PROT_EXEC != 0;
-    let done = mapper.protect_pages(&mut s, va, len, attrs(prot), |pa| {
-        if exec {
-            let p = mm::phys_to_virt(pa as usize);
-            arch::sync_icache(p, p + g as usize);
+    let lock = regions(pid)?;
+    let (i, version) = {
+        let mut rs = lock.lock();
+        let (i, r) = rs
+            .iter_mut()
+            .enumerate()
+            .find(|(_, r)| r.used && r.start == va && r.len == len)
+            .ok_or(Error::NotFound)?;
+        if r.op != OP_IDLE {
+            return Err(Error::Busy);
         }
-    });
-    if done.is_ok() {
+        check_prot(prot, r.max_prot)?;
+        r.op = OP_PROTECT;
         r.prot = prot;
+        (i, r.version)
+    };
+    let (mapper, g) = (process::mapper(pid), granule());
+    let exec = prot & abi::PROT_EXEC != 0;
+    let mut from = 0;
+    loop {
+        let mut rs = lock.lock();
+        debug_assert!(rs[i].used && rs[i].version == version && rs[i].op == OP_PROTECT);
+        let part = mapper.protect_part(&mut store(pid), va, len, from, STEP_BUDGET, attrs(prot), |pa| {
+            if exec {
+                let p = mm::phys_to_virt(pa as usize);
+                arch::sync_icache(p, p + g as usize);
+            }
+        });
+        let (next, failed) = match part {
+            Ok((next, _)) => (next, false),
+            Err(_) => {
+                debug_assert!(false, "блок в регионе процесса {pid}");
+                (len, true)
+            }
+        };
+        if next >= len {
+            rs[i].op = OP_IDLE;
+        }
+        drop(rs);
+        arch::tlb_flush_asid(process::asid(pid));
+        if failed {
+            return Err(Error::Internal);
+        }
+        if next >= len {
+            return Ok(());
+        }
+        from = next;
     }
-    drop(rs);
-    arch::tlb_flush_asid(process::asid(pid));
-    done.map(|_| ()).map_err(|_| Error::Internal)
 }
 
 /// Обратиться к байту программы `pid` по `va` (страница EL0, для записи — ещё и
@@ -1059,26 +1307,23 @@ pub fn release_process(pid: u32) {
     let Ok(lock) = regions(pid) else {
         return;
     };
-    let mut objs = [0u32; MAX_REGIONS];
+    let mut todo = [(0usize, 0u32); MAX_REGIONS];
     let mut n = 0;
-    let mut retired = Retired::new();
     {
         let mut rs = lock.lock();
-        let mapper = process::mapper(pid);
-        for r in rs.iter_mut().filter(|r| r.used) {
-            let _ = mapper.unmap(&mut store(pid), r.start, r.len, &mut retired);
-            r.used = false;
-            objs[n] = r.obj;
+        for (i, r) in rs.iter_mut().enumerate().filter(|(_, r)| r.used) {
+            // Операций нет: их вызовы закрепили адресное пространство, разбор их дождался.
+            debug_assert_eq!(r.op, OP_IDLE, "процесс {pid}: операция над регионом при разборе");
+            r.op = OP_UNMAP;
+            todo[n] = (i, r.version);
             n += 1;
         }
-        // Вынутые таблицы и кадры объектов уходят только после сброса: потоков у процесса уже
-        // нет, но кэш обхода таблиц мог помнить их адреса.
-        if n != 0 {
-            arch::tlb_flush_asid(process::asid(pid));
-        }
     }
-    free_retired(pid, &mut retired);
-    for &o in &objs[..n] {
-        release(o);
+    // Каждый регион — порциями (AUD-03); вынутые таблицы и кадры объектов уходят только после
+    // сброса TLB: потоков у процесса уже нет, но кэш обхода таблиц мог помнить их адреса.
+    for &(i, version) in &todo[..n] {
+        if let Ok(obj) = unmap_region(pid, i, version) {
+            release(obj);
+        }
     }
 }

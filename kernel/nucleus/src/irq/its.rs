@@ -91,11 +91,56 @@ struct State {
     rdbase: u64,
     itt_entry: usize,
     dev_bits: u32,
-    /// Занятые LPI (бит i — LPI 8192 + i).
+    /// Занятые LPI (бит i — LPI 8192 + i); удержанные (AUD2-02) — тоже.
     lpis: u64,
+    /// Очередь команд встала (`CREADR.Stalled`): новых команд не подавать — заводить векторы
+    /// больше нельзя (AUD2-02).
+    stalled: bool,
 }
 
 static ITS: SpinLock<Option<State>> = SpinLock::new(None);
+
+/// Векторов, удержанных навсегда (AUD2-02): ITS не подтвердил снятие, его таблица трансляции
+/// и LPI не отдаются — ITS ещё мог бы писать в ITT и слать событие на этот LPI.
+static HELD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Удержанных векторов (`@aid:objs its_held`).
+pub fn held() -> u32 {
+    HELD.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Заказанные отказы (отладочное ядро, по образцу `smmu::inject_failures`): следующие `count`
+/// подач команд (`run`) исполняются, но считаются неподтверждёнными — путь «ITS не исполнил в
+/// срок».
+#[cfg(debug_assertions)]
+static FAIL_LEFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(debug_assertions)]
+pub fn inject_failures(count: u32) {
+    FAIL_LEFT.store(count, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Запущен ли ITS.
+pub fn running() -> bool {
+    ITS.lock().is_some()
+}
+
+/// Последний DeviceID таблицы устройств (самопроверка путей отказа: функций с ним нет).
+#[cfg(debug_assertions)]
+pub fn last_device() -> Option<u32> {
+    let g = ITS.lock();
+    let s = g.as_ref()?;
+    1u32.checked_shl(s.dev_bits).map(|n| n - 1).or(Some(u32::MAX))
+}
+
+/// LPI последнего удержанного вектора (самопроверка).
+#[cfg(debug_assertions)]
+static LAST_HELD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(debug_assertions)]
+pub fn last_held_lpi() -> Option<u32> {
+    Some(LAST_HELD.load(core::sync::atomic::Ordering::Relaxed)).filter(|&l| l != 0)
+}
 
 /// Сведения о запущенном ITS.
 #[derive(Clone, Copy, Debug)]
@@ -203,6 +248,7 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
         itt_entry,
         dev_bits,
         lpis: 0,
+        stalled: false,
     };
     s.submit([CMD_MAPC, 0, CMD_VALID | rdbase, 0])?;
     s.submit([CMD_SYNC, 0, rdbase, 0])?;
@@ -234,7 +280,7 @@ impl State {
     }
 
     /// Дождаться исполнения всего поданного.
-    fn wait_idle(&self) -> Result<(), &'static str> {
+    fn wait_idle(&mut self) -> Result<(), &'static str> {
         let (regs, target) = (self.regs, self.cwriter as u64);
         let done = wait(|| {
             let r = regs.read64(GITS_CREADR);
@@ -242,6 +288,7 @@ impl State {
         });
         if regs.read64(GITS_CREADR) & CREADR_STALLED != 0 {
             kprintln!("ITS: команда отвергнута — очередь встала");
+            self.stalled = true;
             return Err("ITS отверг команду");
         }
         if done {
@@ -260,10 +307,34 @@ impl State {
     }
 
     fn run(&mut self, cmds: &[[u64; 4]]) -> Result<(), Error> {
+        if self.stalled {
+            return Err(Error::BadState);
+        }
         for &c in cmds {
             self.submit(c).map_err(|_| Error::Internal)?;
         }
-        self.wait_idle().map_err(|_| Error::Internal)
+        self.wait_idle().map_err(|_| Error::Internal)?;
+        #[cfg(debug_assertions)]
+        {
+            use core::sync::atomic::Ordering;
+            if FAIL_LEFT.load(Ordering::Relaxed) > 0 {
+                FAIL_LEFT.fetch_sub(1, Ordering::Relaxed);
+                return Err(Error::Internal);
+            }
+        }
+        Ok(())
+    }
+
+    /// Вектор, снятие которого ITS не подтвердил: таблица трансляции и LPI удерживаются
+    /// навсегда (ITS ещё может исполнить поставленные команды — писать в ITT и слать событие на
+    /// этот LPI), очередь — дальше только если не встала.
+    fn hold(&mut self, i: u32, itt: Block) {
+        core::mem::forget(itt);
+        self.lpis |= 1 << i;
+        HELD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        LAST_HELD.store(LPI_BASE + i, core::sync::atomic::Ordering::Relaxed);
+        kprintln!("ITS: снятие вектора LPI {} не подтверждено — таблица трансляции и LPI удержаны", LPI_BASE + i);
     }
 }
 
@@ -287,6 +358,10 @@ pub fn map_vector(device: u32) -> Result<Vector, Error> {
     if device >> s.dev_bits != 0 {
         return Err(Error::OutOfRange);
     }
+    // Очередь встала — новых команд не подавать (отказ до изменения состояния).
+    if s.stalled {
+        return Err(Error::BadState);
+    }
     let i = (!s.lpis).trailing_zeros();
     if i >= LPIS {
         return Err(Error::NoResources);
@@ -303,9 +378,15 @@ pub fn map_vector(device: u32) -> Result<Vector, Error> {
         [CMD_SYNC, 0, s.rdbase, 0],
     ]);
     if let Err(e) = r {
-        let _ = s.run(&[[CMD_MAPD | dev, 0, 0, 0], [CMD_SYNC, 0, s.rdbase, 0]]);
+        // Откат: устройство забыто ITS. Подтверждён — ITT и LPI свободны; нет — ITS ещё может
+        // исполнить `MAPD`/`MAPTI` (писать в ITT, слать событие на LPI): удержать (AUD2-02).
+        let undone = s.run(&[[CMD_MAPD | dev, 0, 0, 0], [CMD_SYNC, 0, s.rdbase, 0]]);
         s.set_lpi(i, 0);
-        s.lpis &= !(1 << i);
+        if undone.is_ok() {
+            s.lpis &= !(1 << i);
+        } else {
+            s.hold(i, itt);
+        }
         return Err(e);
     }
     Ok(Vector { lpi, device, itt })
@@ -326,8 +407,10 @@ pub fn unmap_vector(v: Vector) {
         [CMD_SYNC, 0, s.rdbase, 0],
     ]);
     s.set_lpi(i, 0);
-    s.lpis &= !(1 << i);
-    if r.is_err() {
-        core::mem::forget(v.itt);
+    if r.is_ok() {
+        s.lpis &= !(1 << i);
+    } else {
+        // LPI тоже не отдавать: событие прежнего DeviceID ещё может прийти на него (AUD2-02).
+        s.hold(i, v.itt);
     }
 }

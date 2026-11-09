@@ -173,12 +173,22 @@ fn brace_delta(s: &str) -> i64 {
 
 /// Модули `kernel/nucleus` вне `NUCLEUS_UNSAFE` без `#![forbid(unsafe_code)]`.
 /// Строки ядра с `dsb ishst`/`dsb st`/`dsb oshst`/`dsb nshst` вне комментариев.
+/// Ассемблер — все `*.S` каталога `arch` (AUD-10: `mem.S` подключён `global_asm!` и тоже код
+/// ядра), а не перечень: новый файл проверяется сам.
 fn store_only_barriers(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     rust_files(&root.join("kernel/nucleus/src"), &mut files);
-    for asm in ["boot.S", "vectors.S"] {
-        files.push(root.join("kernel/nucleus/src/arch").join(asm));
-    }
+    let arch = root.join("kernel/nucleus/src/arch");
+    let mut asm: Vec<PathBuf> = std::fs::read_dir(&arch)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "S"))
+                .collect()
+        })
+        .unwrap_or_default();
+    asm.sort();
+    files.extend(asm);
     let mut out = Vec::new();
     for path in &files {
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -342,6 +352,21 @@ pub fn run(root: &Path) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUD-10: барьер только для записей в любом `*.S` каталога `arch` (не только в
+    /// `boot.S`/`vectors.S`) — находка; в комментарии — нет.
+    #[test]
+    fn store_only_barrier_in_any_asm_file_is_found() {
+        let root = std::env::temp_dir().join(format!("aidctl-aud10-{}", std::process::id()));
+        let arch = root.join("kernel/nucleus/src/arch");
+        std::fs::create_dir_all(&arch).unwrap();
+        std::fs::write(arch.join("mem.S"), "    ldp x2, x3, [x1]\n    dsb ishst\n").unwrap();
+        std::fs::write(arch.join("boot.S"), "    // dsb ishst — только в комментарии\n    dsb ish\n").unwrap();
+        let found = store_only_barriers(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("mem.S:2"), "{found:?}");
+    }
 
     #[test]
     fn scan_counts_blocks_and_safety() {

@@ -458,10 +458,58 @@ pub fn print_smp(r: &smp::SmpResult) {
         }
     );
     kprintln!(
-        "@aid:smp online={} cores={cores} failed={}",
+        "@aid:smp online={} cores={cores} failed={} held={}",
         r.online,
-        r.failed
+        r.failed,
+        r.held
     );
+}
+
+/// Митигации Spectre v2 / BHB на входе из EL0 (AUD3-01): вариант загрузочного ЦП-ядра, сколько
+/// ЦП-ядер выбрали вариант и отличается ли он у кого-то (`mixed`).
+pub fn print_mitigations() {
+    let names = |s: u8| match s {
+        0 => "none",
+        1 => "on",
+        2 => "unmitigated",
+        _ => "unconfirmed",
+    };
+    let boot = crate::arch::mitigation(smp::boot_index());
+    let (mut cores, mut mixed) = (0, false);
+    for i in 0..smp::MAX_CORES {
+        if let Some(m) = crate::arch::mitigation(i) {
+            cores += 1;
+            mixed |= Some(m) != boot;
+        }
+    }
+    let Some((entry, arg, v2, bhb)) = boot else {
+        return;
+    };
+    let (kind, k) = match (entry, arg) {
+        (0, _) => ("plain", 0),
+        (1, k) => ("loop", k),
+        (2, _) => ("clrbhb", 0),
+        (3, 0x8000_8000) => ("fw1", 0),
+        (3, _) => ("fw3", 0),
+        _ => ("?", 0),
+    };
+    let k = Kfmt(k);
+    kprintln!("Митигации Spectre v2/BHB на входе из EL0: {kind}{k}; v2 — {}, BHB — {}", names(v2), names(bhb));
+    kprintln!(
+        "@aid:mitigations entry={kind}{k} v2={} bhb={} cores={cores} mixed={}",
+        names(v2),
+        names(bhb),
+        u8::from(mixed)
+    );
+}
+
+/// K цикла BHB после имени варианта (`loop24`); 0 — ничего.
+struct Kfmt(u64);
+
+impl core::fmt::Display for Kfmt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 != 0 { write!(f, "{}", self.0) } else { Ok(()) }
+    }
 }
 
 /// Метка этапа загрузки: миллисекунды по системному счётчику (с запуска машины).

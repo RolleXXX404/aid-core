@@ -284,8 +284,12 @@ fn kmain() -> ! {
 
 /// Вторичное ЦП-ядро по VA (из `aid_secondary_entry` через `aid_mmu_on`).
 extern "C" fn secondary_main(index: usize) -> ! {
+    // Встреча — первой (MMU уже включён, CAS разрешён): опоздавшего не ждут (AUD2-03).
+    if !smp::arrive(index) {
+        smp::park_late(index);
+    }
     let state = boot_state();
-    arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe));
+    arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe, index));
     arch::disable_ttbr0();
     let stack = percore::get(index)
         .and_then(|c| c.stack())
@@ -325,7 +329,7 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     percore::set_current(smp::boot_index(), arch::boot_stack());
     percore::paint_own_stack();
     let state = boot_state();
-    arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe));
+    arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe, smp::boot_index()));
     mm::finish_switch();
     // Старые ссылки в DTB были физическими — перечитать через линейное отображение.
     // SAFETY: DTB лежит в ОЗУ, а ОЗУ отображено линейно; содержимое не менялось.
@@ -425,6 +429,7 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     let smp = smp::start_secondaries(state.mode, secondary_main);
     summary::stage("smp");
     summary::print_smp(&smp);
+    summary::print_mitigations();
     // Классы ЦП-ядер по измерениям (ADR 052): вторичные ЦП-ядра в сети и принимают просьбы.
     calib::run_all(state.platform.pmu);
     summary::stage("calib");

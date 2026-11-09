@@ -15,6 +15,12 @@
 // загрузки (Cortex-A520 #2966298, Cortex-A510 #3117295): перед возвратом в EL0 —
 // локальный TLBI и DSB. Самомодификации кода нет (ADR 018): таблицу и точку возврата
 // ЦП-ядро выбирает себе по MIDR (arch::vectors, arch::resume).
+//
+// Варианты входа из EL0 против Spectre-BHB и Spectre v2 (AUD3-01, Arm «Spectre-BHB:
+// Speculative Target Reuse Attacks» 1.8-r0p2): _bhb — цикл из K ветвлений и DSB SY; ISB
+// (K — свой у ЦП-ядра, aid_mitig_arg), _clr — CLRBHB (HINT #22) и ISB, _fws/_fwh — вызов
+// прошивки SMC/HVC (номер функции — aid_mitig_arg: SMCCC_ARCH_WORKAROUND_1 или _3). До
+// первого косвенного перехода ядра: сразу после сохранения регистров потока.
 
 .macro aid_ventry idx, tag, common
     .balign 0x80
@@ -172,9 +178,45 @@ aid_exc_common_\el:
     aid_restore_eret \el
 .endm
 
-.macro aid_user_common el, sfx, spec
+// Митигация на входе из EL0: x0 — вид вектора, регистры потока уже в кадре. Параметр
+// ЦП-ядра — aid_mitig_arg[TPIDR] (TPIDR = номер + 1; запись 0 — наибольший K).
+.macro aid_mitigate el, mit
+    .if \mit == 1
+    mrs     x2, tpidr_\el
+    adrp    x3, aid_mitig_arg
+    add     x3, x3, :lo12:aid_mitig_arg
+    ldr     x2, [x3, x2, lsl #3]
+    cbz     x2, 2f
+1:  b       3f
+3:  subs    x2, x2, #1
+    b.ne    1b
+    dsb     sy
+    isb
+2:
+    .endif
+    .if \mit == 2
+    hint    #22
+    isb
+    .endif
+    .if \mit >= 3
+    mov     x19, x0
+    mrs     x2, tpidr_\el
+    adrp    x3, aid_mitig_arg
+    add     x3, x3, :lo12:aid_mitig_arg
+    ldr     x0, [x3, x2, lsl #3]
+    .if \mit == 3
+    smc     #0
+    .else
+    hvc     #0
+    .endif
+    mov     x0, x19
+    .endif
+.endm
+
+.macro aid_user_common el, sfx, spec, mit=0
 aid_user_common_\el\()\sfx:
     aid_save_regs \el
+    aid_mitigate \el, \mit
     // Цепочка кадров ядра начинается здесь: в стек пользователя бэктрейс не идёт.
     stp     xzr, xzr, [sp, #{TF_FPREC}]
     mov     x29, xzr
@@ -196,6 +238,14 @@ aid_vtable aid_vectors_el1, el1, 1,
 aid_vtable aid_vectors_el2, el2, 2,
 aid_vtable aid_vectors_el1_su, el1, 1, _su
 aid_vtable aid_vectors_el2_su, el2, 2, _su
+aid_vtable aid_vectors_el1_bhb, el1, 1, _bhb
+aid_vtable aid_vectors_el2_bhb, el2, 2, _bhb
+aid_vtable aid_vectors_el1_clr, el1, 1, _clr
+aid_vtable aid_vectors_el2_clr, el2, 2, _clr
+aid_vtable aid_vectors_el1_fws, el1, 1, _fws
+aid_vtable aid_vectors_el2_fws, el2, 2, _fws
+aid_vtable aid_vectors_el1_fwh, el1, 1, _fwh
+aid_vtable aid_vectors_el2_fwh, el2, 2, _fwh
 aid_exc_common el1
 aid_exc_common el2
 aid_stack_overflow el1
@@ -204,6 +254,14 @@ aid_user_common el1, , 0
 aid_user_common el2, , 0
 aid_user_common el1, _su, 1
 aid_user_common el2, _su, 1
+aid_user_common el1, _bhb, 0, 1
+aid_user_common el2, _bhb, 0, 1
+aid_user_common el1, _clr, 0, 2
+aid_user_common el2, _clr, 0, 2
+aid_user_common el1, _fws, 0, 3
+aid_user_common el2, _fws, 0, 3
+aid_user_common el1, _fwh, 0, 4
+aid_user_common el2, _fwh, 0, 4
 
 // Вершины запасных стеков ЦП-ядер (0 — нет): их заполняет ядро при запуске ЦП-ядер.
 .section .bss.aid_overflow_sp, "aw", %nobits
@@ -211,3 +269,11 @@ aid_user_common el2, _su, 1
 .global aid_overflow_sp
 aid_overflow_sp:
     .space  8 * {MAX_CORES}
+
+// Параметр митигации входа из EL0 по ЦП-ядрам (AUD3-01): K цикла BHB или номер функции
+// прошивки; индекс — TPIDR (номер ЦП-ядра + 1), запись 0 — на случай ещё не заданного TPIDR.
+.section .bss.aid_mitig_arg, "aw", %nobits
+.balign 8
+.global aid_mitig_arg
+aid_mitig_arg:
+    .space  8 * ({MAX_CORES} + 1)

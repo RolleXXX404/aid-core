@@ -349,6 +349,17 @@ aid_secondary_entry:
     msr     daifset, #0xf
     msr     spsel, #1
     mov     x19, x0
+    // Заказанная задержка входа (отладочное ядро, aid.smp_delay): ждать её до чтения
+    // остальных полей блока — опоздавшее ЦП-ядро (AUD2-03). Счётчик — виртуальный: доступен
+    // и в EL1, и в EL2.
+    ldr     x9, [x19, #{SB_DELAY}]
+    cbz     x9, 31f
+    mrs     x10, cntvct_el0
+    add     x9, x9, x10
+30: mrs     x10, cntvct_el0
+    cmp     x10, x9
+    b.lo    30b
+31:
     ic      iallu                       // перед включением кэша инструкций (SCTLR_*_INIT)
     dsb     nsh
     isb

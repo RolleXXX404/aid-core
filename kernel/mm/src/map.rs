@@ -121,6 +121,65 @@ impl Mapper {
         None
     }
 
+    /// Шаг обхода `[va, va + size)` с позиции `off` (< `size`): конечная запись, покрывающая
+    /// `va + off` (если есть), и позиция за охватом записи, на которой путь кончился, — не
+    /// дальше `size`. Дыра перешагивается охватом недействительной записи (у пустой ветки
+    /// уровня 1 — гигабайты), а не по страницам: обход стоит по таблицам и записям, а не по
+    /// размеру диапазона (AUD-03).
+    fn step<S: TableStore>(&self, store: &S, va: u64, size: u64, off: u64) -> Step {
+        let g = self.granule;
+        let v = va.wrapping_add(off);
+        let mut table = self.root;
+        let mut leaf = None;
+        let mut level_end = g.start_level(self.va_bits);
+        for (level, idx) in g.walk(v, self.va_bits) {
+            level_end = level;
+            let d = store.read(table, idx);
+            if !pte::is_valid(d) {
+                break;
+            }
+            if pte::is_table(d, level) {
+                table = pte::output_address(d, g);
+                continue;
+            }
+            leaf = Some((table, idx, level, d));
+            break;
+        }
+        let span = g.level_size(level_end);
+        let next = (v & !(span - 1)).wrapping_add(span).wrapping_sub(va);
+        // За концом диапазона или по кругу у вершины пространства — конец.
+        let next = if next <= off || next > size { size } else { next };
+        Step { leaf, next }
+    }
+
+    /// Пройти не больше `budget` шагов `[va, va + size)` с позиции `from`: блок (не страница) —
+    /// `WouldSplit`. Ответ — позиция, до которой дошли (`size` — до конца).
+    fn check_pages<S: TableStore>(
+        &self,
+        store: &S,
+        va: u64,
+        size: u64,
+        from: u64,
+        budget: usize,
+    ) -> Result<u64, MapError> {
+        let g = self.granule.size();
+        if !va.is_multiple_of(g) || !size.is_multiple_of(g) || !from.is_multiple_of(g) {
+            return Err(MapError::Misaligned);
+        }
+        let (mut off, mut steps) = (from, 0);
+        while off < size && steps < budget {
+            let st = self.step(store, va, size, off);
+            if let Some((_, _, level, _)) = st.leaf
+                && level != 3
+            {
+                return Err(MapError::WouldSplit);
+            }
+            off = st.next;
+            steps += 1;
+        }
+        Ok(off)
+    }
+
     /// Физический адрес и атрибуты для VA.
     pub fn translate<S: TableStore>(&self, store: &S, va: u64) -> Option<(u64, Attrs)> {
         let (_, _, level, d) = self.leaf_entry(store, va)?;
@@ -172,34 +231,65 @@ impl Mapper {
         va: u64,
         size: u64,
         attrs: Attrs,
-        mut each: impl FnMut(u64),
+        each: impl FnMut(u64),
     ) -> Result<usize, MapError> {
-        let g = self.granule.size();
-        if !va.is_multiple_of(g) || !size.is_multiple_of(g) {
-            return Err(MapError::Misaligned);
-        }
-        let mut off = 0;
-        while off < size {
-            if let Some((_, _, level, _)) = self.leaf_entry(store, va.wrapping_add(off))
-                && level != 3
-            {
-                return Err(MapError::WouldSplit);
-            }
-            off += g;
-        }
-        let mut changed = 0;
-        off = 0;
-        while off < size {
-            if let Some((table, idx, _, d)) = self.leaf_entry(store, va.wrapping_add(off)) {
+        self.check_pages(store, va, size, 0, usize::MAX)?;
+        Ok(self.protect_checked(store, va, size, 0, size, attrs, each))
+    }
+
+    /// Сменить атрибуты страниц части `[va, va + size)`: с позиции `from` — не больше `budget`
+    /// шагов обхода (страница или перешагнутая дыра). Всё или ничего в пределах части: блок в
+    /// ней — `WouldSplit`, записи не тронуты. Ответ — позиция, с которой продолжить (`size` —
+    /// конец), и число изменённых страниц. Так работа под блокировкой регионов ограничена
+    /// бюджетом, а не размером региона (AUD-03); TLB сбрасывает вызывающий.
+    #[allow(clippy::too_many_arguments)]
+    pub fn protect_part<S: TableStore>(
+        &self,
+        store: &mut S,
+        va: u64,
+        size: u64,
+        from: u64,
+        budget: usize,
+        attrs: Attrs,
+        each: impl FnMut(u64),
+    ) -> Result<(u64, usize), MapError> {
+        let end = self.check_pages(store, va, size, from, budget)?;
+        Ok((end, self.protect_checked(store, va, size, from, end, attrs, each)))
+    }
+
+    /// Сменить атрибуты страниц `[from, end)` диапазона, уже проверенного `check_pages`.
+    #[allow(clippy::too_many_arguments)]
+    fn protect_checked<S: TableStore>(
+        &self,
+        store: &mut S,
+        va: u64,
+        size: u64,
+        from: u64,
+        end: u64,
+        attrs: Attrs,
+        mut each: impl FnMut(u64),
+    ) -> usize {
+        let (mut off, mut changed) = (from, 0);
+        while off < end {
+            let st = self.step(store, va, size, off);
+            if let Some((table, idx, _, d)) = st.leaf {
                 let pa = pte::output_address(d, self.granule);
                 each(pa);
                 store.write(table, idx, pte::leaf(pa, attrs, true));
                 changed += 1;
             }
-            off += g;
+            off = st.next;
         }
-        Ok(changed)
+        changed
     }
+}
+
+/// Шаг обхода диапазона (`Mapper::step`).
+struct Step {
+    /// Конечная запись: (таблица, индекс, уровень, дескриптор).
+    leaf: Option<(u64, usize, u32, u64)>,
+    /// Позиция за охватом записи (от начала диапазона).
+    next: u64,
 }
 
 /// Таблицы, вынутые из дерева снятием (`Mapper::unmap`, ADR 056): все их записи нулевые и
@@ -269,32 +359,54 @@ impl Mapper {
         size: u64,
         retired: &mut Retired,
     ) -> Result<usize, MapError> {
-        let g = self.granule.size();
-        if !va.is_multiple_of(g) || !size.is_multiple_of(g) {
-            return Err(MapError::Misaligned);
-        }
-        let mut off = 0;
-        while off < size {
-            if let Some((_, _, level, _)) = self.leaf_entry(store, va.wrapping_add(off))
-                && level != 3
-            {
-                return Err(MapError::WouldSplit);
-            }
-            off += g;
-        }
-        let mut cleared = 0;
-        off = 0;
-        while off < size {
-            if let Some((table, idx, _, _)) = self.leaf_entry(store, va.wrapping_add(off)) {
+        self.check_pages(store, va, size, 0, usize::MAX)?;
+        Ok(self.unmap_checked(store, va, size, 0, size, retired))
+    }
+
+    /// Снять часть `[va, va + size)`: с позиции `from` — не больше `budget` шагов обхода
+    /// (страница или перешагнутая дыра), опустевшие таблицы над пройденным — в `retired`. Всё
+    /// или ничего в пределах части (блок — `WouldSplit`, ничего не тронуто). Ответ — позиция,
+    /// с которой продолжить (`size` — конец), и число снятых страниц. Таблица, которую часть
+    /// опустошила лишь наполовину, вынется частью, опустошившей её до конца. Работа части —
+    /// не больше `budget` шагов и обрезка не больше `budget` таблиц последнего уровня с их
+    /// предками (AUD-03).
+    pub fn unmap_part<S: TableStore>(
+        &self,
+        store: &mut S,
+        va: u64,
+        size: u64,
+        from: u64,
+        budget: usize,
+        retired: &mut Retired,
+    ) -> Result<(u64, usize), MapError> {
+        let end = self.check_pages(store, va, size, from, budget)?;
+        Ok((end, self.unmap_checked(store, va, size, from, end, retired)))
+    }
+
+    /// Снять страницы `[from, end)` диапазона, уже проверенного `check_pages`, и вынуть
+    /// опустевшие над ними таблицы.
+    fn unmap_checked<S: TableStore>(
+        &self,
+        store: &mut S,
+        va: u64,
+        size: u64,
+        from: u64,
+        end: u64,
+        retired: &mut Retired,
+    ) -> usize {
+        let (mut off, mut cleared) = (from, 0);
+        while off < end {
+            let st = self.step(store, va, size, off);
+            if let Some((table, idx, _, _)) = st.leaf {
                 store.write(table, idx, 0);
                 cleared += 1;
             }
-            off += g;
+            off = st.next;
         }
-        if size != 0 {
-            self.prune(store, va, size, retired);
+        if end > from {
+            self.prune(store, va.wrapping_add(from), end - from, retired);
         }
-        Ok(cleared)
+        cleared
     }
 
     /// Вынуть опустевшие таблицы над `[va, va + size)` (`size` > 0): для каждой таблицы
@@ -308,6 +420,10 @@ impl Mapper {
         // пространства (TTBR1).
         let end = size - 1;
         let mut pos = 0u64;
+        // Таблица, уже найденная непустой (и после этого ничего не вынуто): соседние дыры в ней
+        // её не перепроверяют — иначе каждая дыра таблицы читала бы её целиком, и обрезка
+        // стоила бы записей × записи (AUD-03).
+        let mut known_full = 0u64;
         loop {
             let v = va.wrapping_add(pos);
             // (таблица, индекс записи в ней) по уровням от корня; уровней не больше четырёх.
@@ -326,12 +442,17 @@ impl Mapper {
             // Уровень записи, на которой путь кончился (у таблицы последнего уровня — её охват).
             let mut stop = (start + depth as u32 - 1).min(2);
             let mut k = depth - 1;
-            while k > 0 && self.table_empty(store, path[k].0) {
+            while k > 0 && path[k].0 != known_full && self.table_empty(store, path[k].0) {
                 let (parent, idx) = path[k - 1];
                 store.write(parent, idx, 0);
                 retired.push(store, path[k].0);
+                // Родитель изменился: найденное непустым прежде — перепроверять.
+                known_full = 0;
                 k -= 1;
                 stop = start + k as u32;
+            }
+            if k > 0 {
+                known_full = path[k].0;
             }
             let span = g.level_size(stop);
             let next = (v & !(span - 1)).wrapping_add(span).wrapping_sub(va);
@@ -410,6 +531,8 @@ pub(crate) mod tests {
         pub limit: usize,
         pub allocated: usize,
         pub freed: usize,
+        /// Прочитано записей (мера работы обхода, AUD-03).
+        pub reads: std::cell::Cell<usize>,
     }
 
     impl VecStore {
@@ -421,6 +544,7 @@ pub(crate) mod tests {
                 limit: usize::MAX,
                 allocated: 0,
                 freed: 0,
+                reads: std::cell::Cell::new(0),
             }
         }
 
@@ -454,6 +578,7 @@ pub(crate) mod tests {
             Some(pa)
         }
         fn read(&self, table: u64, index: usize) -> u64 {
+            self.reads.set(self.reads.get() + 1);
             self.tables[&table][index]
         }
         fn write(&mut self, table: u64, index: usize, value: u64) {
@@ -978,6 +1103,143 @@ pub(crate) mod tests {
             m.protect_pages(&mut s, 0x3fff_e800, 0x1000, Attrs::USER_DATA, |_| {}),
             Err(MapError::Misaligned)
         );
+    }
+
+    /// Prove-It (AUD-03): снятие и смена прав огромного разреженного региона (2^34 байт, две
+    /// страницы по краям) перешагивают дыры охватом недействительной записи, а не по страницам:
+    /// работа — по таблицам и страницам, а не по размеру региона (по страницам вышло бы
+    /// 2^22 обходов при 4K — блокировку регионов держали бы секунды).
+    #[test]
+    fn sparse_region_steps_over_holes() {
+        for (g, va_bits) in CONFIGS {
+            const SIZE: u64 = 1 << 34;
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let gs = g.size();
+            let va = 1u64 << 35;
+            if va + SIZE > 1 << va_bits {
+                continue;
+            }
+            m.map(&mut s, va, 0x8000_0000, gs, Attrs::USER_DATA).unwrap();
+            m.map(&mut s, va + SIZE - gs, 0x9000_0000, gs, Attrs::USER_DATA).unwrap();
+            // Шаг — запись существующей таблицы (обход от корня — до 4 чтений), проходов два
+            // (проверка и запись), у снятия ещё обрезка (полная таблица на путь): работа — по
+            // таблицам. По страницам было бы 2^34 / гранулу обходов.
+            let tables = linked_tables(&m, &s);
+            let bound = 2 * 4 * (tables * g.entries() + 64);
+            s.reads.set(0);
+            let mut seen = 0;
+            assert_eq!(
+                m.protect_pages(&mut s, va, SIZE, Attrs::USER_RODATA, |_| seen += 1),
+                Ok(2)
+            );
+            assert_eq!(seen, 2);
+            assert!(s.reads.get() < bound, "{} {va_bits}: protect — {} чтений", g.name(), s.reads.get());
+            s.reads.set(0);
+            let mut r = Retired::new();
+            assert_eq!(m.unmap(&mut s, va, SIZE, &mut r), Ok(2));
+            assert!(s.reads.get() < 2 * bound, "{} {va_bits}: unmap — {} чтений", g.name(), s.reads.get());
+            s.release(&mut r);
+            assert_eq!(linked_tables(&m, &s), 1, "{} {va_bits}: остался корень", g.name());
+        }
+    }
+
+    /// Страницы в разных ветках и дырах между ними (для частей).
+    fn scattered(m: &Mapper, s: &mut VecStore, va: u64) -> Vec<u64> {
+        let g = m.granule;
+        let gs = g.size();
+        let mut pages = Vec::new();
+        for k in 0..40u64 {
+            // Плотные пробеги, дыры внутри таблицы последнего уровня и целые пустые ветки.
+            let at = va + (k / 8) * 3 * g.level_size(2) + (k % 8) * 2 * gs;
+            m.map(s, at, 0x8000_0000 + k * gs, gs, Attrs::USER_DATA).unwrap();
+            pages.push(at);
+        }
+        pages
+    }
+
+    /// Снятие частями (AUD-03): каждая часть — не больше `budget` шагов (страница или
+    /// перешагнутая дыра) и ограниченной работы, позиция возобновляет обход, итог — тот же,
+    /// что у снятия целиком: страницы сняты, опустевшие таблицы вынуты (корень — нет).
+    #[test]
+    fn unmap_part_resumes_within_budget() {
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let va = 4 * g.level_size(2);
+            let pages = scattered(&m, &mut s, va);
+            let size = 16 * g.level_size(2);
+            let built = linked_tables(&m, &s);
+            let (mut from, mut cleared, mut parts) = (0u64, 0usize, 0);
+            let mut r = Retired::new();
+            while from < size {
+                s.reads.set(0);
+                let (next, n) = m.unmap_part(&mut s, va, size, from, 8, &mut r).unwrap();
+                assert!(next > from && next <= size, "{}: часть продвинулась", g.name());
+                assert!(n <= 8);
+                // Два прохода по 8 шагов и обрезка: не больше 8 таблиц на 4 уровня.
+                assert!(
+                    s.reads.get() <= 2 * 8 * 4 + 8 * 4 * g.entries(),
+                    "{} {va_bits}: часть — {} чтений",
+                    g.name(),
+                    s.reads.get()
+                );
+                cleared += n;
+                from = next;
+                parts += 1;
+            }
+            assert!(parts > 5, "частей было несколько");
+            assert_eq!(cleared, pages.len());
+            assert!(pages.iter().all(|&p| m.translate(&s, p).is_none()));
+            assert_eq!(r.len(), built - 1, "{} {va_bits}: все таблицы, кроме корня", g.name());
+            s.release(&mut r);
+            assert_eq!(linked_tables(&m, &s), 1);
+            assert_eq!(
+                m.unmap_part(&mut s, va, size, size, 8, &mut r),
+                Ok((size, 0)),
+                "конец — пустая часть"
+            );
+            assert_eq!(
+                m.unmap_part(&mut s, va, size, g.size() / 2, 8, &mut r),
+                Err(MapError::Misaligned)
+            );
+        }
+    }
+
+    /// Смена прав частями: блок в части — отказ без изменений в ней; иначе права всех страниц
+    /// сменены, дыры остались дырами, `each` — по разу на страницу.
+    #[test]
+    fn protect_part_resumes_within_budget() {
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let va = 4 * g.level_size(2);
+            let pages = scattered(&m, &mut s, va);
+            let size = 16 * g.level_size(2);
+            let (mut from, mut seen, mut changed) = (0u64, Vec::new(), 0);
+            while from < size {
+                let (next, n) = m
+                    .protect_part(&mut s, va, size, from, 8, Attrs::USER_RODATA, |pa| seen.push(pa))
+                    .unwrap();
+                assert!(next > from && n <= 8);
+                changed += n;
+                from = next;
+            }
+            assert_eq!((changed, seen.len()), (pages.len(), pages.len()));
+            assert!(pages.iter().all(|&p| m.translate(&s, p).unwrap().1 == Attrs::USER_RODATA));
+            assert!(m.translate(&s, va + g.size()).is_none(), "дыра осталась дырой");
+        }
+        let g = Granule::K4;
+        let mut s = VecStore::new(g);
+        let m = Mapper::new(&mut s, g, 48).unwrap();
+        m.map(&mut s, 0x3fff_f000, 0x8000_0000, 0x1000, Attrs::USER_DATA).unwrap();
+        m.map(&mut s, 0x4000_0000, 0x4000_0000, 2 << 20, Attrs::DATA).unwrap();
+        let mut seen = 0;
+        assert_eq!(
+            m.protect_part(&mut s, 0x3fff_f000, 0x2000, 0, 8, Attrs::USER_RODATA, |_| seen += 1),
+            Err(MapError::WouldSplit)
+        );
+        assert_eq!((seen, m.translate(&s, 0x3fff_f000).unwrap().1), (0, Attrs::USER_DATA));
     }
 
     #[test]

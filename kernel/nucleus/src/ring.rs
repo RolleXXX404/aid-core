@@ -1231,7 +1231,7 @@ fn execute(id: u32, version: u32, pid: u32, t: &Taken) -> Done {
                 (a, b) => a.min(b),
             };
             if ns != 0 {
-                arm_deadline(id, version, ns);
+                arm_deadline(id, version, pid, ns);
             }
             None
         }
@@ -1417,10 +1417,7 @@ pub fn fixed(pid: u32, slot: u64, kind: ObjKind, need: Rights) -> Result<Granted
     let id = percore::current_index()
         .and_then(|c| SUBMITTING[c].load(Ordering::Relaxed).checked_sub(1))
         .ok_or_else(invalid)?;
-    let slot = usize::try_from(slot)
-        .ok()
-        .filter(|&s| s < FIXED_MAX)
-        .ok_or_else(invalid)?;
+    let slot = arch::index_nospec(slot, FIXED_MAX).ok_or_else(invalid)?;
     let r = get(id).ok_or_else(invalid)?;
     let me = Ident::of(pid);
     {
@@ -1460,19 +1457,16 @@ pub fn fixed(pid: u32, slot: u64, kind: ObjKind, need: Rights) -> Result<Granted
 pub fn result(v: u64) -> Result<u64, Error> {
     let invalid = || cap::to_abi(CapError::InvalidHandle);
     let index = v & !abi::RESULT;
-    let link = index >> 1;
-    if link >= u64::from(abi::CHAIN_MAX) {
-        return Err(invalid());
-    }
+    let link = arch::index_nospec(index >> 1, abi::CHAIN_MAX as usize).ok_or_else(invalid)?;
     let id = percore::current_index()
         .and_then(|c| SUBMITTING[c].load(Ordering::Relaxed).checked_sub(1))
         .ok_or_else(invalid)?;
     let r = get(id).ok_or_else(invalid)?;
     let g = r.inner.lock();
-    if link >= u64::from(g.exec_pos) {
+    if link as u64 >= u64::from(g.exec_pos) {
         return Err(invalid());
     }
-    Ok(g.results[link as usize][(index & 1) as usize])
+    Ok(g.results[link][(index & 1) as usize])
 }
 
 /// Тип и права копии — в порядке поиска в CSpace (`CSpace::lookup`).
@@ -1510,10 +1504,10 @@ pub fn arm_port(base: Origin, port: u32, multishot: bool) -> Result<(), Error> {
 
 /// `CLOCK_SLEEP` из кольца: заявка ждёт `ns` наносекунд; срок — таймер этого ЦП-ядра, по
 /// нему — завершение 0. Квота таймеров ЦП-ядра исчерпана — `NO_RESOURCES`.
-pub fn arm_sleep(base: Origin, ns: u64) -> Result<(), Error> {
+pub fn arm_sleep(pid: u32, base: Origin, ns: u64) -> Result<(), Error> {
     let core = percore::current_index().ok_or(Error::Internal)?;
     let o = add(base, Wait::Sleep, 0, NO_GROUP, false)?;
-    let Some(tm) = timer::add_class(timer::Class::User, ns, ns / 64, 0, on_sleep, sleep_arg(o))
+    let Some(tm) = timer::add_user(pid, ns, ns / 64, 0, on_sleep, sleep_arg(o))
     else {
         discard(o);
         return Err(Error::NoResources);
@@ -1764,7 +1758,7 @@ fn on_sleep(_: TimerId, arg: u64) {
 /// Срок заявки, только что вставшей ждать в подаче (её номер — `next_req`: подача у кольца
 /// одна), через `ns`: таймер этого ЦП-ядра, по нему — последнее завершение `TIMED_OUT`.
 /// Таймер не взвести — заявка кончается `NO_RESOURCES`, а не ждёт без срока.
-fn arm_deadline(id: u32, version: u32, ns: u64) {
+fn arm_deadline(id: u32, version: u32, pid: u32, ns: u64) {
     let Some(r) = get(id) else {
         return;
     };
@@ -1782,8 +1776,8 @@ fn arm_deadline(id: u32, version: u32, ns: u64) {
         req,
         user_data: 0,
     };
-    let armed = percore::current_index().zip(timer::add_class(
-        timer::Class::User,
+    let armed = percore::current_index().zip(timer::add_user(
+        pid,
         ns,
         ns / 64,
         0,
@@ -1972,9 +1966,8 @@ pub fn begin(o: Origin) -> bool {
 /// Многократное `CHANNEL_READ` из кольца: сообщения конца `end` — в буферы группы
 /// `group` процесса `pid`.
 pub fn arm_channel(base: Origin, end: u32, group: u64, pid: u32) -> Result<(), Error> {
-    let group = u8::try_from(group)
-        .ok()
-        .filter(|&g| usize::from(g) < GROUPS)
+    let group = arch::index_nospec(group, GROUPS)
+        .and_then(|g| u8::try_from(g).ok())
         .ok_or(Error::InvalidArgs)?;
     {
         let r = get(base.ring).ok_or(Error::BadState)?;
@@ -2194,10 +2187,7 @@ pub fn set_buffers(
     size: u64,
     count: u64,
 ) -> Result<(), Error> {
-    let group = usize::try_from(group)
-        .ok()
-        .filter(|&g| g < GROUPS)
-        .ok_or(Error::InvalidArgs)?;
+    let group = arch::index_nospec(group, GROUPS).ok_or(Error::InvalidArgs)?;
     if count > abi::GROUP_SLOTS {
         return Err(Error::InvalidArgs);
     }
@@ -2236,10 +2226,7 @@ pub fn set_buffers(
 /// `RING_BUF_RETURN`: буферы группы `group` с маской `mask` снова свободны. Только владелец
 /// группы (процесс `pid`): иначе ядро писало бы в буферы, которые владелец ещё читает.
 pub fn return_buffers(id: u32, pid: u32, group: u64, mask: u64) -> Result<(), Error> {
-    let group = usize::try_from(group)
-        .ok()
-        .filter(|&g| g < GROUPS)
-        .ok_or(Error::InvalidArgs)?;
+    let group = arch::index_nospec(group, GROUPS).ok_or(Error::InvalidArgs)?;
     let r = get(id).ok_or(Error::BadState)?;
     let mut g = r.inner.lock();
     let grp = &mut g.groups[group];
@@ -2256,9 +2243,8 @@ pub fn return_buffers(id: u32, pid: u32, group: u64, mask: u64) -> Result<(), Er
 /// Группа `group` кольца годится для сообщений IPC процесса `pid`: есть, в его памяти, буфер
 /// вмещает сообщение (`abi::MSG_BUF_BYTES`).
 fn msg_group(g: &Inner, group: u64, pid: u32) -> Result<u8, Error> {
-    let gi = u8::try_from(group)
-        .ok()
-        .filter(|&gi| usize::from(gi) < GROUPS)
+    let gi = arch::index_nospec(group, GROUPS)
+        .and_then(|gi| u8::try_from(gi).ok())
         .ok_or(Error::InvalidArgs)?;
     let grp = &g.groups[usize::from(gi)];
     if grp.count == 0 || grp.owner != Ident::of(pid) {

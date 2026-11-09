@@ -11,8 +11,10 @@ pub mod calib;
 pub mod errata;
 pub mod features;
 pub mod idregs;
+pub mod irqlines;
 pub mod level;
 pub mod midr;
+pub mod mitigations;
 pub mod topology;
 
 pub use cache::{CacheInfo, CacheKind};

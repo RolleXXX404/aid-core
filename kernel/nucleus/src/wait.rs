@@ -347,8 +347,9 @@ pub fn cancel(me: u32) -> bool {
 /// отменяет ожидание (`cancel`). Таймер снимается, когда поток вернётся в очередь.
 pub fn arm_timeout(me: u32, seq: u32, timeout_ns: u64, on_timeout: timer::Callback) -> bool {
     let arg = (u64::from(seq) << 32) | u64::from(me);
-    let Some(id) = timer::add_class(
-        timer::Class::User,
+    let pid = thread::get(me).map_or(u32::MAX, |t| t.process.load(Ordering::Relaxed));
+    let Some(id) = timer::add_user(
+        pid,
         timeout_ns,
         timeout_ns / 64,
         0,

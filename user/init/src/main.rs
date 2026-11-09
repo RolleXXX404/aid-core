@@ -2333,7 +2333,7 @@ fn vm_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
     ipc_caps(sys::IPC_REPLY, 0, 0, 0, 1, [weak, 0, 0, 0, 0, 0, 0]);
     let verdict = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
     t.check(
-        "общая память без MANAGE: у получателя DECOMMIT, COMMIT и RESIZE — ACCESS_DENIED, отображение работает",
+        "общая память без MANAGE: у получателя DECOMMIT, COMMIT, RESIZE и закрепление кольцом — ACCESS_DENIED, отображение работает (AUD-07)",
         verdict.status == 0 && verdict.w[0] == 1,
     );
     // Владелец возвращает память, пока объект отображён в обоих процессах: отображения
@@ -2443,6 +2443,375 @@ fn vm_tables_test(t: &mut Checks, log: u64, proc_h: u64) {
     );
     close(mo);
     write(log, "память: таблицы страниц возвращаются при снятии регионов");
+}
+
+/// Объект гонки многошаговых операций (AUD-01): номер, смещение и длина хвоста.
+static RACE_MO: AtomicU64 = AtomicU64::new(0);
+static RACE_TAIL: AtomicU64 = AtomicU64::new(0);
+static RACE_LEN: AtomicU64 = AtomicU64::new(0);
+static RACE_STOP: AtomicBool = AtomicBool::new(false);
+/// Хвост оказался отображён у объекта, уже уменьшенного за него (регион за концом объекта).
+static RACE_BEYOND: AtomicU32 = AtomicU32::new(0);
+/// Вызовов, дошедших до ядра (поток действительно гонялся).
+static RACE_CALLS: AtomicU32 = AtomicU32::new(0);
+/// Адрес отображения хвоста в гонке отображения.
+const RACE_VA: u64 = vm::MAP_BASE + (23 << 30);
+
+/// Фиксирует хвост объекта в цикле, пока его уменьшают и растят (`MEMOBJ_COMMIT` против
+/// `MEMOBJ_RESIZE`).
+extern "C" fn race_committer(_: u64) -> ! {
+    let (mo, off, len) = (
+        RACE_MO.load(Ordering::Acquire),
+        RACE_TAIL.load(Ordering::Acquire),
+        RACE_LEN.load(Ordering::Acquire),
+    );
+    while !RACE_STOP.load(Ordering::Acquire) {
+        syscall(sys::MEMOBJ_COMMIT, [mo, off, len, 0]);
+        RACE_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    exit(0)
+}
+
+/// Отображает хвост объекта, трогает его копией ядра (отказ копии не роняет поток) и снимает,
+/// пока объект уменьшают: регион не может пережить уменьшение за его конец.
+extern "C" fn race_mapper(proc_h: u64) -> ! {
+    let (mo, off, len) = (
+        RACE_MO.load(Ordering::Acquire),
+        RACE_TAIL.load(Ordering::Acquire),
+        RACE_LEN.load(Ordering::Acquire),
+    );
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    while !RACE_STOP.load(Ordering::Acquire) {
+        RACE_CALLS.fetch_add(1, Ordering::Relaxed);
+        if !ok(aspace_map(proc_h, mo, RACE_VA, off, len, rw)) {
+            continue;
+        }
+        // Копия ядра из хвоста (страница ставится отказом под блокировкой регионов): значение
+        // другое — `WOULD_BLOCK` сразу.
+        syscall(sys::WAIT_ADDR, [RACE_VA, 0xdead_beef, 1_000, 0]);
+        if call1(sys::MEMOBJ_INFO, mo)[1] < off + len {
+            RACE_BEYOND.fetch_add(1, Ordering::Relaxed);
+        }
+        aspace_unmap(proc_h, RACE_VA, len);
+    }
+    exit(0)
+}
+
+/// Многошаговые операции объекта памяти согласованы с размером (AUD-01): `MEMOBJ_COMMIT`
+/// хвоста, идущий на другом ЦП-ядре во время уменьшения, не возвращает в оплату страницы,
+/// которые уменьшение уже вернуло (иначе оплачено больше размера, а разбор объекта вычитает
+/// `страниц − оплачено` с переполнением), и регион не переживает уменьшение объекта за свой
+/// конец. Окно — пометка хвоста под блокировкой индекса: она линейна по хвосту, а билетная
+/// блокировка отдаёт индекс ждущему `COMMIT` раньше второго шага уменьшения.
+fn memobj_race_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, ctl_h: u64, online: u64, main_core: u64) {
+    const ROUNDS: u32 = 48;
+    const BIG: u64 = 128 * vm::ALIGN;
+    const SMALL: u64 = vm::ALIGN;
+    if online < 2 {
+        write(log, "память: гонка COMMIT и RESIZE пропущена — одно ЦП-ядро");
+        return;
+    }
+    let other = (main_core + 1) % online;
+    let mo = new_handle(memobj(BIG));
+    RACE_MO.store(mo, Ordering::Release);
+    RACE_TAIL.store(SMALL, Ordering::Release);
+    RACE_LEN.store(BIG - SMALL, Ordering::Release);
+    let mut consistent = mo != 0;
+    for entry in [race_committer as extern "C" fn(u64) -> !, race_mapper] {
+        RACE_STOP.store(false, Ordering::Release);
+        RACE_CALLS.store(0, Ordering::Relaxed);
+        let (th, sc) = spawn_on(proc_h, ctl_h, 9, entry, proc_h, other);
+        // Гоняющийся поток уже входит в ядро.
+        let t0 = now(clock);
+        while RACE_CALLS.load(Ordering::Relaxed) < 4 && now(clock).saturating_sub(t0) < 2_000_000_000 {
+            call1(sys::THREAD_YIELD, 0);
+        }
+        for _ in 0..ROUNDS {
+            syscall(sys::MEMOBJ_RESIZE, [mo, SMALL, 0, 0]);
+            let [_, size, _, paid] = call1(sys::MEMOBJ_INFO, mo);
+            consistent &= paid <= size;
+            syscall(sys::MEMOBJ_RESIZE, [mo, BIG, 0, 0]);
+            let [_, size, _, paid] = call1(sys::MEMOBJ_INFO, mo);
+            consistent &= paid <= size;
+        }
+        RACE_STOP.store(true, Ordering::Release);
+        let stopped = wait_dead(clock, &[th]) && thread_code(th) == 0;
+        consistent &= stopped && RACE_CALLS.load(Ordering::Relaxed) > 0;
+        // Гоняющийся поток остановлен: рост до прежнего размера проходит, и оплачен ровно размер.
+        let grown = ok(syscall(sys::MEMOBJ_RESIZE, [mo, BIG, 0, 0]));
+        let [_, size, _, paid] = call1(sys::MEMOBJ_INFO, mo);
+        consistent &= grown && size == BIG && paid == BIG;
+        close(th);
+        close(sc);
+    }
+    t.check(
+        "гонка MEMOBJ_COMMIT и MEMOBJ_RESIZE на двух ЦП-ядрах: оплачено не больше размера (AUD-01)",
+        consistent,
+    );
+    t.check(
+        "гонка ASPACE_MAP и уменьшения: регион не переживает уменьшение объекта за свой конец (AUD-01)",
+        RACE_BEYOND.load(Ordering::Relaxed) == 0,
+    );
+    // Разбор объекта сверяет деньги по индексу (переполнения `страниц − оплачено` нет).
+    close(mo);
+    write(log, "память: COMMIT, RESIZE и отображения согласованы с размером объекта");
+}
+
+/// Метка echo: ждать на своём слове со сроком x1 нс; x1 ответа — статус (AUD-06).
+const LABEL_WAIT: u32 = 0xffff_0007;
+
+/// Записи таймеров программ в очереди ЦП-ядра делятся между процессами (AUD-06): init на своём
+/// ЦП-ядре ставит в кольцо сотню заявок сна по 10 с — сколько взведётся, — и сосед-процесс
+/// (echo на том же ЦП-ядре) всё равно взводит срок ожидания: его `WAIT_ADDR` со сроком
+/// кончается `TIMED_OUT`, а не `NO_RESOURCES`. Одному процессу — не все пользовательские записи.
+fn timer_share_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, ctl_h: u64, pkg: u64, main_core: u64) {
+    // Ждущих заявок в кольце не больше 64 — два кольца по 64 сна: больше пользовательских
+    // записей очереди ЦП-ядра (96).
+    const VA: [u64; 2] = [vm::MAP_BASE + (26 << 30), vm::MAP_BASE + (27 << 30)];
+    const ENTRIES: u32 = 64;
+    let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let (child, th, sc) = spawn_echo_process(pkg, ctl_h, ep, log, main_core);
+    // Сервер встал ждать вызовов (первый круг — без сна).
+    let alive = child != 0 && ipc(sys::IPC_CALL, ep, 1, 1, [1, 0, 0, 0, 0, 0, 0]).status == 0;
+    let (mut rings, mut entered, mut refused) = ([None, None], true, 0u64);
+    for (k, &va) in VA.iter().enumerate() {
+        let Some((rh, mo, mut r)) = ring_at(proc_h, va, ENTRIES) else {
+            entered = false;
+            continue;
+        };
+        for i in 0..u64::from(ENTRIES) {
+            r.push(&sqe(sys::CLOCK_SLEEP, 0, 0x7100 + i, [clock, 10_000_000_000, 0, 0, 0, 0]));
+        }
+        entered &= ok(r.enter(ENTRIES, 0, 0));
+        while let Some(c) = r.pop() {
+            if i64::from(c.status) == Error::NoResources.status() {
+                refused += 1;
+            }
+        }
+        rings[k] = Some((rh, mo));
+    }
+    let armed = 2 * u64::from(ENTRIES) - refused;
+    let w = ipc(sys::IPC_CALL, ep, LABEL_WAIT, 1, [2_000_000, 0, 0, 0, 0, 0, 0]);
+    let neighbour = w.status == 0 && w.w[0] as i64 == Error::TimedOut.status();
+    t.check(
+        "таймеры программ: процесс не занимает всех записей очереди ЦП-ядра, сосед взводит срок (AUD-06)",
+        alive && entered && refused > 0 && neighbour,
+    );
+    let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+    write_parts(
+        log,
+        &["@timers armed=", decimal(armed, &mut a), " neighbour=", decimal(w.w[0], &mut b)],
+    );
+    for (k, ring) in rings.iter().enumerate() {
+        if let Some((rh, mo)) = *ring {
+            ring_drop(proc_h, VA[k], ENTRIES, rh, mo);
+        }
+    }
+    ipc(sys::IPC_CALL, ep, LABEL_STOP, 0, [0; 7]);
+    let stopped = child != 0 && process_code(clock, child, th) == Some(0);
+    t.check("доля таймеров: echo завершился", stopped);
+    for h in [child, th, sc, ep] {
+        close(h);
+    }
+}
+
+/// Замер ожидания блокировки регионов (AUD-03): этап (0 — не мерить), наибольшее ожидание на
+/// этапе, нс, останов и счёт замеров.
+static LAT_PHASE: AtomicU32 = AtomicU32::new(0);
+static LAT_MAX: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LAT_STOP: AtomicBool = AtomicBool::new(false);
+static LAT_CALLS: AtomicU32 = AtomicU32::new(0);
+static LAT_WORD: AtomicU32 = AtomicU32::new(0);
+/// Регион, страницы которого поток замера трогает копией ядра, пока его снимают (0 — нет), и
+/// его размер.
+static LAT_TOUCH: AtomicU64 = AtomicU64::new(0);
+static LAT_TOUCH_LEN: AtomicU64 = AtomicU64::new(0);
+
+/// Копия ядра из своей памяти в цикле (`WAIT_ADDR` со значением мимо — сразу `WOULD_BLOCK`):
+/// каждая берёт блокировку регионов init, так что её время — ожидание этой блокировки. Между
+/// замерами — копия ядра из страницы снимаемого региона (вразброс): отказ страницы там, где
+/// снятие уже прошло, не должен поставить её снова.
+extern "C" fn lat_prober(clock: u64) -> ! {
+    let mut k = 0u64;
+    while !LAT_STOP.load(Ordering::Acquire) {
+        let phase = LAT_PHASE.load(Ordering::Acquire) as usize;
+        let t0 = now(clock);
+        wait_addr(&LAT_WORD, 1, 1_000);
+        let dt = now(clock).saturating_sub(t0);
+        if phase != 0 && phase == LAT_PHASE.load(Ordering::Acquire) as usize {
+            LAT_MAX[phase].fetch_max(dt, Ordering::Relaxed);
+        }
+        let base = LAT_TOUCH.load(Ordering::Acquire);
+        if base != 0 {
+            let pages = LAT_TOUCH_LEN.load(Ordering::Relaxed) / vm::ALIGN;
+            k = k.wrapping_add(7919);
+            syscall(sys::WAIT_ADDR, [base + (k % pages) * vm::ALIGN, 0xdead_beef, 1_000, 0]);
+        }
+        LAT_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    exit(0)
+}
+
+/// Ни одна страница `[base, base + len)` не отображена: копия ядра — `WOULD_FAULT` (шаг —
+/// `vm::ALIGN`, страница и её соседи по отказу).
+fn none_mapped(base: u64, len: u64) -> bool {
+    (0..len / vm::ALIGN).all(|i| {
+        failed_with(
+            syscall(sys::WAIT_ADDR, [base + i * vm::ALIGN, 0xdead_beef, 1_000, 0]),
+            Error::WouldFault,
+        )
+    })
+}
+
+/// Работа под блокировкой регионов ограничена постоянной, а не размером региона (AUD-03):
+/// пока init отображает большой объект с `POPULATE`, меняет права, снимает населённый регион и
+/// возвращает память, отображённую вторым регионом, поток на другом ЦП-ядре берёт ту же
+/// блокировку в цикле. Его наибольшее ожидание на этапе — доля этапа (порции с отпусканием
+/// блокировки), а не весь этап (одно взятие на весь регион; в TCG на сотнях МиБ — паника
+/// «взаимоблокировка?» через 2 с).
+fn regions_latency_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, ctl_h: u64, online: u64, main_core: u64) {
+    const BIG: u64 = 64 << 20;
+    const A: u64 = vm::MAP_BASE + (24 << 30);
+    const B: u64 = vm::MAP_BASE + (25 << 30);
+    if online < 2 {
+        return;
+    }
+    let (rw, r) = (vm::PROT_READ | vm::PROT_WRITE, vm::PROT_READ);
+    let mo = new_handle(memobj(BIG));
+    LAT_STOP.store(false, Ordering::Release);
+    LAT_CALLS.store(0, Ordering::Relaxed);
+    for m in &LAT_MAX {
+        m.store(0, Ordering::Relaxed);
+    }
+    let (th, sc) = spawn_on(proc_h, ctl_h, 9, lat_prober, clock, (main_core + 1) % online);
+    let t0 = now(clock);
+    while LAT_CALLS.load(Ordering::Relaxed) < 4 && now(clock).saturating_sub(t0) < 2_000_000_000 {
+        call1(sys::THREAD_YIELD, 0);
+    }
+    let mut took = [0u64; 5];
+    let mut done = [false; 5];
+    // Этапы 3 и 4 — с копиями ядра из снимаемого региона: после этапа в нём не отображено ни
+    // одной страницы (отказ страницы за курсором снятия её не вернул).
+    let steps: [(&dyn Fn() -> bool, u64); 4] = [
+        (&|| ok(aspace_map(proc_h, mo, A, 0, BIG, rw | vm::POPULATE)), 0),
+        (&|| ok(aspace_protect(proc_h, A, BIG, r)), 0),
+        (&|| ok(aspace_unmap(proc_h, A, BIG)), A),
+        (&|| ok(syscall(sys::MEMOBJ_DECOMMIT, [mo, 0, BIG, 0])), B),
+    ];
+    let mut cleared = true;
+    for (i, (step, touch)) in steps.iter().enumerate() {
+        let phase = i + 1;
+        if phase == 3 {
+            done[0] = ok(aspace_map(proc_h, mo, B, 0, BIG, r | vm::POPULATE));
+        }
+        LAT_TOUCH_LEN.store(BIG, Ordering::Relaxed);
+        LAT_TOUCH.store(*touch, Ordering::Release);
+        LAT_PHASE.store(phase as u32, Ordering::Release);
+        let t0 = now(clock);
+        done[phase] = step();
+        took[phase] = now(clock).saturating_sub(t0);
+        LAT_PHASE.store(0, Ordering::Release);
+        LAT_TOUCH.store(0, Ordering::Release);
+        if *touch != 0 {
+            cleared &= none_mapped(*touch, BIG);
+        }
+    }
+    LAT_STOP.store(true, Ordering::Release);
+    let stopped = wait_dead(clock, &[th]);
+    // Ожидание — не больше четверти этапа (порция — доли процента этапа); этап короче 40 мс —
+    // мерить нечего (быстрое железо), он и так не держит блокировку долго.
+    let bounded = (1..5).all(|p| {
+        let waited = LAT_MAX[p].load(Ordering::Relaxed);
+        took[p] < 40_000_000 || waited < took[p] / 4
+    });
+    t.check(
+        "блокировка регионов: POPULATE, смена прав, снятие и возврат памяти большого региона — порциями, ожидание — доля этапа (AUD-03)",
+        mo != 0 && done.iter().all(|&d| d) && stopped && bounded,
+    );
+    t.check(
+        "снятие и возврат памяти порциями: отказ страницы за курсором снятия её не возвращает (AUD-03)",
+        cleared,
+    );
+    let mut parts = [[0u8; 20]; 8];
+    let [a, b, c, d, e, f, g, h] = &mut parts;
+    write_parts(
+        log,
+        &[
+            "@regions populate_ms=", decimal(took[1] / 1_000_000, a),
+            " wait_ms=", decimal(LAT_MAX[1].load(Ordering::Relaxed) / 1_000_000, b),
+            " protect_ms=", decimal(took[2] / 1_000_000, c),
+            " wait_ms=", decimal(LAT_MAX[2].load(Ordering::Relaxed) / 1_000_000, d),
+            " unmap_ms=", decimal(took[3] / 1_000_000, e),
+            " wait_ms=", decimal(LAT_MAX[3].load(Ordering::Relaxed) / 1_000_000, f),
+            " decommit_ms=", decimal(took[4] / 1_000_000, g),
+            " wait_ms=", decimal(LAT_MAX[4].load(Ordering::Relaxed) / 1_000_000, h),
+        ],
+    );
+    aspace_unmap(proc_h, B, BIG);
+    for h in [th, sc, mo] {
+        close(h);
+    }
+}
+
+/// Дескриптор процесса, который закроет поток гонки `DECOMMIT` (AUD-02), и сигнал «вызов идёт».
+static RETIRE_PROC: AtomicU64 = AtomicU64::new(0);
+static RETIRE_GO: AtomicBool = AtomicBool::new(false);
+
+/// Ждёт, пока init войдёт в `DECOMMIT` с заказанной паузой, и закрывает последний дескриптор
+/// процесса, у которого тот снимает отображения: процесс (без потоков) разбирается посреди
+/// паузы — в конце этого вызова.
+extern "C" fn retire_closer(clock: u64) -> ! {
+    while !RETIRE_GO.load(Ordering::Acquire) {
+        call1(sys::THREAD_YIELD, 0);
+    }
+    sleep_ns(clock, aid_abi::decommit_fault::PAUSE_MS * 1_000_000 / 6);
+    exit(u64::from(!ok(close(RETIRE_PROC.load(Ordering::Acquire)))))
+}
+
+/// Таблицы чужого процесса, вынутые `DECOMMIT`, возвращаются пулу этого процесса и списываются
+/// с его кадров, даже если он разобрался посреди вызова (AUD-02): `MEMOBJ_DECOMMIT` с
+/// заказанной паузой (отладочное ядро) снимает отображения у процесса без потоков, а второй
+/// поток init закрывает его последний дескриптор. Пул процесса после разбора пуст: ни таблицы
+/// за ним не осталось, ни чужих денег.
+fn retire_race_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, ctl_h: u64, online: u64, main_core: u64) {
+    if online < 2 {
+        return;
+    }
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    let cp = new_handle(pool_create(pool(), CHILD_LIMIT, 0, &CHILD_QUOTA));
+    let view = new_handle(dup(cp, rights::INSPECT));
+    let name = b"retire";
+    let child = new_handle(syscall(
+        sys::PROCESS_CREATE,
+        [cp, name.as_ptr() as u64, name.len() as u64, 0],
+    ));
+    let mo = new_handle(memobj(vm::ALIGN));
+    // Отображение далеко от корня — таблицы всех уровней, все с пула потомка.
+    let mapped = ok(aspace_map(child, mo, 1 << 40, 0, vm::ALIGN, rw | vm::POPULATE));
+    let with_tables = pool_used(view);
+    RETIRE_PROC.store(child, Ordering::Release);
+    RETIRE_GO.store(false, Ordering::Release);
+    let (th, sc) = spawn_on(proc_h, ctl_h, 9, retire_closer, clock, (main_core + 1) % online);
+    RETIRE_GO.store(true, Ordering::Release);
+    let mut dec = syscall(sys::MEMOBJ_DECOMMIT, [mo, 0, vm::ALIGN, aid_abi::decommit_fault::PAUSE]);
+    // Release-ядро паузу не заказывает (`NOT_SUPPORTED`): тот же возврат без окна.
+    if failed_with(dec, Error::NotSupported) {
+        dec = syscall(sys::MEMOBJ_DECOMMIT, [mo, 0, vm::ALIGN, 0]);
+    }
+    let closed = wait_dead(clock, &[th]) && thread_code(th) == 0;
+    // Разбор потомка шёл в конце вызова потока; деньги — к сведениям пула.
+    let back = pool_used(view);
+    t.check(
+        "DECOMMIT у процесса, разобранного посреди вызова: его таблицы — его пулу, пул пуст (AUD-02)",
+        cp != 0 && child != 0 && mapped && with_tables > 0 && ok(dec) && closed && back == 0,
+    );
+    if back != 0 {
+        let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+        write_parts(log, &["@retire used_before=", decimal(with_tables, &mut a), " used_after=", decimal(back, &mut b)]);
+    }
+    for h in [th, sc, mo, view, cp] {
+        close(h);
+    }
 }
 
 /// Цена объекта памяти `size` байт при грануле `g`, байт (ADR 057): страницы и узлы индекса —
@@ -4790,6 +5159,8 @@ const FEED_SLEEP: u32 = 1;
 /// Последнее место — голова цепочки `HANDLE_DUP` часов (`LINK | UNDO`, метка `POLL_MARK`),
 /// первое — её конец `HANDLE_CLOSE` результата головы: голова — последняя заявка прохода.
 const FEED_CHAIN: u32 = 2;
+/// Вместо `RING_POLL` — `NOTIFY_CREATE`: опрос создаёт объекты от имени владельца (AUD-04).
+const FEED_CREATE: u32 = 3;
 static POLL_MODE: AtomicU32 = AtomicU32::new(FEED_PLAIN);
 /// Метка, часы для заявок; пришло ли завершение с меткой со статусом 0 и (в `FEED_CHAIN`) с
 /// другим статусом.
@@ -4820,7 +5191,11 @@ extern "C" fn poll_feeder(rh: u64) -> ! {
     // этот поток жив.
     let mut r = unsafe { Ring::attach(rh, POLL_RING_VA as *mut u8, POLL_RING_ENTRIES) };
     let mode = POLL_MODE.load(Ordering::Acquire);
-    let mark = if mode == FEED_PLAIN { 0 } else { POLL_MARK.load(Ordering::Acquire) };
+    let mark = if matches!(mode, FEED_PLAIN | FEED_CREATE) {
+        0
+    } else {
+        POLL_MARK.load(Ordering::Acquire)
+    };
     let clock = POLL_CLOCK.load(Ordering::Relaxed);
     match mode {
         FEED_SLEEP => r.push(&sqe(sys::CLOCK_SLEEP, 0, mark, [clock, 1_000_000, 0, 0, 0, 0])),
@@ -4832,7 +5207,11 @@ extern "C" fn poll_feeder(rh: u64) -> ! {
         )),
         _ => true,
     };
-    let op = sqe(sys::RING_POLL, 0, 0x9f, [0; 6]);
+    let op = if mode == FEED_CREATE {
+        sqe(sys::NOTIFY_CREATE, 0, 0x9d, [0; 6])
+    } else {
+        sqe(sys::RING_POLL, 0, 0x9f, [0; 6])
+    };
     let keep = u32::from(mode == FEED_CHAIN);
     while r.sq_space() > keep && r.push(&op) {}
     if mode == FEED_CHAIN {
@@ -4962,6 +5341,127 @@ fn ring_poll_owner_test(
         busy && code == Some(0) && stopped && feeder_done,
     );
     for h in [feeder, sc, child, th, ring_c, sc_c, bufs, ctl] {
+        close(h);
+    }
+    ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
+}
+
+/// Опрос кольца не кладёт capabilities в разобранную CSpace (AUD-04): ringcheck ставит режим
+/// опроса общего кольца, init держит его SQ полной заявок `NOTIFY_CREATE` — их подаёт опрос от
+/// имени ringcheck, уведомления — в квоте его пула, — и ringcheck завершается посреди прохода.
+/// Очистка CSpace при разборе возвращает квоту, и проход, который она застала, создаёт
+/// уведомления снова: класть их в очищенную CSpace нельзя (их унаследовал бы следующий процесс
+/// в этом слоте, а квота пула так и осталась бы занятой) — созданное откатывается. После
+/// разбора у пула ringcheck нет ни одного уведомления.
+#[allow(clippy::too_many_arguments)]
+fn ring_poll_teardown_test(
+    t: &mut Checks,
+    log: u64,
+    clock: u64,
+    proc_h: u64,
+    ctl_h: u64,
+    pkg: u64,
+    online: u64,
+    main_core: u64,
+) {
+    const NOTIFY_QUOTA: u32 = 8;
+    if online < 3 {
+        return;
+    }
+    let Some((rh, mo, _)) = ring_at(proc_h, POLL_RING_VA, POLL_RING_ENTRIES) else {
+        t.check("опрос при разборе: кольцо создано", false);
+        return;
+    };
+    let ctl = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    // Пул ringcheck — с копией для сведений: уведомления опроса считаются в нём.
+    let mut quota = CHILD_QUOTA;
+    quota[aid_abi::pool::NOTIFICATION] = NOTIFY_QUOTA;
+    let child_pool = new_handle(pool_create(pool(), CHILD_LIMIT, 0, &quota));
+    let pool_view = new_handle(dup(child_pool, rights::INSPECT));
+    let caps = [
+        child_pool,
+        new_handle(dup(log, rights::WRITE | rights::TRANSFER)),
+        new_handle(dup(ctl, rights::WRITE | rights::TRANSFER)),
+        new_handle(dup(clock, rights::READ | rights::DUPLICATE | rights::TRANSFER)),
+    ];
+    let r = spawn_raw(pkg, "ringcheck", &caps.map(|h| h as u32), 0, 0);
+    let (child, th) = if ok(r) { (r[1], r[2]) } else { (0, 0) };
+    if child == 0 {
+        for h in caps {
+            close(h);
+        }
+    }
+    let child_core = ipc_raw(sys::THREAD_INFO, th, [0; 7]).w[3];
+    let mut free = (0..online).filter(|&c| c != main_core && c != child_core);
+    let (Some(feeder_core), Some(poll_core)) = (free.next(), free.next()) else {
+        if child != 0 {
+            ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+            ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+            process_code(clock, child, th);
+        }
+        for h in [child, th, ctl, pool_view] {
+            close(h);
+        }
+        ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
+        return;
+    };
+    let bufs = new_handle(memobj(vm::ALIGN));
+    let ring_c = new_handle(dup(rh, rights::SAME));
+    let sc_c = new_handle(dup(ctl_h, rights::MANAGE | rights::TRANSFER));
+    let set = child != 0
+        && sc_c != 0
+        && ringcheck_setup(ctl, child, RC_POLL, mo, bufs, ring_c, sc_c);
+    let asked = set && {
+        let m = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+        m.status == 0 && m.label() == RC_READY
+    };
+    if asked {
+        ipc(sys::IPC_REPLY, 0, 0, 1, [poll_core, 0, 0, 0, 0, 0, 0]);
+    }
+    let armed = asked && {
+        let m = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+        m.status == 0 && m.label() == RC_ARMED && m.w[0] == 1
+    };
+    POLL_STOP.store(false, Ordering::Release);
+    POLL_MODE.store(FEED_CREATE, Ordering::Release);
+    let head0 = poll_sq_head();
+    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+    let (feeder, fed) = if armed {
+        start_feeder(proc_h, ctl_h, rh, sc, feeder_core)
+    } else {
+        (0, false)
+    };
+    // Опрос создаёт уведомления от имени ringcheck: квота его пула уже исчерпана.
+    let t0 = now(clock);
+    let busy = fed
+        && loop {
+            if poll_sq_head().wrapping_sub(head0) > 4 * POLL_RING_ENTRIES {
+                break true;
+            }
+            if now(clock).saturating_sub(t0) > 5_000_000_000 {
+                break false;
+            }
+            call1(sys::THREAD_YIELD, 0);
+        };
+    let exhausted = pool_info(pool_view, 1 + aid_abi::pool::NOTIFICATION as u64)[2];
+    // Ответ на `ARMED` — ringcheck завершается, пока проходы опроса идут один за другим.
+    if armed {
+        ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+    }
+    let code = if set { process_code(clock, child, th) } else { None };
+    POLL_STOP.store(true, Ordering::Release);
+    let feeder_done = feeder != 0 && fed && wait_dead(clock, &[feeder]);
+    POLL_MODE.store(FEED_PLAIN, Ordering::Release);
+    let left = pool_info(pool_view, 1 + aid_abi::pool::NOTIFICATION as u64)[2];
+    t.check(
+        "опрос при разборе процесса: в очищенную CSpace capabilities не попадают, квота пула вернулась (AUD-04)",
+        busy && exhausted == u64::from(NOTIFY_QUOTA) && code == Some(0) && feeder_done && left == 0,
+    );
+    if left != 0 {
+        let mut a = [0u8; 20];
+        write_parts(t.log, &["@poll teardown_left=", decimal(left, &mut a)]);
+    }
+    for h in [feeder, sc, child, th, ring_c, sc_c, bufs, ctl, pool_view] {
         close(h);
     }
     ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
@@ -7023,12 +7523,16 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
             && u64::from(fault_pkt.4) & !0xfff == IOVA_BAD,
     );
     close(p);
-    // Ошибки: выравнивание, права объекта (запись устройством — только с WRITE),
-    // пересечение, границы IOVA, снятие неотображённого.
-    let ro = new_handle(dup(mo, rights::MAP | rights::READ));
+    // Ошибки: выравнивание, права объекта (запись устройством — только с WRITE, закрепление —
+    // только с MANAGE, AUD-07), пересечение, границы IOVA, снятие неотображённого.
+    let ro = new_handle(dup(mo, rights::MAP | rights::READ | rights::MANAGE));
+    let unmanaged = new_handle(dup(mo, rights::MAP | rights::READ | rights::WRITE));
+    let pin_denied = failed_with(map(unmanaged, IOVA, rw), Error::AccessDenied);
+    close(unmanaged);
     t.check(
         "DMA_MAP: выравнивание, права объекта, пересечение, границы, окно MSI",
-        failed_with(map(mo, IOVA + 0x1000, rw), Error::InvalidArgs)
+        pin_denied
+            && failed_with(map(mo, IOVA + 0x1000, rw), Error::InvalidArgs)
             && failed_with(map(ro, IOVA, rw), Error::AccessDenied)
             && ok(map(ro, IOVA, vm::PROT_READ))
             && failed_with(map(mo, IOVA, rw), Error::AlreadyExists)
@@ -8480,6 +8984,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     exc_handler_leak_test(&mut t, proc_h);
     vm_test(&mut t, log, clock, proc_h, pkg_h);
     vm_tables_test(&mut t, log, proc_h);
+    memobj_race_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
+    retire_race_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
+    regions_latency_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
+    timer_share_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, main_core);
     pool_test(&mut t, log, clock, proc_h, pkg_h, granule);
     launch_test(&mut t, log, clock, proc_h, pkg_h);
     channel_test(&mut t, log, clock, proc_h, pkg_h);
@@ -8497,6 +9005,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ring_ipc_test(&mut t, log, clock, proc_h, ctl_h, main_core, pkg_h);
     ringcheck_test(&mut t, log, clock, pkg_h);
     ring_poll_owner_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, online, main_core);
+    ring_poll_teardown_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, online, main_core);
     ring_poll_window_test(&mut t, clock, proc_h, ctl_h, online, main_core);
     ring_submit_bound_test(&mut t, clock, proc_h, ctl_h, online, main_core);
     port_test(&mut t, proc_h, pkg_h);

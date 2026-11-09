@@ -248,6 +248,7 @@ pub const CASES: &[Case] = &[
         // возвратом в EL0 (затронутых моделей в QEMU нет).
         append: "aid.errata=spec-unpriv",
         expect: &[
+            ("mitigations", "bhb", "unmitigated"),
             ("boot", "mode", "K"),
             ("errata", "forced", "1"),
             ("platform", "gic", "2"),
@@ -293,6 +294,7 @@ pub const CASES: &[Case] = &[
         cpu: "cortex-a76",
         level: Some(IsaLevel::A1),
         expect: &[
+            ("mitigations", "entry", "loop24"),
             ("boot", "image", "A1"),
             ("boot", "mode", "H"),
             ("boot", "el", "2"),
@@ -465,6 +467,7 @@ pub const CASES: &[Case] = &[
         // То же для векторов EL2 (режим H).
         append: "aid.errata=spec-unpriv",
         expect: &[
+            ("mitigations", "bhb", "unmitigated"),
             ("boot", "mode", "H"),
             ("errata", "forced", "1"),
             ("hw", "sys_level", "A2"),
@@ -708,6 +711,70 @@ pub const CASES: &[Case] = &[
             DMA_HELD_CLEAN,
             DEVICES_CLEAN,
             BRK_OK,
+            OK,
+        ],
+        ..BASE
+    },
+    // Митигация Spectre-BHB/v2 на cortex-a72 (AUD3-01): без эрраты `_su` — цикл из 8 ветвлений
+    // на входе из EL0 (таблица 1 бюллетеня Arm); QEMU `SMCCC_ARCH_WORKAROUND_1` не подтверждает
+    // — v2 без прошивки остаётся незакрытым, и журнал это говорит.
+    Case {
+        name: "a72-bhb",
+        cpu: "cortex-a72",
+        smp: 2,
+        expect: &[
+            ("mitigations", "entry", "loop8"),
+            ("mitigations", "v2", "unmitigated"),
+            MMU_ON,
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            POOLS_FRAMES,
+            OK,
+        ],
+        ..BASE
+    },
+    // Опоздавшее вторичное ЦП-ядро (AUD2-03): отладочное ядро задерживает вход ЦП-ядра 1 на
+    // 1,5 с (`aid.smp_delay=1`) — загрузочное его не дождалось, остальные запущены со своими
+    // блоками параметров, опоздавшее паркуется, паники нет. Режим службы: проверки init
+    // считают ЦП-ядра в сети подряд.
+    Case {
+        name: "smp-late-core",
+        smp: 4,
+        service: Some(&run::SERVICE),
+        append: "aid.smp_delay=1",
+        expect: &[
+            ("smp", "failed", "1"),
+            ("smp", "held", "1"),
+            ("smp-late", "index", "1"),
+            MMU_ON,
+            ("power", "op", "off"),
+            OK,
+        ],
+        ..BASE
+    },
+    // Линии прерываний из DT (AUD2-01): отладочное ядро даёт второму транспорту virtio-mmio
+    // SPI первого (`aid.spi_alias=1`, как DT с двумя узлами на одной линии) — второе устройство
+    // драйверам не отдаётся, первое и остальные работают.
+    Case {
+        name: "irq-conflict",
+        smp: 2,
+        append: "aid.spi_alias=1",
+        expect: &[
+            ("irq-conflict", "base", "0xa000200"),
+            ("devices", "count", "33"),
+            MMU_ON,
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            POOLS_FRAMES,
+            DEVICES_CLEAN,
             OK,
         ],
         ..BASE

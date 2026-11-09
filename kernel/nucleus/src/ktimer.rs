@@ -124,7 +124,8 @@ fn drop_entry(id: u32, entry: u64) {
 
 /// Взвести: через `after_ns`, с периодом `period_ns` (0 — однократно), на этом ЦП-ядре;
 /// `after_ns` = 0 — снять. `NO_RESOURCES` — квота таймеров ЦП-ядра исчерпана.
-pub fn set(id: u32, after_ns: u64, period_ns: u64, slack_ns: u64) -> Result<(), Error> {
+/// Запись очереди — в доле процесса `pid`, взводящего таймер (AUD-06).
+pub fn set(pid: u32, id: u32, after_ns: u64, period_ns: u64, slack_ns: u64) -> Result<(), Error> {
     if period_ns != 0 && period_ns < aid_abi::timer::PERIOD_MIN_NS {
         return Err(Error::InvalidArgs);
     }
@@ -138,8 +139,8 @@ pub fn set(id: u32, after_ns: u64, period_ns: u64, slack_ns: u64) -> Result<(), 
     }
     let oneshot = if period_ns == 0 { ONESHOT } else { 0 };
     let arg = (u64::from(generation) << 32) | oneshot | u64::from(id);
-    let tm = timer::add_class(
-        timer::Class::User,
+    let tm = timer::add_user(
+        pid,
         after_ns,
         slack_ns,
         period_ns,

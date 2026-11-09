@@ -448,6 +448,11 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
         sys::MEMOBJ_DECOMMIT | sys::MEMOBJ_COMMIT => {
             a[1] = r.below(4) * vm::ALIGN;
             a[2] = if r.below(4) == 0 { r.size() } else { (1 + r.below(3)) * vm::ALIGN };
+            // x3 `DECOMMIT` — заказанная пауза отладочного ядра (`decommit_fault`): чаще 0, иначе
+            // вызов почти всегда кончался бы `NOT_SUPPORTED` до проверки диапазона.
+            if nr == sys::MEMOBJ_DECOMMIT {
+                a[3] = if r.below(16) == 0 { r.next() } else { 0 };
+            }
         }
         sys::MEMOBJ_RESIZE => a[1] = r.size(),
         // Дочерний пул: лимит и мягкий — небольшие, квоты — из своего куска буфера.

@@ -268,6 +268,8 @@ pub enum CapError {
     TooDeep,
     /// В маске прав неизвестные биты.
     InvalidRights,
+    /// CSpace закрыта (`clear`: процесс разбирается) — класть в неё нельзя.
+    Closed,
 }
 
 /// Маскирование индекса против спекуляции (раздел 6.9): `i`, если `i < len`, иначе 0 —
@@ -397,6 +399,10 @@ pub struct CSpace<const N: usize, G: IndexGuard = Arith> {
     /// кругу, чтобы поколение одного слота переполнялось как можно реже.
     /// Начальное состояние таблицы — сплошь нули: статическая CSpace ложится в .bss.
     cursor: usize,
+    /// Закрыта (`clear`, разбор процесса): `place` отказывает — ни одна вставка, скрытая
+    /// вставка или перенос не положит capability в CSpace, которую унаследует следующий
+    /// процесс в слоте (AUD-04). Открывает пустую `reopen` — новый процесс.
+    closed: bool,
     guard: PhantomData<fn() -> G>,
 }
 
@@ -424,6 +430,7 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
             }; N],
             used: 0,
             cursor: 0,
+            closed: false,
             guard: PhantomData,
         }
     }
@@ -434,6 +441,21 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
 
     pub const fn count(&self) -> usize {
         self.used
+    }
+
+    /// Закрыта ли (`clear`): вставки отказывают.
+    pub const fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Открыть для нового владельца; только пустую — непустая отдала бы ему чужие
+    /// capabilities (`false`, CSpace не тронута).
+    pub fn reopen(&mut self) -> bool {
+        if self.used != 0 {
+            return false;
+        }
+        self.closed = false;
+        true
     }
 
     /// Слот по дескриптору; индекс маскируется до обращения к таблице.
@@ -472,6 +494,9 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
 
     /// Занять свободный слот; ссылку на объект вызывающий уже учёл.
     fn place(&mut self, cap: Cap) -> Result<usize, CapError> {
+        if self.closed {
+            return Err(CapError::Closed);
+        }
         if cap.is_null() {
             return Err(CapError::InvalidHandle);
         }
@@ -727,8 +752,10 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
         true
     }
 
-    /// Закрыть всё (завершение процесса); возвращает число закрытых.
+    /// Закрыть всё (завершение процесса) и саму CSpace — до `reopen` в неё ничего не
+    /// положить; возвращает число закрытых.
     pub fn clear(&mut self, objs: &mut impl Objects) -> usize {
+        self.closed = true;
         let mut closed = 0;
         for i in 1..N {
             if !self.slots[i].cap.is_null() {
@@ -1389,6 +1416,38 @@ mod tests {
         cs.duplicate(rv, r::SAME, &mut o).unwrap();
         assert_eq!(cs.clear(&mut o), 4);
         assert_eq!((cs.count(), o.log_refs(), o.revokers.live()), (0, 0, 0));
+    }
+
+    /// Очищенная CSpace (разбор процесса) закрыта: ни вставка, ни скрытая вставка, ни
+    /// перенос в неё capability не кладут (AUD-04: проход опроса кольца клал бы их в CSpace,
+    /// которую унаследует следующий процесс в слоте); открывает её только новый процесс.
+    #[test]
+    fn cleared_cspace_is_closed_until_reopened() {
+        let (mut cs, mut o) = (CSpace::<8>::new(), Objs::default());
+        let mut other = CSpace::<8>::new();
+        o.grant(&mut cs, LOG, Rights::ALL);
+        let src = o.grant(&mut other, CLOCK, Rights::ALL);
+        assert!(!cs.is_closed(), "новая CSpace открыта");
+        cs.clear(&mut o);
+        assert!(cs.is_closed());
+        assert_eq!(cs.insert(Cap::new(LOG, Rights::ALL)), Err(CapError::Closed));
+        assert_eq!(cs.insert_hidden(Cap::new(LOG, Rights::ALL)), Err(CapError::Closed));
+        assert_eq!(transfer(&mut other, src, &mut cs, &mut o), Err(CapError::Closed));
+        assert_eq!(other.get(src).unwrap().obj, CLOCK, "отказ переноса оставил её у отправителя");
+        assert_eq!(cs.count(), 0);
+        assert!(cs.reopen(), "пустую открывает новый процесс");
+        assert!(!cs.is_closed());
+        assert!(cs.insert(Cap::new(LOG, Rights::ALL)).is_ok());
+    }
+
+    /// Открыть можно только пустую: непустая CSpace осталась бы с чужими capabilities.
+    #[test]
+    fn reopen_refuses_nonempty() {
+        let (mut cs, mut o) = (CSpace::<8>::new(), Objs::default());
+        o.grant(&mut cs, LOG, Rights::ALL);
+        assert!(!cs.reopen());
+        cs.clear(&mut o);
+        assert!(cs.reopen());
     }
 
     static CLAMPS: AtomicUsize = AtomicUsize::new(0);

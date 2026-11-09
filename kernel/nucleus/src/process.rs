@@ -314,10 +314,20 @@ fn take_slot(root: u64, asid: u16) -> Option<u32> {
             .is_ok()
         {
             // Регионы прежнего процесса сняты при его разборе (F2); иначе новый получил бы чужие
-            // отображения — слот не брать и в release (MDI-10).
-            if !crate::vm::regions_empty(pid as u32) {
+            // отображения — слот не брать и в release (MDI-10). Так же CSpace: разбор её очистил
+            // и закрыл (`clear`), открывается только пустая — capability, положенная после
+            // очистки, досталась бы новому процессу (AUD-04).
+            let leftover = if !crate::vm::regions_empty(pid as u32) {
+                Some("регионы")
+            } else if !p.cspace.lock().reopen() {
+                Some("capabilities")
+            } else {
+                None
+            };
+            debug_assert!(leftover.is_none(), "процесс {pid}: {leftover:?} прежнего не убраны");
+            if let Some(what) = leftover {
                 if !SKIPPED_NOTED.swap(true, Ordering::Relaxed) {
-                    crate::kprintln!("процесс {pid}: регионы прежнего не сняты — слот пропущен");
+                    crate::kprintln!("процесс {pid}: {what} прежнего не убраны — слот пропущен");
                 }
                 p.state.store(FREE, Ordering::Release);
                 continue;

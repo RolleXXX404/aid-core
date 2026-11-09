@@ -9,6 +9,7 @@
 #![no_main]
 
 use core::panic::PanicInfo;
+use core::sync::atomic::AtomicU32;
 
 use aid_abi::{Error, obj, rights, sys};
 use aid_sys::{IpcRet, exit, ipc, ipc_caps, ok, start_info, syscall, write};
@@ -25,6 +26,12 @@ const LABEL_FILL: u32 = 0xffff_0005;
 /// Вернуть пришедшие capabilities ответом сразу, ничего с ними не делая: круг замера обычного
 /// пути IPC с переносом (AID Labs).
 const LABEL_BOUNCE: u32 = 0xffff_0006;
+/// Ждать на своём слове `WAIT_ADDR` со сроком x1 нс (значение совпадает — ждёт до срока); x1
+/// ответа — статус ожидания: срок таймера на ЦП-ядре сервера взводится или нет (AUD-06).
+const LABEL_WAIT: u32 = 0xffff_0007;
+
+/// Слово для `LABEL_WAIT`: всегда 0, будить его некому.
+static IDLE_WORD: AtomicU32 = AtomicU32::new(0);
 
 /// Пришедшие capabilities: сколько и каких типов (биты `1 << obj`). Уведомлению с номером
 /// `i` среди них — сигнал `1 << i`: так видно, что объект в руках сервера тот самый.
@@ -95,6 +102,13 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 let mut w = [0u64; 7];
                 w[..n].copy_from_slice(&r.w[at..at + n]);
                 r = ipc_caps(sys::IPC_REPLY_RECV, ep, LABEL_BOUNCE + 1, 0, n as u8, w);
+            }
+            LABEL_WAIT => {
+                let st = syscall(
+                    sys::WAIT_ADDR,
+                    [IDLE_WORD.as_ptr() as u64, 0, r.w[0], 0],
+                )[0];
+                r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_WAIT + 1, 1, [st, 0, 0, 0, 0, 0, 0]);
             }
             LABEL_FILL => {
                 let mut n = 0;

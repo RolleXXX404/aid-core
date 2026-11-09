@@ -7,6 +7,7 @@ mod gicv2;
 mod gicv3;
 pub mod its;
 
+use aid_abi::Error;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mmio::Mmio;
@@ -118,6 +119,10 @@ pub fn register_spi(
     if !(32..SPECIAL).contains(&intid) {
         return Err("не SPI");
     }
+    // Линия, уже отданная драйверу, ядру не достаётся (AUD2-01).
+    if USER.lock().iter().flatten().any(|u| u.intid == intid) {
+        return Err("линия привязана драйвером");
+    }
     {
         let _config = CONFIG.lock();
         match &irq().ok_or("GIC не настроен")?.driver {
@@ -141,29 +146,57 @@ const USER_MAX: usize = 32;
 struct UserIrq {
     intid: u32,
     target: crate::port::Target,
+    /// Чья привязка: номер устройства (`dev`). Снимать и деактивировать линию — только ему.
+    owner: u32,
 }
 
 static USER: crate::lock::SpinLock<[Option<UserIrq>; USER_MAX]> =
     crate::lock::SpinLock::new([None; USER_MAX]);
 static USER_FIRED: AtomicU64 = AtomicU64::new(0);
 
-/// Привязать SPI к цели: срабатывание шлёт ей событие, а деактивирует линию драйвер
-/// (`user_ack`). Можно звать в любой момент: SPI — общие для всех ЦП-ядер.
-pub fn user_bind(intid: u32, edge: bool, target: crate::port::Target) -> Result<(), &'static str> {
-    let irq = irq().ok_or("GIC не настроен")?;
+/// Линии ядра (обработчики `register`/`register_spi`) — в `out`; сколько (AUD2-01).
+pub fn kernel_lines(out: &mut [u32]) -> usize {
+    let Some(irq) = irq() else {
+        return 0;
+    };
+    let n = irq.count.min(out.len());
+    for (o, &(intid, _)) in out.iter_mut().zip(&irq.handlers[..n]) {
+        *o = intid;
+    }
+    n
+}
+
+/// Линия у ядра: её прерывания разбирает обработчик ядра.
+fn kernel_line(irq: &Irq, intid: u32) -> bool {
+    irq.handlers[..irq.count].iter().any(|&(id, _)| id == intid)
+}
+
+/// Привязать SPI устройства `owner` к цели: срабатывание шлёт ей событие, а деактивирует
+/// линию драйвер (`user_ack`). Можно звать в любой момент: SPI — общие для всех ЦП-ядер.
+/// Линия ядра или чужая привязка — `BUSY` (AUD2-01: не замена — иначе драйвер забрал бы
+/// прерывания ядра или другого устройства); своя — новая цель.
+pub fn user_bind(
+    intid: u32,
+    edge: bool,
+    target: crate::port::Target,
+    owner: u32,
+) -> Result<(), Error> {
+    let irq = irq().ok_or(Error::NotSupported)?;
     if !(32..SPECIAL).contains(&intid) {
-        return Err("не SPI");
+        return Err(Error::NotSupported);
+    }
+    if kernel_line(irq, intid) {
+        return Err(Error::Busy);
     }
     {
         let mut t = USER.lock();
+        let new = Some(UserIrq { intid, target, owner });
         match t.iter_mut().find(|e| e.is_some_and(|u| u.intid == intid)) {
-            Some(e) => *e = Some(UserIrq { intid, target }),
+            Some(e) if e.is_some_and(|u| u.owner == owner) => *e = new,
+            Some(_) => return Err(Error::Busy),
             None => {
-                let e = t
-                    .iter_mut()
-                    .find(|e| e.is_none())
-                    .ok_or("таблица прерываний драйверов заполнена")?;
-                *e = Some(UserIrq { intid, target });
+                let e = t.iter_mut().find(|e| e.is_none()).ok_or(Error::NoResources)?;
+                *e = new;
             }
         }
     }
@@ -183,11 +216,20 @@ pub fn user_bind(intid: u32, edge: bool, target: crate::port::Target) -> Result<
     Ok(())
 }
 
-/// Снять привязку: линия выключена и деактивирована.
-pub fn user_unbind(intid: u32) {
+/// Снять привязку устройства `owner`: линия выключена и деактивирована. Чужую (или ничью)
+/// привязку не трогает — линия может быть у другого устройства или у ядра (AUD2-01).
+pub fn user_unbind(intid: u32, owner: u32) {
     let Some(irq) = irq() else {
         return;
     };
+    let mut t = USER.lock();
+    let Some(e) = t
+        .iter_mut()
+        .find(|e| e.is_some_and(|u| u.intid == intid && u.owner == owner))
+    else {
+        return;
+    };
+    *e = None;
     match &irq.driver {
         Driver::V2(g) => {
             g.disable(intid);
@@ -198,14 +240,19 @@ pub fn user_unbind(intid: u32) {
             g.deactivate(intid);
         }
     }
-    let mut t = USER.lock();
-    if let Some(e) = t.iter_mut().find(|e| e.is_some_and(|u| u.intid == intid)) {
-        *e = None;
-    }
 }
 
-/// Драйвер обслужил устройство — линия снова может сработать.
-pub fn user_ack(intid: u32) {
+/// Драйвер устройства `owner` обслужил его — линия снова может сработать. Только своя
+/// привязка: деактивировать чужую активную линию нельзя (AUD2-01).
+pub fn user_ack(intid: u32, owner: u32) {
+    let bound = USER
+        .lock()
+        .iter()
+        .flatten()
+        .any(|u| u.intid == intid && u.owner == owner);
+    if !bound {
+        return;
+    }
     if let Some(irq) = irq() {
         match &irq.driver {
             Driver::V2(g) => g.deactivate(intid),
@@ -256,7 +303,8 @@ pub fn lpi_bind(lpi: u32, target: crate::port::Target) -> Result<(), &'static st
         .iter_mut()
         .find(|e| e.is_none())
         .ok_or("таблица LPI драйверов заполнена")?;
-    *e = Some(UserIrq { intid: lpi, target });
+    // Вектор LPI — свой у каждого взятия (ITS), владелец не сверяется.
+    *e = Some(UserIrq { intid: lpi, target, owner: u32::MAX });
     Ok(())
 }
 
