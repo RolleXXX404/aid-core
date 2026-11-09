@@ -202,34 +202,149 @@ impl Mapper {
     }
 }
 
+/// Таблицы, вынутые из дерева снятием (`Mapper::unmap`, ADR 056): все их записи нулевые и
+/// родитель на них больше не указывает, но адрес ещё может жить в кэше обхода таблиц (TLB)
+/// ЦП-ядра или SMMU — обход по нему после повторной выдачи кадра пошёл бы по чужим данным.
+/// Вернуть их аллокатору можно только после сброса TLB, снимающего и промежуточные записи
+/// (по ASID, а не только последнего уровня), и его завершения. Список — без выделений: звено
+/// лежит в записи 0 самой вынутой таблицы. Адрес следующей кратен грануле, бит 0 у него
+/// нулевой — для обхода таблиц это недействительная запись, как и ноль.
+#[derive(Debug, Default)]
+pub struct Retired {
+    head: u64,
+    count: usize,
+}
+
+impl Retired {
+    pub const fn new() -> Retired {
+        Retired { head: 0, count: 0 }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn push<S: TableStore>(&mut self, store: &mut S, table: u64) {
+        store.write(table, 0, self.head);
+        self.head = table;
+        self.count += 1;
+    }
+
+    /// Следующая вынутая таблица — снова целиком нулевая. Звать только после сброса TLB (см.
+    /// тип): дальше кадр принадлежит вызывающему.
+    pub fn pop<S: TableStore>(&mut self, store: &mut S) -> Option<u64> {
+        if self.count == 0 {
+            return None;
+        }
+        let table = self.head;
+        self.head = store.read(table, 0);
+        store.write(table, 0, 0);
+        self.count -= 1;
+        Some(table)
+    }
+}
+
+impl Drop for Retired {
+    fn drop(&mut self) {
+        // Брошенные таблицы не вернутся в пул: их нет ни в дереве, ни в списке.
+        debug_assert!(self.count == 0, "вынутые таблицы не возвращены: {}", self.count);
+    }
+}
+
 impl Mapper {
     /// Снять отображение страниц `[va, va + size)`: отображённые страницы стираются,
-    /// неотображённые пропускаются (ленивые регионы). Блок, задетый частично, —
-    /// `WouldSplit`. Возвращает число снятых страниц; TLB сбрасывает вызывающий.
+    /// неотображённые пропускаются (ленивые регионы). Блок в диапазоне — `WouldSplit`. Всё или
+    /// ничего: сначала проверяется весь диапазон, отказ таблиц не трогает. Опустевшие таблицы
+    /// над диапазоном вынимаются снизу вверх (корень — никогда) и ложатся в `retired`; их
+    /// возвращает аллокатору вызывающий — после сброса TLB, как и сами снятые страницы.
+    /// Возвращает число снятых страниц.
     pub fn unmap<S: TableStore>(
         &self,
         store: &mut S,
         va: u64,
         size: u64,
+        retired: &mut Retired,
     ) -> Result<usize, MapError> {
         let g = self.granule.size();
         if !va.is_multiple_of(g) || !size.is_multiple_of(g) {
             return Err(MapError::Misaligned);
         }
-        let mut cleared = 0;
         let mut off = 0;
         while off < size {
-            let v = va.wrapping_add(off);
-            if let Some((table, idx, level, _)) = self.leaf_entry(store, v) {
-                if level != 3 {
-                    return Err(MapError::WouldSplit);
-                }
+            if let Some((_, _, level, _)) = self.leaf_entry(store, va.wrapping_add(off))
+                && level != 3
+            {
+                return Err(MapError::WouldSplit);
+            }
+            off += g;
+        }
+        let mut cleared = 0;
+        off = 0;
+        while off < size {
+            if let Some((table, idx, _, _)) = self.leaf_entry(store, va.wrapping_add(off)) {
                 store.write(table, idx, 0);
                 cleared += 1;
             }
             off += g;
         }
+        if size != 0 {
+            self.prune(store, va, size, retired);
+        }
         Ok(cleared)
+    }
+
+    /// Вынуть опустевшие таблицы над `[va, va + size)` (`size` > 0): для каждой таблицы
+    /// последнего уровня, задетой диапазоном, — путь от корня; снизу вверх, пока таблица
+    /// пуста, обнуляется запись родителя, таблица уходит в `retired`. Корень остаётся. Шаг —
+    /// охват записи, на которой путь кончился: за ней таблиц нет, и смотреть их незачем.
+    fn prune<S: TableStore>(&self, store: &mut S, va: u64, size: u64, retired: &mut Retired) {
+        let g = self.granule;
+        let start = g.start_level(self.va_bits);
+        // Расстояния от `va` (до последнего байта — `size - 1`): без переполнения у вершины
+        // пространства (TTBR1).
+        let end = size - 1;
+        let mut pos = 0u64;
+        loop {
+            let v = va.wrapping_add(pos);
+            // (таблица, индекс записи в ней) по уровням от корня; уровней не больше четырёх.
+            let mut path = [(0u64, 0usize); 4];
+            let mut depth = 0;
+            let mut table = self.root;
+            for (level, idx) in g.walk(v, self.va_bits) {
+                path[depth] = (table, idx);
+                depth += 1;
+                let d = store.read(table, idx);
+                if level == 3 || !pte::is_table(d, level) {
+                    break;
+                }
+                table = pte::output_address(d, g);
+            }
+            // Уровень записи, на которой путь кончился (у таблицы последнего уровня — её охват).
+            let mut stop = (start + depth as u32 - 1).min(2);
+            let mut k = depth - 1;
+            while k > 0 && self.table_empty(store, path[k].0) {
+                let (parent, idx) = path[k - 1];
+                store.write(parent, idx, 0);
+                retired.push(store, path[k].0);
+                k -= 1;
+                stop = start + k as u32;
+            }
+            let span = g.level_size(stop);
+            let next = (v & !(span - 1)).wrapping_add(span).wrapping_sub(va);
+            if next <= pos || next > end {
+                return;
+            }
+            pos = next;
+        }
+    }
+
+    /// Все записи таблицы (не корня) нулевые.
+    fn table_empty<S: TableStore>(&self, store: &S, table: u64) -> bool {
+        (0..self.granule.entries()).all(|i| store.read(table, i) == 0)
     }
 
     /// Записей в таблице уровня `level` (у корня их может быть меньше гранулы).
@@ -286,12 +401,15 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// Таблицы в векторах; «физические» адреса — с 0x7000_0000.
+    /// Таблицы в векторах; «физические» адреса — с 0x7000_0000. Освобождённая таблица
+    /// уходит из `tables`: обращение к ней — паника (так тесты ловят обход освобождённого).
     pub struct VecStore {
         pub granule: Granule,
         pub tables: HashMap<u64, Vec<u64>>,
         next: u64,
         pub limit: usize,
+        pub allocated: usize,
+        pub freed: usize,
     }
 
     impl VecStore {
@@ -301,7 +419,26 @@ pub(crate) mod tests {
                 tables: HashMap::new(),
                 next: 0x7000_0000,
                 limit: usize::MAX,
+                allocated: 0,
+                freed: 0,
             }
+        }
+
+        /// Вернуть таблицу «аллокатору»: она обязана быть нулевой и выданной (не дважды).
+        pub fn free(&mut self, table: u64) {
+            let t = self.tables.remove(&table).expect("освобождение невыданной таблицы");
+            assert!(t.iter().all(|&e| e == 0), "таблица {table:#x} уходит не нулевой");
+            self.freed += 1;
+        }
+
+        /// Вернуть все вынутые таблицы (их адреса — в ответе).
+        pub fn release(&mut self, retired: &mut Retired) -> Vec<u64> {
+            let mut out = Vec::new();
+            while let Some(t) = retired.pop(self) {
+                out.push(t);
+                self.free(t);
+            }
+            out
         }
     }
 
@@ -313,6 +450,7 @@ pub(crate) mod tests {
             let pa = self.next;
             self.next += self.granule.size();
             self.tables.insert(pa, vec![0; self.granule.entries()]);
+            self.allocated += 1;
             Some(pa)
         }
         fn read(&self, table: u64, index: usize) -> u64 {
@@ -403,24 +541,377 @@ pub(crate) mod tests {
         let m = Mapper::new(&mut s, g, 48).unwrap();
         m.map(&mut s, 0x40_0000, 0x8000_0000, 4 * 4096, Attrs::USER_DATA)
             .unwrap();
+        let mut r = Retired::new();
         // Снять две средние страницы и одну неотображённую за концом.
-        assert_eq!(m.unmap(&mut s, 0x40_1000, 2 * 4096), Ok(2));
+        assert_eq!(m.unmap(&mut s, 0x40_1000, 2 * 4096, &mut r), Ok(2));
         assert!(m.translate(&s, 0x40_0000).is_some());
         assert!(m.translate(&s, 0x40_1000).is_none());
         assert!(m.translate(&s, 0x40_2000).is_none());
         assert!(m.translate(&s, 0x40_3000).is_some());
         assert_eq!(
-            m.unmap(&mut s, 0x40_3000, 2 * 4096),
+            m.unmap(&mut s, 0x40_3000, 2 * 4096, &mut r),
             Ok(1),
             "пустая страница пропущена"
         );
-        assert_eq!(m.unmap(&mut s, 0x40_0800, 4096), Err(MapError::Misaligned));
+        assert!(r.is_empty(), "в таблице ещё страница 0x40_0000");
+        assert_eq!(
+            m.unmap(&mut s, 0x40_0800, 4096, &mut r),
+            Err(MapError::Misaligned)
+        );
         m.map(&mut s, 0x4000_0000, 0x4000_0000, 2 << 20, Attrs::DATA)
             .unwrap();
         assert_eq!(
-            m.unmap(&mut s, 0x4000_0000, 4096),
+            m.unmap(&mut s, 0x4000_0000, 4096, &mut r),
             Err(MapError::WouldSplit)
         );
+        assert!(r.is_empty());
+    }
+
+    /// Таблиц, достижимых из корня (с ним самим).
+    fn linked_tables(m: &Mapper, s: &VecStore) -> usize {
+        let mut n = 0;
+        m.destroy(s, |_, _| {}, |_| n += 1);
+        n
+    }
+
+    /// Гранулы и разрядности: процессы (4K/48, 16K/47, 16K/48 — корень из двух записей) и
+    /// домены SMMU (39 бит).
+    const CONFIGS: [(Granule, u32); 5] = [
+        (Granule::K4, 48),
+        (Granule::K16, 47),
+        (Granule::K16, 48),
+        (Granule::K4, 39),
+        (Granule::K16, 39),
+    ];
+
+    /// Адреса через разные таблицы всех уровней: по записи с номером 3 на каждом уровне и
+    /// последняя страница пространства.
+    fn spread(g: Granule, va_bits: u32) -> Vec<u64> {
+        let top = 1u64 << va_bits;
+        let mut out: Vec<u64> = (g.start_level(va_bits)..=3)
+            .map(|l| 3 * g.level_size(l))
+            .filter(|&va| va < top)
+            .collect();
+        out.push(top - g.size());
+        out
+    }
+
+    /// Prove-It (ADR 056): страницы в разных местах дерева — через разные таблицы всех уровней;
+    /// после снятия всех в дереве остаётся один корень, а каждая вынутая таблица возвращается
+    /// «аллокатору» нулевой: выдано ровно на одну таблицу больше, чем возвращено.
+    #[test]
+    fn unmap_returns_emptied_tables_prove_it() {
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let gs = g.size();
+            let addrs = spread(g, va_bits);
+            for (i, &va) in addrs.iter().enumerate() {
+                m.map(&mut s, va, 0x8000_0000 + i as u64 * gs, gs, Attrs::USER_DATA)
+                    .unwrap();
+            }
+            let built = linked_tables(&m, &s);
+            assert!(built > addrs.len(), "{} {va_bits}: {built}", g.name());
+            let mut r = Retired::new();
+            for &va in &addrs {
+                assert_eq!(m.unmap(&mut s, va, gs, &mut r), Ok(1));
+            }
+            assert_eq!(r.len(), built - 1, "{} {va_bits}", g.name());
+            let freed = s.release(&mut r);
+            assert!(!freed.contains(&m.root), "корень не вынимается");
+            assert_eq!(linked_tables(&m, &s), 1, "{} {va_bits}: остался только корень", g.name());
+            assert_eq!((s.allocated - s.freed, s.tables.len()), (1, 1));
+            assert!(s.tables[&m.root].iter().all(|&e| e == 0), "корень пуст");
+        }
+    }
+
+    /// Снятие одной из двух страниц общей таблицы последнего уровня таблиц не трогает; снятие
+    /// второй вынимает всю ветку.
+    #[test]
+    fn partial_unmap_keeps_shared_tables() {
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let gs = g.size();
+            let va = 5 * g.level_size(2);
+            m.map(&mut s, va, 0x8000_0000, 2 * gs, Attrs::USER_DATA)
+                .unwrap();
+            let built = s.tables.len();
+            let mut r = Retired::new();
+            assert_eq!(m.unmap(&mut s, va + gs, gs, &mut r), Ok(1));
+            assert!(r.is_empty(), "{}: в таблице осталась запись", g.name());
+            assert_eq!(s.tables.len(), built);
+            assert_eq!(m.translate(&s, va).map(|t| t.0), Some(0x8000_0000));
+            assert_eq!(m.unmap(&mut s, va, gs, &mut r), Ok(1));
+            assert_eq!(s.release(&mut r).len(), built - 1);
+            assert_eq!(linked_tables(&m, &s), 1);
+        }
+    }
+
+    /// Опустевшая таблица последнего уровня вынимается, а её родитель, в котором осталась
+    /// запись (вторая ветка), — нет; уцелевшая страница переводится как прежде.
+    #[test]
+    fn parent_with_remaining_entries_stays() {
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let gs = g.size();
+            // Две таблицы последнего уровня под одной таблицей уровня 2.
+            let (a, b) = (7 * g.level_size(2), 9 * g.level_size(2));
+            m.map(&mut s, a, 0x8000_0000, gs, Attrs::USER_DATA).unwrap();
+            m.map(&mut s, b, 0x9000_0000, gs, Attrs::USER_DATA).unwrap();
+            let built = s.tables.len();
+            let mut r = Retired::new();
+            assert_eq!(m.unmap(&mut s, a, gs, &mut r), Ok(1));
+            assert_eq!(r.len(), 1, "{} {va_bits}: только таблица последнего уровня", g.name());
+            s.release(&mut r);
+            assert_eq!(s.tables.len(), built - 1);
+            assert_eq!(m.translate(&s, b), Some((0x9000_0000, Attrs::USER_DATA)));
+            assert_eq!(m.translate(&s, a), None);
+        }
+    }
+
+    /// После возврата таблиц то же место отображается заново (новые таблицы, новый адрес).
+    #[test]
+    fn remap_after_release() {
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let gs = g.size();
+            let mut r = Retired::new();
+            for (round, &va) in spread(g, va_bits).iter().cycle().take(12).enumerate() {
+                let pa = 0x8000_0000 + round as u64 * gs;
+                m.map(&mut s, va, pa, gs, Attrs::USER_DATA).unwrap();
+                assert_eq!(m.translate(&s, va + 8), Some((pa + 8, Attrs::USER_DATA)));
+                assert_eq!(m.unmap(&mut s, va, gs, &mut r), Ok(1));
+                s.release(&mut r);
+                assert_eq!(s.tables.len(), 1, "{} {va_bits} круг {round}", g.name());
+                assert_eq!(m.translate(&s, va), None);
+            }
+        }
+    }
+
+    /// Блок в диапазоне — `WouldSplit`, и ничего не тронуто: ни страницы до блока, ни таблицы.
+    #[test]
+    fn would_split_changes_nothing() {
+        let g = Granule::K4;
+        let mut s = VecStore::new(g);
+        let m = Mapper::new(&mut s, g, 48).unwrap();
+        m.map(&mut s, 0x3fff_f000, 0x8000_0000, 0x1000, Attrs::USER_DATA)
+            .unwrap();
+        m.map(&mut s, 0x4000_0000, 0x4000_0000, 2 << 20, Attrs::DATA)
+            .unwrap();
+        let built = s.tables.len();
+        let mut r = Retired::new();
+        assert_eq!(
+            m.unmap(&mut s, 0x3fff_f000, 0x2000, &mut r),
+            Err(MapError::WouldSplit)
+        );
+        assert!(r.is_empty());
+        assert_eq!(s.tables.len(), built);
+        assert!(m.translate(&s, 0x3fff_f000).is_some(), "страница до блока цела");
+        assert_eq!(
+            m.unmap(&mut s, 0x4000_0000, 2 << 20, &mut r),
+            Err(MapError::WouldSplit),
+            "и блок целиком"
+        );
+        assert!(m.translate(&s, 0x4010_0000).is_some());
+    }
+
+    /// Пустые таблицы, оставленные отказом `map` (кончились таблицы на середине пути),
+    /// вынимает снятие этого места, даже если снимать нечего.
+    #[test]
+    fn leftover_empty_tables_are_collected() {
+        let g = Granule::K4;
+        let mut s = VecStore::new(g);
+        s.limit = 3;
+        let m = Mapper::new(&mut s, g, 48).unwrap();
+        let va = 3 * g.level_size(0);
+        assert_eq!(
+            m.map(&mut s, va, 0x8000_0000, 0x1000, Attrs::USER_DATA),
+            Err(MapError::NoTables)
+        );
+        assert_eq!(s.tables.len(), 3, "корень и две пустые таблицы");
+        let mut r = Retired::new();
+        assert_eq!(m.unmap(&mut s, va, 0x1000, &mut r), Ok(0));
+        assert_eq!(s.release(&mut r).len(), 2);
+        assert_eq!(linked_tables(&m, &s), 1);
+    }
+
+    /// Звено списка в вынутой таблице — недействительная запись (бит 0 = 0): ЦП-ядро или SMMU,
+    /// чей кэш обхода ещё помнит таблицу, получат отказ трансляции, как от нулевой. Прочие записи
+    /// нулевые.
+    #[test]
+    fn retired_tables_hold_only_invalid_links() {
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let gs = g.size();
+            let addrs = spread(g, va_bits);
+            for &va in &addrs {
+                m.map(&mut s, va, 0x8000_0000, gs, Attrs::USER_DATA).unwrap();
+            }
+            let mut r = Retired::new();
+            for &va in &addrs {
+                m.unmap(&mut s, va, gs, &mut r).unwrap();
+            }
+            for (pa, t) in s.tables.iter().filter(|&(&pa, _)| pa != m.root) {
+                assert!(!pte::is_valid(t[0]), "{pa:#x}: звено — действительная запись");
+                assert!(t[0] == 0 || s.tables.contains_key(&t[0]), "звено ведёт в таблицу");
+                assert!(t[1..].iter().all(|&e| e == 0));
+            }
+            s.release(&mut r);
+        }
+    }
+
+    /// Диапазон поперёк границы записи корня, с дырами: разреженные страницы снимаются одним
+    /// вызовом, ветки по обе стороны вынимаются, а ветка соседа за концом диапазона остаётся.
+    #[test]
+    fn sparse_range_across_root_entry() {
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let (gs, l2) = (g.size(), g.level_size(2));
+            let cross = g.level_size(g.start_level(va_bits));
+            let (base, len) = (cross - 3 * l2, 6 * l2);
+            let pages = [0, gs, 2 * l2 + 5 * gs, 3 * l2 + 7 * gs, len - gs];
+            for (i, &off) in pages.iter().enumerate() {
+                m.map(&mut s, base + off, 0x8000_0000 + i as u64 * gs, gs, Attrs::USER_DATA)
+                    .unwrap();
+            }
+            m.map(&mut s, base + len, 0x9000_0000, gs, Attrs::USER_DATA).unwrap();
+            let mut r = Retired::new();
+            assert_eq!(m.unmap(&mut s, base, len, &mut r), Ok(pages.len()));
+            s.release(&mut r);
+            let mut only = std::collections::BTreeSet::new();
+            only.insert(base + len);
+            assert_eq!(s.tables.len(), minimal_tables(g, va_bits, &only), "{} {va_bits}", g.name());
+            assert_eq!(m.translate(&s, base + len).map(|t| t.0), Some(0x9000_0000));
+        }
+    }
+
+    /// Дыра в целую запись уровня 1 посреди диапазона: обход перешагивает её, но ветку за ней
+    /// не теряет.
+    #[test]
+    fn hole_skip_does_not_lose_branches() {
+        let g = Granule::K4;
+        let mut s = VecStore::new(g);
+        let m = Mapper::new(&mut s, g, 48).unwrap();
+        let (gs, gib) = (g.size(), g.level_size(1));
+        let (base, len) = (gib - (4 << 20), 2 * gib + (8 << 20));
+        for (i, va) in [base, 2 * gib + 5 * gs, base + len - gs].into_iter().enumerate() {
+            m.map(&mut s, va, 0x8000_0000 + i as u64 * gs, gs, Attrs::USER_DATA)
+                .unwrap();
+        }
+        let mut r = Retired::new();
+        assert_eq!(m.unmap(&mut s, base, len, &mut r), Ok(3));
+        s.release(&mut r);
+        assert_eq!(linked_tables(&m, &s), 1);
+    }
+
+    /// Верх пространства TTBR1: расстояния не переполняются, обход кончается.
+    #[test]
+    fn top_of_upper_half() {
+        for (g, va_bits) in [(Granule::K4, 48), (Granule::K16, 47)] {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let gs = g.size();
+            let top = 0u64.wrapping_sub(gs);
+            m.map(&mut s, top - gs, 0x8000_0000, 2 * gs, Attrs::DATA).unwrap();
+            let mut r = Retired::new();
+            assert_eq!(m.unmap(&mut s, top - gs, 2 * gs, &mut r), Ok(2));
+            s.release(&mut r);
+            assert_eq!(linked_tables(&m, &s), 1, "{}", g.name());
+        }
+    }
+
+    /// Минимальное дерево для набора страниц: корень и по таблице на каждую различную запись
+    /// уровней выше последнего.
+    fn minimal_tables(g: Granule, va_bits: u32, pages: &std::collections::BTreeSet<u64>) -> usize {
+        let start = g.start_level(va_bits);
+        1 + (start + 1..=3)
+            .map(|l| {
+                let shift = g.level_shift(l - 1);
+                pages
+                    .iter()
+                    .map(|&va| va >> shift)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+            })
+            .sum::<usize>()
+    }
+
+    /// Модельный тест: случайные отображения и снятия (по одной странице и диапазонами) —
+    /// после каждого шага дерево минимально для набора отображённых страниц, а перевод
+    /// совпадает с моделью: ни лишней таблицы, ни потерянной страницы.
+    #[test]
+    fn random_map_unmap_keeps_minimal_tree() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (g, va_bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, va_bits).unwrap();
+            let gs = g.size();
+            let start = g.start_level(va_bits);
+            // Немного мест на каждом уровне — чтобы ветки делились и расходились.
+            let slot = |r: u64| -> u64 {
+                let mut va = 0;
+                for l in start..=3 {
+                    va += (r >> (l * 3) & 3) * g.level_size(l);
+                }
+                va & ((1u64 << va_bits) - 1) & !(gs - 1)
+            };
+            let mut model = std::collections::BTreeMap::new();
+            for step in 0..3000u64 {
+                let r = rand();
+                let va = slot(r);
+                let mut ret = Retired::new();
+                if r & 1 == 0 {
+                    let pa = 0x1_0000_0000 + step * gs;
+                    let done = m.map(&mut s, va, pa, gs, Attrs::USER_DATA);
+                    assert_eq!(done.is_ok(), !model.contains_key(&va));
+                    model.entry(va).or_insert(pa);
+                } else {
+                    let wide = r & 2 != 0 && va + 4 * gs <= 1u64 << va_bits;
+                    let len = if wide { 4 * gs } else { gs };
+                    let want = model.range(va..va.saturating_add(len)).count();
+                    assert_eq!(m.unmap(&mut s, va, len, &mut ret), Ok(want));
+                    model.retain(|&k, _| k < va || k >= va.saturating_add(len));
+                    s.release(&mut ret);
+                }
+                let pages = model.keys().copied().collect();
+                assert_eq!(
+                    s.tables.len(),
+                    minimal_tables(g, va_bits, &pages),
+                    "{} {va_bits} шаг {step}",
+                    g.name()
+                );
+                if step % 64 == 0 {
+                    for (&va, &pa) in &model {
+                        assert_eq!(m.translate(&s, va).map(|t| t.0), Some(pa));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Брошенный непустой список ловит отладочная сборка.
+    #[test]
+    #[should_panic(expected = "вынутые таблицы не возвращены")]
+    fn dropped_retired_list_is_caught() {
+        let g = Granule::K4;
+        let mut s = VecStore::new(g);
+        let m = Mapper::new(&mut s, g, 48).unwrap();
+        m.map(&mut s, 0x40_0000, 0x8000_0000, 0x1000, Attrs::USER_DATA)
+            .unwrap();
+        let mut r = Retired::new();
+        m.unmap(&mut s, 0x40_0000, 0x1000, &mut r).unwrap();
+        drop(r);
     }
 
     #[test]

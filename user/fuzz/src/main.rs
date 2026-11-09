@@ -828,7 +828,10 @@ fn aspace_round(r: &mut Rng, self_proc: u64) {
     match r.below(3) {
         0 => {
             let mo = pick_kind(r, obj::MEMOBJ);
-            let prot = r.below(8);
+            // С `POPULATE` таблицы ставит ядро сразу: рабочие на разных ЦП-ядрах ставят и
+            // вынимают их наперегонки (ADR 056), а страниц программа не трогает — отказов нет.
+            let populate = if r.below(2) == 0 { vm::POPULATE } else { 0 };
+            let prot = r.below(8) | populate;
             let ret = syscall8(sys::ASPACE_MAP, [self_proc, mo, va, off, len, prot, 0, 0]);
             bump(&N_CALLS);
             if ret[0] == 0 {

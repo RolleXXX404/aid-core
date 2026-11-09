@@ -891,7 +891,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .map(|_| [0; 4]),
         sys::PROCESS_INFO => lookup(pid, a[0], ObjKind::Process, Rights::INSPECT).map(|c| {
             let (state, code, threads) = process::info(c.obj.id);
-            [state, code as u64, u64::from(threads), 0]
+            [state, code as u64, u64::from(threads), process::pages(c.obj.id)]
         }),
         sys::ENDPOINT_CREATE => grant_new(pid, ObjKind::Endpoint, ipc::create(), ENDPOINT_RIGHTS),
         sys::NOTIFY_CREATE => {

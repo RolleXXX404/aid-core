@@ -279,6 +279,18 @@ pub fn add_pages(pid: u32, n: u64) {
     proc(pid).pages.fetch_add(n, Ordering::Relaxed);
 }
 
+/// Списать кадры, вернувшиеся в пул до разбора (таблицы, вынутые снятием региона, ADR 056) —
+/// парно с `add_pages`: иначе сверка при разборе показала бы `leaked_pages ≠ 0`.
+pub fn sub_pages(pid: u32, n: u64) {
+    let was = proc(pid).pages.fetch_sub(n, Ordering::Relaxed);
+    debug_assert!(was >= n, "списано кадров процесса {pid} больше учтённых");
+}
+
+/// Кадров под адресным пространством процесса сейчас (страницы образа и стека, таблицы).
+pub fn pages(pid: u32) -> u64 {
+    proc(pid).pages.load(Ordering::Relaxed)
+}
+
 /// О пропуске слота с неснятыми регионами сказано (печатать один раз).
 static SKIPPED_NOTED: AtomicBool = AtomicBool::new(false);
 
@@ -508,8 +520,10 @@ pub fn free_aspace(pid: u32) -> i64 {
     // Ни одно ЦП-ядро не должно обходить таблицы, которые сейчас освободятся: это ЦП-ядро
     // могло только что исполнять поток процесса, простаивающие TTBR0 не держат.
     sched::forget_ttbr0(root | (u64::from(asid) << 48));
-    let freed = destroy_tree(root);
+    // Сброс — до возврата кадров (ADR 056): кэш обхода таблиц ЦП-ядер, где шли потоки, ещё мог
+    // помнить адреса таблиц, а заново его никто не наполнит — TTBR0 с этим ASID нигде нет.
     arch::tlb_flush_asid(asid);
+    let freed = destroy_tree(root);
     asid_release(asid);
     let leaked = p.pages.load(Ordering::Relaxed) as i64 - freed as i64;
     LEAKED.fetch_add(leaked, Ordering::Relaxed);

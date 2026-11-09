@@ -8,13 +8,18 @@
 //! права не шире данных capability объекта. Кадры принадлежат объекту, а не процессу:
 //! снятие региона стирает записи таблиц, кадры живут, пока жив объект.
 //!
+//! Снятие региона вынимает опустевшие таблицы страниц (`Mapper::unmap`, ADR 056): запись
+//! родителя обнуляется под блокировкой регионов, там же — сброс TLB по ASID (`TLBI ASIDE1IS`
+//! снимает и промежуточные записи, `DSB ISH` ждёт его на всех ЦП-ядрах), и только после него
+//! кадры таблиц возвращаются в пул и списываются с кадров процесса (`free_retired`).
+//!
 //! Порядок блокировок: регионы процесса → объект памяти.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use aid_abi::{Error, vm as abi};
 use aid_mm::physmap::align_down;
-use aid_mm::{Attrs, MapError, Mapper};
+use aid_mm::{Attrs, MapError, Mapper, Retired};
 
 use crate::lock::SpinLock;
 use crate::mm::{self, FrameStore};
@@ -401,6 +406,25 @@ fn install(pid: u32, mapper: &Mapper, r: &Region, va: u64) -> Result<(), Error> 
     Ok(())
 }
 
+/// Вернуть пулу таблицы процесса `pid`, вынутые из его дерева, и списать их с кадров процесса
+/// (парно с `install`). Звать только после сброса TLB по его ASID (`arch::tlb_flush_asid`):
+/// до него адрес таблицы мог жить в кэше обхода таблиц любого ЦП-ядра, где идут потоки
+/// процесса, и обход по нему после повторной выдачи кадра пошёл бы по чужим данным.
+fn free_retired(pid: u32, retired: &mut Retired) {
+    if retired.is_empty() {
+        return;
+    }
+    let (mut s, pool) = (store(), frames::get().kernel_pool);
+    let mut freed = 0;
+    while let Some(table) = retired.pop(&mut s) {
+        // Не вернулась (двойное освобождение) — не списывается: расхождение покажет сверка.
+        if frames::free(table, 0, pool).is_ok() {
+            freed += 1;
+        }
+    }
+    process::sub_pages(pid, freed);
+}
+
 /// Отобразить объект в процесс `pid`; в ответе — номер отображения (для `unmap_exact`).
 #[allow(clippy::too_many_arguments)]
 pub fn map(
@@ -451,11 +475,14 @@ pub fn map(
         let mut page_va = va;
         while page_va < end {
             if let Err(e) = install(pid, &mapper, &r, page_va) {
-                // Не вышло целиком — региона нет вовсе.
-                let _ = mapper.unmap(&mut store(), va, len);
+                // Не вышло целиком — региона нет вовсе. Сброс TLB — под блокировкой, как в
+                // `unmap_where`.
+                let mut retired = Retired::new();
+                let _ = mapper.unmap(&mut store(), va, len, &mut retired);
                 rs[i].used = false;
-                drop(rs);
                 arch::tlb_flush_asid(process::asid(pid));
+                drop(rs);
+                free_retired(pid, &mut retired);
                 release(obj_id);
                 return Err(e);
             }
@@ -476,7 +503,13 @@ pub fn unmap_exact(pid: u32, va: u64, len: u64, version: u32) -> Result<(), Erro
     unmap_where(pid, va, len, Some(version))
 }
 
+/// Записи таблиц стираются, опустевшие таблицы вынимаются (ADR 056), и TLB сбрасывается ещё
+/// под блокировкой регионов: отпусти её раньше — отказ страницы на другом ЦП-ядре поставил бы
+/// на место вынутой таблицы новую до сброса, и в кэше обхода ещё жила бы прежняя (смена
+/// действительной записи без break-before-make). Кадры таблиц — в пул после сброса, кадры
+/// страниц — с последней ссылкой на объект (`release`).
 fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), Error> {
+    let mut retired = Retired::new();
     let obj_id = {
         let mut rs = regions(pid)?.lock();
         let r = rs
@@ -485,13 +518,15 @@ fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), 
                 r.used && r.start == va && r.len == len && version.is_none_or(|v| r.version == v)
             })
             .ok_or(Error::NotFound)?;
+        // Отказ (`WouldSplit`: блоков в регионах нет) ничего не меняет — `unmap` всё или ничего.
         process::mapper(pid)
-            .unmap(&mut store(), va, len)
+            .unmap(&mut store(), va, len, &mut retired)
             .map_err(|_| Error::Internal)?;
         r.used = false;
+        arch::tlb_flush_asid(process::asid(pid));
         r.obj
     };
-    arch::tlb_flush_asid(process::asid(pid));
+    free_retired(pid, &mut retired);
     release(obj_id);
     Ok(())
 }
@@ -588,16 +623,23 @@ pub fn release_process(pid: u32) {
     };
     let mut objs = [0u32; MAX_REGIONS];
     let mut n = 0;
+    let mut retired = Retired::new();
     {
         let mut rs = lock.lock();
         let mapper = process::mapper(pid);
         for r in rs.iter_mut().filter(|r| r.used) {
-            let _ = mapper.unmap(&mut store(), r.start, r.len);
+            let _ = mapper.unmap(&mut store(), r.start, r.len, &mut retired);
             r.used = false;
             objs[n] = r.obj;
             n += 1;
         }
+        // Вынутые таблицы и кадры объектов уходят только после сброса: потоков у процесса уже
+        // нет, но кэш обхода таблиц мог помнить их адреса.
+        if n != 0 {
+            arch::tlb_flush_asid(process::asid(pid));
+        }
     }
+    free_retired(pid, &mut retired);
     for &o in &objs[..n] {
         release(o);
     }

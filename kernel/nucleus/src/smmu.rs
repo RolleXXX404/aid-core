@@ -16,7 +16,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use aid_abi::Error;
-use aid_mm::{Attrs, Granule, Mapper, pte};
+use aid_mm::{Attrs, Granule, Mapper, Retired, pte};
 
 use crate::frames::{self, Block};
 use crate::lock::SpinLock;
@@ -547,8 +547,11 @@ pub struct Domain {
     cd: Block,
     /// Привязанных потоков: разбирать домен можно только без них.
     attached: u32,
-    /// Таблиц страниц домена (кадров ядра).
+    /// Таблиц страниц домена (кадров ядра), включая вынутые и ещё не возвращённые.
     pub tables: usize,
+    /// Таблицы, вынутые снятием отображений (ADR 056): в пул — только после подтверждённого
+    /// сброса TLB домена (`TLBI_NH_ASID` и `CMD_SYNC`), до него SMMU могла ходить по ним.
+    retired: Retired,
 }
 
 impl Domain {
@@ -604,6 +607,7 @@ impl Domain {
             cd,
             attached: 0,
             tables: store.count,
+            retired: Retired::new(),
         })
     }
 
@@ -652,14 +656,28 @@ impl Domain {
     }
 
     /// Снять отображение `[iova, iova + len)` и сбросить TLB домена: после возврата
-    /// устройство страниц не видит. Сколько страниц снято.
+    /// устройство страниц не видит. Сколько страниц снято. Опустевшие таблицы уходят в пул
+    /// только после подтверждённого сброса (`TLBI_NH_ASID` снимает и записи кэша обхода,
+    /// `CMD_SYNC` ждёт исполнения); не подтвердился — остаются за доменом до его разбора.
     pub fn unmap(&mut self, iova: u64, len: u64) -> Result<usize, Error> {
         let mut store = FrameStore::new(self.mapper.granule, mm::state().linear_offset);
-        let r = self.mapper.unmap(&mut store, iova, len);
+        let r = self.mapper.unmap(&mut store, iova, len, &mut self.retired);
+        // Обнулённые записи видны SMMU раньше команды сброса.
         arch::dma_wmb();
         let asid = self.asid;
         with(|s| s.invalidate_asid(asid))?;
+        self.free_retired(&mut store);
         r.map_err(|_| Error::InvalidArgs)
+    }
+
+    /// Вернуть пулу вынутые таблицы; звать только после подтверждённого сброса TLB домена.
+    fn free_retired(&mut self, store: &mut FrameStore) {
+        let pool = frames::get().kernel_pool;
+        while let Some(table) = self.retired.pop(store) {
+            if frames::free(table, 0, pool).is_ok() {
+                self.tables -= 1;
+            }
+        }
     }
 
     /// Привязанных потоков — и тех, чья привязка могла остаться в SMMU после отказа.
@@ -672,7 +690,7 @@ impl Domain {
     /// ASID свободен. Привязанный или сброс TLB не подтверждён — `Err` с ним же: SMMU ещё
     /// может ходить по его таблицам и держать записи с его ASID, и ни таблицы, ни ASID
     /// отдавать нельзя (вызывающий удерживает домен навсегда).
-    pub fn destroy(self) -> Result<(), Domain> {
+    pub fn destroy(mut self) -> Result<(), Domain> {
         if self.attached != 0 {
             return Err(self);
         }
@@ -685,7 +703,9 @@ impl Domain {
         if flushed.is_err() {
             return Err(self);
         }
-        let store = FrameStore::new(self.mapper.granule, mm::state().linear_offset);
+        // Сброс подтверждён: и вынутые таблицы, и дерево SMMU больше не обходит.
+        let mut store = FrameStore::new(self.mapper.granule, mm::state().linear_offset);
+        self.free_retired(&mut store);
         let pool = frames::get().kernel_pool;
         // Кадры страниц принадлежат объектам памяти — освобождаются только таблицы.
         self.mapper.destroy(

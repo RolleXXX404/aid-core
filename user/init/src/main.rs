@@ -2263,6 +2263,69 @@ fn vm_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
     );
 }
 
+/// Кадров под адресным пространством процесса (`PROCESS_INFO` x4: страницы образа и стека,
+/// таблицы страниц).
+fn aspace_frames(proc_h: u64) -> u64 {
+    ipc_raw(sys::PROCESS_INFO, proc_h, [0; 7]).w[3]
+}
+
+/// Таблицы страниц возвращаются при снятии регионов (ADR 056): круги «отобразить — тронуть —
+/// снять» по далеко отстоящим адресам — через разные таблицы всех уровней при любой грануле —
+/// не копят кадров процесса. Без возврата каждый круг оставлял бы по таблице на уровень
+/// (программа из EL0 так исчерпала бы пул кадров ядра). Половина кругов ставит страницу сразу
+/// (`POPULATE`), половина — отказом при обращении.
+fn vm_tables_test(t: &mut Checks, log: u64, proc_h: u64) {
+    const ROUNDS: u64 = 48;
+    // Шаг меняет индекс записи на каждом уровне и у 4K (512 ГиБ, 1 ГиБ, 2 МиБ), и у 16K
+    // (64 ГиБ, 32 МиБ): разные таблицы всех уровней, от корня вниз.
+    const STRIDE: u64 = (1 << 39) + (1 << 36) + (1 << 30) + (1 << 25) + (1 << 21) + vm::ALIGN;
+    const BASE: u64 = 1 << 40;
+    const _: () = assert!(BASE + ROUNDS * STRIDE + vm::ALIGN <= vm::MAP_END);
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    let mo = new_handle(call1(sys::MEMOBJ_CREATE, 2 * vm::ALIGN));
+    let base = aspace_frames(proc_h);
+    t.check("PROCESS_INFO: кадры адресного пространства", mo != 0 && base > 0);
+    let (mut grew, mut back, mut data) = (true, true, true);
+    for k in 0..ROUNDS {
+        let va = BASE + k * STRIDE;
+        let lazy = k % 2 == 1;
+        let flags = if lazy { rw } else { rw | vm::POPULATE };
+        if !ok(aspace_map(proc_h, mo, va, 0, vm::ALIGN, flags)) {
+            (grew, back) = (false, false);
+            break;
+        }
+        poke(va, 1, 0x7ab1e5 + k);
+        data &= peek(va, 1) == 0x7ab1e5 + k;
+        grew &= aspace_frames(proc_h) > base;
+        back &= ok(aspace_unmap(proc_h, va, vm::ALIGN)) && aspace_frames(proc_h) == base;
+    }
+    t.check("таблицы ставятся по кругам отображений", grew && data);
+    t.check("снятие возвращает таблицы: кадры процесса как до кругов", back);
+    // Две страницы одной таблицы: снятие первой таблиц не трогает, второй — возвращает их.
+    let (a, b) = (BASE + ROUNDS * STRIDE, BASE + ROUNDS * STRIDE + vm::ALIGN);
+    let both = ok(aspace_map(proc_h, mo, a, 0, vm::ALIGN, rw | vm::POPULATE))
+        && ok(aspace_map(proc_h, mo, b, vm::ALIGN, vm::ALIGN, rw | vm::POPULATE));
+    let shared = aspace_frames(proc_h);
+    poke(b, 0, 0x5_7ab1e);
+    let kept = ok(aspace_unmap(proc_h, a, vm::ALIGN))
+        && aspace_frames(proc_h) == shared
+        && peek(b, 0) == 0x5_7ab1e;
+    t.check("снятие соседа общую таблицу не трогает", both && shared > base && kept);
+    t.check(
+        "снятие последнего в таблице возвращает её",
+        ok(aspace_unmap(proc_h, b, vm::ALIGN)) && aspace_frames(proc_h) == base,
+    );
+    // Снова на месте вынутых таблиц: данные объекта живы.
+    let again =
+        ok(aspace_map(proc_h, mo, BASE, 0, vm::ALIGN, rw)) && peek(BASE, 1) == 0x7ab1e5 + ROUNDS - 1;
+    t.check(
+        "повторное отображение после возврата таблиц",
+        again && ok(aspace_unmap(proc_h, BASE, vm::ALIGN)) && aspace_frames(proc_h) == base,
+    );
+    close(mo);
+    write(log, "память: таблицы страниц возвращаются при снятии регионов");
+}
+
 /// Сборка процесса в EL0 (8.2): init сам грузит echo через aid-launch — пустой процесс,
 /// объекты памяти под сегменты и стек, релокации, перемещённые capabilities, поток.
 fn launch_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
@@ -7828,6 +7891,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     exception_test(&mut t, log, clock, pkg_h);
     exc_handler_leak_test(&mut t, proc_h);
     vm_test(&mut t, log, clock, proc_h, pkg_h);
+    vm_tables_test(&mut t, log, proc_h);
     launch_test(&mut t, log, clock, proc_h, pkg_h);
     channel_test(&mut t, log, clock, proc_h, pkg_h);
     events_test(&mut t, log, clock);

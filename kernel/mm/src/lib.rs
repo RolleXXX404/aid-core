@@ -14,7 +14,7 @@ pub mod pte;
 
 pub use buddy::{Buddy, FrameMeta, FreeError};
 pub use granule::Granule;
-pub use map::{MapError, Mapper, TableStore};
+pub use map::{MapError, Mapper, Retired, TableStore};
 pub use physmap::{Range, RangeSet};
 pub use pool::{PoolError, Pools};
 pub use pte::{Attrs, MemType};
