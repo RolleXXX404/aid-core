@@ -30,6 +30,7 @@ members = [
     "user/pcid",
     "user/ringcheck",
     "user/vblk",
+    "user/hog",
     "user/virtq",
     "user/term",
     "kernel/qr",

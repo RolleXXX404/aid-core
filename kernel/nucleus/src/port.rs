@@ -34,7 +34,7 @@
 //! DMA, поток, процесс) → порт; блокировки порта и кольца не вкладываются.
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
 use aid_abi::Error;
 use aid_abi::port::OBSERVERS;
@@ -60,7 +60,7 @@ const CLOSING: u32 = 2;
 /// Наблюдатель порта: порт, слот и поколение слота при занятии.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watch {
-    port: u32,
+    pub port: u32,
     slot: u32,
     generation: u32,
 }
@@ -337,6 +337,9 @@ impl Inner {
 pub struct Port {
     state: AtomicU32,
     refs: AtomicU32,
+    /// Квота закрытого порта (`pool::Unbound::into_raw`): возвращается пулу, когда слот
+    /// свободен (`free_if_drained`), — закрытие ещё может ждать уборки забранного потока.
+    quota: AtomicU16,
     inner: SpinLock<Inner>,
 }
 
@@ -345,6 +348,7 @@ impl Port {
         Port {
             state: AtomicU32::new(FREE),
             refs: AtomicU32::new(0),
+            quota: AtomicU16::new(0),
             inner: SpinLock::new(Inner {
                 obs: [Observer::EMPTY; OBSERVERS],
                 generations: [0; OBSERVERS],
@@ -411,7 +415,10 @@ pub fn release(id: u32) {
     if p.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
-    // Закрывается: `get` больше не находит порт — ни новых ожиданий, ни событий.
+    // Закрывается: `get` больше не находит порт — ни новых ожиданий, ни событий. Владелец
+    // снимается сейчас, квота уходит пулу, когда слот свободен (ADR 057).
+    p.quota
+        .store(crate::pool::unbind(crate::pool::Kind::Port, id).into_raw(), Ordering::Release);
     p.state.store(CLOSING, Ordering::Release);
     loop {
         let waiter = p
@@ -438,17 +445,32 @@ pub fn release(id: u32) {
         };
         ring::end(r.origin, Error::PeerClosed);
     }
-    let g = p.inner.lock();
-    free_if_drained(p, &g);
+    let quota = free_if_drained(p, &p.inner.lock());
+    finish_quota(quota);
 }
 
 /// Закрытый порт с пустой очередью ждущих — свободен (под блокировкой порта: освобождает
-/// ровно один — `release` или последний `remove`).
-fn free_if_drained(p: &Port, g: &Inner) {
-    if g.waiters.is_empty() {
-        let _ = p
-            .state
-            .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Relaxed);
+/// ровно один — `release` или последний `remove`). Квоту освободивший возвращает пулу уже без
+/// блокировки порта (`finish_quota`): разбор пула отвязывает его наблюдателя давления, а тот
+/// может быть в этом же порту.
+fn free_if_drained(p: &Port, g: &Inner) -> Option<crate::pool::Unbound> {
+    let freed = g.waiters.is_empty()
+        && p.state
+            .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok();
+    // Квоту забрать до того, как слот займут снова (под блокировкой порта, а `create` её не
+    // берёт до CAS) — новое закрытие запишет свою.
+    freed.then(|| {
+        crate::pool::Unbound::from_raw(
+            crate::pool::Kind::Port,
+            p.quota.swap(0, Ordering::AcqRel),
+        )
+    })
+}
+
+fn finish_quota(quota: Option<crate::pool::Unbound>) {
+    if let Some(q) = quota {
+        q.finish();
     }
 }
 
@@ -485,7 +507,8 @@ fn slot_of(g: &Inner, w: Watch) -> Option<usize> {
 }
 
 /// Источник отпустил наблюдатель: пакета нет — слот свободен, есть — освободится с выдачей.
-fn detach(w: Watch) {
+/// Устаревший наблюдатель (порт пересоздан в слоте) — ничего.
+pub fn detach(w: Watch) {
     let Some(p) = TABLE.get(w.port as usize) else {
         return;
     };
@@ -683,9 +706,12 @@ pub fn cancel_ring(id: u32, ring: u32, version: u32) {
 /// очередь так опустела, — свободен.
 pub fn remove(id: u32, tid: u32) {
     if let Some(p) = TABLE.get(id as usize) {
-        let mut g = p.inner.lock();
-        g.waiters.remove(tid);
-        free_if_drained(p, &g);
+        let quota = {
+            let mut g = p.inner.lock();
+            g.waiters.remove(tid);
+            free_if_drained(p, &g)
+        };
+        finish_quota(quota);
     }
 }
 

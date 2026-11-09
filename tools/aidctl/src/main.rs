@@ -425,6 +425,8 @@ fn clippy(root: &Path) -> Report {
                 "aid-shell",
                 "-p",
                 "aid-fuzz",
+                "-p",
+                "aid-hog",
                 "--target",
                 kbuild::TARGET,
             ],

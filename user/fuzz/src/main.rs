@@ -50,7 +50,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 55] = [
+const CALLS: [u64; 60] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -83,6 +83,11 @@ const CALLS: [u64; 55] = [
     sys::HANDLE_GIVE,
     sys::MEMOBJ_CREATE,
     sys::MEMOBJ_INFO,
+    sys::MEMOBJ_DECOMMIT,
+    sys::MEMOBJ_COMMIT,
+    sys::MEMOBJ_RESIZE,
+    sys::POOL_CREATE,
+    sys::POOL_INFO,
     sys::CHANNEL_CREATE,
     sys::CHANNEL_WRITE,
     sys::CHANNEL_READ,
@@ -160,6 +165,8 @@ static DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 static LOG_RAW: AtomicU64 = AtomicU64::new(0);
 static CLOCK_RAW: AtomicU64 = AtomicU64::new(0);
 static SELF_RAW: AtomicU64 = AtomicU64::new(0);
+/// Свой пул (ADR 057): из него — объекты памяти и процессы; не закрывать.
+static POOL_RAW: AtomicU64 = AtomicU64::new(0);
 /// Счётчики (общие для всех потоков).
 static N_CALLS: AtomicU64 = AtomicU64::new(0);
 static N_OK: AtomicU64 = AtomicU64::new(0);
@@ -338,14 +345,15 @@ fn primary(nr: u64) -> u16 {
         sys::CLOCK_READ => obj::CLOCK,
         sys::REVOKE => obj::REVOKER,
         sys::THREAD_INFO => obj::THREAD,
-        sys::THREAD_CREATE | sys::PROCESS_INFO | sys::PROCESS_CREATE | sys::HANDLE_GIVE => {
-            obj::PROCESS
-        }
+        sys::THREAD_CREATE | sys::PROCESS_INFO | sys::HANDLE_GIVE => obj::PROCESS,
+        sys::MEMOBJ_CREATE | sys::PROCESS_CREATE | sys::POOL_CREATE | sys::POOL_INFO => obj::POOL,
         sys::SCHEDCTX_CONFIGURE => obj::SCHED_CONTROL,
         sys::SCHEDCTX_BIND | sys::SCHEDCTX_INFO => obj::SCHED_CTX,
         sys::IPC_TRY_SEND | sys::IPC_REPLY => obj::ENDPOINT,
         sys::NOTIFY_SIGNAL => obj::NOTIFICATION,
-        sys::MEMOBJ_INFO => obj::MEMOBJ,
+        sys::MEMOBJ_INFO | sys::MEMOBJ_DECOMMIT | sys::MEMOBJ_COMMIT | sys::MEMOBJ_RESIZE => {
+            obj::MEMOBJ
+        }
         sys::CHANNEL_WRITE | sys::CHANNEL_READ | sys::CHANNEL_BIND => obj::CHANNEL,
         sys::TIMER_SET => obj::TIMER,
         sys::RING_CREATE => obj::MEMOBJ,
@@ -432,7 +440,30 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
             a[2] = if r.below(8) == 0 { r.below(20) } else { len as u64 };
         }
         sys::HANDLE_GIVE => a[1] = pick_any(r),
-        sys::MEMOBJ_CREATE => a[0] = r.size(),
+        sys::MEMOBJ_CREATE => {
+            a[1] = r.size();
+            a[2] = if r.below(8) == 0 { r.next() } else { 0 };
+        }
+        // Диапазоны — чаще кратные `vm::ALIGN` и внутри небольших объектов.
+        sys::MEMOBJ_DECOMMIT | sys::MEMOBJ_COMMIT => {
+            a[1] = r.below(4) * vm::ALIGN;
+            a[2] = if r.below(4) == 0 { r.size() } else { (1 + r.below(3)) * vm::ALIGN };
+        }
+        sys::MEMOBJ_RESIZE => a[1] = r.size(),
+        // Дочерний пул: лимит и мягкий — небольшие, квоты — из своего куска буфера.
+        sys::POOL_CREATE => {
+            a[1] = r.size();
+            a[2] = if r.below(2) == 0 { 0 } else { r.size() };
+            let n = r.below(aid_abi::pool::KINDS as u64 + 2);
+            for i in 0..(n as usize).min(aid_abi::pool::KINDS) {
+                let q = r.below(3) as u32;
+                // SAFETY: первые 48 байт своего куска буфера; его пишет только этот поток.
+                unsafe { (buf as *mut u32).add(i).write(q) };
+            }
+            a[3] = buf;
+            a[4] = n;
+        }
+        sys::POOL_INFO => a[1] = r.below(aid_abi::pool::KINDS as u64 + 3),
         sys::RING_CREATE => {
             a[1] = [0, 1, 2, 4, 16, 256, 512, r.next()][r.below(8) as usize];
         }
@@ -504,7 +535,8 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
             if a[0] != 0
                 && (a[0] == LOG_RAW.load(Ordering::Relaxed)
                     || a[0] == CLOCK_RAW.load(Ordering::Relaxed)
-                    || a[0] == SELF_RAW.load(Ordering::Relaxed)) =>
+                    || a[0] == SELF_RAW.load(Ordering::Relaxed)
+                    || a[0] == POOL_RAW.load(Ordering::Relaxed)) =>
         {
             a[0] = 0;
         }
@@ -520,6 +552,7 @@ fn keep(r: &mut Rng, nr: u64, a: &[u64; 8], ret: [u64; 4], buf: u64, strict: boo
         sys::ENDPOINT_CREATE => obj::ENDPOINT,
         sys::NOTIFY_CREATE => obj::NOTIFICATION,
         sys::MEMOBJ_CREATE => obj::MEMOBJ,
+        sys::POOL_CREATE => obj::POOL,
         sys::TIMER_CREATE => obj::TIMER,
         sys::RING_CREATE => obj::RING,
         sys::REVOKER_CREATE => obj::REVOKER,
@@ -980,6 +1013,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         exit(91)
     };
     let (log, clock) = (u64::from(log), u64::from(clock));
+    let own_pool = u64::from(info.find(obj::POOL).unwrap_or(0));
+    POOL_RAW.store(own_pool, Ordering::Relaxed);
     let now = || {
         let r = call1(sys::CLOCK_READ, clock);
         (r[0] == 0).then_some(r[1])
@@ -1003,7 +1038,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let create = |n: u64, a0: u64, a1: u64| syscall8(n, [a0, a1, 0, 0, 0, 0, 0, 0]);
     let [_, c0, c1, _] = create(sys::CHANNEL_CREATE, 0, 0);
     let [_, nh, _, _] = create(sys::NOTIFY_CREATE, 0, 0);
-    let [_, mo, _, _] = create(sys::MEMOBJ_CREATE, 64 << 10, 0);
+    let [_, mo, _, _] = syscall8(sys::MEMOBJ_CREATE, [own_pool, 64 << 10, 0, 0, 0, 0, 0, 0]);
+    let pool_dup = aid_sys::new_handle(syscall(
+        sys::HANDLE_DUP,
+        [own_pool, u64::from(rights::SAME), 0, 0],
+    ));
     let [_, tm, _, _] = create(sys::TIMER_CREATE, nh, 1);
     let [_, rh, _, _] = create(sys::RING_CREATE, mo, 16);
     let [_, ep, _, _] = create(sys::ENDPOINT_CREATE, 0, 0);
@@ -1026,6 +1065,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         (sc, obj::SCHED_CTX),
         (pt, obj::PORT),
         (clock_dup, obj::CLOCK),
+        (pool_dup, obj::POOL),
     ] {
         put(&mut rng, h, k);
     }
@@ -1042,7 +1082,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         ));
         put(&mut rng, pd, obj::PROCESS);
         let size = (ring::bytes(RING_ENTRIES) as u64).next_multiple_of(vm::ALIGN);
-        ring_mem = aid_sys::new_handle(create(sys::MEMOBJ_CREATE, size, 0));
+        ring_mem = aid_sys::new_handle(syscall8(
+            sys::MEMOBJ_CREATE,
+            [own_pool, size, 0, 0, 0, 0, 0, 0],
+        ));
         let rw = vm::PROT_READ | vm::PROT_WRITE;
         if ring_mem != 0
             && aid_sys::ok(syscall8(

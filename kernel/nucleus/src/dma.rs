@@ -317,7 +317,7 @@ pub fn map(
     if !len.is_multiple_of(align) {
         return Err(Error::InvalidArgs);
     }
-    let (size, _) = vm::info(obj)?;
+    let (size, _, _) = vm::info(obj)?;
     if offset.checked_add(len).is_none_or(|end| end > size) {
         return Err(Error::OutOfRange);
     }

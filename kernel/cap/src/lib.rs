@@ -102,6 +102,7 @@ pub enum ObjKind {
     Port = obj::PORT,
     Power = obj::POWER,
     Trace = obj::TRACE,
+    Pool = obj::POOL,
 }
 
 impl ObjKind {
@@ -344,13 +345,16 @@ impl<const N: usize> Revokers<N> {
     }
 
     /// Последняя ссылка — отзыватель уничтожен, выданное через него недействительно.
-    pub fn release(&mut self, id: u32) {
+    /// Отпустить ссылку; `true` — последняя: отзыватель уничтожен (слот свободен).
+    pub fn release(&mut self, id: u32) -> bool {
         if let Some(s) = self.live_slot(id) {
             s.refs -= 1;
             if s.refs == 0 {
                 s.epoch = s.epoch.saturating_add(1);
+                return true;
             }
         }
+        false
     }
 
     /// Отозвать всё выданное: O(1), протухшие capabilities откажут при использовании.
@@ -785,7 +789,9 @@ mod tests {
         }
         fn release(&mut self, o: ObjRef) {
             match o.kind {
-                ObjKind::Revoker => self.revokers.release(o.id),
+                ObjKind::Revoker => {
+                    self.revokers.release(o.id);
+                }
                 k => self.refs[k.code() as usize] -= 1,
             }
         }

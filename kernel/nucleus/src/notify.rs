@@ -235,7 +235,10 @@ pub fn release(id: u32) {
         };
         ring::end(r.origin, Error::PeerClosed);
     }
+    // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
+    let quota = crate::pool::unbind(crate::pool::Kind::Notification, id);
     n.state.store(FREE, Ordering::Release);
+    quota.finish();
 }
 
 /// Поколение уведомления `id` (для цели события, `Target::Notify`).

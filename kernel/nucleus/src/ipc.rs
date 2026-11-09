@@ -260,7 +260,10 @@ pub fn release(id: u32) {
         w.set_result(Error::PeerClosed.status(), &[]);
         wait::finish(w);
     }
+    // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
+    let quota = crate::pool::unbind(crate::pool::Kind::Endpoint, id);
     e.state.store(FREE, Ordering::Release);
+    quota.finish();
 }
 
 /// Поток приостановлен исключением (его сообщение — в TCB, а не в регистрах).

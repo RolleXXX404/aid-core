@@ -268,8 +268,19 @@ impl Start {
 
 /// Занять свободный слот: поток `New` в процессе `process` с `refs` ссылками и начальными
 /// регистрами `start` (прочие — нули). Сущность планирования — с весом и срезом по
-/// умолчанию.
+/// умолчанию. Поток — в квоте пула процесса (ADR 057): квоты нет — `None`.
 pub fn alloc(process: u32, refs: u32, start: Start) -> Option<u32> {
+    let pool = crate::pool::of_process(process);
+    crate::pool::take(pool, crate::pool::Kind::Thread).ok()?;
+    let id = take_slot(process, refs, start);
+    match id {
+        Some(id) => crate::pool::bind(crate::pool::Kind::Thread, id, pool),
+        None => crate::pool::untake(pool, crate::pool::Kind::Thread),
+    }
+    id
+}
+
+fn take_slot(process: u32, refs: u32, start: Start) -> Option<u32> {
     let from = CURSOR.fetch_add(1, Ordering::Relaxed);
     for k in 0..MAX_THREADS {
         let id = ((from + k) % MAX_THREADS) as u32;
@@ -346,7 +357,10 @@ pub fn release(id: u32) {
         if let Some(w) = watch {
             w.release();
         }
+        // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
+        let quota = crate::pool::unbind(crate::pool::Kind::Thread, id);
         t.state.store(State::Free as u32, Ordering::Release);
+        quota.finish();
         LIVE.fetch_sub(1, Ordering::Relaxed);
         crate::process::release(pid);
     }

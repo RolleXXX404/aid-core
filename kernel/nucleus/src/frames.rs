@@ -1,7 +1,13 @@
-//! Кадры физической памяти (раздел 7.1, веха M1.2): buddy поверх свободной карты,
-//! метаданные — в ОЗУ через линейное отображение; каждый блок списывается с
-//! пула (раздел 7.2). Buddy и пулы — под спин-блокировкой (M2.3: кадры берут все
-//! ЦП-ядра); магазины кадров на ЦП-ядро — когда блокировка станет горячей.
+//! Кадры физической памяти (раздел 7.1, веха M1.2; ADR 057): два buddy над непересекающимися
+//! диапазонами — запас ядра (нижние кадры) и пул программ (остальные); метаданные — в ОЗУ через
+//! линейное отображение, одним массивом на оба. Кадр программы выдаётся только со списанием с
+//! её пула (`alloc` с номером пула) или оплаченным заранее (`alloc_paid`: страницы и узлы
+//! индекса объекта памяти, списанные при фиксации). Лимит корневого пула программ — ёмкость их
+//! buddy, а лимиты дочерних вырезаются из родителей (`aid_mm::pool`), поэтому сумма списаний не
+//! больше ёмкости: выдача оплаченного кадра не отказывает, а исчерпание денег программами не
+//! трогает запас ядра (таблицы ядра, TCB, отложенная работа берут кадры из своего buddy).
+//! Buddy и пулы — под одной спин-блокировкой (лист порядка): проверка лимита и списание —
+//! один шаг. Магазины кадров на ЦП-ядро — когда блокировка станет горячей.
 
 use core::mem::size_of;
 
@@ -13,13 +19,30 @@ use crate::lock::SpinLock;
 use crate::mm;
 use crate::racy::InitCell;
 
+/// «Пул» ядра: кадр из запаса ядра, без списания с пулов программ.
+pub const KERNEL: u16 = u16::MAX;
+
+/// Доля ОЗУ, которую ядро держит себе (1/8), но не меньше `KERNEL_MIN`, не больше `KERNEL_MAX`
+/// и не больше половины. Расход ядра растёт с числом ЦП-ядер и устройств (стеки и данные
+/// ЦП-ядер — до 128, хранилища каналов 64 × 64 КиБ, таблицы SMMU и доменов DMA, буфер
+/// трассировки до 2 МиБ), а не с объёмом ОЗУ: в QEMU к концу прогона занято ≈ 1,2 МиБ.
+const KERNEL_SHARE: u64 = 8;
+const KERNEL_MIN: u64 = 32 << 20;
+const KERNEL_MAX: u64 = 256 << 20;
+
 /// Параметры аллокатора; после запуска не меняются.
 pub struct Frames {
+    /// Пул ядра (`KERNEL`): так зовут `alloc` за кадрами ядра.
     pub kernel_pool: u16,
     pub shift: u32,
     pub max_order: usize,
-    /// Кадров под управлением аллокатора (свободных на момент запуска).
+    /// Кадров под управлением аллокатора (свободных на момент запуска), всего.
     pub managed: u64,
+    /// Из них — в запасе ядра и в пуле программ.
+    pub kernel_frames: u64,
+    pub user_frames: u64,
+    /// Первый кадр пула программ: ниже — запас ядра.
+    pub split_pfn: u64,
     pub meta_bytes: u64,
 }
 
@@ -29,10 +52,13 @@ pub enum AllocError {
     Pool(PoolError),
 }
 
-/// Изменяемая часть: buddy и пулы.
+/// Изменяемая часть: оба buddy и пулы программ.
 struct State {
-    buddy: Buddy<'static>,
+    kernel: Buddy<'static>,
+    user: Buddy<'static>,
     pools: Pools,
+    /// Кадров ядра выдано (байт) — для самопроверки и итогов.
+    kernel_used: u64,
 }
 
 static FRAMES: InitCell<Frames> = InitCell::new();
@@ -52,7 +78,20 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     }
 }
 
-/// Забрать свободную карту у `mm` и построить buddy (после включения MMU).
+/// Граница запаса ядра: первые `kernel` свободных кадров (по возрастанию адреса).
+fn split_point(free: &RangeSet, shift: u32, kernel: u64) -> u64 {
+    let mut left = kernel;
+    for r in free.as_slice() {
+        let (start, n) = (r.start >> shift, r.size() >> shift);
+        if n >= left {
+            return start + left;
+        }
+        left -= n;
+    }
+    free.as_slice().last().map_or(0, |r| r.end >> shift)
+}
+
+/// Забрать свободную карту у `mm` и построить оба buddy (после включения MMU).
 pub fn init() {
     let mm = mm::state_mut();
     let shift = mm.granule.shift();
@@ -70,29 +109,43 @@ pub fn init() {
     // линейно (RW); FrameMeta — простые поля, Buddy::new заполнит их целиком.
     let meta: &'static mut [FrameMeta] =
         unsafe { core::slice::from_raw_parts_mut(meta_va, frames as usize) };
+    let total: u64 = mm.free.as_slice().iter().map(|r| r.size() >> shift).sum();
+    let kernel = (total / KERNEL_SHARE)
+        .clamp(KERNEL_MIN >> shift, KERNEL_MAX >> shift)
+        .min(total / 2);
+    let split = split_point(&mm.free, shift, kernel).clamp(base_pfn, base_pfn + frames);
+    let (kmeta, umeta) = meta.split_at_mut((split - base_pfn) as usize);
     // Крупнейший блок — 1 ГиБ.
     let max_order = (30 - shift as usize + 1).min(MAX_ORDER);
-    let mut buddy = Buddy::new(meta, base_pfn, max_order);
+    let mut kbuddy = Buddy::new(kmeta, base_pfn, max_order);
+    let mut ubuddy = Buddy::new(umeta, split, max_order);
     for r in mm.free.as_slice() {
-        buddy.add_free(r.start >> shift, r.size() >> shift);
+        let (start, end) = (r.start >> shift, r.end >> shift);
+        if start < split {
+            kbuddy.add_free(start, end.min(split) - start);
+        }
+        if end > split {
+            let s = start.max(split);
+            ubuddy.add_free(s, end - s);
+        }
     }
     // Источник памяти теперь только buddy.
     mm.free = RangeSet::new();
-    let managed = buddy.free_frames();
-    let mut pools = Pools::new();
-    let bytes = managed << shift;
-    let root = pools
-        .create("система", None, bytes)
-        .unwrap_or_else(|e| panic!("пул: {e:?}"));
-    let kernel_pool = pools
-        .create("ядро", Some(root), bytes)
-        .unwrap_or_else(|e| panic!("пул: {e:?}"));
-    *STATE.lock() = Some(State { buddy, pools });
+    let (kernel_frames, user_frames) = (kbuddy.free_frames(), ubuddy.free_frames());
+    *STATE.lock() = Some(State {
+        kernel: kbuddy,
+        user: ubuddy,
+        pools: Pools::new(),
+        kernel_used: 0,
+    });
     let frames = Frames {
-        kernel_pool,
+        kernel_pool: KERNEL,
         shift,
         max_order,
-        managed,
+        managed: kernel_frames + user_frames,
+        kernel_frames,
+        user_frames,
+        split_pfn: split,
         meta_bytes,
     };
     if FRAMES.set(frames).is_err() {
@@ -100,20 +153,48 @@ pub fn init() {
     }
 }
 
-/// Выделить 2^order кадров со списанием с пула; физический адрес начала.
-pub fn alloc(order: usize, pool: u16) -> Result<u64, AllocError> {
-    let shift = get().shift;
-    let bytes = (1u64 << order) << shift;
-    with_state(|s| {
-        s.pools.charge(pool, bytes).map_err(AllocError::Pool)?;
-        match s.buddy.alloc(order) {
-            Some(pfn) => Ok(pfn << shift),
+impl State {
+    /// Взять блок: у ядра — из его запаса, у программы — списав с пула `pool`. Переход мягкого
+    /// лимита отмечается для отложенного события (`pool::note_pressure`).
+    fn take(&mut self, pool: u16, bytes: u64, get: impl FnOnce(&mut Buddy<'static>) -> Option<u64>) -> Result<u64, AllocError> {
+        if pool == KERNEL {
+            let pfn = get(&mut self.kernel).ok_or(AllocError::NoMemory)?;
+            self.kernel_used += bytes;
+            return Ok(pfn);
+        }
+        let crossed = self.pools.charge(pool, bytes).map_err(AllocError::Pool)?;
+        match get(&mut self.user) {
+            Some(pfn) => {
+                if crossed {
+                    crate::pool::note_pressure(pool);
+                }
+                Ok(pfn)
+            }
             None => {
-                let _ = s.pools.uncharge(pool, bytes);
+                // По построению не бывает (списанное обеспечено кадрами); откат — целиком.
+                let _ = self.pools.uncharge(pool, bytes);
                 Err(AllocError::NoMemory)
             }
         }
-    })
+    }
+
+    /// Buddy кадра `pfn`; `kernel` — каким его считает вызывающий (расхождение — отказ).
+    fn buddy(&mut self, pfn: u64, kernel: bool) -> Result<&mut Buddy<'static>, FreeError> {
+        let split = get().split_pfn;
+        match (pfn < split, kernel) {
+            (true, true) => Ok(&mut self.kernel),
+            (false, false) => Ok(&mut self.user),
+            _ => Err(FreeError::OutOfRange),
+        }
+    }
+}
+
+/// Выделить 2^order кадров: `pool` = `KERNEL` — из запаса ядра, иначе — из пула программ со
+/// списанием с пула `pool`. Физический адрес начала.
+pub fn alloc(order: usize, pool: u16) -> Result<u64, AllocError> {
+    let shift = get().shift;
+    let bytes = (1u64 << order) << shift;
+    with_state(|s| s.take(pool, bytes, |b| b.alloc(order))).map(|pfn| pfn << shift)
 }
 
 /// `n` смежных кадров (пробег) из пула `pool`: каждый возвращается отдельно — `free(pa, 0, …)`,
@@ -121,26 +202,68 @@ pub fn alloc(order: usize, pool: u16) -> Result<u64, AllocError> {
 pub fn alloc_run(n: u64, pool: u16) -> Result<u64, AllocError> {
     let shift = get().shift;
     let bytes = n.checked_mul(1u64 << shift).ok_or(AllocError::NoMemory)?;
+    with_state(|s| s.take(pool, bytes, |b| b.alloc_run(n))).map(|pfn| pfn << shift)
+}
+
+/// Вернуть блок тому же пулу (кадр — своему buddy; деньги — пулу программ).
+pub fn free(pa: u64, order: usize, pool: u16) -> Result<(), FreeError> {
+    let shift = get().shift;
+    let bytes = (1u64 << order) << shift;
     with_state(|s| {
-        s.pools.charge(pool, bytes).map_err(AllocError::Pool)?;
-        match s.buddy.alloc_run(n) {
-            Some(pfn) => Ok(pfn << shift),
-            None => {
-                let _ = s.pools.uncharge(pool, bytes);
-                Err(AllocError::NoMemory)
-            }
+        s.buddy(pa >> shift, pool == KERNEL)?.free(pa >> shift, order)?;
+        if pool == KERNEL {
+            s.kernel_used -= bytes;
+        } else {
+            let _ = s.pools.uncharge(pool, bytes);
         }
+        Ok(())
     })
 }
 
-/// Вернуть блок тому же пулу.
-pub fn free(pa: u64, order: usize, pool: u16) -> Result<(), FreeError> {
+/// Кадр программы, уже оплаченный (страница или узел индекса объекта памяти: деньги списаны
+/// при фиксации). По построению не отказывает; отказ — `NoMemory`.
+pub fn alloc_paid() -> Result<u64, AllocError> {
+    let shift = get().shift;
+    with_state(|s| s.user.alloc(0).ok_or(AllocError::NoMemory)).map(|pfn| pfn << shift)
+}
+
+/// Вернуть оплаченный кадр (деньги возвращает владелец — `uncharge`).
+pub fn free_paid(pa: u64) -> Result<(), FreeError> {
+    let shift = get().shift;
+    with_state(|s| s.buddy(pa >> shift, false)?.free(pa >> shift, 0))
+}
+
+/// Вернуть пачку оплаченных кадров одним взятием блокировки (разбор объекта памяти).
+pub fn free_paid_batch(pas: &[u64]) -> usize {
     let shift = get().shift;
     with_state(|s| {
-        s.buddy.free(pa >> shift, order)?;
-        let _ = s.pools.uncharge(pool, (1u64 << order) << shift);
-        Ok(())
+        pas.iter()
+            .filter(|&&pa| {
+                s.buddy(pa >> shift, false)
+                    .is_ok_and(|b| b.free(pa >> shift, 0).is_ok())
+            })
+            .count()
     })
+}
+
+/// Списать `bytes` с пула программ (фиксация объекта памяти); переход мягкого лимита —
+/// отложенное событие.
+pub fn charge(pool: u16, bytes: u64) -> Result<(), PoolError> {
+    let crossed = with_state(|s| s.pools.charge(pool, bytes))?;
+    if crossed {
+        crate::pool::note_pressure(pool);
+    }
+    Ok(())
+}
+
+/// Вернуть `bytes` пулу (после того как кадры, если были, вернулись в buddy).
+pub fn uncharge(pool: u16, bytes: u64) -> Result<(), PoolError> {
+    with_state(|s| s.pools.uncharge(pool, bytes))
+}
+
+/// Операция над пулами программ под блокировкой кадров (создание, ссылки, квоты, сведения).
+pub fn with_pools<R>(f: impl FnOnce(&mut Pools) -> R) -> R {
+    with_state(|s| f(&mut s.pools))
 }
 
 /// Порядок блока, вмещающего `bytes`.
@@ -149,29 +272,42 @@ pub fn order_for(bytes: usize) -> usize {
     frames.next_power_of_two().trailing_zeros() as usize
 }
 
+/// Свободных кадров: в запасе ядра и в пуле программ.
+pub fn free_split() -> (u64, u64) {
+    with_state(|s| (s.kernel.free_frames(), s.user.free_frames()))
+}
+
 pub fn free_frames() -> u64 {
-    with_state(|s| s.buddy.free_frames())
+    let (k, u) = free_split();
+    k + u
 }
 
+/// Свободных блоков порядка `order` в запасе ядра.
 pub fn free_blocks(order: usize) -> u32 {
-    with_state(|s| s.buddy.free_blocks(order))
+    with_state(|s| s.kernel.free_blocks(order))
 }
 
-/// Сколько байт списано с пула.
+/// Сколько байт списано с пула (`KERNEL` — выдано ядру).
 pub fn pool_used(pool: u16) -> u64 {
-    with_state(|s| s.pools.get(pool).map_or(0, |p| p.used))
+    with_state(|s| {
+        if pool == KERNEL {
+            s.kernel_used
+        } else {
+            s.pools.get(pool).map_or(0, |p| p.used)
+        }
+    })
 }
 
-/// Инварианты buddy.
+/// Инварианты обоих buddy.
 pub fn check() -> Result<(), &'static str> {
-    with_state(|s| s.buddy.check())
+    with_state(|s| s.kernel.check().and_then(|()| s.user.check()))
 }
 
-/// Блок кадров ядра во владении: 2^order смежных кадров из пула ядра (выровнен на свой
-/// размер — так устроен buddy), обнулённый при выдаче, возвращается в пул вместе со
-/// значением. Доступ — 64-битными словами через линейное отображение, с проверкой границ;
-/// обращения `volatile`: блок читает и пишет устройство (очереди и таблицы SMMU), и
-/// порядок с ним задают барьеры `arch::dma_wmb`/`dma_rmb`.
+/// Блок кадров ядра во владении: 2^order смежных кадров из запаса ядра (выровнен на свой
+/// размер — так устроен buddy), обнулённый при выдаче, возвращается вместе со значением.
+/// Доступ — 64-битными словами через линейное отображение, с проверкой границ; обращения
+/// `volatile`: блок читает и пишет устройство (очереди и таблицы SMMU), и порядок с ним
+/// задают барьеры `arch::dma_wmb`/`dma_rmb`.
 pub struct Block {
     pa: u64,
     order: usize,
@@ -179,7 +315,7 @@ pub struct Block {
 
 impl Block {
     pub fn alloc(order: usize) -> Option<Block> {
-        let pa = alloc(order, get().kernel_pool).ok()?;
+        let pa = alloc(order, KERNEL).ok()?;
         let b = Block { pa, order };
         for i in 0..b.words() {
             b.put(i, 0);
@@ -212,7 +348,7 @@ impl Block {
     }
 
     pub fn read(&self, i: usize) -> u64 {
-        // SAFETY: блок наш (выдан пулу ядра и ещё не возвращён), отображён линейно (RW);
+        // SAFETY: блок наш (выдан из запаса ядра и ещё не возвращён), отображён линейно (RW);
         // индекс проверен в `word`.
         unsafe { self.word(i).read_volatile() }
     }
@@ -229,6 +365,14 @@ impl Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let _ = free(self.pa, self.order, get().kernel_pool);
+        let _ = free(self.pa, self.order, KERNEL);
     }
+}
+
+/// Обнулить кадр по физическому адресу (линейное отображение).
+pub fn zero(pa: u64) {
+    let size = 1usize << get().shift;
+    // SAFETY: кадр выдан вызывающему (только что взят из buddy и ещё никому не отдан) и
+    // отображён линейно (RW).
+    unsafe { core::ptr::write_bytes(mm::phys_to_virt(pa as usize) as *mut u8, 0, size) };
 }

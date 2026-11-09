@@ -334,7 +334,10 @@ pub fn release(id: u32) {
         if let Some(store) = store {
             store.free();
         }
+        // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
+        let quota = crate::pool::unbind(crate::pool::Kind::Channel, id >> 1);
         c.state.store(FREE, Ordering::Release);
+        quota.finish();
     }
 }
 

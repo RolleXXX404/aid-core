@@ -199,7 +199,10 @@ pub fn release(id: u32) {
             t.sc.compare_exchange(id, NONE, Ordering::AcqRel, Ordering::Relaxed);
         sched::update(tid);
     }
+    // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
+    let quota = crate::pool::unbind(crate::pool::Kind::SchedCtx, id);
     c.state.store(FREE, Ordering::Release);
+    quota.finish();
 }
 
 /// Новые параметры; поток контекста применит их на своём ЦП-ядре.

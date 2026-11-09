@@ -31,6 +31,7 @@ mod panic;
 mod pcie;
 mod percore;
 mod platform;
+mod pool;
 mod port;
 mod process;
 mod qrlog;

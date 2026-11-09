@@ -21,6 +21,7 @@ use crate::cap::{self, AUDIT, OBJECTS};
 use crate::console::{Escaped, Quoted};
 use crate::ipc::{self, Flow};
 use crate::mm::{self, FrameStore};
+use crate::pool::Kind as Quota;
 use crate::port::{self, Target};
 use crate::racy::InitCell;
 use crate::thread::{self, State};
@@ -72,14 +73,19 @@ const ENDPOINT_RIGHTS: Rights = ROOT_RIGHTS
     .union(Rights::MANAGE);
 /// Права capability нового уведомления.
 const NOTIFY_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::SIGNAL).union(Rights::WAIT);
-/// Права capability нового объекта памяти: W и X проверяются у каждого отображения.
 /// Права объекта памяти, нужные для адреса DMA: отображение в устройство на чтение и запись.
 const DMA_RIGHTS: Rights = Rights::MAP.union(Rights::READ).union(Rights::WRITE);
+/// Права capability нового объекта памяти: W и X проверяются у каждого отображения; MANAGE —
+/// вернуть память и сменить размер (`MEMOBJ_DECOMMIT`, `MEMOBJ_COMMIT`, `MEMOBJ_RESIZE`).
 const MEMOBJ_RIGHTS: Rights = ROOT_RIGHTS
     .union(Rights::READ)
     .union(Rights::WRITE)
     .union(Rights::EXECUTE)
-    .union(Rights::MAP);
+    .union(Rights::MAP)
+    .union(Rights::MANAGE);
+/// Права capability пула: тратить (`pool::ALLOC` = WRITE), вырезать дочерние и привязывать
+/// давление (`pool::CHILD` = MANAGE), сведения (INSPECT в `ROOT_RIGHTS`).
+const POOL_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::WRITE).union(Rights::MANAGE);
 /// Права capability конца канала.
 const CHANNEL_RIGHTS: Rights = ROOT_RIGHTS
     .union(Rights::READ)
@@ -142,7 +148,8 @@ fn copy_in(mapper: &Mapper, va: u64, bytes: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Отобразить нулевые страницы `[start, end)`; число новых кадров копится в `pages`.
+/// Отобразить нулевые страницы `[start, end)`; число новых кадров копится в `pages`. Кадры
+/// страниц и таблиц — с пула процесса (`s.pool`, ADR 057).
 fn map_zeroed(
     mapper: &Mapper,
     s: &mut FrameStore,
@@ -152,7 +159,7 @@ fn map_zeroed(
     attrs: Attrs,
 ) -> Result<(), &'static str> {
     let g = mm::state().granule.size();
-    let pool = frames::get().kernel_pool;
+    let pool = s.pool;
     let mut va = start;
     while va < end {
         let pa = frames::alloc(0, pool).map_err(|_| "нет памяти под страницу")?;
@@ -169,8 +176,9 @@ fn map_zeroed(
 }
 
 /// Загрузить проверенную программу в новое адресное пространство: дерево, точка входа
-/// и число занятых кадров (страницы и таблицы). При сбое всё занятое возвращается.
-fn load(prog: &Program<'_>) -> Result<(Mapper, u64, u64), &'static str> {
+/// и число занятых кадров (страницы и таблицы — с пула `pool`). При сбое всё занятое
+/// возвращается.
+fn load(prog: &Program<'_>, pool: u16) -> Result<(Mapper, u64, u64), &'static str> {
     // Образ — ниже окна отображений программы (`vm::MAP_BASE`): адреса сегментов из ELF
     // недоверенные, `IMAGE_BASE + vaddr` не должен ни переполниться, ни залезть в окно (MDI-08).
     let (_, hi) = prog.span();
@@ -178,14 +186,14 @@ fn load(prog: &Program<'_>) -> Result<(Mapper, u64, u64), &'static str> {
         return Err("образ программы вне её окна адресов");
     }
     let mm = mm::state();
-    let mut s = store();
+    let mut s = FrameStore::user(mm.granule, mm.linear_offset, pool);
     let mapper =
         Mapper::new(&mut s, mm.granule, mm.va_bits).map_err(|_| "нет памяти под таблицы")?;
     let mut pages = 0u64;
     match fill(prog, &mapper, &mut s, &mut pages) {
         Ok(entry) => Ok((mapper, entry, pages + s.count as u64)),
         Err(why) => {
-            process::destroy_tree(mapper.root);
+            process::destroy_tree(mapper.root, pool);
             Err(why)
         }
     }
@@ -273,14 +281,23 @@ pub fn run_init(initrd: Option<(u64, u64)>, exit: fn(i64) -> !) -> ! {
             exit(-2);
         }
     };
-    let (mapper, entry, pages) = match load(&prog) {
+    // Корневой пул программ (ADR 057): init и всё, что он запустит, — с его денег и квот.
+    let root = match crate::pool::init_root() {
+        Ok(r) => r,
+        Err(e) => {
+            kprintln!("init: корневой пул не создан: {}", e.name());
+            exit(-4);
+        }
+    };
+    let (mapper, entry, pages) = match load(&prog, root) {
         Ok(v) => v,
         Err(why) => {
             kprintln!("init не загружен: {why}");
             exit(-3);
         }
     };
-    let Some(pid) = process::asid_alloc().and_then(|asid| process::create(mapper.root, asid))
+    let Some(pid) =
+        process::asid_alloc().and_then(|asid| process::create(mapper.root, asid, root))
     else {
         kprintln!("init: нет слота процесса");
         exit(-4);
@@ -391,8 +408,8 @@ fn trace_info(pid: u32, h: u64) -> Result<[u64; 4], Error> {
 
 /// Начальные capabilities корневой задачи: журнал, часы, топология, сам процесс, его
 /// главный поток, право распоряжаться процессорным временем, загрузочный пакет, устройства,
-/// DMA, питание и трассировка (`Power` и `Trace` — только у init; дальше — тому, кому init их
-/// отдаст).
+/// DMA, питание, трассировка и корневой пул программ (`Power`, `Trace` и корневой пул — только
+/// у init; дальше — тому, кому init их отдаст, а программам — дочерние пулы).
 fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
     let p = process::get(pid).ok_or(Error::Internal)?;
     let mut cs = p.cspace.lock();
@@ -409,6 +426,7 @@ fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
         (ObjKind::Dma, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
         (ObjKind::Power, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
         (ObjKind::Trace, 0, ROOT_RIGHTS.union(Rights::READ).union(Rights::MANAGE)),
+        (ObjKind::Pool, u32::from(crate::pool::root()), POOL_RIGHTS),
     ] {
         let obj = ObjRef { kind, id };
         let h = cs.insert(Cap::new(obj, rights)).map_err(cap::to_abi)?;
@@ -444,6 +462,8 @@ fn deferred_slow() {
     cap::drain_deferred();
     run_teardowns();
     process::reap();
+    crate::vm::reap();
+    crate::pool::fire_pending();
 }
 
 /// Отложенный разбор доменов DMA и векторов прерываний (MDI-12) — без блокировок.
@@ -607,6 +627,9 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
     arch::disable_ttbr0();
     // Итоги — после отложенного разбора доменов и векторов init: иначе счётчики их ещё видят.
     settle_teardowns();
+    // И после прочей отложенной работы: объекты памяти, чьи последние ссылки держали регионы
+    // init, разбирает `vm::reap` (ADR 057) — до сверки объектов и пулов.
+    deferred_slow();
     let revokers = OBJECTS.lock().live_revokers();
     let n = |c: &core::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
     let st = sched::stats();
@@ -648,6 +671,17 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         process::leaked_pages()
     );
     kprintln!("@aid:vm memobjs={} wired={}", crate::vm::live(), crate::vm::wired());
+    let (pools, root_used, objs) = crate::pool::sweep(pid);
+    let (kfree, ufree) = frames::free_split();
+    let f = frames::get();
+    // Сверка пулов (ADR 057): остался один корень, деньги и квоты вернулись, кадры пула
+    // программ все свободны (`user_leaked` — не вернувшихся).
+    kprintln!(
+        "@aid:pools live={pools} root_used={root_used} objs={objs} user_leaked={} user_frames={} kernel_free={kfree} kernel_frames={}",
+        f.user_frames as i64 - ufree as i64,
+        f.user_frames,
+        f.kernel_frames
+    );
     let (peak, size, core) = percore::stack_peaks();
     kprintln!("@aid:stack peak={peak} size={size} core={core}");
     kprintln!(
@@ -767,7 +801,8 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
                 | features::PORTS
                 | features::SYSTEM
                 | features::TRACE
-                | features::CONSOLE,
+                | features::CONSOLE
+                | features::POOLS,
             mm::state().granule.size(),
             0,
         ]),
@@ -852,7 +887,10 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::DMA_MAP => dma_map(pid, a),
         sys::DMA_UNMAP => lookup(pid, a[0], ObjKind::DmaDomain, Rights::MAP)
             .and_then(|c| crate::dma::unmap(c.obj.id, a[1], a[2]))
-            .map(|_| [0; 4]),
+            .map(|_| {
+                crate::vm::settle();
+                [0; 4]
+            }),
         sys::DMA_INFO => lookup(pid, a[0], ObjKind::DmaDomain, Rights::INSPECT)
             .and_then(|c| crate::dma::info(c.obj.id))
             .map(|(faults, last, maps)| [faults, last, maps, 0]),
@@ -877,15 +915,28 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::PROCESS_CREATE => process_create(pid, a),
         sys::HANDLE_GIVE => handle_give(pid, a[0], a[1], false).map(|(v, _)| v),
         sys::BOOTPKG_READ => bootpkg_read(pid, a),
-        sys::MEMOBJ_CREATE => crate::vm::create(a[0])
-            .and_then(|id| grant_new(pid, ObjKind::MemObj, Some(id), MEMOBJ_RIGHTS)),
+        sys::MEMOBJ_CREATE => memobj_create(pid, a),
         sys::MEMOBJ_INFO => lookup(pid, a[0], ObjKind::MemObj, Rights::INSPECT)
             .and_then(|c| crate::vm::info(c.obj.id))
-            .map(|(size, committed)| [size, committed, 0, 0]),
+            .map(|(size, present, committed)| [size, present, committed, 0]),
+        sys::MEMOBJ_DECOMMIT => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
+            .and_then(|c| crate::vm::decommit(c.obj.id, a[1], a[2]))
+            .map(|()| [0; 4]),
+        sys::MEMOBJ_COMMIT => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
+            .and_then(|c| crate::vm::commit(c.obj.id, a[1], a[2]))
+            .map(|()| [0; 4]),
+        sys::MEMOBJ_RESIZE => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
+            .and_then(|c| crate::vm::resize(c.obj.id, a[1]))
+            .map(|size| [size, 0, 0, 0]),
+        sys::POOL_CREATE => pool_create(pid, a),
+        sys::POOL_INFO => pool_info(pid, a[0], a[1]),
         sys::ASPACE_MAP => aspace_map(pid, a, false).map(|(v, _)| v),
         sys::ASPACE_UNMAP => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
             .and_then(|c| pinned(c.obj.id, || crate::vm::unmap(c.obj.id, a[1], a[2])))
-            .map(|_| [0; 4]),
+            .map(|_| {
+                crate::vm::settle();
+                [0; 4]
+            }),
         sys::ASPACE_PROTECT => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
             .and_then(|c| pinned(c.obj.id, || crate::vm::protect(c.obj.id, a[1], a[2], a[3])))
             .map(|_| [0; 4]),
@@ -893,11 +944,20 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             let (state, code, threads) = process::info(c.obj.id);
             [state, code as u64, u64::from(threads), process::pages(c.obj.id)]
         }),
-        sys::ENDPOINT_CREATE => grant_new(pid, ObjKind::Endpoint, ipc::create(), ENDPOINT_RIGHTS),
-        sys::NOTIFY_CREATE => {
-            grant_new(pid, ObjKind::Notification, notify::create(), NOTIFY_RIGHTS)
+        sys::ENDPOINT_CREATE => {
+            let id = charged(pid, Quota::Endpoint, || ipc::create().ok_or(Error::NoResources))?;
+            grant_new(pid, ObjKind::Endpoint, Some(id), ENDPOINT_RIGHTS)
         }
-        sys::PORT_CREATE => grant_new(pid, ObjKind::Port, port::create(), PORT_RIGHTS),
+        sys::NOTIFY_CREATE => {
+            let id = charged(pid, Quota::Notification, || {
+                notify::create().ok_or(Error::NoResources)
+            })?;
+            grant_new(pid, ObjKind::Notification, Some(id), NOTIFY_RIGHTS)
+        }
+        sys::PORT_CREATE => {
+            let id = charged(pid, Quota::Port, || port::create().ok_or(Error::NoResources))?;
+            grant_new(pid, ObjKind::Port, Some(id), PORT_RIGHTS)
+        }
         sys::PORT_BIND => port_bind(pid, a),
         sys::PORT_QUEUE => lookup(pid, a[0], ObjKind::Port, Rights::SIGNAL)
             .and_then(|p| port::queue(p.obj.id, a[1], a[2]).map(|()| [0; 4])),
@@ -1240,6 +1300,7 @@ fn call_undo(pid: u32, nr: u64, a: [u64; 8]) -> Result<([u64; 4], Undo), Error> 
         | sys::SCHEDCTX_CREATE
         | sys::RING_CREATE
         | sys::PROCESS_CREATE
+        | sys::POOL_CREATE
         | sys::THREAD_CREATE
         | sys::HANDLE_DUP
         | sys::HANDLE_MINT => {
@@ -1517,6 +1578,61 @@ pub fn write_user(pid: u32, va: u64, bytes: &[u8]) -> Result<(), Error> {
     })
 }
 
+/// Объект вида `kind` в квоте пула процесса `pid` (ADR 057): `create` выдаёт номер слота.
+fn charged(
+    pid: u32,
+    kind: crate::pool::Kind,
+    create: impl FnOnce() -> Result<u32, Error>,
+) -> Result<u32, Error> {
+    crate::pool::charged(crate::pool::of_process(pid), kind, create)
+}
+
+/// Объект памяти с пула (`MEMOBJ_CREATE`, ADR 057): весь размер зафиксирован при создании.
+fn memobj_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let pool = lookup(pid, a[0], ObjKind::Pool, Rights::WRITE)?;
+    if a[2] != 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let id = crate::vm::create(pool.obj.id as u16, a[1])?;
+    grant_new(pid, ObjKind::MemObj, Some(id), MEMOBJ_RIGHTS)
+}
+
+/// Дочерний пул (`POOL_CREATE`): лимит и квоты вырезаются у родителя.
+fn pool_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    use aid_abi::pool::KINDS;
+    let parent = lookup(pid, a[0], ObjKind::Pool, Rights::MANAGE)?;
+    let n = usize::try_from(a[4])
+        .ok()
+        .filter(|&n| n <= KINDS)
+        .ok_or(Error::InvalidArgs)?;
+    let mut raw = [0u8; 4 * KINDS];
+    read_user(pid, a[3], &mut raw[..4 * n])?;
+    let mut quota = [0u32; KINDS];
+    for (q, b) in quota.iter_mut().zip(raw.as_chunks::<4>().0).take(n) {
+        *q = u32::from_le_bytes(*b);
+    }
+    let id = crate::pool::create(parent.obj.id as u16, a[1], a[2], quota)?;
+    grant_new(pid, ObjKind::Pool, Some(u32::from(id)), POOL_RIGHTS)
+}
+
+/// Сведения о пуле (`POOL_INFO`): деньги или квота вида `x1 − 1`.
+fn pool_info(pid: u32, h: u64, which: u64) -> Result<[u64; 4], Error> {
+    let p = lookup(pid, h, ObjKind::Pool, Rights::INSPECT)?;
+    // Разбор объектов без ссылок, идущий на других ЦП-ядрах, — до сведений.
+    crate::vm::settle();
+    let info = crate::pool::info(p.obj.id)?;
+    match which {
+        0 => Ok([info.limit, info.used, info.soft, info.peak]),
+        k => {
+            let k = usize::try_from(k - 1).map_err(|_| Error::InvalidArgs)?;
+            match (info.quota.get(k), info.objs.get(k)) {
+                (Some(&q), Some(&o)) => Ok([u64::from(q), u64::from(o), 0, 0]),
+                _ => Err(Error::InvalidArgs),
+            }
+        }
+    }
+}
+
 /// Новый объект ядра с capability на него у процесса `pid`.
 fn grant_new(pid: u32, kind: ObjKind, id: Option<u32>, rights: Rights) -> Result<[u64; 4], Error> {
     let id = id.ok_or(Error::NoResources)?;
@@ -1630,8 +1746,12 @@ fn lookup(pid: u32, h: u64, kind: ObjKind, need: Rights) -> Result<Held, Error> 
 
 fn handle_close(pid: u32, h: u64) -> Result<[u64; 4], Error> {
     let h = handle(h)?;
-    let mut cs = cspace(pid).lock();
-    cs.close(h, &mut *OBJECTS.lock()).map_err(cap::to_abi)?;
+    cspace(pid)
+        .lock()
+        .close(h, &mut *OBJECTS.lock())
+        .map_err(cap::to_abi)?;
+    // Последняя ссылка на объект памяти: деньги пулу — к концу этого вызова (ADR 057).
+    crate::vm::settle();
     Ok([0; 4])
 }
 
@@ -1672,6 +1792,7 @@ fn port_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         ObjKind::Channel => Rights::READ,
         ObjKind::Timer | ObjKind::Interrupt | ObjKind::DmaDomain => Rights::MANAGE,
         ObjKind::Thread | ObjKind::Process => Rights::INSPECT,
+        ObjKind::Pool => Rights::MANAGE,
         _ => return Err(Error::WrongType),
     };
     let obj = lookup(pid, a[1], kind, need)?;
@@ -1691,6 +1812,7 @@ fn port_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         ObjKind::Interrupt => return bind_irq(id, to.ok_or(Error::Internal)?),
         ObjKind::Timer => crate::ktimer::rebind(id, to),
         ObjKind::Thread => crate::thread::watch_exit(id, to),
+        ObjKind::Pool => crate::pool::watch(id, to),
         _ => process::watch_exit(id, to),
     };
     match old {
@@ -1712,7 +1834,9 @@ fn port_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
 fn revoker_create(pid: u32) -> Result<[u64; 4], Error> {
     let mut cs = cspace(pid).lock();
     let mut objs = OBJECTS.lock();
-    let id = objs.create_revoker().ok_or(Error::NoResources)?;
+    let id = objs
+        .create_revoker(crate::pool::of_process(pid))
+        .ok_or(Error::NoResources)?;
     let obj = ObjRef {
         kind: ObjKind::Revoker,
         id,
@@ -1810,7 +1934,9 @@ fn debug_write(pid: u32, h: u64, va: u64, len: u64) -> Result<[u64; 4], Error> {
 fn schedctx_create(pid: u32) -> Result<[u64; 4], Error> {
     let mut cs = cspace(pid).lock();
     let mut objs = OBJECTS.lock();
-    let id = schedctx::create().ok_or(Error::NoResources)?;
+    let id = charged(pid, Quota::SchedCtx, || {
+        schedctx::create().ok_or(Error::NoResources)
+    })?;
     let obj = ObjRef {
         kind: ObjKind::SchedCtx,
         id,
@@ -1872,32 +1998,33 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     let prog = Program::parse(elf.data).map_err(|_| Error::BadState)?;
     let n = usize::try_from(a[4])
         .ok()
-        .filter(|&n| n <= SPAWN_CAPS_MAX)
+        .filter(|&n| (1..=SPAWN_CAPS_MAX).contains(&n))
         .ok_or(Error::InvalidArgs)?;
     let mut raw = [0u8; 4 * SPAWN_CAPS_MAX];
-    if n > 0 {
-        read_user(pid, a[3], &mut raw[..4 * n])?;
-    }
+    read_user(pid, a[3], &mut raw[..4 * n])?;
     let mut handles = [Handle::INVALID; SPAWN_CAPS_MAX];
     for (h, b) in handles.iter_mut().zip(raw.as_chunks::<4>().0).take(n) {
         *h = Handle(u32::from_le_bytes(*b));
     }
     let handles = &handles[..n];
+    // Первый перемещаемый — пул процесса (ADR 057): держим его, пока процесс не привязан.
+    let pool = lookup(pid, u64::from(handles[0].0), ObjKind::Pool, Rights::WRITE)?;
+    let pool_id = pool.obj.id as u16;
     let sc = match a[5] {
         0 => None,
         h => Some(lookup(pid, h, ObjKind::SchedCtx, Rights::MANAGE)?),
     };
     // Адресное пространство, процесс и главный поток — пока без capabilities.
     let asid = process::asid_alloc().ok_or(Error::NoResources)?;
-    let (mapper, entry, pages) = match load(&prog) {
+    let (mapper, entry, pages) = match load(&prog, pool_id) {
         Ok(v) => v,
         Err(_) => {
             process::asid_release(asid);
             return Err(Error::NoMemory);
         }
     };
-    let Some(child) = process::create(mapper.root, asid) else {
-        process::destroy_tree(mapper.root);
+    let Some(child) = process::create(mapper.root, asid, pool_id) else {
+        process::destroy_tree(mapper.root, pool_id);
         process::asid_release(asid);
         return Err(Error::NoResources);
     };
@@ -2158,19 +2285,20 @@ fn name_arg(
 
 /// Пустой процесс: адресное пространство без отображений, пустая CSpace, без потоков.
 fn process_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
-    lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)?;
+    let pool = lookup(pid, a[0], ObjKind::Pool, Rights::WRITE)?;
+    let pool_id = pool.obj.id as u16;
     let mut name = [0u8; process::NAME_MAX];
     let len = name_arg(pid, a[1], a[2], &mut name)?;
     let name = core::str::from_utf8(&name[..len]).map_err(|_| Error::InvalidArgs)?;
     let asid = process::asid_alloc().ok_or(Error::NoResources)?;
     let mm = mm::state();
-    let mut s = store();
+    let mut s = FrameStore::user(mm.granule, mm.linear_offset, pool_id);
     let Ok(mapper) = Mapper::new(&mut s, mm.granule, mm.va_bits) else {
         process::asid_release(asid);
         return Err(Error::NoMemory);
     };
-    let Some(child) = process::create(mapper.root, asid) else {
-        process::destroy_tree(mapper.root);
+    let Some(child) = process::create(mapper.root, asid, pool_id) else {
+        process::destroy_tree(mapper.root, pool_id);
         process::asid_release(asid);
         return Err(Error::NoResources);
     };
@@ -2294,7 +2422,10 @@ fn bootpkg_read(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
 
 /// Канал: два конца — две capability у вызывающего.
 fn channel_create(pid: u32) -> Result<[u64; 4], Error> {
-    let (e0, e1) = crate::channel::create()?;
+    let e0 = charged(pid, Quota::Channel, || {
+        crate::channel::create().map(|(e0, _)| e0 >> 1)
+    })? << 1;
+    let e1 = e0 | 1;
     let mut cs = cspace(pid).lock();
     let mut objs = OBJECTS.lock();
     let obj = |id| ObjRef {
@@ -2469,7 +2600,7 @@ fn timer_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
             Some(notify_target(n.obj.id, a[1]))
         }
     };
-    match crate::ktimer::create(target) {
+    match charged(pid, Quota::Timer, || crate::ktimer::create(target)) {
         Ok(id) => grant_new(pid, ObjKind::Timer, Some(id), TIMER_RIGHTS),
         Err(e) => {
             if let Some(t) = target {
@@ -2552,10 +2683,21 @@ fn ring_poll(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
 fn ring_create(pid: u32, mo: u64, entries: u64) -> Result<[u64; 4], Error> {
     let entries = u32::try_from(entries).map_err(|_| Error::InvalidArgs)?;
     let mo = lookup(pid, mo, ObjKind::MemObj, Rights::READ.union(Rights::WRITE))?;
-    // Своя ссылка кольца на объект памяти.
+    // Квота — до ссылки на объект памяти: отказ квоты ничего не держит (ADR 057).
+    let pool = crate::pool::of_process(pid);
+    crate::pool::take(pool, Quota::Ring)?;
+    // Своя ссылка кольца на объект памяти (`ring::create` отпустит её при отказе).
     crate::vm::retain(mo.obj.id);
-    let id = crate::ring::create(mo.obj.id, entries)?;
-    grant_new(pid, ObjKind::Ring, Some(id), RING_RIGHTS)
+    match crate::ring::create(mo.obj.id, entries) {
+        Ok(id) => {
+            crate::pool::bind(Quota::Ring, id, pool);
+            grant_new(pid, ObjKind::Ring, Some(id), RING_RIGHTS)
+        }
+        Err(e) => {
+            crate::pool::untake(pool, Quota::Ring);
+            Err(e)
+        }
+    }
 }
 
 /// Взять устройство: capability на его регистры, на его прерывание и — у устройства за

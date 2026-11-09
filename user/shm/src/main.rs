@@ -1,18 +1,30 @@
-//! shm — проверка общей памяти (веха M2.6). Родитель отображает объект памяти в адресное
-//! пространство этой программы и сообщает адрес; программа суммирует слова, записанные
+//! shm — проверка общей памяти (веха M2.6, ADR 057). Родитель отображает объект памяти в
+//! адресное пространство этой программы и сообщает адрес; программа суммирует слова, записанные
 //! родителем в первые 4 КиБ, кладёт сумму в слово по смещению 8 КиБ и отвечает суммой.
+//!
+//! Затем — общая память и `MANAGE` (ADR 057): родитель передаёт capability на тот же объект без
+//! `MANAGE`; программа проверяет, что `MEMOBJ_DECOMMIT`, `MEMOBJ_COMMIT` и `MEMOBJ_RESIZE` с ней
+//! отказывают (`ACCESS_DENIED`), а отображение работает. Родитель возвращает память объекта;
+//! копия ядра из отображения программы — `WOULD_FAULT`, прямое обращение — исключение (ядро
+//! завершает процесс с кодом −11): освобождённых кадров программа не видит.
 #![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
 
-use aid_abi::{obj, sys};
-use aid_sys::{exit, ipc, start_info, write};
+use aid_abi::{Error, obj, sys, vm};
+use aid_sys::{exit, ipc, start_info, syscall, write};
 
-/// Метки сообщений родителю: «где память» и «сумма готова».
+/// Метки сообщений родителю: «где память», «сумма готова», «итог прав», «итог после возврата».
 const WHERE: u32 = 1;
 const DONE: u32 = 2;
+const RIGHTS: u32 = 3;
+const AFTER: u32 = 4;
 const WORDS: usize = 512;
+
+fn denied(r: [u64; 4]) -> bool {
+    r[0] as i64 == Error::AccessDenied.status()
+}
 
 /// Точка входа: ядро передаёт в x0 адрес стартового сообщения.
 ///
@@ -41,8 +53,39 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     // SAFETY: смещение 8 КиБ — внутри того же отображения.
     unsafe { words.add(1024).write_volatile(sum) };
     write(log, "shm: сумма общей памяти посчитана");
-    ipc(sys::IPC_CALL, ep, DONE, 1, [sum, 0, 0, 0, 0, 0, 0]);
-    exit(0)
+    // Ответ на «сумма готова» несёт capability на тот же объект — без MANAGE.
+    let r = ipc(sys::IPC_CALL, ep, DONE, 1, [sum, 0, 0, 0, 0, 0, 0]);
+    let weak = r.w[0];
+    if r.status != 0 || weak == 0 {
+        exit(93);
+    }
+    let a = vm::ALIGN;
+    let no_manage = denied(syscall(sys::MEMOBJ_DECOMMIT, [weak, 0, a, 0]))
+        && denied(syscall(sys::MEMOBJ_COMMIT, [weak, 0, a, 0]))
+        && denied(syscall(sys::MEMOBJ_RESIZE, [weak, 2 * a, 0, 0]))
+        && call_info(weak)[1] == a;
+    // SAFETY: отображение ещё на месте (родитель вернёт память только после этого сообщения).
+    let still = unsafe { words.add(1024).read_volatile() } == sum;
+    // Родитель вернёт память объекта, пока ждёт этот вызов, и ответит.
+    ipc(
+        sys::IPC_CALL,
+        ep,
+        RIGHTS,
+        1,
+        [u64::from(no_manage && still), 0, 0, 0, 0, 0, 0],
+    );
+    // Копия ядра из отображения — WOULD_FAULT: страницы больше нет.
+    let copy = syscall(sys::DEBUG_WRITE, [log, base, 8, 0])[0] as i64;
+    ipc(sys::IPC_CALL, ep, AFTER, 1, [copy as u64, 0, 0, 0, 0, 0, 0]);
+    // Прямое обращение — исключение: ядро завершает процесс (−11). Дойти до выхода нельзя.
+    // SAFETY: обращение и должно отказать; без обработчика исключений процесс завершается.
+    let leaked = unsafe { words.read_volatile() };
+    write(log, "shm: ПРОВАЛ — прочитана возвращённая память");
+    exit(94 + (leaked & 1))
+}
+
+fn call_info(h: u64) -> [u64; 4] {
+    syscall(sys::MEMOBJ_INFO, [h, 0, 0, 0])
 }
 
 #[panic_handler]

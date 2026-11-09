@@ -2,7 +2,8 @@
 //! capabilities, и ничего не наследует. Ядро даёт пустой процесс (`PROCESS_CREATE`),
 //! объекты памяти и отображения (`MEMOBJ_*`, `ASPACE_MAP`), перемещение capabilities
 //! (`HANDLE_GIVE`); всё остальное — загрузка ELF, релокации, стек и стартовое сообщение —
-//! делает эта библиотека в процессе родителя.
+//! делает эта библиотека в процессе родителя. Процесс и его память — с пула, который даёт
+//! родитель (ADR 057).
 #![no_std]
 
 use aid_abi::{Error, StartInfo, sys, vm};
@@ -19,9 +20,12 @@ const MAX_SEGMENTS: usize = 8;
 
 /// Что нужно загрузчику от родителя.
 pub struct Launcher {
-    /// `Process` родителя (MANAGE): права создавать процессы и окно для временных
-    /// отображений в собственном адресном пространстве.
+    /// `Process` родителя (MANAGE): окно для временных отображений в собственном адресном
+    /// пространстве.
     pub own_process: u64,
+    /// `Pool` (`pool::ALLOC`): новый процесс привязан к нему, объекты памяти образа и стека —
+    /// с него.
+    pub pool: u64,
     pub package: u64,
     /// Начало свободного окна в адресном пространстве родителя (кратно 64 КиБ, 128 МиБ).
     pub scratch: u64,
@@ -51,8 +55,8 @@ fn unmap(process: u64, va: u64, len: u64) {
     syscall(sys::ASPACE_UNMAP, [process, va, len, 0]);
 }
 
-fn memobj(len: u64) -> Result<u64, Error> {
-    status(call1(sys::MEMOBJ_CREATE, len)).map(|r| r[1])
+fn memobj(pool: u64, len: u64) -> Result<u64, Error> {
+    status(syscall(sys::MEMOBJ_CREATE, [pool, len, 0, 0])).map(|r| r[1])
 }
 
 fn close(h: u64) {
@@ -72,6 +76,7 @@ struct Placed {
 /// при любом исходе загрузки — и при ошибке на полпути.
 struct Scratch {
     own_process: u64,
+    pool: u64,
     objs: [u64; MAX_SEGMENTS + 1],
     nobjs: usize,
     maps: [(u64, u64); MAX_SEGMENTS + 1],
@@ -79,9 +84,10 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(own_process: u64) -> Self {
+    fn new(own_process: u64, pool: u64) -> Self {
         Scratch {
             own_process,
+            pool,
             objs: [0; MAX_SEGMENTS + 1],
             nobjs: 0,
             maps: [(0, 0); MAX_SEGMENTS + 1],
@@ -91,7 +97,7 @@ impl Scratch {
 
     /// Новый объект памяти; закроется вместе с остальным временным.
     fn memobj(&mut self, len: u64) -> Result<u64, Error> {
-        let h = memobj(len)?;
+        let h = memobj(self.pool, len)?;
         self.objs[self.nobjs] = h;
         self.nobjs += 1;
         Ok(h)
@@ -152,7 +158,7 @@ impl Launcher {
             ],
         ))?[2];
         let image_len = align_up(size.max(1));
-        let image = memobj(image_len)?;
+        let image = memobj(self.pool, image_len)?;
         let result = self.load(name, caps, image, image_len, size);
         unmap(self.own_process, self.scratch, image_len);
         close(image);
@@ -192,7 +198,7 @@ impl Launcher {
         let process = status(syscall8(
             sys::PROCESS_CREATE,
             [
-                self.own_process,
+                self.pool,
                 short.as_ptr() as u64,
                 short.len() as u64,
                 0,
@@ -215,7 +221,7 @@ impl Launcher {
     fn fill(&self, prog: &Program<'_>, process: u64, caps: &[u64]) -> Result<u64, Error> {
         let prot_rw = vm::PROT_READ | vm::PROT_WRITE;
         let window = self.scratch + (64 << 20);
-        let mut tmp = Scratch::new(self.own_process);
+        let mut tmp = Scratch::new(self.own_process, self.pool);
         // 3. Сегменты: каждый — свой объект в своих блоках по 64 КиБ.
         let mut placed = [Placed::default(); MAX_SEGMENTS];
         let mut n = 0;

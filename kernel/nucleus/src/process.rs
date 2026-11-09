@@ -294,8 +294,20 @@ pub fn pages(pid: u32) -> u64 {
 /// О пропуске слота с неснятыми регионами сказано (печатать один раз).
 static SKIPPED_NOTED: AtomicBool = AtomicBool::new(false);
 
-/// Новый процесс с готовым адресным пространством.
-pub fn create(root: u64, asid: u16) -> Option<u32> {
+/// Новый процесс с готовым адресным пространством, привязанный к пулу `pool` (ADR 057): его
+/// квота процессов — до слота; кадры адресного пространства и объекты процесса списываются с
+/// него (`pool::of_process`). Квоты или слота нет — `None`.
+pub fn create(root: u64, asid: u16, pool: u16) -> Option<u32> {
+    crate::pool::take(pool, crate::pool::Kind::Process).ok()?;
+    let pid = take_slot(root, asid);
+    match pid {
+        Some(pid) => crate::pool::bind(crate::pool::Kind::Process, pid, pool),
+        None => crate::pool::untake(pool, crate::pool::Kind::Process),
+    }
+    pid
+}
+
+fn take_slot(root: u64, asid: u16) -> Option<u32> {
     for (pid, p) in PROCS.iter().enumerate() {
         if p.state
             .compare_exchange(FREE, ALIVE, Ordering::AcqRel, Ordering::Relaxed)
@@ -368,7 +380,10 @@ pub fn release(pid: u32) {
         return;
     }
     if p.state.load(Ordering::Acquire) == DEAD {
+        // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
+        let quota = crate::pool::unbind(crate::pool::Kind::Process, pid);
         p.state.store(FREE, Ordering::Release);
+        quota.finish();
     } else {
         ORPHANS.fetch_or(1 << pid, Ordering::AcqRel);
         crate::cap::note_pending();
@@ -501,6 +516,9 @@ fn teardown(pid: u32) {
     wait_aspace_users(p);
     crate::vm::release_process(pid);
     let leaked = free_aspace(pid);
+    // Объекты памяти, чьи последние ссылки держал процесс, — разобраны до события о выходе:
+    // наблюдатель видит деньги пула уже возвращёнными (ADR 057).
+    crate::vm::settle();
     // Разбор кончен: снаружи процесс мёртв, его capabilities закрыты.
     p.state.store(DEAD, Ordering::Release);
     exited(p, code);
@@ -523,7 +541,7 @@ pub fn free_aspace(pid: u32) -> i64 {
     // Сброс — до возврата кадров (ADR 056): кэш обхода таблиц ЦП-ядер, где шли потоки, ещё мог
     // помнить адреса таблиц, а заново его никто не наполнит — TTBR0 с этим ASID нигде нет.
     arch::tlb_flush_asid(asid);
-    let freed = destroy_tree(root);
+    let freed = destroy_tree(root, crate::pool::of_process(pid));
     asid_release(asid);
     let leaked = p.pages.load(Ordering::Relaxed) as i64 - freed as i64;
     LEAKED.fetch_add(leaked, Ordering::Relaxed);
@@ -537,15 +555,16 @@ pub fn leaked_pages() -> i64 {
     LEAKED.load(Ordering::Relaxed)
 }
 
-/// Освободить дерево таблиц TTBR0 и все отображённые им кадры; сколько кадров вернулось.
-pub fn destroy_tree(root: u64) -> u64 {
+/// Освободить дерево таблиц TTBR0 и все отображённые им кадры (страницы образа и стека,
+/// таблицы — кадры пула `pool`, деньги — ему); сколько кадров вернулось.
+pub fn destroy_tree(root: u64, pool: u16) -> u64 {
     let mm = mm::state();
     let mapper = Mapper {
         granule: mm.granule,
         va_bits: mm.va_bits,
         root,
     };
-    let (pool, shift) = (frames::get().kernel_pool, frames::get().shift);
+    let shift = frames::get().shift;
     let (mut pages, mut tables) = (0u64, 0u64);
     let store = FrameStore::new(mm.granule, mm.linear_offset);
     mapper.destroy(
@@ -582,7 +601,9 @@ pub fn discard(pid: u32) {
     free_aspace(pid);
     exited(p, 0);
     p.refs.store(0, Ordering::Relaxed);
+    let quota = crate::pool::unbind(crate::pool::Kind::Process, pid);
     p.state.store(FREE, Ordering::Release);
+    quota.finish();
 }
 
 /// Самопроверка (группа `ports`): держатель устаревшего `Ident` прибавил `aspace_users` в
@@ -594,13 +615,13 @@ pub fn selftest() -> Result<(), &'static str> {
     if live() != 0 {
         return Err("таблица процессов не пуста");
     }
-    let old = create(0, 0).ok_or("процесс не создан")?;
+    let old = create(0, 0, crate::pool::NONE).ok_or("процесс не создан")?;
     let stale = Ident::of(old);
     discard(old);
     let p = proc(old);
     // Запоздалый держатель: прибавка — до пересоздания слота…
     p.aspace_users.fetch_add(1, Ordering::SeqCst);
-    let new = create(0, 0);
+    let new = create(0, 0, crate::pool::NONE);
     // …проверка — после: процесс в слоте жив, но поколение уже чужое — отказ.
     let refused = p.accepts_caps() && !stale.current();
     unpin_aspace(old);

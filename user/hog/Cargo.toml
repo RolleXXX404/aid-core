@@ -1,0 +1,17 @@
+[package]
+name = "aid-hog"
+description = "AID: программа-пожиратель — тратит свой пул памяти до отказа (ADR 057)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-hog"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }

@@ -919,7 +919,7 @@ fn setup(memobj: u32, entries: u32) -> Result<u32, Error> {
         return Err(Error::InvalidArgs);
     }
     let mut pages = [0usize; PAGES_MAX];
-    vm::commit(memobj, abi::bytes(entries) as u64, &mut pages)?;
+    vm::pin_pages(memobj, abi::bytes(entries) as u64, &mut pages)?;
     let (id, r) = TABLE
         .iter()
         .enumerate()
@@ -1054,7 +1054,10 @@ pub fn release(id: u32) {
     // Страницы больше не видны ни одному пути (entries = 0) — теперь можно отпустить.
     r.inner.lock().reset();
     vm::release(memobj);
+    // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
+    let quota = crate::pool::unbind(crate::pool::Kind::Ring, id);
     r.state.store(FREE, Ordering::Release);
+    quota.finish();
 }
 
 /// `RING_ENTER` потоком `tid` процесса `pid`: подать до `to_submit` заявок и ждать, пока

@@ -103,19 +103,28 @@ impl TableStore for PhysStore<'_> {
     }
 }
 
-/// Таблицы после запуска аллокатора кадров: новая таблица — кадр из пула ядра,
-/// доступ — через линейное отображение.
+/// Таблицы после запуска аллокатора кадров: новая таблица — кадр из запаса ядра (`new`) или
+/// из пула программ со списанием с пула процесса (`user`, ADR 057); доступ — через линейное
+/// отображение.
 pub struct FrameStore {
     granule: Granule,
     virt_offset: u64,
+    /// Чей кадр новой таблицы: `frames::KERNEL` или пул программ.
+    pub pool: u16,
     pub count: usize,
 }
 
 impl FrameStore {
     pub fn new(granule: Granule, virt_offset: u64) -> FrameStore {
+        FrameStore::user(granule, virt_offset, crate::frames::KERNEL)
+    }
+
+    /// Таблицы процесса: кадры — с пула `pool`.
+    pub fn user(granule: Granule, virt_offset: u64, pool: u16) -> FrameStore {
         FrameStore {
             granule,
             virt_offset,
+            pool,
             count: 0,
         }
     }
@@ -127,10 +136,11 @@ impl FrameStore {
 
 impl TableStore for FrameStore {
     fn alloc_table(&mut self) -> Option<u64> {
-        let pa = crate::frames::alloc(0, crate::frames::get().kernel_pool).ok()?;
+        let pa = crate::frames::alloc(0, self.pool).ok()?;
         self.count += 1;
         for i in 0..self.granule.entries() {
-            // SAFETY: кадр только что выдан пулу ядра и отображён линейно (RW).
+            // SAFETY: кадр только что выдан (запас ядра или пул программ) и отображён линейно
+            // (RW).
             unsafe { self.entry(pa, i).write_volatile(0) };
         }
         Some(pa)

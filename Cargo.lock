@@ -87,6 +87,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-hog"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+]
+
+[[package]]
 name = "aid-hwgraph"
 version = "0.1.0"
 

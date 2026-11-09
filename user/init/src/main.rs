@@ -43,6 +43,51 @@ fn inspect(h: u64) -> [u64; 4] {
     call1(sys::HANDLE_INSPECT, h)
 }
 
+/// Корневой пул программ (ADR 057) — из стартового сообщения.
+static ROOT_POOL: AtomicU64 = AtomicU64::new(0);
+
+fn pool() -> u64 {
+    ROOT_POOL.load(Ordering::Relaxed)
+}
+
+/// Объект памяти с корневого пула: весь размер оплачен при создании.
+fn memobj(size: u64) -> [u64; 4] {
+    syscall(sys::MEMOBJ_CREATE, [pool(), size, 0, 0])
+}
+
+/// Сведения о пуле: x1 = 0 — лимит, занято, мягкий, пик; `1 + вид` — квота и занято.
+fn pool_info(p: u64, which: u64) -> [u64; 4] {
+    syscall(sys::POOL_INFO, [p, which, 0, 0])
+}
+
+/// Занято денег пула, байт.
+fn pool_used(p: u64) -> u64 {
+    pool_info(p, 0)[2]
+}
+
+/// Дочерний пул с лимитом `limit`, мягким лимитом `soft` и квотами `quota`.
+fn pool_create(parent: u64, limit: u64, soft: u64, quota: &[u32]) -> [u64; 4] {
+    syscall8(
+        sys::POOL_CREATE,
+        [
+            parent,
+            limit,
+            soft,
+            quota.as_ptr() as u64,
+            quota.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    )
+}
+
+/// Пул программы из пакета (`spawn`): 16 МиБ и квоты на её собственные объекты — процесс
+/// (она сама: слотов процессов всего 8), потоки, объекты памяти, IPC и события; дочерних
+/// пулов программам из пакета не нужно.
+const CHILD_LIMIT: u64 = 16 << 20;
+const CHILD_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 8, 16, 8, 8, 8, 4, 4, 4, 4, 4, 0];
+
 /// Счёт проверок; провал печатается сразу, успехи — итогом.
 struct Checks {
     log: u64,
@@ -1038,8 +1083,42 @@ fn spawn(pkg: u64, name: &str, caps: &[u32], sc: u64) -> [u64; 4] {
 }
 
 /// `spawn` с отказом на шаге `fault` (`spawn_fault`; 0 — без отказа): отладочное ядро
-/// откажет там по заказу, release-ядро на заказ ответит `NOT_SUPPORTED`.
+/// откажет там по заказу, release-ядро на заказ ответит `NOT_SUPPORTED`. Программе — свой
+/// дочерний пул (ADR 057): первым из перемещаемых; не запустилась — пул закрывается.
 fn spawn_failing(pkg: u64, name: &str, caps: &[u32], sc: u64, fault: u64) -> [u64; 4] {
+    spawn_with(pkg, name, caps, sc, fault, CHILD_LIMIT, &CHILD_QUOTA)
+}
+
+/// `spawn_failing` с лимитом и квотами пула программы.
+fn spawn_with(
+    pkg: u64,
+    name: &str,
+    caps: &[u32],
+    sc: u64,
+    fault: u64,
+    limit: u64,
+    quota: &[u32],
+) -> [u64; 4] {
+    let mut all = [0u32; aid_abi::SPAWN_CAPS_MAX];
+    if caps.len() >= all.len() {
+        return [Error::InvalidArgs.status() as u64, 0, 0, 0];
+    }
+    let p = pool_create(pool(), limit, 0, quota);
+    if !ok(p) {
+        return p;
+    }
+    let n = caps.len() + 1;
+    all[0] = p[1] as u32;
+    all[1..n].copy_from_slice(caps);
+    let r = spawn_raw(pkg, name, &all[..n], sc, fault);
+    if !ok(r) {
+        close(p[1]);
+    }
+    r
+}
+
+/// `PROCESS_SPAWN` как есть: `caps[0]` — пул процесса.
+fn spawn_raw(pkg: u64, name: &str, caps: &[u32], sc: u64, fault: u64) -> [u64; 4] {
     syscall8(
         sys::PROCESS_SPAWN,
         [
@@ -1456,7 +1535,7 @@ fn ipc_caps_test(
 
     // У получателя нет места: сообщение уходит без capabilities, они у отправителя (объект
     // памяти: лишняя ссылка на него осталась бы в счётчике объектов ядра).
-    let spare = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let spare = new_handle(memobj(vm::ALIGN));
     let fill = echo_call(&mut up, client, LABEL_FILL, 0, 0, [0; 7]);
     let r = echo_call(&mut up, client, LABEL_CAPS, 0, 1, [spare, 0, 0, 0, 0, 0, 0]);
     t.check(
@@ -1656,7 +1735,7 @@ fn exc_handler_leak_test(t: &mut Checks, proc_h: u64) {
         let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
         let child = new_handle(syscall(
             sys::PROCESS_CREATE,
-            [proc_h, name.as_ptr() as u64, name.len() as u64, 0],
+            [pool(), name.as_ptr() as u64, name.len() as u64, 0],
         ));
         released = ep != 0 && child != 0 && ok(syscall(sys::EXCEPTION_SET, [child, ep, 0, 0]));
         close(child);
@@ -1749,7 +1828,7 @@ fn exception_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
                     // Адресное пространство завершённого процесса не меняется (ADR 042):
                     // ссылка держит слот, а не жизнь, и регион, добавленный после разбора,
                     // достался бы новому процессу в том же слоте.
-                    let mo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+                    let mo = new_handle(memobj(vm::ALIGN));
                     let rw = vm::PROT_READ | vm::PROT_WRITE;
                     t.check(
                         "ASPACE_MAP/UNMAP/PROTECT в завершённый процесс — BAD_STATE",
@@ -2107,10 +2186,14 @@ fn vm_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
     const SIZE: u64 = 256 << 10;
     let (rw, r) = (vm::PROT_READ | vm::PROT_WRITE, vm::PROT_READ);
     let va = |n: u64| vm::MAP_BASE + n * (16 << 20);
-    let mo = new_handle(call1(sys::MEMOBJ_CREATE, SIZE));
+    let used = pool_used(pool());
+    let mo = new_handle(memobj(SIZE));
     t.check(
-        "MEMOBJ_CREATE",
-        mo != 0 && call1(sys::MEMOBJ_INFO, mo) == [0, SIZE, 0, 0],
+        "MEMOBJ_CREATE: весь размер оплачен сразу, кадров ещё нет",
+        mo != 0
+            && call1(sys::MEMOBJ_INFO, mo) == [0, SIZE, 0, SIZE]
+            && pool_used(pool()) > used + SIZE
+            && pool_info(pool(), 1 + aid_abi::pool::MEMOBJ as u64)[2] >= 1,
     );
     t.check("ASPACE_MAP", ok(aspace_map(proc_h, mo, va(0), 0, SIZE, rw)));
     t.check("отображение не занимает памяти", committed(mo) == 0);
@@ -2195,10 +2278,11 @@ fn vm_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
         failed_with(aspace_unmap(proc_h, va(4), vm::ALIGN), Error::NotFound),
     );
     t.check(
-        "слишком большой объект",
-        failed_with(call1(sys::MEMOBJ_CREATE, 1 << 40), Error::OutOfRange),
+        "объект больше пула — NO_MEMORY, больше окна отображений — OUT_OF_RANGE",
+        failed_with(memobj(1 << 40), Error::NoMemory)
+            && failed_with(memobj(1 << 47), Error::OutOfRange),
     );
-    let pop = new_handle(call1(sys::MEMOBJ_CREATE, 128 << 10));
+    let pop = new_handle(memobj(128 << 10));
     t.check(
         "POPULATE выделяет сразу",
         ok(aspace_map(
@@ -2212,7 +2296,7 @@ fn vm_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
     );
     // Общая память с процессом shm: init отображает объект в потомка по capability на
     // его процесс, потомок суммирует слова и пишет сумму обратно.
-    let shared = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let shared = new_handle(memobj(vm::ALIGN));
     aspace_map(proc_h, shared, va(6), 0, vm::ALIGN, rw);
     let mut expected = 0u64;
     for i in 0..512usize {
@@ -2236,14 +2320,49 @@ fn vm_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
         "потомок прочёл общую память",
         done.status == 0 && done.w[0] == expected,
     );
-    ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
     t.check(
         "запись потомка видна родителю",
         peek(va(6), 1024) == expected,
     );
+    // Общая память и MANAGE (ADR 057): потомок получает capability на тот же объект без
+    // MANAGE — возврат памяти, фиксация и смена размера ему запрещены, отображение работает.
+    let weak = new_handle(dup(
+        shared,
+        rights::READ | rights::WRITE | rights::MAP | rights::INSPECT | rights::TRANSFER,
+    ));
+    ipc_caps(sys::IPC_REPLY, 0, 0, 0, 1, [weak, 0, 0, 0, 0, 0, 0]);
+    let verdict = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
     t.check(
-        "shm завершился (код 0)",
-        process_code(clock, child, th) == Some(0),
+        "общая память без MANAGE: у получателя DECOMMIT, COMMIT и RESIZE — ACCESS_DENIED, отображение работает",
+        verdict.status == 0 && verdict.w[0] == 1,
+    );
+    // Владелец возвращает память, пока объект отображён в обоих процессах: отображения
+    // сняты у обоих (TLB сброшен), кадры — в пул, деньги — пулу; копия ядра из отображения
+    // потомка — WOULD_FAULT, его прямое обращение — исключение (код −11).
+    // Опустевшая таблица отображения init тоже вернётся пулу (ADR 056) — её учитываем отдельно.
+    let (used, frames0) = (pool_used(pool()), aspace_frames(proc_h));
+    let dec = ok(syscall(sys::MEMOBJ_DECOMMIT, [shared, 0, vm::ALIGN, 0]));
+    let info = call1(sys::MEMOBJ_INFO, shared);
+    let tables = frames0.saturating_sub(aspace_frames(proc_h)) * call1(sys::SYSTEM_INFO, 0)[3];
+    let own_gone = failed_with(
+        syscall(sys::DEBUG_WRITE, [log, va(6), 8, 0]),
+        Error::WouldFault,
+    );
+    ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+    let after = ipc(sys::IPC_RECV, ctl, 0, 0, [0; 7]);
+    ipc(sys::IPC_REPLY, 0, 0, 0, [0; 7]);
+    t.check(
+        "DECOMMIT общей памяти: кадры и деньги вернулись, у владельца и у получателя страниц нет (копия ядра — WOULD_FAULT)",
+        dec && info[2] == 0
+            && info[3] == 0
+            && pool_used(pool()) == used - vm::ALIGN - tables
+            && own_gone
+            && after.status == 0
+            && after.w[0] as i64 == Error::WouldFault.status(),
+    );
+    t.check(
+        "получатель не читает возвращённые кадры: обращение — исключение, процесс завершён (код −11)",
+        process_code(clock, child, th) == Some(-11),
     );
     for (base, len) in [
         (va(1), SIZE),
@@ -2282,7 +2401,7 @@ fn vm_tables_test(t: &mut Checks, log: u64, proc_h: u64) {
     const BASE: u64 = 1 << 40;
     const _: () = assert!(BASE + ROUNDS * STRIDE + vm::ALIGN <= vm::MAP_END);
     let rw = vm::PROT_READ | vm::PROT_WRITE;
-    let mo = new_handle(call1(sys::MEMOBJ_CREATE, 2 * vm::ALIGN));
+    let mo = new_handle(memobj(2 * vm::ALIGN));
     let base = aspace_frames(proc_h);
     t.check("PROCESS_INFO: кадры адресного пространства", mo != 0 && base > 0);
     let (mut grew, mut back, mut data) = (true, true, true);
@@ -2326,11 +2445,469 @@ fn vm_tables_test(t: &mut Checks, log: u64, proc_h: u64) {
     write(log, "память: таблицы страниц возвращаются при снятии регионов");
 }
 
+/// Цена объекта памяти `size` байт при грануле `g`, байт (ADR 057): страницы и узлы индекса —
+/// полного радикс-дерева по `g / 8` записей в узле (на уровне `l` — ⌈страниц / E^l⌉ узлов).
+fn memobj_price(size: u64, g: u64) -> u64 {
+    let (pages, e) = (size / g, g / 8);
+    let (mut n, mut nodes) = (pages, 0);
+    loop {
+        n = n.div_ceil(e);
+        nodes += n;
+        if n <= 1 {
+            break;
+        }
+    }
+    (pages + nodes) * g
+}
+
+/// Квоты дочернего пула: `n` объектов памяти и `pools` дочерних пулов.
+fn quota_of(memobjs: u32, pools: u32) -> [u32; aid_abi::pool::KINDS] {
+    let mut q = [0; aid_abi::pool::KINDS];
+    q[aid_abi::pool::MEMOBJ] = memobjs;
+    q[aid_abi::pool::POOL] = pools;
+    q
+}
+
+fn memobj_in(p: u64, size: u64) -> [u64; 4] {
+    syscall(sys::MEMOBJ_CREATE, [p, size, 0, 0])
+}
+
+/// Занято квоты объектов памяти пула.
+fn memobjs_of(p: u64) -> u64 {
+    pool_info(p, 1 + aid_abi::pool::MEMOBJ as u64)[2]
+}
+
+/// Пулы памяти (7.2, 7.3, ADR 057): объект памяти — только с capability пула и с фиксацией при
+/// создании; дочерний пул вырезан из родителя; жёсткий лимит — `NO_MEMORY` ровно на границе;
+/// освобождение возвращает деньги; квота объектов; мягкий лимит — пакет давления; возврат и
+/// повторная фиксация памяти, смена размера; объект больше прежних 2/32 МиБ; процесс и его
+/// таблицы — с пула; пожиратель упирается в свой лимит, а система продолжает работать.
+fn pool_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64, g: u64) {
+    let root = pool();
+    let price = |size: u64| memobj_price(size, g);
+    let (rw, a) = (vm::PROT_READ | vm::PROT_WRITE, vm::ALIGN);
+    let weak = new_handle(dup(root, rights::INSPECT));
+    t.check(
+        "MEMOBJ_CREATE без capability пула — отказ: дескриптор, тип, право ALLOC, флаги",
+        root != 0
+            && failed_with(memobj_in(0, a), Error::InvalidHandle)
+            && failed_with(memobj_in(log, a), Error::WrongType)
+            && failed_with(memobj_in(weak, a), Error::AccessDenied)
+            && failed_with(syscall(sys::MEMOBJ_CREATE, [root, a, 1, 0]), Error::InvalidArgs),
+    );
+
+    // Дочерний пул вырезан из родителя: его лимит и квоты — сразу траты родителя.
+    let lim = 3 * price(a);
+    let before = pool_used(root);
+    let c = new_handle(pool_create(root, lim, 0, &quota_of(8, 2)));
+    t.check(
+        "POOL_CREATE: лимит и квоты вырезаны у родителя",
+        c != 0
+            && pool_used(root) == before + lim
+            && pool_info(c, 0) == [0, lim, 0, 0]
+            && pool_info(c, 1 + aid_abi::pool::MEMOBJ as u64) == [0, 8, 0, 0]
+            && memobjs_of(root) >= 8,
+    );
+    // Жёсткий лимит: третий объект умещается ровно, больший и четвёртый — NO_MEMORY без
+    // частичных изменений.
+    let m1 = new_handle(memobj_in(c, a));
+    let m2 = new_handle(memobj_in(c, a));
+    let two = pool_used(c);
+    let big_refused = failed_with(memobj_in(c, 2 * a), Error::NoMemory)
+        && pool_used(c) == two
+        && memobjs_of(c) == 2;
+    let m3 = new_handle(memobj_in(c, a));
+    let full = pool_used(c) == lim;
+    let over = failed_with(memobj_in(c, a), Error::NoMemory) && pool_used(c) == lim;
+    t.check(
+        "жёсткий лимит: цена объекта — страницы и узлы индекса, NO_MEMORY ровно на границе, без частичных изменений",
+        m1 != 0 && m2 != 0 && two == 2 * price(a) && big_refused && m3 != 0 && full && over,
+    );
+    for h in [m1, m2, m3] {
+        close(h);
+    }
+    t.check(
+        "освобождение возвращает деньги и квоту (до и после — равны)",
+        pool_used(c) == 0 && memobjs_of(c) == 0,
+    );
+    // Квота объектов.
+    let qp = new_handle(pool_create(root, 8 * price(a), 0, &quota_of(2, 0)));
+    let (o1, o2) = (new_handle(memobj_in(qp, a)), new_handle(memobj_in(qp, a)));
+    let third = failed_with(memobj_in(qp, a), Error::NoResources);
+    close(o1);
+    let o3 = new_handle(memobj_in(qp, a));
+    t.check(
+        "квота объектов пула: сверх квоты — NO_RESOURCES, после закрытия — снова можно",
+        qp != 0 && o1 != 0 && o2 != 0 && third && o3 != 0,
+    );
+    for h in [o2, o3, qp] {
+        close(h);
+    }
+    // Дочерний не больше свободного у родителя.
+    let refused = failed_with(pool_create(c, lim + g, 0, &[]), Error::NoMemory)
+        && failed_with(pool_create(c, g, 0, &quota_of(9, 0)), Error::NoResources)
+        && failed_with(pool_create(c, g, 2 * g, &[]), Error::InvalidArgs)
+        && failed_with(pool_create(weak, g, 0, &[]), Error::AccessDenied)
+        && pool_used(c) == 0;
+    let gc = new_handle(pool_create(c, lim, 0, &[]));
+    let all = gc != 0 && pool_used(c) == lim;
+    close(gc);
+    t.check(
+        "дочерний пул не больше свободного у родителя (деньги, квоты); разбор возвращает деньги родителю",
+        refused && all && pool_used(c) == 0,
+    );
+    close(c);
+    t.check("разобранный пул вернул корню лимит", pool_used(root) == before);
+
+    // Жизнь пула: закрытый дескриптор не разбирает пул, пока им пользуются объект или
+    // процесс, — его лимит не возвращается родителю раньше, чем ушёл последний пользователь.
+    let lp = new_handle(pool_create(root, lim, 0, &quota_of(2, 0)));
+    let lm = new_handle(memobj_in(lp, a));
+    close(lp);
+    let held_by_obj = pool_used(root) == before + lim && call1(sys::MEMOBJ_INFO, lm)[1] == a;
+    close(lm);
+    let freed_obj = pool_used(root) == before;
+    let mut q = quota_of(0, 0);
+    q[aid_abi::pool::PROCESS] = 1;
+    let pp = new_handle(pool_create(root, lim, 0, &q));
+    let pname = b"pooled2";
+    let pproc = new_handle(syscall(
+        sys::PROCESS_CREATE,
+        [pp, pname.as_ptr() as u64, pname.len() as u64, 0],
+    ));
+    close(pp);
+    let held_by_proc = pool_used(root) == before + lim && aspace_frames(pproc) >= 1;
+    close(pproc);
+    t.check(
+        "пул живёт, пока им пользуются: закрытый дескриптор не возвращает лимит родителю, пока жив объект или процесс пула; с последним — возвращает",
+        lp != 0
+            && lm != 0
+            && held_by_obj
+            && freed_obj
+            && pp != 0
+            && pproc != 0
+            && held_by_proc
+            && pool_used(root) == before,
+    );
+
+    // Мягкий лимит: пакет давления порту — при переходе выше, не раньше.
+    let sp = new_handle(pool_create(root, 4 * price(a), 2 * price(a), &quota_of(4, 0)));
+    let port_h = new_handle(call1(sys::PORT_CREATE, 0));
+    let bound = ok(syscall(sys::PORT_BIND, [port_h, sp, 0x57, 0]));
+    let s1 = new_handle(memobj_in(sp, a));
+    let s2 = new_handle(memobj_in(sp, a));
+    let quiet = port_wait(port_h, 2_000_000).0 == Error::TimedOut.status();
+    let s3 = new_handle(memobj_in(sp, a));
+    let (st, key, signals, _, value) = port_wait(port_h, 1_000_000_000);
+    t.check(
+        "мягкий лимит: пакет давления — при переходе выше (не на нём), значение — занятое, КиБ",
+        sp != 0
+            && bound
+            && s1 != 0
+            && s2 != 0
+            && quiet
+            && s3 != 0
+            && st == 0
+            && key == 0x57
+            && signals & port::PRESSURE != 0
+            && u64::from(value) == 3 * price(a) / 1024,
+    );
+    for h in [s1, s2, s3, port_h, sp] {
+        close(h);
+    }
+    // Цель давления не держит порт: порт, созданный процессом пула (его квота держит пул), а
+    // пул — порт, — был бы цикл; закрытый порт разбирается (квота портов вернулась).
+    let ports = pool_info(root, 1 + aid_abi::pool::PORT as u64)[2];
+    let own_port = new_handle(call1(sys::PORT_CREATE, 0));
+    let bound_own = ok(syscall(sys::PORT_BIND, [own_port, root, 0x58, 0]));
+    let counted = pool_info(root, 1 + aid_abi::pool::PORT as u64)[2] == ports + 1;
+    close(own_port);
+    t.check(
+        "цель давления пула не держит порт его же квоты: закрытый порт разобран",
+        own_port != 0
+            && bound_own
+            && counted
+            && pool_info(root, 1 + aid_abi::pool::PORT as u64)[2] == ports,
+    );
+
+    // Возврат памяти и повторная фиксация.
+    let va = vm::MAP_BASE + (24 << 30);
+    let d = new_handle(memobj(4 * a));
+    let mapped = ok(aspace_map(proc_h, d, va, 0, 4 * a, rw));
+    // Каждая страница каждого куска — с кадром.
+    for i in 0..4 {
+        for p in 0..a / g {
+            poke(va + i * a + p * g, 0, 0xd0 + i);
+        }
+    }
+    let used0 = pool_used(root);
+    let i0 = call1(sys::MEMOBJ_INFO, d);
+    let dec = ok(syscall(sys::MEMOBJ_DECOMMIT, [d, a, a, 0]));
+    let i1 = call1(sys::MEMOBJ_INFO, d);
+    let gone = failed_with(
+        syscall(sys::DEBUG_WRITE, [log, va + a, 8, 0]),
+        Error::WouldFault,
+    );
+    let neighbours = peek(va, 0) == 0xd0 && peek(va + 2 * a, 0) == 0xd2 && peek(va + 3 * a, 0) == 0xd3;
+    let again = ok(syscall(sys::MEMOBJ_DECOMMIT, [d, a, a, 0])) && pool_used(root) == used0 - a;
+    t.check(
+        "MEMOBJ_DECOMMIT: кадры и деньги вернулись, отображение снято (копия ядра — WOULD_FAULT), соседи целы, повтор — без изменений",
+        d != 0
+            && mapped
+            && dec
+            && i0[3] == 4 * a
+            && i1[3] == 3 * a
+            && i0[2] == 4 * a
+            && i1[2] == 3 * a
+            && gone
+            && neighbours
+            && again,
+    );
+    let recommit = ok(syscall(sys::MEMOBJ_COMMIT, [d, a, a, 0]));
+    let zero = peek(va + a, 0) == 0;
+    poke(va + a, 0, 0xd1);
+    t.check(
+        "MEMOBJ_COMMIT: снова оплачено, страница нулевая и записываемая",
+        recommit && pool_used(root) == used0 && zero && peek(va + a, 0) == 0xd1,
+    );
+    let ro = new_handle(dup(d, rights::READ | rights::MAP | rights::INSPECT));
+    t.check(
+        "возврат и смена размера — только с MANAGE; диапазон — кратно 64 КиБ и внутри",
+        failed_with(syscall(sys::MEMOBJ_DECOMMIT, [ro, 0, a, 0]), Error::AccessDenied)
+            && failed_with(syscall(sys::MEMOBJ_RESIZE, [ro, a, 0, 0]), Error::AccessDenied)
+            && failed_with(syscall(sys::MEMOBJ_DECOMMIT, [d, 4096, a, 0]), Error::InvalidArgs)
+            && failed_with(syscall(sys::MEMOBJ_DECOMMIT, [d, 3 * a, 2 * a, 0]), Error::OutOfRange)
+            && failed_with(syscall(sys::MEMOBJ_COMMIT, [d, 0, 0, 0]), Error::InvalidArgs),
+    );
+    close(ro);
+    // Смена размера: рост оплачивается, отображённый хвост не отрезается, отрезанный — деньги.
+    // (Снятие отображения возвращает и таблицы init — меряем после него.)
+    let u = pool_used(root);
+    let grown = syscall(sys::MEMOBJ_RESIZE, [d, 8 * a, 0, 0]);
+    let grew = ok(grown) && grown[1] == 8 * a && pool_used(root) == u - price(4 * a) + price(8 * a);
+    let busy = failed_with(syscall(sys::MEMOBJ_RESIZE, [d, 2 * a, 0, 0]), Error::BadState);
+    aspace_unmap(proc_h, va, 4 * a);
+    let u = pool_used(root);
+    let shrunk = syscall(sys::MEMOBJ_RESIZE, [d, 2 * a, 0, 0]);
+    t.check(
+        "MEMOBJ_RESIZE: рост оплачен, отображённый хвост — BAD_STATE, уменьшение вернуло деньги",
+        grew
+            && busy
+            && ok(shrunk)
+            && shrunk[1] == 2 * a
+            && call1(sys::MEMOBJ_INFO, d)[1] == 2 * a
+            && pool_used(root) == u - price(8 * a) + price(2 * a),
+    );
+    let u = pool_used(root);
+    close(d);
+    t.check("закрытие объекта вернуло всё", pool_used(root) == u - price(2 * a));
+    // Закреплённый объект (память кольца) память не возвращает.
+    let rm = new_handle(memobj(a));
+    let ring_h = new_handle(syscall(sys::RING_CREATE, [rm, 4, 0, 0]));
+    t.check(
+        "память кольца закреплена: MEMOBJ_DECOMMIT и уменьшение — BAD_STATE",
+        rm != 0
+            && ring_h != 0
+            && failed_with(syscall(sys::MEMOBJ_DECOMMIT, [rm, 0, a, 0]), Error::BadState),
+    );
+    close(ring_h);
+    close(rm);
+
+    // Большой объект — больше прежнего предела (2 МиБ при 4K, 32 МиБ при 16K): индекс в
+    // несколько уровней.
+    let size = 48u64 << 20;
+    let used1 = pool_used(root);
+    let b = new_handle(memobj(size));
+    let paid = pool_used(root) == used1 + price(size);
+    let bva = vm::MAP_BASE + (26 << 30);
+    let bmap = ok(aspace_map(proc_h, b, bva, 0, size, rw));
+    let marks = [0, size / 2, size - g];
+    for (i, &off) in marks.iter().enumerate() {
+        poke(bva + off, 0, 0xb16 + i as u64);
+    }
+    let read = marks
+        .iter()
+        .enumerate()
+        .all(|(i, &off)| peek(bva + off, 0) == 0xb16 + i as u64);
+    let info = call1(sys::MEMOBJ_INFO, b);
+    let tail = ok(syscall(sys::MEMOBJ_DECOMMIT, [b, size - a, a, 0]))
+        && call1(sys::MEMOBJ_INFO, b)[2] == 2 * g;
+    aspace_unmap(proc_h, bva, size);
+    close(b);
+    t.check(
+        "объект 48 МиБ (больше прежних 2/32 МиБ): оплачен по цене индекса, страницы — по обращению, возврат хвоста; закрытие вернуло деньги",
+        b != 0
+            && paid
+            && bmap
+            && read
+            && info[1] == size
+            && info[2] == 3 * g
+            && tail
+            && pool_used(root) == used1,
+    );
+
+    // Процесс — с пула: таблицы страниц тоже, с жёстким лимитом.
+    let tp = new_handle(pool_create(root, g, 0, &[1]));
+    let name = b"pooled";
+    let tproc = new_handle(syscall(
+        sys::PROCESS_CREATE,
+        [tp, name.as_ptr() as u64, name.len() as u64, 0],
+    ));
+    let one = pool_used(tp) == g;
+    let mo = new_handle(memobj(a));
+    let tables = failed_with(
+        aspace_map(tproc, mo, vm::MAP_BASE, 0, a, rw | vm::POPULATE),
+        Error::NoMemory,
+    ) && pool_used(tp) == g
+        && aspace_frames(tproc) == 1;
+    close(mo);
+    close(tproc);
+    t.check(
+        "PROCESS_CREATE по пулу: корень таблиц — с пула; таблицы сверх лимита — NO_MEMORY без частичных изменений",
+        tp != 0 && tproc != 0 && one && tables,
+    );
+    let tp_dup = new_handle(dup(tp, rights::INSPECT));
+    close(tp);
+    t.check(
+        "процесс разобран — деньги пула вернулись; PROCESS_CREATE и PROCESS_SPAWN без пула — отказ",
+        tp_dup != 0
+            && pool_used(tp_dup) == 0
+            && failed_with(
+                syscall(sys::PROCESS_CREATE, [proc_h, name.as_ptr() as u64, name.len() as u64, 0]),
+                Error::WrongType,
+            )
+            && failed_with(spawn_raw(pkg, "echo", &[], 0, 0), Error::InvalidArgs)
+            && failed_with(spawn_raw(pkg, "echo", &[log as u32], 0, 0), Error::WrongType),
+    );
+    close(tp_dup);
+    close(weak);
+    hog_test(t, log, clock, pkg, g);
+}
+
+/// Пожиратель (`hog`) в пуле почти из всего свободного у корня: тратит деньги и квоты до
+/// отказа; пока он держит всё, ядро (кадры запаса ядра) и init (остаток корня) работают; после
+/// его выхода всё вернулось.
+fn hog_test(t: &mut Checks, log: u64, clock: u64, pkg: u64, g: u64) {
+    let root = pool();
+    let [_, limit, used, _] = pool_info(root, 0);
+    let before = used;
+    let margin = 16u64 << 20;
+    let hog_limit = (limit - used).saturating_sub(margin) / g * g;
+    let mut q = quota_of(128, 0);
+    q[aid_abi::pool::PROCESS] = 1;
+    q[aid_abi::pool::THREAD] = 6;
+    q[aid_abi::pool::ENDPOINT] = 5;
+    let hp = new_handle(pool_create(root, hog_limit, 0, &q));
+    let watch = new_handle(dup(hp, rights::INSPECT));
+    let [_, a, b, _] = call1(sys::CHANNEL_CREATE, 0);
+    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
+    let caps = [hp as u32, child_log as u32, b as u32];
+    let r = spawn_raw(pkg, "hog", &caps, 0, 0);
+    if !ok(r) {
+        t.check("пожиратель запущен", false);
+        for h in [hp, watch, a, b, child_log] {
+            close(h);
+        }
+        return;
+    }
+    let (hproc, hth) = (r[1], r[2]);
+    // Свой процесс (MANAGE) — пожирателю сообщением канала.
+    let me = new_handle(dup(hproc, rights::MANAGE | rights::TRANSFER | rights::INSPECT));
+    let given = me != 0 && ok(ch_write(a, b"me", &[me as u32]));
+    // Отчёт — пакетом порта со сроком (пожиратель мог и умереть — тогда пакет о выходе).
+    let port_h = new_handle(call1(sys::PORT_CREATE, 0));
+    syscall(sys::PORT_BIND, [port_h, a, 1, 0]);
+    syscall(sys::PORT_BIND, [port_h, hproc, 2, 0]);
+    let (st, key, _, _, _) = port_wait(port_h, 60_000_000_000);
+    let mut rep = [0u8; 40];
+    let got = st == 0 && key == 1 && ch_read(a, &mut rep, &mut [], 0)[1] == 40;
+    let w = |i: usize| u64::from_le_bytes(rep[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+    let (code, hlim, hused, eps, threads) = (w(0), w(1), w(2), w(3), w(4));
+    let (mut c, mut u, mut l, mut e, mut th) = ([0u8; 20], [0u8; 20], [0u8; 20], [0u8; 20], [0u8; 20]);
+    write_parts(
+        log,
+        &[
+            "пожиратель: код ",
+            decimal(code, &mut c),
+            ", занято ",
+            decimal(hused >> 10, &mut u),
+            " из ",
+            decimal(hlim >> 10, &mut l),
+            " КиБ; точек входа ",
+            decimal(eps, &mut e),
+            ", потоков ",
+            decimal(threads, &mut th),
+        ],
+    );
+    t.check(
+        "пожиратель упёрся в лимит (NO_MEMORY без частичных изменений) и квоты (точки входа и потоки — ровно по квоте)",
+        given && got && code == 0 && hlim == hog_limit && hused <= hlim && eps == 5 && threads == 5,
+    );
+    // Пока он держит всё: корень — только запас init, ядро и init работают.
+    let [_, rl, ru, _] = pool_info(root, 0);
+    let kernel_ok = {
+        let [st, e0, e1, _] = call1(sys::CHANNEL_CREATE, 0);
+        let ch = st == 0 && ok(ch_write(e0, b"k", &[]));
+        close(e0);
+        close(e1);
+        let mo = new_handle(memobj(1 << 20));
+        let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+        let fine = ch && mo != 0 && ep != 0;
+        close(mo);
+        close(ep);
+        fine
+    };
+    t.check(
+        "пока пожиратель держит всё: у корня — только запас, ядро (каналы — кадры ядра) и init работают",
+        rl - ru <= margin + g && kernel_ok && pool_used(watch) == hused,
+    );
+    ch_write(a, b"go", &[]);
+    // Закрытие его конца канала — тоже пакет (ключ 1); ждём пакета о выходе.
+    let t0 = now(clock);
+    let exited = loop {
+        let (st, key, signals, _, _) = port_wait(port_h, 30_000_000_000);
+        if st == 0 && key == 2 && signals & port::TERMINATED != 0 {
+            break true;
+        }
+        if st != 0 || now(clock).saturating_sub(t0) > 30_000_000_000 {
+            break false;
+        }
+    };
+    t.check(
+        "пожиратель вышел сам (код 0)",
+        exited && process_code(clock, hproc, hth) == Some(0),
+    );
+    for h in [port_h, a, hproc, hth] {
+        close(h);
+    }
+    let left = pool_used(watch);
+    let back = left == 0;
+    close(watch);
+    let (mut x, mut y, mut z) = ([0u8; 20], [0u8; 20], [0u8; 20]);
+    write_parts(
+        log,
+        &[
+            "после пожирателя: в его пуле ",
+            decimal(left, &mut x),
+            " байт, корень ",
+            decimal(pool_used(root), &mut y),
+            " (до — ",
+            decimal(before, &mut z),
+            ")",
+        ],
+    );
+    t.check(
+        "после пожирателя деньги вернулись: его пул пуст, корень — как до",
+        back && pool_used(root) == before,
+    );
+}
+
 /// Сборка процесса в EL0 (8.2): init сам грузит echo через aid-launch — пустой процесс,
 /// объекты памяти под сегменты и стек, релокации, перемещённые capabilities, поток.
 fn launch_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64) {
     let launcher = aid_launch::Launcher {
         own_process: proc_h,
+        pool: pool(),
         package: pkg,
         scratch: vm::MAP_BASE + (1 << 30),
     };
@@ -2475,7 +3052,17 @@ fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
         clock,
         rights::READ | rights::TRANSFER | rights::DUPLICATE,
     ));
-    let [st, proc_h, th, _] = spawn(pkg, "fuzz", &[child_log as u32, child_clock as u32], 0);
+    // Фаззеру — пул пошире (ADR 057): квоты и деньги — не главный предел его покрытия.
+    let quota = [4, 32, 32, 16, 16, 16, 8, 8, 8, 8, 8, 4];
+    let [st, proc_h, th, _] = spawn_with(
+        pkg,
+        "fuzz",
+        &[child_log as u32, child_clock as u32],
+        0,
+        0,
+        32 << 20,
+        &quota,
+    );
     if st != 0 {
         close(child_log);
         close(child_clock);
@@ -2510,11 +3097,11 @@ fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
 
 /// Имя процесса попадает в строки журнала как есть (`@aid:proc-create name=…`, `[имя] …`):
 /// перевод строки, пробел или `=` в нём подделали бы событие или его поля (N2) — отказ.
-fn process_name_test(t: &mut Checks, proc_h: u64) {
+fn process_name_test(t: &mut Checks) {
     for name in [&b"x\n@aid:forged"[..], b"two words", b"x=y"] {
         let [st, child, _, _] = syscall8(
             sys::PROCESS_CREATE,
-            [proc_h, name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0, 0],
+            [pool(), name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0, 0],
         );
         if st == 0 {
             close(child);
@@ -2528,12 +3115,11 @@ fn process_name_test(t: &mut Checks, proc_h: u64) {
 
 /// Не запущенный процесс (ADR 026): его CSpace держат ссылки на него, а не потоки, — ни он
 /// сам, ни его поток не кладутся ни в канал, ни в его же CSpace; концы каналов — можно.
-fn unstarted_nest_test(t: &mut Checks, proc_h: u64) {
+fn unstarted_nest_test(t: &mut Checks) {
     let name = b"empty";
     let [st, child, _, _] = syscall8(
         sys::PROCESS_CREATE,
-        [
-            proc_h,
+        [pool(),
             name.as_ptr() as u64,
             name.len() as u64,
             0,
@@ -3054,7 +3640,7 @@ fn ring_sleep_test(
 /// дескриптор кольца, объект памяти и обёртка.
 fn ring_at(proc_h: u64, base: u64, entries: u32) -> Option<(u64, u64, Ring)> {
     let size = (ring::bytes(entries) as u64).next_multiple_of(vm::ALIGN);
-    let mo = new_handle(call1(sys::MEMOBJ_CREATE, size));
+    let mo = new_handle(memobj(size));
     let rw = vm::PROT_READ | vm::PROT_WRITE;
     if mo == 0 || !ok(aspace_map(proc_h, mo, base, 0, size, rw)) {
         return None;
@@ -3487,7 +4073,7 @@ fn ring_ipc_test(
         return;
     };
     let bufs = vm::MAP_BASE + (15 << 30);
-    let bmo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let bmo = new_handle(memobj(vm::ALIGN));
     let rw = vm::PROT_READ | vm::PROT_WRITE;
     let set = ok(aspace_map(proc_h, bmo, bufs, 0, vm::ALIGN, rw))
         && ok(r.buffers(0, bufs, BUF, 16))
@@ -3936,7 +4522,7 @@ fn ring_ipc_test(
     let grp = ok(r.buffers(3, hole, BUF, 1));
     r.push(&sqe(sys::IPC_RECV, 0, 85, [ep6, 3, 0, 0, 0, 0]));
     r.enter(1, 0, 0);
-    let mo2 = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let mo2 = new_handle(memobj(vm::ALIGN));
     let before = free_slots(clock);
     let st = ipc_caps(sys::IPC_TRY_SEND, ep6, 1, 0, 1, [mo2, 0, 0, 0, 0, 0, 0]).status;
     let failed = r.pop().is_some_and(|c| c.user_data == 85 && c.status < 0);
@@ -4085,8 +4671,8 @@ fn ringcheck_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
     let ctl = new_handle(call1(sys::ENDPOINT_CREATE, 0));
     let size = (ring::bytes(RC_ENTRIES) as u64).next_multiple_of(vm::ALIGN);
     let (child, th) = spawn_ringcheck(pkg, log, ctl, clock);
-    let mo = new_handle(call1(sys::MEMOBJ_CREATE, size));
-    let bufs = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let mo = new_handle(memobj(size));
+    let bufs = new_handle(memobj(vm::ALIGN));
     let rh = new_handle(syscall(sys::RING_CREATE, [mo, u64::from(RC_ENTRIES), 0, 0]));
     let set = child != 0 && ringcheck_setup(ctl, child, RC_CHECK, mo, bufs, rh, 0);
     let report = if set { ringcheck_report(ctl) } else { None };
@@ -4100,14 +4686,14 @@ fn ringcheck_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
     }
 
     // Общее кольцо: init держит свою копию capability, пока процессы меняются.
-    let mo2 = new_handle(call1(sys::MEMOBJ_CREATE, size));
+    let mo2 = new_handle(memobj(size));
     let rh2 = new_handle(syscall(
         sys::RING_CREATE,
         [mo2, u64::from(RC_ENTRIES), 0, 0],
     ));
     let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
     let (a, ath) = spawn_ringcheck(pkg, log, ctl, clock);
-    let bufs_a = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let bufs_a = new_handle(memobj(vm::ALIGN));
     let ring_a = new_handle(dup(rh2, rights::SAME));
     let recv_a = new_handle(dup(ep, rights::READ | rights::TRANSFER));
     let set_a = a != 0 && ringcheck_setup(ctl, a, RC_SHARED_A, mo2, bufs_a, ring_a, recv_a);
@@ -4122,7 +4708,7 @@ fn ringcheck_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
         close(h);
     }
     let (b, bth) = spawn_ringcheck(pkg, log, ctl, clock);
-    let bufs_b = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let bufs_b = new_handle(memobj(vm::ALIGN));
     let ring_b = new_handle(dup(rh2, rights::SAME));
     let set_b = b != 0 && ringcheck_setup(ctl, b, RC_SHARED_B, mo2, bufs_b, ring_b, 0);
     let ready = set_b && {
@@ -4151,7 +4737,7 @@ fn ringcheck_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
 
     // Чужая группа (ADR 042): init — живой владелец группы 0 общего кольца (буферы — в его
     // адресах); второй процесс кольца не может ни заменить её, ни вернуть её буферы.
-    let mo3 = new_handle(call1(sys::MEMOBJ_CREATE, size));
+    let mo3 = new_handle(memobj(size));
     let rh3 = new_handle(syscall(
         sys::RING_CREATE,
         [mo3, u64::from(RC_ENTRIES), 0, 0],
@@ -4163,7 +4749,7 @@ fn ringcheck_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
     )) && ok(syscall(sys::RING_REGISTER, [rh3, 0, clock, 0]));
     let [_, ch_a, ch_b, _] = call1(sys::CHANNEL_CREATE, 0);
     let (f, fth) = spawn_ringcheck(pkg, log, ctl, clock);
-    let bufs_f = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let bufs_f = new_handle(memobj(vm::ALIGN));
     let ring_f = new_handle(dup(rh3, rights::SAME));
     let set_f = f != 0 && ringcheck_setup(ctl, f, RC_FOREIGN, mo3, bufs_f, ring_f, ch_b);
     // Заявка ребёнка поставлена, его группа 1 снята: init заводит группу 1 у себя и пишет в
@@ -4323,7 +4909,7 @@ fn ring_poll_owner_test(
         ring_drop(proc_h, POLL_RING_VA, POLL_RING_ENTRIES, rh, mo);
         return;
     };
-    let bufs = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let bufs = new_handle(memobj(vm::ALIGN));
     let ring_c = new_handle(dup(rh, rights::SAME));
     let sc_c = new_handle(dup(ctl_h, rights::MANAGE | rights::TRANSFER));
     let set = child != 0
@@ -5030,7 +5616,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
                 sys::MEMOBJ_CREATE,
                 ring::LINK,
                 1,
-                [vm::ALIGN, 0, 0, 0, 0, 0],
+                [pool(), vm::ALIGN, 0, 0, 0, 0],
             ),
             sqe(sys::MEMOBJ_INFO, ring::LINK, 2, [res(0, 0), 0, 0, 0, 0, 0]),
             sqe(sys::HANDLE_CLOSE, 0, 3, [res(0, 0), 0, 0, 0, 0, 0]),
@@ -5059,7 +5645,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     );
 
     // Пример 11.4: процесс, код, поток, запуск — одной цепочкой с откатом.
-    let code = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let code = new_handle(memobj(vm::ALIGN));
     let code_va = vm::MAP_BASE + (11 << 30);
     let filled = ok(aspace_map(proc_h, code, code_va, 0, vm::ALIGN, rw)) && {
         for (i, w) in EXIT7.iter().enumerate() {
@@ -5075,7 +5661,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
                 sys::PROCESS_CREATE,
                 lu,
                 10,
-                [proc_h, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+                [pool(), name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
             ),
             sqe(
                 sys::ASPACE_MAP,
@@ -5130,7 +5716,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
                 sys::PROCESS_CREATE,
                 lu,
                 ud,
-                [proc_h, name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
+                [pool(), name.as_ptr() as u64, name.len() as u64, 0, 0, 0],
             ),
             sqe(sys::HANDLE_GIVE, lu, ud + 1, [res(0, 0), e0, 0, 0, 0, 0]),
             sqe(sys::HANDLE_CLOSE, lu, ud + 2, [keep, 0, 0, 0, 0, 0]),
@@ -5162,7 +5748,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
 
     // Отображение в себя: подача, кончившаяся посреди придержанной цепочки, его откатывает,
     // остаток, поданный позже, — CANCELLED; дошедшая до конца цепочка — оставляет.
-    let page = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let page = new_handle(memobj(vm::ALIGN));
     let va = vm::MAP_BASE + (12 << 30);
     let map = sqe(
         sys::ASPACE_MAP,
@@ -5193,7 +5779,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     let (c, n) = chain(
         &mut r,
         &[
-            sqe(sys::MEMOBJ_CREATE, lu, 33, [vm::ALIGN, 0, 0, 0, 0, 0]),
+            sqe(sys::MEMOBJ_CREATE, lu, 33, [pool(), vm::ALIGN, 0, 0, 0, 0]),
             sqe(
                 sys::HANDLE_DUP,
                 ring::LINK,
@@ -5222,8 +5808,8 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     // Откат снимает только своё отображение: регион, снятый и заново отображённый на тот же
     // адрес звеньями без UNDO, для отката чужой (версия региона) и остаётся.
     let (pa, pb) = (
-        new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN)),
-        new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN)),
+        new_handle(memobj(vm::ALIGN)),
+        new_handle(memobj(vm::ALIGN)),
     );
     let va2 = vm::MAP_BASE + (13 << 30);
     let (c, n) = chain(
@@ -5267,7 +5853,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
             sys::MEMOBJ_CREATE,
             ring::UNDO,
             40,
-            [vm::ALIGN, 0, 0, 0, 0, 0],
+            [pool(), vm::ALIGN, 0, 0, 0, 0],
         )],
     );
     let (c2, n2) = chain(
@@ -5280,7 +5866,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     let (c3, n3) = chain(
         &mut r,
         &[
-            sqe(sys::MEMOBJ_CREATE, lu, 43, [vm::ALIGN, 0, 0, 0, 0, 0]),
+            sqe(sys::MEMOBJ_CREATE, lu, 43, [pool(), vm::ALIGN, 0, 0, 0, 0]),
             sqe(sys::NOTIFY_WAIT, ring::LINK, 44, [nh, 0, 0, 0, 0, 0]),
             clock_sqe(clock, 0, 45),
         ],
@@ -5294,7 +5880,7 @@ fn ring_chain_test(t: &mut Checks, clock: u64, proc_h: u64) {
     // В придержанной цепочке звеньев не больше CHAIN_MAX: лишнее — NO_RESOURCES и откат;
     // звенья без UNDO сохраняют свои завершения.
     let mut long = [clock_sqe(clock, ring::LINK, 0); 18];
-    long[0] = sqe(sys::MEMOBJ_CREATE, lu, 50, [vm::ALIGN, 0, 0, 0, 0, 0]);
+    long[0] = sqe(sys::MEMOBJ_CREATE, lu, 50, [pool(), vm::ALIGN, 0, 0, 0, 0]);
     for (i, s) in long.iter_mut().enumerate().skip(1) {
         *s = clock_sqe(clock, if i < 17 { ring::LINK } else { 0 }, 50 + i as u64);
     }
@@ -5342,7 +5928,7 @@ fn ring_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64) {
     let rw = vm::PROT_READ | vm::PROT_WRITE;
     let base = vm::MAP_BASE + (2 << 30);
     let size = (ring::bytes(ENTRIES) as u64).next_multiple_of(vm::ALIGN);
-    let mo = new_handle(call1(sys::MEMOBJ_CREATE, size));
+    let mo = new_handle(memobj(size));
     t.check(
         "кольцо: объект памяти отображён",
         mo != 0 && ok(aspace_map(proc_h, mo, base, 0, size, rw)),
@@ -5701,7 +6287,7 @@ fn ring_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64) {
     let sys32 = (now(clock) - t0) / ROUNDS;
 
     // Кольцо разобрано под ждущим потоком: поток получает PEER_CLOSED.
-    let mo2 = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let mo2 = new_handle(memobj(vm::ALIGN));
     let r2 = new_handle(syscall(sys::RING_CREATE, [mo2, 1, 0, 0]));
     let th = new_handle(syscall(
         sys::THREAD_CREATE,
@@ -5759,8 +6345,8 @@ fn multishot_test(t: &mut Checks, log: u64, proc_h: u64) {
     let base = vm::MAP_BASE + (3 << 30);
     let bufs = base + (64 << 20);
     let size = (ring::bytes(ENTRIES) as u64).next_multiple_of(vm::ALIGN);
-    let mo = new_handle(call1(sys::MEMOBJ_CREATE, size));
-    let bmo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let mo = new_handle(memobj(size));
+    let bmo = new_handle(memobj(vm::ALIGN));
     let mapped = ok(aspace_map(proc_h, mo, base, 0, size, rw))
         && ok(aspace_map(proc_h, bmo, bufs, 0, vm::ALIGN, rw));
     let rh = new_handle(syscall(sys::RING_CREATE, [mo, u64::from(ENTRIES), 0, 0]));
@@ -6337,7 +6923,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
         "MMIO_REGION: у edu BAR0 на 1 МиБ, BAR1 нет",
         bar0 != 0 && size0 == 1 << 20 && size1 == 0,
     );
-    let mo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let mo = new_handle(memobj(vm::ALIGN));
     let va = vm::MAP_BASE + (14 << 30);
     let mapped = ok(aspace_map(proc_h, mo, va, 0, vm::ALIGN, rw));
     let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
@@ -6457,7 +7043,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
     // ядра): объект остаётся за доменом (отображений на одно больше), новые отображения —
     // BAD_STATE; снимет его разбор домена (сверка memobjs=0 в конце работы init).
     const IOVA_ROLLBACK: u64 = 0x40_0000;
-    let mo2 = new_handle(call1(sys::MEMOBJ_CREATE, 2 * vm::ALIGN));
+    let mo2 = new_handle(memobj(2 * vm::ALIGN));
     let maps = info()[3];
     let r = syscall8(
         sys::DMA_MAP,
@@ -6602,7 +7188,7 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
     let Some((m, irq)) = first else {
         return;
     };
-    let mo = new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN));
+    let mo = new_handle(memobj(vm::ALIGN));
     if all {
         let [st, pa, _, _] = syscall(sys::DMA_ADDR, [dma, mo, 0, m]);
         let [_, pa2, _, _] = syscall(sys::DMA_ADDR, [dma, mo, 0x123, m]);
@@ -6862,7 +7448,7 @@ fn start_driver(
 ) -> Option<Driver> {
     let queues = needs_queues(name);
     let memory = if queues {
-        new_handle(call1(sys::MEMOBJ_CREATE, vm::ALIGN))
+        new_handle(memobj(vm::ALIGN))
     } else {
         0
     };
@@ -7388,8 +7974,8 @@ fn block_service_test(
         blk_failed(call(blk_rq(blk::READ, 2, 0, 1, 0)), Error::BadState),
     );
     let rw = vm::PROT_READ | vm::PROT_WRITE;
-    let window = new_handle(call1(sys::MEMOBJ_CREATE, BLK_WINDOW));
-    let second = new_handle(call1(sys::MEMOBJ_CREATE, BLK_WINDOW));
+    let window = new_handle(memobj(BLK_WINDOW));
+    let second = new_handle(memobj(BLK_WINDOW));
     let mapped = ok(aspace_map(proc_h, window, BLK_VA, 0, BLK_WINDOW, rw))
         && ok(aspace_map(proc_h, second, BLK_VA2, 0, BLK_WINDOW, rw));
     t.check("окна отображены", mapped);
@@ -7598,6 +8184,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         exit(91)
     };
     let proc_h = u64::from(info.find(obj::PROCESS).unwrap_or(0));
+    ROOT_POOL.store(u64::from(info.find(obj::POOL).unwrap_or(0)), Ordering::Relaxed);
     let (log, clock, topo) = (u64::from(log), u64::from(clock), u64::from(topo));
     if service_requested() {
         let h = |kind| u64::from(info.find(kind).unwrap_or(0));
@@ -7688,7 +8275,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0
             && feats & features::TRACE != 0
-            && feats & features::CONSOLE != 0,
+            && feats & features::CONSOLE != 0
+            && feats & features::POOLS != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);
@@ -7892,6 +8480,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     exc_handler_leak_test(&mut t, proc_h);
     vm_test(&mut t, log, clock, proc_h, pkg_h);
     vm_tables_test(&mut t, log, proc_h);
+    pool_test(&mut t, log, clock, proc_h, pkg_h, granule);
     launch_test(&mut t, log, clock, proc_h, pkg_h);
     channel_test(&mut t, log, clock, proc_h, pkg_h);
     events_test(&mut t, log, clock);
@@ -7912,8 +8501,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ring_submit_bound_test(&mut t, clock, proc_h, ctl_h, online, main_core);
     port_test(&mut t, proc_h, pkg_h);
     channel_cycle_test(&mut t, proc_h);
-    unstarted_nest_test(&mut t, proc_h);
-    process_name_test(&mut t, proc_h);
+    unstarted_nest_test(&mut t);
+    process_name_test(&mut t);
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
     device_test(&mut t, log, devs_h, dma_h);

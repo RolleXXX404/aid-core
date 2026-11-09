@@ -215,13 +215,13 @@ fn publish(b: &Buf, core: usize, field: usize, f: impl FnOnce(&AtomicU64)) {
 /// После MMU и пулов кадров, до запуска вторичных ЦП-ядер.
 pub fn init() {
     let cores = smp::table().count.clamp(1, MAX_CORES);
-    let max = MAX_BYTES.min(vm::max_bytes() as usize);
+    let max = MAX_BYTES;
     let Some(layout) = Layout::fit(cores, max) else {
         kprintln!("@aid:trace-init result=no_space cores={cores}");
         return;
     };
     let size = layout.size() as u64;
-    let id = match vm::create(size) {
+    let id = match vm::create(crate::pool::NONE, size) {
         Ok(id) => id,
         Err(e) => {
             kprintln!("@aid:trace-init result=error error={}", e.name());

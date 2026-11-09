@@ -97,7 +97,10 @@ pub fn release(id: u32) -> Option<Target> {
         drop_entry(id, core::mem::take(&mut *entry));
     }
     let target = t.target.lock().take();
+    // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
+    let quota = crate::pool::unbind(crate::pool::Kind::Timer, id);
     t.state.store(FREE, Ordering::Release);
+    quota.finish();
     target
 }
 

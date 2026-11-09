@@ -35,9 +35,24 @@ impl KernelObjects {
         }
     }
 
-    /// Новый отзыватель с одной ссылкой — на capability, которую положит вызывающий.
-    pub fn create_revoker(&mut self) -> Option<u32> {
-        self.revokers.create()
+    /// Новый отзыватель с одной ссылкой — на capability, которую положит вызывающий; в квоте
+    /// пула `pool` (процесса-создателя, ADR 057): квоты нет — `None`.
+    pub fn create_revoker(&mut self, pool: u16) -> Option<u32> {
+        crate::pool::take(pool, crate::pool::Kind::Revoker).ok()?;
+        let id = self.revokers.create();
+        match id {
+            Some(id) => crate::pool::bind(crate::pool::Kind::Revoker, id, pool),
+            None => crate::pool::untake(pool, crate::pool::Kind::Revoker),
+        }
+        id
+    }
+
+    fn release_revoker(&mut self, id: u32) {
+        // Слот свободен уже внутри `release` (под этой же таблицей — нового владельца ещё нет):
+        // владелец и квота — сразу после.
+        if self.revokers.release(id) {
+            crate::pool::unbind(crate::pool::Kind::Revoker, id).finish();
+        }
     }
 
     pub fn revoke(&mut self, id: u32) -> bool {
@@ -59,7 +74,7 @@ impl Objects for KernelObjects {
 
     fn release(&mut self, obj: ObjRef) {
         match obj.kind {
-            ObjKind::Revoker => self.revokers.release(obj.id),
+            ObjKind::Revoker => self.release_revoker(obj.id),
             _ => release_object(obj),
         }
     }
@@ -105,6 +120,7 @@ pub fn retain_object(obj: ObjRef) {
         ObjKind::Ring => ring::retain(obj.id),
         ObjKind::DmaDomain => crate::dma::retain(obj.id),
         ObjKind::Port => crate::port::retain(obj.id),
+        ObjKind::Pool => crate::pool::retain(obj.id),
         _ => {}
     }
 }
@@ -128,6 +144,7 @@ fn release_object(obj: ObjRef) {
         ObjKind::Ring => ring::release(obj.id),
         ObjKind::DmaDomain => crate::dma::release(obj.id),
         ObjKind::Port => crate::port::release(obj.id),
+        ObjKind::Pool => crate::pool::release(obj.id),
         _ => {}
     }
 }
