@@ -7,6 +7,10 @@
 //! `iommu-map-mask` и `msi-map-mask` из DT — функции PCI с общим StreamID и DeviceID в QEMU).
 //! Отладочное ядро ещё: `aid.spi_alias=<k>` (устройству k — SPI устройства k − 1, AUD2-01) и
 //! `aid.smp_delay=<i>` (вход ЦП-ядра i позже срока ожидания, AUD2-03).
+//! Журнал ядра: `aid.klog=<КиБ>` (кольцо `LOG_READ`, ADR 060; 16 … 16384, по умолчанию 256).
+//! Аварийная сводка: `aid.dump=sys,cpu,mem,obj,proc,thread,pool,irq,dev|all|off` (по умолчанию
+//! all). Самопроверки сводки: `diagbusy`, `diagabort`. Сторож пользовательской среды:
+//! `aid.wdog=<с>|off` (только режим службы, по умолчанию 60 с).
 //! Чужие параметры (например, для Linux) пропускаются.
 #![forbid(unsafe_code)]
 
@@ -39,6 +43,11 @@ pub const SELFTEST_LOCKRANK: u32 = 1 << 13;
 pub const SELFTEST_DEADLOCK: u32 = 1 << 14;
 /// memcpy и memset ядра (arch/mem.S) против эталона на всех сдвигах и длинах (AID Labs H22).
 pub const SELFTEST_MEM: u32 = 1 << 15;
+/// ЦП-ядро 1 держит блокировку кадров, загрузочное паникует: аварийная сводка не виснет, занятые
+/// разделы — BUSY, ЦП-ядро 1 — не ответило на «стоп» (ADR 060, кейс `deadlock-diag`).
+pub const SELFTEST_DIAGBUSY: u32 = 1 << 16;
+/// Паника посреди аварийной сводки: сводка брошена, отчёт доходит до итога (ADR 060).
+pub const SELFTEST_DIAGABORT: u32 = 1 << 17;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -54,7 +63,9 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PORTS
     | SELFTEST_LOCKRANK
     | SELFTEST_DEADLOCK
-    | SELFTEST_MEM;
+    | SELFTEST_MEM
+    | SELFTEST_DIAGBUSY
+    | SELFTEST_DIAGABORT;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 = SELFTEST_BRK
     | SELFTEST_FRAMES
@@ -93,6 +104,20 @@ static SMP_DELAY: AtomicU32 = AtomicU32::new(0);
 static PAUSE_S: AtomicU32 = AtomicU32::new(0);
 /// `aid.qr=1`: в конце работы журнал — QR-кодами на экране (ADR 049).
 static QR_LOG: AtomicU32 = AtomicU32::new(0);
+/// `aid.dump=…`: разделы аварийной сводки — бит `DUMP_SET` и маска `aid_abi::diag` (без бита —
+/// все разделы).
+static DUMP: AtomicU32 = AtomicU32::new(0);
+const DUMP_SET: u32 = 1 << 31;
+/// `aid.klog=<КиБ>`: размер кольца журнала ядра (0 — по умолчанию, `KLOG_DEFAULT_KIB`).
+static KLOG_KIB: AtomicU32 = AtomicU32::new(0);
+const KLOG_DEFAULT_KIB: u32 = 256;
+const KLOG_MIN_KIB: u32 = 16;
+const KLOG_MAX_KIB: u32 = 16 << 10;
+/// `aid.wdog=<с>|off`: срок сторожа пользовательской среды (0 — по умолчанию, `WDOG_OFF` — выключен).
+static WDOG_S: AtomicU32 = AtomicU32::new(0);
+const WDOG_OFF: u32 = u32::MAX;
+const WDOG_DEFAULT_S: u32 = 60;
+const WDOG_MAX_S: u32 = 86_400;
 /// Предел `aid.pause`: машина не висит дольше двух минут.
 const PAUSE_MAX_S: u32 = 120;
 
@@ -134,6 +159,8 @@ pub fn parse(args: &str) {
                         "lockrank" => SELFTEST_LOCKRANK,
                         "deadlock" => SELFTEST_DEADLOCK,
                         "mem" => SELFTEST_MEM,
+                        "diagbusy" => SELFTEST_DIAGBUSY,
+                        "diagabort" => SELFTEST_DIAGABORT,
                         "none" | "" => 0,
                         other => {
                             kprintln!("Предупреждение: неизвестная самопроверка «{other}»");
@@ -179,6 +206,33 @@ pub fn parse(args: &str) {
                 Err(_) => kprintln!("Предупреждение: aid.smp_delay «{value}» — не номер ЦП-ядра"),
             },
             "aid.qr" => QR_LOG.store(u32::from(value == "1"), Ordering::Relaxed),
+            "aid.dump" => {
+                let mut mask = 0u32;
+                for name in value.split(',') {
+                    mask |= match name {
+                        "all" => aid_abi::diag::ALL as u32,
+                        "off" | "none" | "" => 0,
+                        "objs" => aid_abi::diag::bit(aid_abi::diag::OBJ) as u32,
+                        other => match aid_diag::section::by_name(other) {
+                            Some(s) => aid_abi::diag::bit(s.kind) as u32,
+                            None => {
+                                kprintln!("Предупреждение: неизвестный раздел сводки «{other}»");
+                                0
+                            }
+                        },
+                    };
+                }
+                DUMP.store(DUMP_SET | mask, Ordering::Relaxed);
+            }
+            "aid.wdog" if value == "off" => WDOG_S.store(WDOG_OFF, Ordering::Relaxed),
+            "aid.wdog" => match value.parse::<u32>() {
+                Ok(s) if s > 0 => WDOG_S.store(s.min(WDOG_MAX_S), Ordering::Relaxed),
+                _ => kprintln!("Предупреждение: aid.wdog «{value}» — не число секунд (1 и больше) и не off"),
+            },
+            "aid.klog" => match value.parse::<u32>() {
+                Ok(k) => KLOG_KIB.store(k, Ordering::Relaxed),
+                Err(_) => kprintln!("Предупреждение: aid.klog «{value}» — не число КиБ"),
+            },
             "aid.pause" => match value.parse::<u32>() {
                 Ok(s) => PAUSE_S.store(s.min(PAUSE_MAX_S), Ordering::Relaxed),
                 Err(_) => kprintln!("Предупреждение: пауза «{value}» — не число секунд"),
@@ -239,6 +293,40 @@ pub fn smp_delay() -> Option<usize> {
 /// выключением (на плате без UART журнал виден только на экране).
 pub fn end_pause_s() -> u32 {
     PAUSE_S.load(Ordering::Relaxed)
+}
+
+/// `aid.dump=sys,cpu,mem,obj,proc,thread,pool,irq,dev|all|off`: маска разделов аварийной сводки
+/// (`aid_abi::diag`); по умолчанию — все.
+pub fn dump_mask() -> u64 {
+    let d = DUMP.load(Ordering::Relaxed);
+    if d & DUMP_SET == 0 {
+        aid_abi::diag::ALL
+    } else {
+        u64::from(d & !DUMP_SET)
+    }
+}
+
+/// `aid.klog=<КиБ>`: байт кольца журнала ядра — степень двойки в пределах 16 КиБ … 16 МиБ
+/// (иное значение — вниз до степени двойки, в пределы; по умолчанию 256 КиБ).
+pub fn klog_bytes() -> usize {
+    let k = match KLOG_KIB.load(Ordering::Relaxed) {
+        0 => KLOG_DEFAULT_KIB,
+        k => k.clamp(KLOG_MIN_KIB, KLOG_MAX_KIB),
+    };
+    (1usize << k.ilog2()) << 10
+}
+
+/// Срок сторожа пользовательской среды, с: только в режиме службы, `aid.wdog=<с>` (по умолчанию
+/// 60); `aid.wdog=off` и режим проверок — `None`.
+pub fn user_watchdog_s() -> Option<u32> {
+    if !service_mode() {
+        return None;
+    }
+    match WDOG_S.load(Ordering::Relaxed) {
+        WDOG_OFF => None,
+        0 => Some(WDOG_DEFAULT_S),
+        s => Some(s),
+    }
 }
 
 /// `aid.qr=1`: показать журнал QR-кодами в конце работы.

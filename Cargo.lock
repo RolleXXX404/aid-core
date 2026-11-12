@@ -53,6 +53,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-diag"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-mutfuzz",
+]
+
+[[package]]
 name = "aid-echo"
 version = "0.1.0"
 dependencies = [
@@ -70,6 +78,9 @@ dependencies = [
 [[package]]
 name = "aid-fbcon"
 version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
 
 [[package]]
 name = "aid-fdt"
@@ -103,6 +114,7 @@ name = "aid-init"
 version = "0.1.0"
 dependencies = [
  "aid-abi",
+ "aid-diag",
  "aid-launch",
  "aid-sys",
  "aid-trace",
@@ -133,6 +145,7 @@ dependencies = [
  "aid-bootinfo",
  "aid-bootpkg",
  "aid-cap",
+ "aid-diag",
  "aid-elf",
  "aid-fbcon",
  "aid-fdt",
@@ -207,6 +220,9 @@ dependencies = [
 [[package]]
 name = "aid-term"
 version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
 
 [[package]]
 name = "aid-time"
@@ -255,5 +271,6 @@ version = "0.1.0"
 dependencies = [
  "aid-abi",
  "aid-bootpkg",
+ "aid-diag",
  "aid-hwgraph",
 ]

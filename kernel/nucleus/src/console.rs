@@ -42,8 +42,8 @@ static FB_WIDTH: AtomicU32 = AtomicU32::new(0);
 static FB_HEIGHT: AtomicU32 = AtomicU32::new(0);
 static FB_COLS: AtomicU32 = AtomicU32::new(0);
 static FB_ROWS: AtomicU32 = AtomicU32::new(0);
-static FB_COL: AtomicU32 = AtomicU32::new(0);
-static FB_ROW: AtomicU32 = AtomicU32::new(0);
+/// Состояние экрана (`aid_fbcon::Term::to_bits`): позиция и разбор последовательностей.
+static FB_TERM: AtomicU64 = AtomicU64::new(0);
 /// Цвет знака: серо-белый — одинаков в RGBX и BGRX.
 const FB_INK: u32 = 0x00d0_d0d0;
 /// Буфер журнала (заголовок `memlog`): до MMU — физический адрес, после — окно ядра; 0 — нет.
@@ -60,6 +60,9 @@ const LOCK_SPINS: u32 = 10_000_000;
 /// Драйвер консоли оставил в UART незаконченную строку (`el0_write`, ADR 054): строка ядра
 /// начнётся с перевода строки. Меняется под блокировкой консоли.
 static EL0_MID_LINE: AtomicBool = AtomicBool::new(false);
+/// Защита строк журнала от вывода драйвера консоли (`aid_fbcon::Guard::to_bits`, Н1 в ADR 059):
+/// где его строка для разбора журнала. Меняется под блокировкой консоли.
+static GUARD: AtomicU32 = AtomicU32::new(0);
 
 /// Подключить PL011. Скорость уже настроила прошивка (как earlycon в Linux),
 /// поэтому делитель и формат кадра не трогаем.
@@ -80,8 +83,7 @@ pub fn init_fb(fb: &aid_bootinfo::Framebuffer) {
     FB_COLS.store(screen.cols, Ordering::Relaxed);
     FB_ROWS.store(screen.rows, Ordering::Relaxed);
     let at = aid_fbcon::start(screen, &mut |x, y, on| fb_put(base, stride, x, y, on));
-    FB_COL.store(at.col, Ordering::Relaxed);
-    FB_ROW.store(at.row, Ordering::Relaxed);
+    FB_TERM.store(aid_fbcon::Term::at(at).to_bits(), Ordering::Relaxed);
     FB_BASE.store(base, Ordering::Relaxed);
 }
 
@@ -90,6 +92,21 @@ pub fn move_fb(va: usize) {
     if FB_BASE.load(Ordering::Relaxed) != 0 {
         FB_BASE.store(va, Ordering::Relaxed);
     }
+}
+
+/// Режим службы (В6, ADR 059): экран не показывает машинные строки `@aid:` — они для aidctl и
+/// разбора журнала, в порт, журнал в ОЗУ и QR идут как прежде. Ответ — экран есть.
+pub fn quiet_screen() -> bool {
+    let mut on = false;
+    locked(|| {
+        if FB_BASE.load(Ordering::Relaxed) != 0 {
+            let mut term = aid_fbcon::Term::from_bits(FB_TERM.load(Ordering::Relaxed));
+            term.quiet = true;
+            FB_TERM.store(term.to_bits(), Ordering::Relaxed);
+            on = true;
+        }
+    });
+    on
 }
 
 /// Размер экрана в пикселях, если консоль на кадровом буфере есть.
@@ -104,19 +121,21 @@ pub fn fb_screen() -> Option<(u32, u32)> {
         .then(|| (FB_COLS.load(Ordering::Relaxed), FB_ROWS.load(Ordering::Relaxed)))
 }
 
-fn fb_write(base: usize, s: &str) {
+/// Текст на экран: ядра или программы (`program`: `@` в первом столбце — `\@`).
+fn fb_write(base: usize, s: &str, program: bool) {
     let stride = FB_STRIDE.load(Ordering::Relaxed) as usize;
     let screen = aid_fbcon::Screen {
         cols: FB_COLS.load(Ordering::Relaxed),
         rows: FB_ROWS.load(Ordering::Relaxed),
     };
-    let at = aid_fbcon::Cursor {
-        col: FB_COL.load(Ordering::Relaxed),
-        row: FB_ROW.load(Ordering::Relaxed),
-    };
-    let at = aid_fbcon::write(screen, at, s, &mut |x, y, on| fb_put(base, stride, x, y, on));
-    FB_COL.store(at.col, Ordering::Relaxed);
-    FB_ROW.store(at.row, Ordering::Relaxed);
+    let mut term = aid_fbcon::Term::from_bits(FB_TERM.load(Ordering::Relaxed));
+    let put = &mut |x, y, on| fb_put(base, stride, x, y, on);
+    if program {
+        aid_fbcon::write_program(screen, &mut term, s, put);
+    } else {
+        aid_fbcon::write(screen, &mut term, s, put);
+    }
+    FB_TERM.store(term.to_bits(), Ordering::Relaxed);
     // После MMU буфер отображён с объединением записей (Normal-NC): дотолкать их до экрана.
     arch::store_barrier();
 }
@@ -336,6 +355,11 @@ pub fn enable_lock() {
     LOCK_ENABLED.store(true, Ordering::Release);
 }
 
+/// MMU включён и блокировка консоли работает: RMW-атомики (CAS, `try_lock`) разрешены.
+pub fn lock_enabled() -> bool {
+    LOCK_ENABLED.load(Ordering::Acquire)
+}
+
 /// Отдать консоль текущему ЦП-ядру до конца работы (конец работы, паника, сторож): вывод
 /// остальных отбрасывается. Без RMW — годится и до MMU.
 pub fn freeze() {
@@ -343,63 +367,127 @@ pub fn freeze() {
 }
 
 /// Строка ядра — с начала строки порта: драйвер консоли мог оставить свою незаконченной
-/// (приглашение оболочки ждёт ввода). Под блокировкой консоли.
+/// (приглашение оболочки ждёт ввода). Дальше его вывод — снова с начала строки (`Guard`). Под
+/// блокировкой консоли.
 fn start_kernel_line() {
     // Без RMW: печать бывает и до MMU (память Device, CLAUDE.md); под блокировкой — гонки нет.
+    if GUARD.load(Ordering::Relaxed) != 0 {
+        let mut g = aid_fbcon::Guard::from_bits(GUARD.load(Ordering::Relaxed));
+        g.kernel_line();
+        GUARD.store(g.to_bits(), Ordering::Relaxed);
+    }
     if EL0_MID_LINE.load(Ordering::Relaxed) {
         EL0_MID_LINE.store(false, Ordering::Relaxed);
         let _ = Console.write_str("\n");
     }
 }
 
-/// Напечатать одним куском под блокировкой (если она включена).
+/// Напечатать одним куском под блокировкой (если она включена); готовые строки — сначала в
+/// журнал ядра (`klog`, ADR 060).
 pub fn write_fmt(args: fmt::Arguments<'_>) {
     locked(|| {
         start_kernel_line();
-        let _ = Console.write_fmt(args);
+        crate::klog::tee(crate::klog::Source::KERNEL, args);
     });
+}
+
+/// Строка журнала от `source` (`DEBUG_WRITE`: процесс), как `write_fmt`; ответ — сколько
+/// наносекунд она печаталась под блокировкой консоли (ожидание блокировки — чужой вывод — не в
+/// счёт): цена для доли консоли процесса (ADR 059).
+pub fn write_fmt_from(source: crate::klog::Source, args: fmt::Arguments<'_>) -> u64 {
+    let mut busy = 0;
+    locked(|| {
+        let t0 = crate::timer::now_ns();
+        start_kernel_line();
+        crate::klog::tee(source, args);
+        busy = crate::timer::now_ns().saturating_sub(t0);
+    });
+    busy
+}
+
+/// Консоль отдана завершающему ЦП-ядру (`freeze`): конец работы или паника.
+pub fn frozen() -> bool {
+    OWNER.load(Ordering::Relaxed) != 0
 }
 
 /// Вывод драйвера консоли в UART (`CONSOLE_WRITE`, ADR 054): под той же блокировкой, что и
-/// строки журнала ядра, — кусок драйвера и строка ядра не перемешиваются. Байты уже готовы к
-/// порту (`aid_term::Output`: `@` в начале строки экранирован — строку `@aid:` не подделать).
-/// Передано байт; порт не передаёт или консоль отдана завершающему ЦП-ядру — 0.
-pub fn el0_write(bytes: &[u8]) -> usize {
+/// строки журнала ядра, — кусок драйвера и строка ядра не перемешиваются. Строки журнала ядро
+/// защищает само, драйверу не доверяя (Н1, ADR 059): перед `@`, с которого вывод начал бы
+/// строку для разбора журнала, — `\` (посреди последовательности — сначала её закрытие ST),
+/// последовательность, не законченная к концу куска, закрывается ST (`aid_fbcon::Guard`). Ответ —
+/// (передано байт программы, вставлено байт ядром); порт не передаёт или консоль отдана
+/// завершающему ЦП-ядру — передано 0.
+pub fn el0_write(bytes: &[u8]) -> (usize, usize) {
     let base = PL011_BASE.load(Ordering::Relaxed);
     if base == 0 || bytes.is_empty() {
-        return 0;
+        return (0, 0);
     }
-    let mut sent = 0;
+    let mut out = (0, 0);
     locked(|| {
-        for &b in bytes {
-            putc(base, b);
-        }
-        // Копия — в журнал в ОЗУ и на экран (журнал с платы — копия вывода в порт: QR,
-        // `LOG.TXT`; на плате без UART сеанс оболочки виден на HDMI): без `\r`, неполный знак
-        // UTF-8 на границе куска — «?».
+        let mut g = aid_fbcon::Guard::from_bits(GUARD.load(Ordering::Relaxed));
+        let mut added = 0;
         for chunk in bytes.utf8_chunks() {
-            for part in chunk.valid().split('\r') {
-                mirror(part);
+            let text = chunk.valid();
+            let mut from = 0;
+            for (i, c) in text.char_indices() {
+                let insert = g.escape(c);
+                if !insert.is_empty() {
+                    el0_emit(base, &text[from..i]);
+                    el0_emit(base, insert);
+                    added += insert.len();
+                    from = i;
+                }
             }
+            el0_emit(base, &text[from..]);
             if !chunk.invalid().is_empty() {
-                mirror("?");
+                // Неверный или оборванный концом куска знак: в порт — как есть (терминал соберёт
+                // знак, разрезанный между кусками), в копии — «?».
+                g.opaque(chunk.invalid());
+                for &b in chunk.invalid() {
+                    putc(base, b);
+                }
+                mirror_program("?");
             }
         }
-        EL0_MID_LINE.store(bytes.last() != Some(&b'\n'), Ordering::Relaxed);
-        sent = if STALLS.load(Ordering::Relaxed) >= DEAD_AFTER { 0 } else { bytes.len() };
+        let close = g.finish();
+        if !close.is_empty() {
+            el0_emit(base, close);
+            added += close.len();
+        }
+        GUARD.store(g.to_bits(), Ordering::Relaxed);
+        // Перевод строки внутри закрытой последовательности терминал мог пропустить.
+        EL0_MID_LINE.store(!close.is_empty() || bytes.last() != Some(&b'\n'), Ordering::Relaxed);
+        let sent = if STALLS.load(Ordering::Relaxed) >= DEAD_AFTER { 0 } else { bytes.len() };
+        out = (sent, added);
     });
-    sent
+    out
 }
 
-/// Текст в журнал в ОЗУ и на экран (без UART: туда вывод драйвера уже ушёл).
-fn mirror(s: &str) {
+/// Текст драйвера консоли: в порт — как есть, копия — в журнал в ОЗУ и на экран (журнал с
+/// платы — копия вывода в порт: QR, `LOG.TXT`; на плате без UART сеанс оболочки виден на HDMI),
+/// без `\r`.
+fn el0_emit(base: usize, s: &str) {
+    for b in s.bytes() {
+        putc(base, b);
+    }
+    for part in s.split('\r') {
+        mirror_program(part);
+    }
+}
+
+/// Текст программы в журнал в ОЗУ и на экран (без UART: туда вывод драйвера уже ушёл); на
+/// экране `@` в первом столбце — `\@` (`aid_fbcon::write_program`).
+fn mirror_program(s: &str) {
+    if s.is_empty() {
+        return;
+    }
     let log = MEMLOG.load(Ordering::Relaxed);
     if log != 0 {
         memlog_append(log, s);
     }
     let fb = FB_BASE.load(Ordering::Relaxed);
     if fb != 0 {
-        fb_write(fb, s);
+        fb_write(fb, s, true);
     }
 }
 
@@ -457,7 +545,7 @@ impl Write for Console {
         }
         let fb = FB_BASE.load(Ordering::Relaxed);
         if fb != 0 {
-            fb_write(fb, s);
+            fb_write(fb, s, false);
         }
         Ok(())
     }
@@ -500,6 +588,33 @@ impl<T: fmt::Display> fmt::Display for Escaped<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(Escaper(f), "{}", self.0)
     }
+}
+
+/// Длина форматированного текста, байт (ничего не печатая).
+pub fn measure(args: fmt::Arguments<'_>) -> usize {
+    struct Count(usize);
+    impl Write for Count {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    let _ = c.write_fmt(args);
+    c.0
+}
+
+/// Самое длинное начало `text` по знакам, которое после экранирования (`Escaped`, `Quoted`)
+/// не длиннее `max` байт: строка журнала из текста программы — не длиннее предела (ADR 059).
+pub fn escaped_prefix(text: &str, max: usize) -> &str {
+    let mut used = 0;
+    for (i, c) in text.char_indices() {
+        used += measure(format_args!("{}", Escaped(c)));
+        if used > max {
+            return &text[..i];
+        }
+    }
+    text
 }
 
 struct Escaper<'a, 'b>(&'a mut fmt::Formatter<'b>);

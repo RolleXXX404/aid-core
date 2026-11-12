@@ -11,8 +11,8 @@
 use core::panic::PanicInfo;
 use core::sync::atomic::AtomicU32;
 
-use aid_abi::{Error, obj, rights, sys};
-use aid_sys::{IpcRet, exit, ipc, ipc_caps, ok, start_info, syscall, write};
+use aid_abi::{DEBUG_WRITE_MAX, Error, obj, rights, sys};
+use aid_sys::{IpcRet, decimal, exit, ipc, ipc_caps, ok, start_info, syscall, write};
 
 const LABEL_STOP: u32 = 0xffff_0001;
 const LABEL_DIE: u32 = 0xffff_0002;
@@ -30,8 +30,62 @@ const LABEL_BOUNCE: u32 = 0xffff_0006;
 /// ответа — статус ожидания: срок таймера на ЦП-ядре сервера взводится или нет (AUD-06).
 const LABEL_WAIT: u32 = 0xffff_0007;
 
+/// Писать в журнал до отказа бюджета процесса (ADR 059): вызов — событие `@flood k=<номер>` во
+/// всю длину `DEBUG_WRITE_MAX`, номер растёт только с принятым вызовом; после первого отказа —
+/// ещё попытки, всего `FLOOD_REFUSALS` отказов. Итог — `@budget accepted=<принято>` во всю длину
+/// через `aid_sys::write` (ждёт пополнения). Ответ: x1 — принято, x2 — статус первого отказа, x3 —
+/// отказов, x4 — статус записи итога. aidctl сверяет: событий `@flood` — по одному на принятый
+/// вызов, с номерами меньше принятых (отказ ничего не вывел).
+const LABEL_FLOOD: u32 = 0xffff_0008;
+/// Одна строка журнала во всю длину сырым `DEBUG_WRITE` (ADR 059): ответ x1 — статус. Так init
+/// видит бюджет нового процесса в слоте, где прежний echo бюджет исчерпал.
+const LABEL_LOG_ONCE: u32 = 0xffff_0009;
+/// Попыток после первого отказа (повтор без пополнения бюджета не возвращает).
+const FLOOD_REFUSALS: u64 = 8;
+/// Вызовов не больше: без бюджета флуд кончится здесь.
+const FLOOD_MAX: u64 = 256;
+
 /// Слово для `LABEL_WAIT`: всегда 0, будить его некому.
 static IDLE_WORD: AtomicU32 = AtomicU32::new(0);
+
+/// `LABEL_FLOOD`: (принято, статус первого отказа, отказов, статус итога).
+fn flood(log: u64) -> [u64; 4] {
+    let mut line = [b'.'; DEBUG_WRITE_MAX];
+    let (mut accepted, mut first, mut refusals) = (0u64, 0u64, 0u64);
+    while accepted < FLOOD_MAX && refusals < FLOOD_REFUSALS {
+        let mut num = [0u8; 20];
+        let head = [b"@flood k=", decimal(accepted, &mut num).as_bytes(), b" "];
+        let mut at = 0;
+        for part in head {
+            line[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+        let r = syscall(sys::DEBUG_WRITE, [log, line.as_ptr() as u64, line.len() as u64, 0]);
+        if r[0] == 0 {
+            accepted += 1;
+            continue;
+        }
+        if first == 0 {
+            first = r[0];
+        }
+        refusals += 1;
+        if r[0] as i64 != Error::WouldBlock.status() {
+            break;
+        }
+    }
+    // Итог — тоже во всю длину: он дороже остатка бюджета после отказа, и `aid_sys::write`
+    // сначала получит `WOULD_BLOCK` — проверяется её ожидание пополнения.
+    let mut num = [0u8; 20];
+    let head = [b"@budget accepted=", decimal(accepted, &mut num).as_bytes(), b" "];
+    let mut text = [b'.'; DEBUG_WRITE_MAX];
+    let mut at = 0;
+    for part in head {
+        text[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    let done = core::str::from_utf8(&text).map_or(u64::MAX, |t| write(log, t)[0]);
+    [accepted, first, refusals, done]
+}
 
 /// Пришедшие capabilities: сколько и каких типов (биты `1 << obj`). Уведомлению с номером
 /// `i` среди них — сигнал `1 << i`: так видно, что объект в руках сервера тот самый.
@@ -102,6 +156,16 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 let mut w = [0u64; 7];
                 w[..n].copy_from_slice(&r.w[at..at + n]);
                 r = ipc_caps(sys::IPC_REPLY_RECV, ep, LABEL_BOUNCE + 1, 0, n as u8, w);
+            }
+            LABEL_FLOOD => {
+                let w = flood(log);
+                r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_FLOOD + 1, 4, [w[0], w[1], w[2], w[3], 0, 0, 0]);
+            }
+            LABEL_LOG_ONCE => {
+                let mut line = [b'.'; DEBUG_WRITE_MAX];
+                line[..7].copy_from_slice(b"@probe ");
+                let st = syscall(sys::DEBUG_WRITE, [log, line.as_ptr() as u64, line.len() as u64, 0])[0];
+                r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_LOG_ONCE + 1, 1, [st, 0, 0, 0, 0, 0, 0]);
             }
             LABEL_WAIT => {
                 let st = syscall(

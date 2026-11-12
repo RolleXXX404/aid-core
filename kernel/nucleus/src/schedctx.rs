@@ -149,6 +149,14 @@ impl SchedCtx {
 
 static TABLE: [SchedCtx; MAX_SCHEDCTX] = [const { SchedCtx::new() }; MAX_SCHEDCTX];
 
+/// Живых контекстов планирования (снимок, ADR 060).
+pub fn live() -> usize {
+    TABLE
+        .iter()
+        .filter(|c| c.state.load(Ordering::Acquire) != FREE)
+        .count()
+}
+
 pub fn get(id: u32) -> Option<&'static SchedCtx> {
     TABLE
         .get(id as usize)

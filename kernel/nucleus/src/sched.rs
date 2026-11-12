@@ -293,6 +293,7 @@ fn on_slice_end(id: TimerId, _: u64) {
 fn enter(cs: &mut CoreSched, next: u32) -> *mut TrapFrame {
     if cs.current != Some(next) {
         cs.current = Some(next);
+        cs.stats.running.store(next.wrapping_add(1), Ordering::Relaxed);
         let ttbr0 = thread::get(next).map_or(0, |t| t.ttbr0.load(Ordering::Relaxed));
         if ttbr0 != cs.ttbr0 {
             // ASID в TTBR0: TLB другого процесса не сбрасывается. Если обходы по TTBR0
@@ -409,6 +410,7 @@ fn retire(cs: &mut CoreSched, id: u32, code: i64, now: u64) -> bool {
     if cs.current == Some(id) {
         account(cs, now);
         cs.current = None;
+        cs.stats.running.store(0, Ordering::Relaxed);
         if let Some(t) = cs.slice_timer.take() {
             timer::cancel(t);
         }
@@ -443,6 +445,8 @@ fn finish_thread(id: u32, code: i64) {
     crate::excmsg::forget_thread(id);
     thread::exited(id, code);
     let pid = thread::get(id).map_or(0, |t| t.process.load(Ordering::Relaxed));
+    // Время ЦП ушедшего потока — процессу (слот потока скоро достанется другому).
+    process::add_cpu(pid, thread::get(id).map_or(0, |t| t.cpu_ns.load(Ordering::Relaxed)));
     thread::release(id);
     process::thread_exited(pid, code);
 }
@@ -738,6 +742,7 @@ fn choose(keep: bool) -> Option<*mut TrapFrame> {
                 Some(next) => Step::Reap(next),
                 None => {
                     cs.current = None;
+                    cs.stats.running.store(0, Ordering::Relaxed);
                     if let Some(t) = cs.slice_timer.take() {
                         timer::cancel(t);
                     }
@@ -787,9 +792,11 @@ pub fn idle() -> ! {
             arch::irq_disable();
             continue;
         }
+        let slept = arch::counter_relaxed();
         arch::wfi();
         if let Some(core) = percore::current() {
             core.wakeups.fetch_add(1, Ordering::Relaxed);
+            percore::add(&core.idle_ticks, arch::counter_relaxed().saturating_sub(slept));
         }
         arch::irq_enable();
         arch::irq_disable();

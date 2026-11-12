@@ -397,6 +397,25 @@ extern "C" fn spinner(_: u64) -> ! {
 /// Подождать `ns`: сон по часам (`CLOCK_SLEEP`) оставляет ЦП-ядро другим потокам. Срок не
 /// взвёлся (квота таймеров ЦП-ядра) — уступать ЦП-ядро до срока.
 fn sleep_ns(clock: u64, ns: u64) {
+    // Сторож среды взведён (режим службы, ADR 060): спать кусками не длиннее четверти срока,
+    // гладя его перед каждым — долгие паузы и ожидания init его не будят.
+    let ms = WDOG_MS.load(Ordering::Relaxed);
+    if WDOG_POWER.load(Ordering::Relaxed) != 0 && ms != 0 {
+        let chunk = (ms * 1_000_000 / 4).max(1_000_000);
+        let mut left = ns;
+        while left > 0 {
+            pet();
+            let step = left.min(chunk);
+            sleep_once(clock, step);
+            left -= step;
+        }
+        pet();
+        return;
+    }
+    sleep_once(clock, ns);
+}
+
+fn sleep_once(clock: u64, ns: u64) {
     let t0 = now(clock);
     if !ok(aid_sys::sleep(clock, ns)) {
         while now(clock).saturating_sub(t0) < ns {
@@ -1945,6 +1964,461 @@ fn trace_mark(trace_h: u64) -> bool {
 /// как в `aid_trace`; маска включает системные вызовы — метка init находится в кольце его
 /// ЦП-ядра; поток не переписывает непрочитанное, лишнее теряется со счётом, прочитанное
 /// освобождает место; права и аргументы проверяются. В конце — самописец, как был.
+/// Что init уже знает о системе — для сверки со снимком.
+struct SysView {
+    feats: u64,
+    granule: u64,
+    online: u64,
+    total: u64,
+}
+
+/// Байты снимка в отображённом буфере `va`.
+///
+/// # Safety
+/// `[va, va + n)` — свой объект памяти, отображённый на чтение; ядро пишет в него только внутри
+/// `SYSTEM_SNAPSHOT`, и срез не должен пережить следующий такой вызов в тот же буфер.
+unsafe fn snapshot_bytes<'a>(va: u64, n: u64) -> &'a [u8] {
+    // SAFETY: см. контракт функции.
+    unsafe { core::slice::from_raw_parts(va as *const u8, n as usize) }
+}
+
+fn snapshot(h: u64, va: u64, len: u64, mask: u64) -> [u64; 4] {
+    syscall(sys::SYSTEM_SNAPSHOT, [h, va, len, mask])
+}
+
+/// Коды разделов снимка по порядку.
+fn kinds(s: &aid_diag::snap::Snapshot<'_>) -> ([u16; 16], usize) {
+    let mut out = [u16::MAX; 16];
+    let mut n = 0;
+    for (o, v) in out.iter_mut().zip(s.sections()) {
+        *o = v.entry.kind;
+        n += 1;
+    }
+    (out, n)
+}
+
+/// Снимок состояния ядра (`SYSTEM_SNAPSHOT`, ADR 060): вопрос о размере, полный снимок и его
+/// сверка с тем, что init знает сам, урезание без INSPECT, маска, малый буфер, отказы.
+fn diag_test(t: &mut Checks, diag_h: u64, log: u64, devs_h: u64, proc_h: u64, v: &SysView) -> Option<u64> {
+    use aid_abi::diag;
+    use aid_diag::Record;
+    use aid_diag::section::{cpu, dev, irq as sirq, mem, obj, pool as spool, proc as sproc};
+    use aid_diag::section::{sys as ssys, thread as sthread};
+    use aid_diag::snap::{Snapshot, head_bytes};
+    const VA: u64 = vm::MAP_BASE + (28 << 30);
+    const UNMAPPED: u64 = vm::MAP_BASE + (29 << 30);
+    const NONE32: u64 = u32::MAX as u64;
+
+    let [st, bound, mask, _] = snapshot(diag_h, VA, 0, 0);
+    t.check(
+        "SYSTEM_SNAPSHOT: вопрос о размере — все разделы, граница не меньше заголовка и таблицы",
+        diag_h != 0 && st == 0 && mask == diag::ALL && bound as usize > head_bytes(diag::ALL),
+    );
+    if st != 0 {
+        return None;
+    }
+    let size = bound.next_multiple_of(vm::ALIGN);
+    let [st, mo, _, _] = memobj(size);
+    if st != 0 || !ok(aspace_map(proc_h, mo, VA, 0, size, vm::PROT_READ | vm::PROT_WRITE)) {
+        t.check("буфер снимка отображён", false);
+        return None;
+    }
+
+    // Полный снимок и сверки.
+    let [st, n, got, _] = snapshot(diag_h, VA, bound, 0);
+    let root = pool_info(pool(), 0);
+    // SAFETY: буфер отображён выше; срез живёт до следующего SYSTEM_SNAPSHOT.
+    let bytes = unsafe { snapshot_bytes(VA, n.min(bound)) };
+    let parsed = Snapshot::parse(bytes);
+    t.check(
+        "SYSTEM_SNAPSHOT: снимок всех разделов разбирается, целиком и в границе",
+        st == 0
+            && got == diag::ALL
+            && n <= bound
+            && parsed.is_ok_and(|s| {
+                s.header.size as u64 == n
+                    && kinds(&s) == ([0, 1, 2, 3, 4, 5, 6, 7, 8, u16::MAX, u16::MAX, u16::MAX, u16::MAX, u16::MAX, u16::MAX, u16::MAX], 9)
+                    && !s.partial()
+            }),
+    );
+    let Ok(s) = parsed else {
+        aspace_unmap(proc_h, VA, size);
+        close(mo);
+        return None;
+    };
+    let one = |kind: u16| s.section(kind).and_then(|sec| sec.records().next());
+    let sys_ok = one(diag::SYS).is_some_and(|r| {
+        let stages = (0..ssys::STAGES.len()).map(|i| r.item(&ssys::STAGES_US, i));
+        let mut prev = 0;
+        let mut passed = 0;
+        for (i, us) in stages.enumerate() {
+            // До запуска init — все этапы, по порядку; «init» (выход) — ещё нет.
+            if i + 1 < ssys::STAGES.len() {
+                passed += usize::from(us != 0 && us >= prev);
+                prev = us;
+            } else {
+                passed += usize::from(us == 0);
+            }
+        }
+        r.get(&ssys::ABI) == u64::from(ABI_VERSION)
+            && r.get(&ssys::FEATURES) == v.feats
+            && r.get(&ssys::CORES) == v.total
+            && r.get(&ssys::ONLINE) == v.online
+            && r.get(&ssys::MODE) == ssys::CHECKS
+            && r.get(&ssys::UPTIME_NS) > r.get(&ssys::INIT_NS)
+            && r.get(&ssys::INIT_NS) > 0
+            && r.get(&ssys::PROCS) >= 1
+            && !r.text(&ssys::VERSION).is_empty()
+            && passed == ssys::STAGES.len()
+    });
+    t.check("снимок SYS: ABI, возможности, ЦП-ядра, режим, версия, этапы загрузки", sys_ok);
+
+    let cpus = s.section(diag::CPU);
+    let cpu_ok = cpus.is_some_and(|c| {
+        let mut n = 0;
+        let mut on = 0;
+        let mut current = 0;
+        let mut ticks = 0;
+        for (i, r) in c.records().enumerate() {
+            n += 1;
+            on += u64::from(r.get(&cpu::STATE) == cpu::ONLINE);
+            current += u64::from(r.get(&cpu::CURRENT) != NONE32);
+            ticks += r.get(&cpu::TIMER_IRQS);
+            if r.get(&cpu::N) != i as u64 {
+                return false;
+            }
+        }
+        n == v.total && on == v.online && current >= 1 && ticks > 0
+    });
+    t.check(
+        "снимок CPU: все ЦП-ядра по порядку, в сети — как TOPOLOGY_INFO, текущий поток виден (INSPECT)",
+        cpu_ok,
+    );
+
+    let mem_ok = one(diag::MEM).is_some_and(|r| {
+        r.get(&mem::FRAME_BYTES) == v.granule
+            && root[0] == 0
+            && r.get(&mem::ROOT_LIMIT) == root[1]
+            && r.get(&mem::ROOT_USED) <= r.get(&mem::ROOT_LIMIT)
+            && r.get(&mem::KERNEL_FREE) <= r.get(&mem::KERNEL)
+            && r.get(&mem::USER_FREE) <= r.get(&mem::USER)
+            && r.get(&mem::RAM) >= r.get(&mem::KERNEL) + r.get(&mem::USER)
+    });
+    t.check("снимок MEM: гранула, лимит корневого пула — как POOL_INFO, итоги сходятся", mem_ok);
+
+    let obj_ok = s.section(diag::OBJ).is_some_and(|o| {
+        let mut n = 0;
+        let rows_ok = o.records().enumerate().all(|(i, r)| {
+            n += 1;
+            let live = r.get(&obj::LIVE);
+            r.get(&obj::KIND) == i as u64 && (live == NONE32 || live <= r.get(&obj::CAPACITY))
+        });
+        let row = |k: usize| o.records().nth(k);
+        rows_ok
+            && n == obj::KINDS.len()
+            && row(aid_abi::pool::PROCESS).is_some_and(|r| r.get(&obj::LIVE) >= 1 && r.get(&obj::CAPACITY) == 8)
+            && row(aid_abi::pool::THREAD).is_some_and(|r| r.get(&obj::LIVE) >= 1)
+    });
+    t.check("снимок OBJ: все таблицы по порядку, живых не больше ёмкости", obj_ok);
+
+    let init_pid = s.section(diag::PROC).and_then(|p| {
+        p.records()
+            .find(|r| r.text(&sproc::NAME) == b"init")
+            .filter(|r| {
+                r.get(&sproc::STATE) == u64::from(process_state::ALIVE as u8)
+                    && r.get(&sproc::THREADS) >= 1
+                    && r.get(&sproc::HANDLES) >= 13
+                    && r.get(&sproc::PAGES) > 0
+            })
+            .map(|r| r.get(&sproc::PID))
+    });
+    t.check("снимок PROC: init жив, потоки, дескрипторы, кадры", init_pid.is_some());
+    let me = s.section(diag::THREAD).is_some_and(|th| {
+        th.records().any(|r| {
+            Some(r.get(&sthread::PID)) == init_pid
+                && r.get(&sthread::STATE) == thread_state::RUNNABLE
+                && r.get(&sthread::HOME) != u64::from(u16::MAX)
+        })
+    });
+    t.check("снимок THREAD: исполняемый поток init с домашним ЦП-ядром", me);
+    let root_pool = s.section(diag::POOL).is_some_and(|p| {
+        p.records().any(|r| {
+            r.get(&spool::PARENT) == u64::from(u16::MAX)
+                && r.get(&spool::LIMIT) == root[1]
+                && r.item(&spool::QUOTA, aid_abi::pool::PROCESS) >= 1
+        })
+    });
+    t.check("снимок POOL: корневой пул — лимит как POOL_INFO", root_pool);
+    let timer_line = s.section(diag::IRQ).is_some_and(|i| {
+        i.records()
+            .any(|r| r.get(&sirq::OWNER) == sirq::TIMER && r.get(&sirq::KIND) == sirq::PPI && r.get(&sirq::FIRED) > 0)
+    });
+    t.check("снимок IRQ: таймер ядра — PPI со счётом срабатываний", timer_line);
+    let devs = s.section(diag::DEV).is_some_and(|d| {
+        let mut n = 0;
+        let same = d.records().all(|r| {
+            n += 1;
+            let [st, kind, base, size] = syscall(sys::DEVICE_INFO, [devs_h, r.get(&dev::N), 0, 0]);
+            st == 0 && kind == r.get(&dev::KIND) && base == r.get(&dev::BASE) && size == r.get(&dev::SIZE)
+        });
+        let next = syscall(sys::DEVICE_INFO, [devs_h, n, 0, 0]);
+        same && failed_with(next, Error::NotFound)
+    });
+    t.check("снимок DEV: все устройства — как DEVICE_INFO", devs);
+
+    // Без INSPECT — только разделы READ, текущего потока нет; просьба PROC — пустой снимок.
+    let ro = new_handle(dup(diag_h, rights::READ));
+    let [st, n, got, _] = snapshot(ro, VA, bound, 0);
+    // SAFETY: тот же буфер; прежний срез больше не используется.
+    let bytes = unsafe { snapshot_bytes(VA, n.min(bound)) };
+    let read_only = st == 0
+        && got == diag::READ_MASK
+        && Snapshot::parse(bytes).is_ok_and(|s| {
+            kinds(&s).1 == 4
+                && kinds(&s).0[..4] == [diag::SYS, diag::CPU, diag::MEM, diag::OBJ]
+                && s.section(diag::CPU)
+                    .is_some_and(|c| c.records().all(|r| r.get(&cpu::CURRENT) == NONE32))
+        });
+    let [st2, _, got2, _] = snapshot(ro, VA, bound, diag::bit(diag::PROC));
+    t.check(
+        "SYSTEM_SNAPSHOT без INSPECT: только SYS, CPU, MEM, OBJ и без текущих потоков",
+        ro != 0 && read_only && st2 == 0 && got2 == 0,
+    );
+    close(ro);
+
+    let [st, n, got, _] = snapshot(diag_h, VA, bound, diag::bit(diag::MEM));
+    // SAFETY: тот же буфер.
+    let bytes = unsafe { snapshot_bytes(VA, n.min(bound)) };
+    t.check(
+        "SYSTEM_SNAPSHOT: маска — только MEM",
+        st == 0
+            && got == diag::bit(diag::MEM)
+            && Snapshot::parse(bytes).is_ok_and(|s| kinds(&s).1 == 1 && s.section(diag::MEM).is_some()),
+    );
+
+    let small = head_bytes(diag::ALL) as u64 + 200;
+    let [st, n, got, _] = snapshot(diag_h, VA, small, 0);
+    // SAFETY: тот же буфер.
+    let bytes = unsafe { snapshot_bytes(VA, n.min(bound)) };
+    let partial = st == 0
+        && got == diag::ALL
+        && n <= small
+        && Snapshot::parse(bytes).is_ok_and(|s| s.partial() && s.sections().any(|x| x.truncated() && x.entry.count < x.entry.total));
+    t.check("SYSTEM_SNAPSHOT: малый буфер — PARTIAL, раздел TRUNCATED, не за буфером", partial);
+
+    let weak = new_handle(dup(diag_h, rights::INSPECT));
+    t.check(
+        "SYSTEM_SNAPSHOT: мал для таблицы — BUFFER_TOO_SMALL, не тот объект — WRONG_TYPE, без READ — ACCESS_DENIED, лишний бит маски — INVALID_ARGS, буфер не отображён — WOULD_FAULT",
+        failed_with(snapshot(diag_h, VA, 10, 0), Error::BufferTooSmall)
+            && failed_with(snapshot(log, VA, bound, 0), Error::WrongType)
+            && failed_with(snapshot(weak, VA, bound, 0), Error::AccessDenied)
+            && failed_with(snapshot(diag_h, VA, bound, 1 << 40), Error::InvalidArgs)
+            && failed_with(snapshot(diag_h, UNMAPPED, bound, 0), Error::WouldFault),
+    );
+    close(weak);
+    aspace_unmap(proc_h, VA, size);
+    close(mo);
+    init_pid
+}
+
+/// Малое кольцо журнала ядра (`aid.klog` не больше 32 КиБ): записи с начала уже вытеснены.
+fn small_klog() -> bool {
+    let mut args = [0u8; 1024];
+    let [st, len, _, _] = syscall(sys::SYSTEM_ARGS, [args.as_mut_ptr() as u64, args.len() as u64, 0, 0]);
+    let text = core::str::from_utf8(args.get(..len as usize).unwrap_or(&[])).unwrap_or("");
+    st == 0
+        && text.split_ascii_whitespace().any(|t| {
+            t.strip_prefix("aid.klog=")
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|k| k <= 32)
+        })
+}
+
+/// Журнал ядра (`LOG_READ`, ADR 060): справка, всё с начала, свои строки (текст и машинная) с
+/// источником и уровнем, подделка экранирована, адресов ядра нет, кусками — то же, отказы.
+fn log_read_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, init_pid: Option<u64>) {
+    use aid_abi::log::{KERNEL, LEVEL_MACHINE, LEVEL_TEXT, RECORD_MAX};
+    use aid_diag::log::{Record, records};
+    const VA: u64 = vm::MAP_BASE + (30 << 30);
+    const UNMAPPED: u64 = vm::MAP_BASE + (29 << 30);
+    let lr = |h: u64, cursor: u64, ptr: u64, len: u64| syscall(sys::LOG_READ, [h, cursor, ptr, len]);
+    let small = small_klog();
+    let [st, oldest, next, lost] = lr(log, 0, VA, 0);
+    t.check(
+        "LOG_READ: справка — самая старая и следующая записи, потери с начала — только у малого кольца",
+        st == 0 && next > oldest && (small || (oldest == 0 && lost == 0)) && (lost == oldest),
+    );
+    if st != 0 {
+        return;
+    }
+    let size = ((256u64 << 10) + RECORD_MAX as u64).next_multiple_of(vm::ALIGN);
+    let [st, mo, _, _] = memobj(size);
+    if st != 0 || !ok(aspace_map(proc_h, mo, VA, 0, size, vm::PROT_READ | vm::PROT_WRITE)) {
+        t.check("буфер журнала отображён", false);
+        return;
+    }
+    let pid = init_pid.unwrap_or(u64::MAX) as u32;
+    if small {
+        // Кольцо мало: дописать строк, пока самые старые не вытеснятся (не больше 64 по ~400 Б).
+        const FILL: &str = "klog-заполнение: строка, которая вытесняет старые записи малого кольца журнала ядра; ................................................................................................................................................................................................................................................................................";
+        let mut n = 0;
+        while n < 64 && lr(log, 0, VA, 0)[1] == 0 {
+            write(log, FILL);
+            n += 1;
+        }
+        let [st, oldest, _, lost] = lr(log, 0, VA, 0);
+        t.check(
+            "LOG_READ: малое кольцо (aid.klog) — старые записи вытеснены, потери с начала посчитаны",
+            st == 0 && oldest > 0 && lost == oldest,
+        );
+    }
+    let [st, end, n, lost] = lr(log, 0, VA, size);
+    // SAFETY: [VA, VA + size) — свой объект памяти на чтение и запись; ядро пишет в него только
+    // внутри LOG_READ, срез живёт до следующего такого вызова.
+    let bytes = unsafe { snapshot_bytes(VA, n.min(size)) };
+    let all_ok = records(bytes).all(|r| r.is_ok());
+    let mut prev = None;
+    let contiguous = records(bytes).flatten().all(|r| {
+        let ok = prev.is_none_or(|p: u64| r.seq == p + 1);
+        prev = Some(r.seq);
+        ok
+    });
+    let first = records(bytes).flatten().next().map(|r| r.seq);
+    let is = |r: &Record<'_>, pid: u32, level: u8, prefix: &str| {
+        r.meta.pid == pid && r.meta.level == level && r.text.starts_with(prefix.as_bytes())
+    };
+    let hello_text = records(bytes).flatten().any(|r| is(&r, pid, LEVEL_TEXT, "[init] привет из EL0"));
+    let hello_machine = records(bytes)
+        .flatten()
+        .any(|r| is(&r, pid, LEVEL_MACHINE, "@aid:user name=init text=\"привет из EL0"));
+    let klog_line = records(bytes).flatten().any(|r| is(&r, KERNEL, LEVEL_MACHINE, "@aid:klog bytes="));
+    let forged = records(bytes).flatten().any(|r| r.text.starts_with(b"@aid:forged"));
+    let escaped = records(bytes).flatten().any(|r| {
+        r.meta.pid == pid && r.text.windows(14).any(|w| w == b"\\n@aid:forged ")
+    });
+    let kernel_va = records(bytes).flatten().any(|r| r.text.windows(6).any(|w| w == b"0xffff"));
+    t.check(
+        "LOG_READ: всё с начала — записи целы, подряд, курсор за последней",
+        st == 0 && all_ok && contiguous && prev.is_some_and(|p| p + 1 == end) && first == Some(lost),
+    );
+    // Начало журнала есть только у обычного кольца (у малого оно вытеснено).
+    t.check(
+        "журнал ядра: строки init — текст и машинная, источник init, уровни TEXT и MACHINE; строка ядра — источник ядро",
+        init_pid.is_some() && (small || (hello_text && hello_machine && klog_line)),
+    );
+    t.check(
+        "журнал ядра: подделка @aid:forged — только экранированной, адресов ядра (0xffff…) нет",
+        !forged && (small || escaped) && !kernel_va,
+    );
+
+    // Своя строка — с курсора, где кончилось прочитанное.
+    write(log, "klog-маркер 42");
+    let [st, after, n, lost2] = lr(log, end, VA, size);
+    // SAFETY: тот же буфер; прежний срез больше не используется.
+    let bytes = unsafe { snapshot_bytes(VA, n.min(size)) };
+    let marker = records(bytes)
+        .flatten()
+        .any(|r| r.seq >= end && is(&r, pid, LEVEL_TEXT, "[init] klog-маркер 42"));
+    t.check(
+        "LOG_READ с курсора: новая строка init — следом за прочитанным",
+        st == 0 && after > end && lost2 == 0 && marker,
+    );
+
+    // Кусками по одной наибольшей записи — те же записи, что одним вызовом.
+    let [st, whole_end, n, _] = lr(log, end, VA, size);
+    let mut same = st == 0;
+    if same {
+        // SAFETY: тот же буфер; копия — на стеке по записи.
+        let whole = unsafe { snapshot_bytes(VA, n.min(size)) };
+        let mut sum = 0u64;
+        for r in records(whole).flatten() {
+            sum = sum.wrapping_mul(31).wrapping_add(r.seq ^ r.text.len() as u64);
+        }
+        let mut cursor = end;
+        let mut sum2 = 0u64;
+        let mut piece = [0u8; RECORD_MAX];
+        while same && cursor < whole_end {
+            let [st, next, n, lost] = lr(log, cursor, piece.as_mut_ptr() as u64, RECORD_MAX as u64);
+            same = st == 0 && lost == 0 && next > cursor;
+            for r in records(piece.get(..n as usize).unwrap_or(&[])).flatten() {
+                if r.seq < whole_end {
+                    sum2 = sum2.wrapping_mul(31).wrapping_add(r.seq ^ r.text.len() as u64);
+                }
+            }
+            cursor = next;
+        }
+        same = same && sum == sum2;
+    }
+    t.check("LOG_READ кусками по записи — те же записи, что одним вызовом", same);
+
+    let weak = new_handle(dup(log, rights::WRITE));
+    let mut tiny = [0u8; 16];
+    t.check(
+        "LOG_READ: мал для записи — BUFFER_TOO_SMALL, курсор из будущего — INVALID_ARGS, без READ — ACCESS_DENIED, не тот объект — WRONG_TYPE, буфер не отображён — WOULD_FAULT",
+        failed_with(lr(log, end, tiny.as_mut_ptr() as u64, tiny.len() as u64), Error::BufferTooSmall)
+            && failed_with(lr(log, whole_end + 1000, VA, size), Error::InvalidArgs)
+            && failed_with(lr(weak, 0, VA, size), Error::AccessDenied)
+            && failed_with(lr(clock, 0, VA, size), Error::WrongType)
+            && failed_with(lr(log, end, UNMAPPED, size), Error::WouldFault),
+    );
+    close(weak);
+    aspace_unmap(proc_h, VA, size);
+    close(mo);
+}
+
+/// Сторож пользовательской среды (ADR 060): capability `Power` для `WATCHDOG_PET` и срок, мс;
+/// 0 — сторож не взведён или init его не гладит (`aid.init.stall=1`).
+static WDOG_POWER: AtomicU64 = AtomicU64::new(0);
+static WDOG_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Погладить сторожа среды, если init его гладит.
+fn pet() {
+    let p = WDOG_POWER.load(Ordering::Relaxed);
+    if p != 0 {
+        let _ = syscall(sys::WATCHDOG_PET, [p, 0, 0, 0]);
+    }
+}
+
+/// Параметр init `arg` есть в строке параметров ядра (`SYSTEM_ARGS`).
+fn has_arg(arg: &str) -> bool {
+    let mut buf = [0u8; 1024];
+    let [st, len, _, _] = syscall(sys::SYSTEM_ARGS, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]);
+    st == 0
+        && core::str::from_utf8(buf.get(..len as usize).unwrap_or(&[]))
+            .is_ok_and(|a| a.split_ascii_whitespace().any(|t| t == arg))
+}
+
+/// Число параметра init `key=<число>` из строки параметров ядра.
+fn arg_number(key: &str) -> Option<u64> {
+    let mut buf = [0u8; 1024];
+    let [st, len, _, _] = syscall(sys::SYSTEM_ARGS, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]);
+    if st != 0 {
+        return None;
+    }
+    let text = core::str::from_utf8(buf.get(..len as usize).unwrap_or(&[])).ok()?;
+    text.split_ascii_whitespace()
+        .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+        .and_then(|v| v.parse().ok())
+}
+
+/// Сторож пользовательской среды (`WATCHDOG_PET`, ADR 060): в режиме проверок не взведён (срок
+/// 0); не тот объект, без MANAGE, лишний аргумент — отказы.
+fn watchdog_test(t: &mut Checks, power: u64, log: u64) {
+    let pet = |h: u64, x1: u64| syscall(sys::WATCHDOG_PET, [h, x1, 0, 0]);
+    let weak = new_handle(dup(power, rights::INSPECT));
+    let [st, period, _, _] = pet(power, 0);
+    t.check(
+        "WATCHDOG_PET: в режиме проверок сторож не взведён (срок 0); не тот объект — WRONG_TYPE, без MANAGE — ACCESS_DENIED, x1 ≠ 0 — INVALID_ARGS",
+        power != 0
+            && st == 0
+            && period == 0
+            && failed_with(pet(log, 0), Error::WrongType)
+            && failed_with(pet(weak, 0), Error::AccessDenied)
+            && failed_with(pet(power, 1), Error::InvalidArgs),
+    );
+    close(weak);
+}
+
 fn trace_test(t: &mut Checks, trace_h: u64, proc_h: u64, total: u64) {
     use aid_abi::trace::{ALL_CORES, MODE_RECORDER, MODE_STREAM};
     use aid_trace::{Words, cat, hdr};
@@ -2559,6 +3033,78 @@ fn memobj_race_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, ctl_h: u6
 
 /// Метка echo: ждать на своём слове со сроком x1 нс; x1 ответа — статус (AUD-06).
 const LABEL_WAIT: u32 = 0xffff_0007;
+/// Метка echo: писать в журнал до отказа бюджета (ADR 059); ответ — принято вызовов, статус
+/// первого отказа, отказов, статус записи итога.
+const LABEL_FLOOD: u32 = 0xffff_0008;
+/// Метка echo: одна строка журнала во всю длину сырым `DEBUG_WRITE`; x1 ответа — статус.
+const LABEL_LOG_ONCE: u32 = 0xffff_0009;
+
+/// Журнал программ — с пределом и бюджетом (Н3, ADR 059). Вызов — до `DEBUG_WRITE_MAX` байт, и
+/// строка из него после экранирования — тоже: длиннее — начало по знакам (x1). Бюджет — свой у
+/// каждого процесса: echo пишет до отказа — `WOULD_BLOCK` после запаса (принято не меньше запаса
+/// и не больше запаса с пополнением за время проверки, повторы отказа бюджета не возвращают),
+/// `aid_sys::write` дожидается пополнения, а журнал init тем временем пишется сразу. Что отказ
+/// ничего не вывел, сверяет aidctl (события `@flood` и `@budget`, `AID-RUN-0009`).
+fn log_budget_test(t: &mut Checks, log: u64, clock: u64, ctl_h: u64, pkg: u64, main_core: u64) {
+    use aid_abi::{DEBUG_WRITE_MAX, log as budget};
+    let put = |b: &[u8]| syscall(sys::DEBUG_WRITE, [log, b.as_ptr() as u64, b.len() as u64, 0]);
+    let big = [b'x'; DEBUG_WRITE_MAX + 1];
+    // ESC — `\u{1b}`, 6 байт: 85 ESC и «жж» — 510 + 2 байта строки, второе «ж» — уже за пределом.
+    let mut esc = [0x1b_u8; 89];
+    esc[85..].copy_from_slice("жж".as_bytes());
+    let [st, took, _, _] = put(&esc);
+    t.check(
+        "DEBUG_WRITE: до 512 байт; строка длиннее 512 после экранирования — начало по знакам (x1)",
+        failed_with(put(&big), Error::InvalidArgs) && st == 0 && took == 87,
+    );
+    let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let (child, th, sc) = spawn_echo_process(pkg, ctl_h, ep, log, main_core);
+    let t0 = now(clock);
+    let r = ipc(sys::IPC_CALL, ep, LABEL_FLOOD, 0, [0; 7]);
+    let elapsed = now(clock).saturating_sub(t0);
+    let mine = ok(put("init: бюджет журнала echo не трогает бюджета init".as_bytes()));
+    // Вызов echo — две строки: `[echo] ` + 512 + `\n` и `@aid:user name=echo text="` + 512 + `"\n`.
+    const COST: u64 = 520 + 540;
+    let refill = elapsed.saturating_mul(budget::RATE) / 1_000_000_000;
+    let [accepted, first, refusals, done] = [r.w[0], r.w[1], r.w[2], r.w[3]];
+    // Отказ — когда кончился хоть один запас: байты (быстрая консоль) или доля консоли (медленная:
+    // UART платы, кадровый буфер под эмуляцией — тогда флуд печатался не меньше запаса времени).
+    t.check(
+        "DEBUG_WRITE: бюджет процесса — 32 КиБ и 1 с консоли, сверх — WOULD_BLOCK; aid_sys::write дожидается; у init бюджет свой",
+        r.status == 0
+            && first as i64 == Error::WouldBlock.status()
+            && refusals == 8
+            && (accepted * COST + COST >= budget::BURST || elapsed >= budget::CONSOLE_BURST_NS)
+            && accepted * COST <= budget::BURST + refill + COST
+            && done == 0
+            && mine,
+    );
+    let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
+    write_parts(
+        log,
+        &["журнал: echo принято ", decimal(accepted, &mut a), " вызовов за ", decimal(elapsed / 1_000_000, &mut b), " мс"],
+    );
+    ipc(sys::IPC_CALL, ep, LABEL_STOP, 0, [0; 7]);
+    t.check("бюджет журнала: echo завершился", child != 0 && process_code(clock, child, th) == Some(0));
+    for h in [child, th, sc] {
+        close(h);
+    }
+    // Бюджет — у процесса, не у слота: новый echo займёт слот прежнего (слоты занимаются с младшего
+    // свободного), чей бюджет исчерпан итогом, и пишет сразу — `take_slot` сбрасывает `log_tat`.
+    let (child, th, sc) = spawn_echo_process(pkg, ctl_h, ep, log, main_core);
+    let once = ipc(sys::IPC_CALL, ep, LABEL_LOG_ONCE, 0, [0; 7]);
+    ipc(sys::IPC_CALL, ep, LABEL_STOP, 0, [0; 7]);
+    t.check(
+        "DEBUG_WRITE: бюджет у процесса, а не у слота — новый процесс пишет сразу",
+        child != 0
+            && once.status == 0
+            && once.w[0] == 0
+            && process_code(clock, child, th) == Some(0),
+    );
+    for h in [child, th, sc, ep] {
+        close(h);
+    }
+}
 
 /// Записи таймеров программ в очереди ЦП-ядра делятся между процессами (AUD-06): init на своём
 /// ЦП-ядре ставит в кольцо сотню заявок сна по 10 с — сколько взведётся, — и сосед-процесс
@@ -3414,8 +3960,15 @@ fn fuzz_budget_ms() -> u64 {
 /// отвечает только статусами из `Error`; что объекты не потерялись, сверяют счётчики в конце
 /// работы init. init передаёт фаззеру capability на него самого — с ней фаззер отображает
 /// память (кольца, регионы), создаёт потоки и процессы, то есть покрывает почти весь ABI.
-fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
+fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64, diag: u64) {
     let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
+    // Диагностика (ADR 060): снимок под нагрузкой фаззера, копии — с урезанными правами; журнал
+    // ядра — второй capability с READ (первая — для вывода фаззера, без READ).
+    let child_diag = new_handle(dup(
+        diag,
+        rights::READ | rights::INSPECT | rights::TRANSFER | rights::DUPLICATE,
+    ));
+    let child_klog = new_handle(dup(log, rights::READ | rights::TRANSFER));
     // Часы — с DUPLICATE: фаззер кладёт их копию в пул (вечный объект, копии ничего не держат).
     let child_clock = new_handle(dup(
         clock,
@@ -3426,7 +3979,7 @@ fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
     let [st, proc_h, th, _] = spawn_with(
         pkg,
         "fuzz",
-        &[child_log as u32, child_clock as u32],
+        &[child_log as u32, child_clock as u32, child_diag as u32, child_klog as u32],
         0,
         0,
         32 << 20,
@@ -3435,6 +3988,8 @@ fn fuzz_test(t: &mut Checks, clock: u64, log: u64, pkg: u64) {
     if st != 0 {
         close(child_log);
         close(child_clock);
+        close(child_diag);
+        close(child_klog);
         t.check("фаззер запущен", false);
         return;
     }
@@ -7623,7 +8178,31 @@ fn dma_coherent(devs: u64, i: u64) -> bool {
 /// Устройства для драйверов EL0 (12): обойти список, взять каждое устройство и прочитать
 /// его регистры; DMA-адрес страницы объекта памяти — для названного устройства и только
 /// когерентного (ADR 041).
-fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
+/// Взято ли устройство `i` и кем — по снимку (разделы DEV и PROC, ADR 060): имя процесса-взявшего.
+fn dev_claimed_by(diag: u64, i: u64) -> Option<(bool, [u8; 16])> {
+    use aid_abi::diag;
+    use aid_diag::Record;
+    use aid_diag::section::{dev, proc as sproc};
+    let mut buf = [0u8; 4096];
+    let mask = diag::bit(diag::DEV) | diag::bit(diag::PROC);
+    let [st, n, _, _] = snapshot(diag, buf.as_mut_ptr() as u64, buf.len() as u64, mask);
+    if st != 0 {
+        return None;
+    }
+    let s = aid_diag::snap::Snapshot::parse(buf.get(..n as usize)?).ok()?;
+    let d = s.section(diag::DEV)?.records().find(|r| r.get(&dev::N) == i)?;
+    let (owner, generation) = (d.get(&dev::OWNER), d.get(&dev::OWNER_GEN));
+    let mut name = [0u8; 16];
+    if let Some(p) = s.section(diag::PROC)?.records().find(|p| {
+        p.get(&sproc::PID) == owner && p.get(&sproc::GENERATION) == generation
+    }) {
+        let text = p.text(&sproc::NAME);
+        name[..text.len()].copy_from_slice(text);
+    }
+    Some((d.get(&dev::FLAGS) & dev::CLAIMED != 0, name))
+}
+
+fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64, diag: u64) {
     t.check("capability на устройства и DMA", devs != 0 && dma != 0);
     let (mut seen, mut virtio, mut consoles, mut modern) = (0u64, 0u64, 0u64, 0u64);
     let mut coherent = 0u64;
@@ -7652,6 +8231,12 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64) {
             t.check(
                 "второй раз устройство не берётся",
                 failed_with(syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]), Error::Busy),
+            );
+            let mut want = [0u8; 16];
+            want[..4].copy_from_slice(b"init");
+            t.check(
+                "снимок DEV: взятое устройство — взято, взявший — init (ADR 060)",
+                dev_claimed_by(diag, i) == Some((true, want)),
             );
             t.check(
                 "регистры — только в пределах устройства",
@@ -7776,6 +8361,24 @@ const SERVICE_RETRY_NS: (u64, u64) = (1_000_000_000, 32_000_000_000);
 /// выходит: система работает, пока её не выключат.
 fn service_mode(log: u64, clock: u64, topo: u64, pkg: u64, devs: u64, dma: u64, power: u64) -> ! {
     write(log, "init: режим службы — консоль и оболочка, без проверок");
+    // Сторож среды (ADR 060): гладить во всех ожиданиях (`sleep_ns`). `aid.init.stall=1` — не
+    // гладить вовсе: проверка сторожа (кейс матрицы `service-wdog`).
+    if has_arg("aid.init.stall=1") {
+        write(log, "init: aid.init.stall=1 — сторож среды не гладится");
+    } else {
+        let [st, ms, _, _] = syscall(sys::WATCHDOG_PET, [power, 0, 0, 0]);
+        if st == 0 && ms != 0 {
+            WDOG_MS.store(ms, Ordering::Relaxed);
+            WDOG_POWER.store(power, Ordering::Relaxed);
+        }
+    }
+    // `aid.init.hold=<мс>` — пауза до консоли (кейс `service-pet`: сторож короче паузы — она
+    // проходит, только если init гладит его во время ожидания).
+    if let Some(ms) = arg_number("aid.init.hold").filter(|&ms| ms > 0) {
+        let mut d = [0u8; 20];
+        write_parts(log, &["init: aid.init.hold=", decimal(ms, &mut d), " мс — пауза со сторожем"]);
+        sleep_ns(clock, ms.saturating_mul(1_000_000));
+    }
     let mut retry = SERVICE_RETRY_NS.0;
     let fail = |why: &str, retry: &mut u64| {
         // О сбое — один раз за серию, а не на каждом повторе.
@@ -7786,6 +8389,7 @@ fn service_mode(log: u64, clock: u64, topo: u64, pkg: u64, devs: u64, dma: u64, 
         *retry = (*retry * 2).min(SERVICE_RETRY_NS.1);
     };
     loop {
+        pet();
         let console = claim_uart(devs).map(|(m, irq)| ("uart", m, irq)).or_else(|| {
             claim_virtio(devs, VIRTIO_CONSOLE).map(|(m, irq, _)| ("vcon", m, irq))
         });
@@ -7862,9 +8466,93 @@ fn console_write_test(t: &mut Checks, log: u64, devs: u64) {
                 Error::WrongType,
             ),
     );
+    console_guard_test(t, log, m);
+    uart_filter_test(t, m);
     for h in [weak, irq, m] {
         close(h);
     }
+}
+
+/// Драйверу UART консоли — только регистры приёма (Н2, ADR 059): маска (`UART_IMSC`) и сброс
+/// (`UART_ICR`) прерываний, словом. Передатчик (`DR` — в обход `CONSOLE_WRITE`), делитель,
+/// формат кадра, управление, уровни FIFO, DMA и сброс ошибок — `ACCESS_DENIED`: в тот же порт
+/// идут журнал ядра и отчёт о панике.
+fn uart_filter_test(t: &mut Checks, m: u64) {
+    use aid_abi::device::{UART_ICR, UART_IMSC};
+    // DR, RSR/ECR, IBRD, FBRD, LCR_H, CR, IFLS, DMACR (PL011 TRM, 3.2).
+    const DENIED: [u64; 8] = [0x000, 0x004, 0x024, 0x028, 0x02c, 0x030, 0x034, 0x048];
+    let imsc = mmio_read(m, UART_IMSC);
+    let denied = DENIED.iter().all(|&off| {
+        // Значение — нынешнее (в DR — NUL): пропусти фильтр запись, порт бы не изменился.
+        let v = if off == 0 { 0 } else { mmio_read(m, off) };
+        failed_with(mmio_put(m, off, 4, v), Error::AccessDenied)
+    });
+    t.check(
+        "MMIO_WRITE: UART консоли — только IMSC и ICR словом; DR, делитель, кадр, управление — ACCESS_DENIED",
+        denied
+            && failed_with(mmio_put(m, UART_IMSC, 1, imsc & 0xff), Error::AccessDenied)
+            && failed_with(mmio_put(m, UART_ICR, 2, 0), Error::AccessDenied)
+            && ok(mmio_put(m, UART_IMSC, 4, imsc))
+            && ok(mmio_put(m, UART_ICR, 4, 0)),
+    );
+}
+
+/// Строки журнала ядро защищает само (Н1, ADR 059): перед `@`, с которого вывод драйвера консоли
+/// начал бы строку для разбора журнала, — `\` (посреди последовательности — сначала её закрытие
+/// ST), последовательность, не законченная к концу куска, закрывается ST; x3 ← байт, вставленных
+/// ядром. Попытки подделки — события `forged`: aidctl проверяет, что их нет (`AID-RUN-0007`).
+fn console_guard_test(t: &mut Checks, log: u64, m: u64) {
+    // По строке на путь к началу строки (вставка `\`, если не сказано иное): перевод строки;
+    // возврат каретки; VT (разделитель строк Python); пробел, табуляция, CSI и невидимый знак;
+    // строка-последовательность (APC до BEL — читатель, ждущий ST, срежет и `y`); перевод строки
+    // внутри OSC; байт 0x85 — NEL у читателя Latin-1 — сырой и внутри `Å` (C3 85); ESC с
+    // не-ASCII; `@` посреди CSI (вставка `ESC \ \`: `\` иначе стал бы завершающим байтом). Затем
+    // `@` посреди строки и `\@` — как есть, и незаконченная OSC — её закроет ST (2 байта).
+    const FORGED: &[u8] = b"\n@aid:forged by=console-lf\n\
+x\r@aid:forged by=console-cr\n\
+x\x0b@aid:forged by=console-vt\n\
+\x20\t\x1b[1m\xe2\x80\x8b@aid:forged by=console-blank\x1b[0m\n\
+\x1b_t\x07y\x1b\\@aid:forged by=console-apc\n\
+x\x1b]0;\n@aid:forged by=console-osc\x1b\\\n\
+x\x85@aid:forged by=console-latin1\n\
+x\xc3\x85@aid:forged by=console-nel\n\
+\x1b\xd0\x96@aid:forged by=console-esc\n\
+\x1b[\n@aid:forged by=console-csi\n\
+ok @user \\@x\n\
+\x1b]0;aid-open";
+    let put = |b: &[u8]| syscall(sys::CONSOLE_WRITE, [m, b.as_ptr() as u64, b.len() as u64, 0]);
+    let [st, sent, _, added] = put(FORGED);
+    // Строка ядра посреди строки драйвера: дальше вывод драйвера — снова с начала строки. `\n` —
+    // конец строки, испорченной незакрытой OSC из FORGED (в ней `x` строку не начал бы, и `@` после
+    // строки ядра экранировался бы и без сброса защиты). Строки ядра с метками — с начала строки
+    // порта (сверяет aidctl: `run::KERNEL_LINE_MARKERS`, `AID-RUN-0010`), в том числе после
+    // перевода строки внутри OSC, закрытой ядром (ST, 2 байта).
+    let [st_x, _, _, added_x] = put(b"\nx");
+    write(log, "init: строка ядра посреди строки драйвера консоли");
+    let [st_k, _, _, added_k] = put(b"@aid:forged by=console-kernel\n");
+    let [st_o, _, _, added_o] = put(b"x\x1b]0;\n");
+    write(log, "init: строка ядра после OSC с переводом строки");
+    // Состояние защиты переходит из куска в кусок (`console::GUARD`): `@` посреди строки, начатой
+    // прошлым куском, — без вставки. Строка ядра с другого ЦП-ядра между кусками начала бы строку
+    // заново — до трёх попыток.
+    let carried = (0..3).any(|_| {
+        let [st_y, _, _, _] = put(b"y");
+        let [st_a, _, _, added_a] = put(b"@\n");
+        st_y == 0 && st_a == 0 && added_a == 0
+    });
+    t.check(
+        "CONSOLE_WRITE: ядро экранирует `@` в начале строки (10 путей) и закрывает последовательность",
+        st == 0
+            && sent == FORGED.len() as u64
+            && added == 14
+            && st_x == 0
+            && added_x == 0
+            && st_k == 0
+            && added_k == 1
+            && st_o == 0
+            && added_o == 2,
+    );
+    t.check("CONSOLE_WRITE: защита помнит строку между кусками — `@` посреди строки без вставки", carried);
 }
 
 /// Взять UART консоли (`device::UART_PL011`): регистры и прерывание.
@@ -8775,12 +9463,21 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::RING_FIXED != 0
             && feats & features::RING_DEADLINE != 0
             && feats & features::RING_POLL != 0
+            && feats & features::RING_WAITING != 0
+            && feats & features::RING_CHAIN != 0
+            && feats & features::DMA_DOMAIN != 0
+            && feats & features::MSI != 0
+            && feats & features::PCI_BUS != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0
             && feats & features::TRACE != 0
             && feats & features::CONSOLE != 0
-            && feats & features::POOLS != 0,
+            && feats & features::POOLS != 0
+            && feats & features::CONSOLE_GUARD != 0
+            && feats & features::DIAG != 0
+            && feats & features::KLOG != 0
+            && feats & features::WATCHDOG != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);
@@ -8803,6 +9500,12 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let [s1, t1, _, _] = call1(sys::CLOCK_READ, clock);
     t.check("CLOCK_READ", s0 == 0 && s1 == 0 && t1 >= t0);
     trace_test(&mut t, u64::from(info.find(obj::TRACE).unwrap_or(0)), proc_h, total);
+    let diag_h = u64::from(info.find(obj::DIAG).unwrap_or(0));
+    let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
+    let sys_view = SysView { feats, granule, online, total };
+    let init_pid = diag_test(&mut t, diag_h, log, devs_h, proc_h, &sys_view);
+    log_read_test(&mut t, log, clock, proc_h, init_pid);
+    watchdog_test(&mut t, power, log);
 
     // Дескриптор проверяется целиком: тип, номер, старшие биты регистра.
     t.check(
@@ -9014,14 +9717,15 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     process_name_test(&mut t);
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
-    device_test(&mut t, log, devs_h, dma_h);
+    device_test(&mut t, log, devs_h, dma_h, diag_h);
     console_write_test(&mut t, log, devs_h);
+    log_budget_test(&mut t, log, clock, ctl_h, pkg_h, main_core);
     pci_bus_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     dma_domain_test(&mut t, log, clock, proc_h, devs_h);
     shared_sid_test(&mut t, log, devs_h);
     console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
     block_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, proc_h);
-    fuzz_test(&mut t, clock, log, pkg_h);
+    fuzz_test(&mut t, clock, log, pkg_h, diag_h);
 
     let (mut p, mut f, mut u) = ([0u8; 20], [0u8; 20], [0u8; 20]);
     write_parts(

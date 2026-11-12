@@ -186,6 +186,13 @@ impl Client {
 
 static EPS: [Endpoint; MAX_ENDPOINTS] = [const { Endpoint::new() }; MAX_ENDPOINTS];
 
+/// Живых точек входа (снимок, ADR 060).
+pub fn live() -> usize {
+    EPS.iter()
+        .filter(|e| e.state.load(Ordering::Acquire) != FREE)
+        .count()
+}
+
 #[inline]
 fn ep(id: u32) -> Option<&'static Endpoint> {
     EPS.get(id as usize)

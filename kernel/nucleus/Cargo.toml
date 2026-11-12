@@ -25,5 +25,6 @@ aid-bootinfo = { path = "../bootinfo" }
 aid-fbcon = { path = "../fbcon" }
 aid-qr = { path = "../qr" }
 aid-trace = { path = "../trace" }
+aid-diag = { path = "../diag" }
 aid-cap = { path = "../cap" }
 aid-sched = { path = "../sched" }

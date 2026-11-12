@@ -53,6 +53,13 @@ pub fn run() {
     if tests & bootargs::SELFTEST_LOCKRANK != 0 {
         lock_rank_violation();
     }
+    if tests & bootargs::SELFTEST_DIAGBUSY != 0 {
+        diag_busy();
+    }
+    if tests & bootargs::SELFTEST_DIAGABORT != 0 {
+        kprintln!("Самопроверка diagabort: паника, затем паника в сводке — отчёт обязан дойти до итога");
+        panic!("самопроверка: паника перед сводкой");
+    }
     if tests & bootargs::SELFTEST_DEADLOCK != 0 {
         deadlock();
     }
@@ -565,6 +572,42 @@ fn deadlock() {
     kprintln!("@aid:selftest name=deadlock result=fail reason=\"взаимоблокировка не поймана\"");
 }
 
+/// ЦП-ядро 1 держит блокировку кадров (`hold_frames`).
+static HOLDING: AtomicU32 = AtomicU32::new(0);
+
+/// Просьба `ipi::Work::Hold` на ЦП-ядре 1: взять блокировку кадров (с маской IRQ) и не отпускать
+/// никогда — «стоп» паники это ЦП-ядро не примет.
+pub fn hold_frames(_: u32) {
+    frames::with_pools(|_| {
+        HOLDING.store(1, Ordering::Release);
+        loop {
+            core::hint::spin_loop();
+        }
+    })
+}
+
+#[inline(never)]
+/// Самопроверка `diagbusy` (ADR 060, кейс `deadlock-diag`): ЦП-ядро 1 держит кадры, загрузочное
+/// паникует — сводка не виснет на блокировке: MEM и POOL — BUSY, ЦП-ядро 1 — `running`.
+fn diag_busy() {
+    kprintln!("Самопроверка diagbusy: ЦП-ядро 1 держит блокировку кадров, затем паника");
+    let online = crate::percore::get(1).is_some_and(|c| c.online.load(Ordering::Acquire) != 0);
+    if !online {
+        kprintln!("@aid:selftest name=diagbusy result=fail reason=\"нужно второе ЦП-ядро в сети\"");
+        return;
+    }
+    crate::ipi::post(1, crate::ipi::Work::Hold, 0);
+    let deadline = arch::counter().saturating_add(arch::counter_freq());
+    while HOLDING.load(Ordering::Acquire) == 0 && arch::counter() < deadline {
+        core::hint::spin_loop();
+    }
+    if HOLDING.load(Ordering::Acquire) == 0 {
+        kprintln!("@aid:selftest name=diagbusy result=fail reason=\"ЦП-ядро 1 не взяло кадры\"");
+        return;
+    }
+    panic!("самопроверка: паника при занятых кадрах (ЦП-ядро 1)");
+}
+
 fn selftest_panic() -> ! {
     panic!("самопроверка: намеренная паника")
 }
@@ -674,6 +717,13 @@ fn frames_check() -> Result<(), &'static str> {
     }
     if frames::free(got[0].0, got[0].1, pool).is_ok() {
         return Err("двойное освобождение не поймано");
+    }
+    // Аварийный путь снимка (ADR 060): блокировка кадров занята (своим же ЦП-ядром) — `Busy`
+    // сразу, без ожидания и паники детектора; свободна — сведения.
+    let busy = frames::with_pools(|_| frames::stats(true, crate::pool::root()).is_err());
+    let free = frames::stats(true, crate::pool::root()).is_ok_and(|s| s.is_some());
+    if !(busy && free) {
+        return Err("try_lock кадров: занятая не отказала или свободная не взялась");
     }
     frames::check()
 }

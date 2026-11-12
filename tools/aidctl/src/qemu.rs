@@ -430,6 +430,21 @@ impl Event {
     }
 }
 
+/// Строка вывода гостя для эха в терминал разработчика: управляющие знаки (кроме табуляции) —
+/// записью `\u{…}`. Вывод гостя недоверенный: программа EL0 пишет в порт через
+/// `CONSOLE_WRITE` и настоящие последовательности (ADR 059).
+pub fn printable(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c.is_control() && c != '\t' {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Итог запуска.
 #[derive(Debug, Default)]
 pub struct Outcome {
@@ -545,7 +560,7 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => {
                 if echo {
-                    println!("│ {line}");
+                    println!("│ {}", printable(&line));
                 }
                 for ev in Event::parse_all(&line) {
                     if ev.name == "done" {
@@ -622,6 +637,18 @@ mod tests {
             Event::parse_all(r#"@aid:user name=init text="привет""#).len(),
             1
         );
+    }
+
+    #[test]
+    fn echo_does_not_control_developer_terminal() {
+        // Поток гостя — недоверенный: эхо в терминал разработчика без управляющих знаков (ESC,
+        // C1, BEL, CR), иначе программа гостя могла бы сменить заголовок, писать в буфер обмена
+        // (OSC 52) или ждать ответа терминала во вводе.
+        assert_eq!(
+            printable("a\x1b]52;c;eA==\x07b\r\u{9b}6n\tж"),
+            "a\\u{1b}]52;c;eA==\\u{7}b\\u{d}\\u{9b}6n\tж"
+        );
+        assert_eq!(printable("обычная строка"), "обычная строка");
     }
 
     #[test]

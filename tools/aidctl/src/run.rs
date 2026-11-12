@@ -19,6 +19,9 @@ pub enum Expected {
     /// Режим службы init (`aid.init=service`): проверок init нет, оболочка на UART выполняет
     /// сценарий и управляет питанием (`@aid:power`).
     Service(&'static Service),
+    /// Сторож пользовательской среды (ADR 060): init перестал его гладить — сводка, итог
+    /// `@aid:done status=watchdog`, перезагрузка.
+    Watchdog,
 }
 
 /// Сценарий режима службы: что «набирает» на последовательном порту aidctl и чем это должно
@@ -63,10 +66,12 @@ impl Expected {
             .any(|n| matches!(*n, "undef" | "rodata" | "nx"))
         {
             Expected::Exception
-        } else if names
-            .iter()
-            .any(|n| matches!(*n, "panic" | "stackend" | "stackguard" | "lockrank" | "deadlock"))
-        {
+        } else if names.iter().any(|n| {
+            matches!(
+                *n,
+                "panic" | "stackend" | "stackguard" | "lockrank" | "deadlock" | "diagbusy" | "diagabort"
+            )
+        }) {
             Expected::Panic
         } else {
             Expected::Clean
@@ -190,11 +195,23 @@ pub fn qr_decode(root: &Path, inputs: &[String], out: Option<&str>) -> Report {
     r
 }
 
-/// Что не так с журналом, собранным из снимков экрана: он — точная копия вывода ядра в
-/// порт (те же строки подряд), доходит до итога `@aid:done` и не пуст.
+/// Строка порта, как её хранит журнал в ОЗУ (ADR 054): вывод драйвера консоли — без `\r`, неверный
+/// UTF-8 — «?» (aidctl разбирает порт с потерями: на месте неверных байтов — знак замены). Знак
+/// замены, напечатанный программой как обычный знак, после такого разбора от неверных байтов не
+/// отличить — сверка сочтёт его расхождением (в выводе проверок его нет).
+fn memlog_copy(line: &str) -> String {
+    line.chars()
+        .filter(|&c| c != '\r')
+        .map(|c| if c == char::REPLACEMENT_CHARACTER { '?' } else { c })
+        .collect()
+}
+
+/// Что не так с журналом, собранным из снимков экрана: он — копия вывода ядра в порт по правилам
+/// журнала в ОЗУ (`memlog_copy`: те же строки подряд), доходит до итога `@aid:done` и не пуст.
 pub fn qr_problems(decoded: &str, serial: &[String]) -> Vec<String> {
     let mut why = Vec::new();
     let lines: Vec<&str> = decoded.lines().collect();
+    let serial: Vec<String> = serial.iter().map(|l| memlog_copy(l)).collect();
     let Some(first) = lines.first() else {
         return vec!["журнал из QR пуст".to_string()];
     };
@@ -220,9 +237,70 @@ pub fn qr_problems(decoded: &str, serial: &[String]) -> Vec<String> {
     why
 }
 
+/// Ожидания `(событие, ключ, значение)`, которых нет среди событий журнала из QR (каждое — у любого
+/// события с этим именем, как ожидания кейса по выводу порта).
+pub fn qr_expect_problems(decoded: &str, expect: &[(&str, &str, &str)]) -> Vec<String> {
+    let events: Vec<Event> = decoded.lines().filter_map(Event::parse).collect();
+    expect
+        .iter()
+        .filter(|(event, key, want)| {
+            !events
+                .iter()
+                .any(|e| e.name == *event && e.get(key) == Some(*want))
+        })
+        .map(|(event, key, want)| format!("в журнале из QR нет {event}.{key}={want}"))
+        .collect()
+}
+
+/// Порядок событий (`AID-TST-0016`): первые появления имён `order` — по порядку; нет имени —
+/// тоже нарушение.
+pub fn order_problem(events: &[Event], order: &[&str]) -> Option<String> {
+    let mut last: Option<(usize, &str)> = None;
+    for name in order {
+        let Some(at) = events.iter().position(|e| e.name == *name) else {
+            return Some(format!("нет события @aid:{name}"));
+        };
+        if let Some((prev, prev_name)) = last
+            && at < prev
+        {
+            return Some(format!("@aid:{name} раньше @aid:{prev_name}"));
+        }
+        last = Some((at, name));
+    }
+    None
+}
+
+/// Аварийная сводка (`AID-RUN-0011`, ADR 060): конец проверок init и паника, случившаяся после
+/// включения MMU, печатают `@aid:diag` от `event=begin` до `event=end` (паника внутри сводки —
+/// `event=abort`); без сводки — только `aid.dump=off` и конец работы по `POWER`.
+pub fn summary_problem(out: &Outcome) -> Option<String> {
+    let dump_off = out
+        .event("cmdline")
+        .and_then(|e| e.get("text"))
+        .is_some_and(|t| t.split_ascii_whitespace().any(|a| a == "aid.dump=off"));
+    let status = out.event("done").and_then(|e| e.get("status"))?;
+    if dump_off || out.event("power").is_some() {
+        return None;
+    }
+    let reason = match status {
+        "ok" if out.events_named("init").any(|e| e.get("exit").is_some()) => "exit",
+        "panic" if out.event("mm").is_some() => "panic",
+        "watchdog" => "watchdog",
+        _ => return None,
+    };
+    let diag: Vec<&Event> = out.events_named("diag").collect();
+    let begun = diag
+        .iter()
+        .any(|e| e.get("event") == Some("begin") && e.get("reason") == Some(reason));
+    let ended = diag.iter().any(|e| {
+        (e.get("event") == Some("end") && e.get("reason") == Some(reason)) || e.get("event") == Some("abort")
+    });
+    (!(begun && ended)).then(|| format!("нет аварийной сводки ({reason}): @aid:diag event=begin … event=end"))
+}
+
 /// Журнал QR-кодами (`AID-TST-0012`): снимки экрана из `dir` собраны в журнал, и он совпал с
-/// выводом ядра в порт.
-pub fn check_qr(root: &Path, dir: &Path, out: &Outcome, r: &mut Report) {
+/// выводом ядра в порт; ожидания `expect` — среди его событий (`AID-TST-0017`).
+pub fn check_qr(root: &Path, dir: &Path, out: &Outcome, expect: &[(&str, &str, &str)], r: &mut Report) {
     if out.event("qr").is_none() {
         r.error("AID-TST-0012", "ядро не показало журнал QR-кодами: нет @aid:qr");
         return;
@@ -230,6 +308,10 @@ pub fn check_qr(root: &Path, dir: &Path, out: &Outcome, r: &mut Report) {
     let log = dir.join("LOG-QR.TXT");
     match run_qrlog(root, &[dir.display().to_string()], &log) {
         Ok(text) => {
+            let missing = qr_expect_problems(&text, expect);
+            if !missing.is_empty() {
+                r.error("AID-TST-0017", "в журнале из QR нет ожидаемых событий").details = missing;
+            }
             let why = qr_problems(&text, &out.lines);
             if why.is_empty() {
                 r.ok(
@@ -392,11 +474,16 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         }
     }
     let outcome = qemu::run(&machine, &built.image, &[], opts.echo);
+    let expected = if opts.service {
+        Expected::Service(&SERVICE)
+    } else {
+        Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""))
+    };
     if opts.esp_log {
-        check_esp_log(&root.join("target").join("aidctl").join("esp"), &mut r);
+        check_esp_log(&root.join("target").join("aidctl").join("esp"), expected, &mut r);
     }
     if opts.qr {
-        check_qr(root, &qr_dir, &outcome, &mut r);
+        check_qr(root, &qr_dir, &outcome, &[], &mut r);
     }
     if outcome.event("init").is_some() && !opts.service {
         if dma_allowed(&machine) {
@@ -406,11 +493,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
             check_no_dma(root, &machine, &mut r);
         }
     }
-    let expected = if opts.service {
-        Expected::Service(&SERVICE)
-    } else {
-        Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""))
-    };
+
     let data = analyze(root, &built.elf, &outcome, expected, &mut r);
     r.data = data
         .with("image", built.to_json(root))
@@ -436,7 +519,12 @@ fn find_ci(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// (`aid.log=esp`): итог ядра «done», контрольная сумма сошлась, копия DT платы записана;
 /// `PENDING.TXT` удалён — или его метка уже в первой строке `LOG.TXT` (vvfat QEMU удаления
 /// гостя на хост не переносит) (`AID-TST-0009`).
-pub fn check_esp_log(esp: &Path, r: &mut Report) {
+pub fn check_esp_log(esp: &Path, expected: Expected, r: &mut Report) {
+    // Чем кончился прогон, тем и помечен журнал: паника — `state=panic` и `@aid:done status=panic`.
+    let (state, status) = match expected {
+        Expected::Panic | Expected::Exception => ("panic", "panic"),
+        _ => ("done", "ok"),
+    };
     let aid = esp.join("AID");
     let read = |name: &str| {
         find_ci(&aid, name)
@@ -449,16 +537,16 @@ pub fn check_esp_log(esp: &Path, r: &mut Report) {
     if log.is_empty() {
         problems.push("нет AID/LOG.TXT".to_string());
     } else {
-        if !head.contains("state=done") || !head.contains("checksum=ok") {
+        if !head.contains(&format!("state={state}")) || !head.contains("checksum=ok") {
             problems.push(format!("заголовок: {head}"));
         }
         // Итог — только событием ядра: строку `@aid:done …` в тексте программы (S3) не считать.
         let done = log
             .lines()
             .filter_map(Event::parse)
-            .any(|e| e.name == "done" && e.get("status") == Some("ok"));
+            .any(|e| e.name == "done" && e.get("status") == Some(status));
         if !done {
-            problems.push("в журнале нет @aid:done status=ok".to_string());
+            problems.push(format!("в журнале нет @aid:done status={status}"));
         }
         // Узор загрузчика за текстом ядра пережил перезагрузку (в QEMU ОЗУ сохраняется):
         // проверка сохранности ОЗУ на плате сама проверена.
@@ -563,6 +651,50 @@ pub fn check_ramtest(esp: &Path, r: &mut Report) {
     }
 }
 
+/// Бюджет журнала (`AID-RUN-0009`, ADR 059): echo пишет события `@flood k=<номер>` до отказа
+/// (номер растёт только с принятым вызовом), итог — `@budget accepted=N`. Принятые напечатаны
+/// ровно по разу (номера 0..N), отказанные — ни разу. Итога нет — проверки не было.
+pub fn budget_problem(out: &Outcome) -> Option<String> {
+    let total = out.events_named("@budget").next()?;
+    let Some(n) = total.get("accepted").and_then(|v| v.parse::<usize>().ok()) else {
+        return Some("итог @budget без числа accepted".into());
+    };
+    let mut seen = vec![false; n];
+    for e in out.events_named("@flood") {
+        match e.get("k").and_then(|v| v.parse::<usize>().ok()) {
+            Some(k) if k < n && !seen[k] => seen[k] = true,
+            _ => {
+                return Some(format!(
+                    "вызов вне принятых напечатан: @flood k={} при accepted={n}",
+                    e.get("k").unwrap_or("?")
+                ));
+            }
+        }
+    }
+    let missing = seen.iter().filter(|s| !**s).count();
+    (missing != 0).then(|| format!("принятых вызовов не напечатано: {missing} из {n}"))
+}
+
+/// Метки строк ядра, которые init (`console_guard_test`) пишет сразу после незаконченной строки
+/// драйвера консоли: после текста без перевода строки и после перевода строки внутри OSC, которую
+/// ядро закрыло ST в конце куска (ADR 054, 059).
+pub const KERNEL_LINE_MARKERS: [&str; 2] = [
+    "init: строка ядра посреди строки драйвера консоли",
+    "init: строка ядра после OSC с переводом строки",
+];
+
+/// Строка ядра с меткой не начинает строку порта (`AID-RUN-0010`): строка ядра продолжила бы
+/// строку драйвера (или его закрытую последовательность), и разбор журнала, вырезающий
+/// последовательности, склеил бы её с выводом программы — событие ядра пропало бы. Метки нет —
+/// проверки не было.
+pub fn kernel_line_problem(out: &Outcome) -> Option<String> {
+    KERNEL_LINE_MARKERS.iter().find_map(|m| {
+        let line = out.lines.iter().find(|l| l.contains(m))?;
+        (!line.starts_with(&format!("[init] {m}")))
+            .then(|| format!("строка ядра не с начала строки порта: {}", qemu::printable(line)))
+    })
+}
+
 fn event_json(e: &Event) -> Json {
     Json::Obj(
         e.fields
@@ -599,6 +731,14 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
             "AID-RUN-0007",
             "программа EL0 подделала машинную строку журнала (@aid:forged)",
         );
+    }
+    if let Some(why) = budget_problem(out) {
+        r.error("AID-RUN-0009", "DEBUG_WRITE сверх бюджета журнала дал вывод")
+            .details = vec![why];
+    }
+    if let Some(why) = kernel_line_problem(out) {
+        r.error("AID-RUN-0010", "строка ядра продолжила строку драйвера консоли")
+            .details = vec![why];
     }
     data.set(
         "cpus",
@@ -690,6 +830,9 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
         );
     }
     check_init_and_stack(out, r);
+    if let Some(why) = summary_problem(out) {
+        r.error("AID-RUN-0011", why);
+    }
     let tail: Vec<String> = out.lines.iter().rev().take(6).rev().cloned().collect();
     match out.event("done").and_then(|e| e.get("status")) {
         Some("ok") if let Expected::Service(spec) = expected => check_service(spec, out, r),
@@ -705,6 +848,26 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
                 .details = tail;
         }
         Some("ok") => r.ok("загрузка", boot_summary(out)),
+        Some("watchdog") if expected == Expected::Watchdog => {
+            let w = out.event("watchdog");
+            r.ok(
+                "сторож среды",
+                format!(
+                    "сработал через {} с (последнее поглаживание — {} мс назад), сводка и итог напечатаны",
+                    w.and_then(|e| e.get("after_s")).unwrap_or("?"),
+                    w.and_then(|e| e.get("since_pet_ms")).unwrap_or("?")
+                ),
+            );
+        }
+        Some("watchdog") => {
+            let reason = out
+                .event("watchdog")
+                .and_then(|e| e.get("reason"))
+                .unwrap_or("?")
+                .to_string();
+            r.error("AID-RUN-0012", format!("сработал сторож ({reason}): система не дошла до итога"))
+                .details = tail;
+        }
         Some(_) => {}
         None if out.timed_out => {
             r.error("AID-RUN-0002", "ядро не дошло до @aid:done")
@@ -1122,6 +1285,21 @@ mod tests {
     }
 
     #[test]
+    fn qr_log_is_a_copy_of_serial_by_memlog_rules() {
+        // Журнал в ОЗУ — копия порта по правилам ADR 054: вывод драйвера консоли без `\r`, неверный
+        // UTF-8 — «?» (в порту байты как есть: здесь — знак замены после разбора с потерями).
+        let serial: Vec<String> = ["AID Nucleus", "x\r\\@aid:forged by=console-cr", "x\u{fffd}\\@a", "@aid:done status=ok"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let qr = "AID Nucleus\nx\\@aid:forged by=console-cr\nx?\\@a\n@aid:done status=ok\n";
+        assert_eq!(qr_problems(qr, &serial), Vec::<String>::new());
+        // Сама подмена — по-прежнему расхождение.
+        let forged = "AID Nucleus\nx@aid:forged by=console-cr\nx?\\@a\n@aid:done status=ok\n";
+        assert_eq!(qr_problems(forged, &serial).len(), 1);
+    }
+
+    #[test]
     fn ramtest_report_needs_every_stage_intact_and_low_buffer() {
         let good = "aid-boot: RAM test without the kernel\n\
             stage uefi-warm: id=0x1 buffer 0xbff00000: 100% intact; probe 0xfff00000: 100% intact; MOR absent\n\
@@ -1177,6 +1355,58 @@ mod tests {
     }
 
     #[test]
+    fn refused_debug_write_printed_nothing() {
+        // echo пишет `@flood k=<номер>` до отказа бюджета, итог — `@budget accepted=N` (ADR 059):
+        // принятые напечатаны ровно по разу, отказанные — ни разу.
+        let events = |lines: &[&str]| -> Outcome {
+            Outcome {
+                events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
+                ..Outcome::default()
+            }
+        };
+        let flood = |k: u32| format!(r#"@aid:user name=echo text="@flood k={k} ....""#);
+        let (f0, f1, f2) = (flood(0), flood(1), flood(2));
+        let total = r#"@aid:user name=echo text="@budget accepted=2""#;
+        assert_eq!(budget_problem(&events(&[&f0, &f1, total])), None);
+        assert_eq!(budget_problem(&events(&[])), None, "проверки не было — нечего сверять");
+        // Отказанный вызов (номер не сдвинулся) напечатан: повтор номера или номер за принятыми.
+        assert!(budget_problem(&events(&[&f0, &f1, &f1, total])).is_some());
+        assert!(budget_problem(&events(&[&f0, &f1, &f2, total])).is_some());
+        // Принятый не напечатан.
+        assert!(budget_problem(&events(&[&f0, total])).is_some());
+        assert!(budget_problem(&events(&[&f0, r#"@aid:user name=echo text="@budget accepted=x""#])).is_some());
+    }
+
+    #[test]
+    fn kernel_line_after_unfinished_driver_line_starts_a_port_line() {
+        // init оставляет строку драйвера консоли незаконченной (текст без перевода строки;
+        // перевод строки внутри OSC, которую ядро закрыло ST) и пишет строку ядра с меткой.
+        let out = |lines: &[&str]| Outcome {
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            ..Outcome::default()
+        };
+        let [m0, m1] = KERNEL_LINE_MARKERS;
+        let good = [
+            "x".to_string(),
+            format!("[init] {m0}"),
+            format!(r#"@aid:user name=init text="{m0}""#),
+            "x\u{1b}]0;".to_string(),
+            "\u{1b}\\".to_string(),
+            format!("[init] {m1}"),
+            format!(r#"@aid:user name=init text="{m1}""#),
+        ];
+        let good: Vec<&str> = good.iter().map(String::as_str).collect();
+        assert_eq!(kernel_line_problem(&out(&good)), None);
+        assert_eq!(kernel_line_problem(&out(&[])), None, "проверки не было — нечего сверять");
+        // Строка ядра продолжила строку драйвера.
+        let glued = format!("x[init] {m0}");
+        assert!(kernel_line_problem(&out(&[&glued, good[2]])).is_some());
+        // После ST, которым ядро закрыло последовательность, перевода строки не было.
+        let after_st = format!("\u{1b}\\[init] {m1}");
+        assert!(kernel_line_problem(&out(&[good[1], good[3], &after_st])).is_some());
+    }
+
+    #[test]
     fn clean_boot_without_init_exit_is_an_error() {
         let lines = ["@aid:init start elf_bytes=1", "@aid:done status=ok"];
         let out = Outcome {
@@ -1197,6 +1427,8 @@ mod tests {
             "@aid:hw cores=4 probed=4 clusters=1 classes=1 sys_level=A0",
             "@aid:selftest name=brk result=ok",
             "@aid:init exit=0",
+            "@aid:diag event=begin reason=exit mask=0x1ff",
+            "@aid:diag event=end reason=exit sections=9 records=40 busy=0",
             "@aid:done status=ok",
         ];
         let out = Outcome {
@@ -1243,6 +1475,60 @@ mod tests {
         );
         assert_eq!(r.findings[0].code, "AID-CRS-0001");
         assert!(r.findings[0].message.contains("boom (a.rs:3)"));
+    }
+
+    fn outcome(lines: &[&str]) -> Outcome {
+        Outcome {
+            events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
+            lines: lines.iter().map(|s| s.to_string()).collect(),
+            ..Outcome::default()
+        }
+    }
+
+    #[test]
+    fn crash_summary_is_required_after_mmu() {
+        let exit = ["@aid:init exit=0", "@aid:done status=ok"];
+        assert!(summary_problem(&outcome(&exit)).is_some_and(|w| w.contains("exit")));
+        let panic_after_mmu = ["@aid:mm mmu=on", "@aid:panic msg=\"x\"", "@aid:done status=panic"];
+        assert!(summary_problem(&outcome(&panic_after_mmu)).is_some());
+        let early = ["@aid:panic msg=\"x\"", "@aid:done status=panic"];
+        assert_eq!(summary_problem(&outcome(&early)), None, "до MMU сводки нет");
+        let aborted = [
+            "@aid:mm mmu=on",
+            "@aid:diag event=begin reason=panic mask=0x1ff",
+            "@aid:diag event=abort msg=\"y\"",
+            "@aid:done status=panic",
+        ];
+        assert_eq!(summary_problem(&outcome(&aborted)), None, "брошенная сводка — сводка была");
+        let wrong_reason = [
+            "@aid:init exit=0",
+            "@aid:diag event=begin reason=panic mask=0x1ff",
+            "@aid:diag event=end reason=panic",
+            "@aid:done status=ok",
+        ];
+        assert!(summary_problem(&outcome(&wrong_reason)).is_some());
+        let off = ["@aid:cmdline text=\"aid.dump=off\"", "@aid:init exit=0", "@aid:done status=ok"];
+        assert_eq!(summary_problem(&outcome(&off)), None);
+        let power = ["@aid:power op=off pid=0", "@aid:done status=ok"];
+        assert_eq!(summary_problem(&outcome(&power)), None);
+    }
+
+    #[test]
+    fn event_order_is_checked_by_first_occurrence() {
+        let o = outcome(&["@aid:panic", "@aid:bt n=0", "@aid:diag event=begin", "@aid:trace core=1", "@aid:diag x=1", "@aid:done"]);
+        assert_eq!(order_problem(&o.events, &["panic", "bt", "diag", "trace", "done"]), None);
+        assert!(order_problem(&o.events, &["diag", "bt"]).is_some_and(|w| w.contains("@aid:bt раньше @aid:diag")));
+        assert!(order_problem(&o.events, &["panic", "exception"]).is_some_and(|w| w.contains("нет события")));
+    }
+
+    #[test]
+    fn qr_expectations_match_any_event_of_the_name() {
+        let decoded = "строка\n@aid:diag event=begin\n@aid:diag section=cpu state=stopped\n@aid:done status=panic\n";
+        assert!(qr_expect_problems(decoded, &[("diag", "state", "stopped"), ("done", "status", "panic")]).is_empty());
+        assert_eq!(
+            qr_expect_problems(decoded, &[("diag", "event", "end")]),
+            ["в журнале из QR нет diag.event=end"]
+        );
     }
 
     #[test]

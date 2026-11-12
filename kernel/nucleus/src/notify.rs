@@ -161,6 +161,14 @@ impl Notification {
 static TABLE: [Notification; MAX_NOTIFICATIONS] =
     [const { Notification::new() }; MAX_NOTIFICATIONS];
 
+/// Живых уведомлений (снимок, ADR 060).
+pub fn live() -> usize {
+    TABLE
+        .iter()
+        .filter(|n| n.state.load(Ordering::Acquire) != FREE)
+        .count()
+}
+
 fn get(id: u32) -> Option<&'static Notification> {
     TABLE
         .get(id as usize)

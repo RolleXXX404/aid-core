@@ -45,13 +45,21 @@ pub struct Case {
     /// `-icount shift=0` (`Machine::icount`): детерминированное время гостя — калибровка ЦП-ядер
     /// без шума TCG (ADR 052).
     pub icount: bool,
+    /// Порядок событий: первые появления этих имён — по порядку (`AID-TST-0016`).
+    pub order: &'static [&'static str],
+    /// С `qr`: ожидания по событиям журнала, собранного из QR (`AID-TST-0017`).
+    pub qr_expect: &'static [Expect],
+    /// Конец — сторож пользовательской среды (`run::Expected::Watchdog`, ADR 060).
+    pub watchdog: bool,
 }
 
-type Expect = (&'static str, &'static str, &'static str);
+pub type Expect = (&'static str, &'static str, &'static str);
 
 const OK: Expect = ("done", "status", "ok");
 /// Консоль на кадровом буфере GOP (`ramfb` в машинах UEFI, ADR 046).
 const FB_ON: Expect = ("fb", "console", "on");
+/// Режим службы: экран не показывает машинные строки `@aid:` (В6, ADR 059).
+const FB_QUIET: Expect = ("fb", "machine", "hidden");
 const BRK_OK: Expect = ("selftest", "result", "ok");
 const MMU_ON: Expect = ("mm", "mmu", "on");
 /// MMU включён рано, тождественной картой (ADR 050): иначе ядро до MMU шло бы без кэшей.
@@ -143,6 +151,9 @@ const BASE: Case = Case {
     ramtest: false,
     qr: false,
     icount: false,
+    order: &[],
+    qr_expect: &[],
+    watchdog: false,
 };
 
 pub const CASES: &[Case] = &[
@@ -905,6 +916,29 @@ pub const CASES: &[Case] = &[
         expect: &[("handoff", "kind", "uefi"), FB_ON, MMU_ON, EARLY_MMU, CALIBRATED, RECORDER, INIT_OK, OK],
         ..BASE
     },
+    // Паника на плате без ввода (ADR 060): аварийная сводка — и в журнале, собранном из QR.
+    Case {
+        name: "uefi-qr-diag",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        smp: 2,
+        uefi: true,
+        esp_log: true,
+        qr: true,
+        selftest: "panic",
+        append: "aid.log=esp aid.qr=1",
+        expect: &[("handoff", "kind", "uefi"), ("diag", "event", "end"), ("done", "status", "panic")],
+        qr_expect: &[
+            ("panic", "msg", "самопроверка: намеренная паника"),
+            ("diag", "event", "begin"),
+            ("diag", "section", "cpu"),
+            ("diag", "section", "mem"),
+            ("diag", "state", "stopped"),
+            ("diag", "event", "end"),
+            ("done", "status", "panic"),
+        ],
+        ..BASE
+    },
     Case {
         name: "kaslr-off",
         smp: 1,
@@ -952,6 +986,61 @@ pub const CASES: &[Case] = &[
             ("done", "status", "panic"),
         ],
         crash_symbol: Some("selftest_panic"),
+        ..BASE
+    },
+    // Аварийная сводка (ADR 060): после бэктрейса — разделы снимка строками `@aid:diag`, затем
+    // хвост самописца и итог; второе ЦП-ядро получило «стоп» и остановилось.
+    Case {
+        name: "panic-diag",
+        smp: 2,
+        selftest: "panic",
+        expect: &[
+            ("panic", "msg", "самопроверка: намеренная паника"),
+            ("diag", "event", "begin"),
+            ("diag", "section", "sys"),
+            ("diag", "section", "cpu"),
+            ("diag", "section", "mem"),
+            ("diag", "section", "obj"),
+            ("diag", "section", "irq"),
+            ("diag", "section", "dev"),
+            ("diag", "state", "stopped"),
+            ("diag", "owner", "stop"),
+            ("diag", "event", "end"),
+            ("diag", "busy", "0"),
+            ("done", "status", "panic"),
+        ],
+        order: &["panic", "bt", "diag", "trace", "done"],
+        ..BASE
+    },
+    // Сводка при занятой блокировке (ADR 060): ЦП-ядро 1 держит кадры с маской IRQ — сводка не
+    // виснет, разделы на этой блокировке — `busy`, ЦП-ядро 1 на «стоп» не ответило.
+    Case {
+        name: "deadlock-diag",
+        smp: 2,
+        selftest: "diagbusy",
+        expect: &[
+            ("panic", "msg", "самопроверка: паника при занятых кадрах (ЦП-ядро 1)"),
+            ("diag", "event", "busy"),
+            ("diag", "section", "mem"),
+            ("diag", "state", "running"),
+            ("diag", "event", "end"),
+            ("done", "status", "panic"),
+        ],
+        order: &["panic", "diag", "done"],
+        ..BASE
+    },
+    // Паника посреди сводки (ADR 060): сводка брошена, отчёт доходит до хвоста самописца и итога.
+    Case {
+        name: "diag-abort",
+        smp: 2,
+        selftest: "diagabort",
+        expect: &[
+            ("panic", "msg", "самопроверка: паника перед сводкой"),
+            ("diag", "event", "abort"),
+            ("diag", "msg", "самопроверка: паника в аварийной сводке"),
+            ("done", "status", "panic"),
+        ],
+        order: &["panic", "bt", "diag", "trace", "done"],
         ..BASE
     },
     Case {
@@ -1068,6 +1157,39 @@ pub const CASES: &[Case] = &[
         expect: &[MMU_ON, EARLY_MMU, CALIBRATED, RECORDER, ("power", "op", "off"), OK],
         ..BASE
     },
+    // Сторож пользовательской среды (ADR 060): init ждёт 5 с до консоли (`aid.init.hold`) при
+    // сроке сторожа 2 с — служба доходит до сценария, только если init гладит сторожа в ожиданиях.
+    Case {
+        name: "service-pet",
+        smp: 2,
+        service: Some(&run::SERVICE),
+        append: "aid.wdog=2 aid.init.hold=5000",
+        expect: &[
+            ("watchdog-arm", "after_s", "2"),
+            ("user", "text", "init: aid.init.hold=5000 мс — пауза со сторожем"),
+            ("power", "op", "off"),
+            OK,
+        ],
+        ..BASE
+    },
+    // init не гладит сторожа (`aid.init.stall=1`): через 3 с — `@aid:watchdog reason=user`,
+    // аварийная сводка, хвост самописца, итог `watchdog`, перезагрузка.
+    Case {
+        name: "service-wdog",
+        smp: 2,
+        append: "aid.init=service aid.wdog=3 aid.init.stall=1",
+        watchdog: true,
+        expect: &[
+            ("watchdog-arm", "after_s", "3"),
+            ("watchdog", "reason", "user"),
+            ("diag", "reason", "watchdog"),
+            ("diag", "section", "proc"),
+            ("diag", "event", "end"),
+            ("done", "status", "watchdog"),
+        ],
+        order: &["watchdog", "diag", "trace", "done"],
+        ..BASE
+    },
     // Перезагрузка с журналом на ESP: ядро — тёплый сброс с меткой `STATE_REBOOT`, загрузчик
     // сохраняет журнал и загружает систему снова; вторая оболочка выключает её, `LOG.TXT` —
     // журнал второй загрузки.
@@ -1082,6 +1204,8 @@ pub const CASES: &[Case] = &[
         service: Some(&run::SERVICE_REBOOT),
         expect: &[
             ("handoff", "kind", "uefi"),
+            FB_ON,
+            FB_QUIET,
             ("power", "op", "reboot"),
             ("power", "op", "off"),
             OK,

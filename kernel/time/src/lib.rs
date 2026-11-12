@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod queue;
+pub mod rate;
 pub mod share;
 
 pub use queue::{Timer, TimerId, TimerQueue};

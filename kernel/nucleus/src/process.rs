@@ -67,6 +67,14 @@ pub struct Process {
     /// задолго до того, как слот достанется другому. Кто запомнил процесс надолго, держит
     /// его `Ident` и сверяет поколение.
     generation: AtomicU32,
+    /// Бюджет журнала (`DEBUG_WRITE`, ADR 059): теоретическое время следующего вызова по GCRA
+    /// (`aid_time::rate`), нс; 0 — запас полон.
+    log_tat: AtomicU64,
+    /// Доля консоли (`DEBUG_WRITE`, ADR 059): долг по времени печати, GCRA со списанием после
+    /// вызова, нс; 0 — запас полон.
+    log_busy: AtomicU64,
+    /// Время ЦП ушедших потоков, нс (живые считают своё сами — `Tcb::cpu_ns`).
+    cpu_ns: AtomicU64,
 }
 
 /// Процесс, запомненный надолго (группа буферов и слоты кольца, опрос, заявка-читатель,
@@ -83,6 +91,11 @@ impl Ident {
         pid: u32::MAX,
         generation: 0,
     };
+
+    /// Поколение слота (снимок: «кто взял устройство», ADR 060).
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
 
     /// Процесс в слоте `pid` сейчас. Звать для живого процесса (свой вызов, поток которого
     /// забран): у разбираемого поколение уже сменилось.
@@ -132,6 +145,9 @@ impl Process {
             exit_watch: SpinLock::new(None),
             life: SpinLock::ranked(crate::lock::rank::LIFE, ()),
             generation: AtomicU32::new(0),
+            log_tat: AtomicU64::new(0),
+            log_busy: AtomicU64::new(0),
+            cpu_ns: AtomicU64::new(0),
         }
     }
 
@@ -239,6 +255,105 @@ pub fn name(pid: u32) -> ([u8; NAME_MAX], usize) {
     (buf, len)
 }
 
+/// Имя процесса для снимка (ADR 060): на аварийном пути (`crash`) блокировка не ждётся.
+pub fn name_peek(pid: u32, crash: bool) -> Result<[u8; NAME_MAX], crate::lock::Busy> {
+    match get(pid) {
+        Some(p) => p.name.peek(crash, |n| *n),
+        None => Ok([0; NAME_MAX]),
+    }
+}
+
+/// Занятых дескрипторов процесса (снимок; на аварийном пути CSpace не ждётся).
+pub fn handles(pid: u32, crash: bool) -> Result<usize, crate::lock::Busy> {
+    match get(pid) {
+        Some(p) => p.cspace.peek(crash, |cs| cs.count()),
+        None => Ok(0),
+    }
+}
+
+/// Время ЦП ушедшего потока — процессу.
+pub fn add_cpu(pid: u32, ns: u64) {
+    if let Some(p) = get(pid) {
+        p.cpu_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// Слот процесса для снимка (ADR 060).
+pub struct Slot {
+    /// `aid_abi::process_state` (разбираемый — EXITING).
+    pub state: u64,
+    pub generation: u32,
+    pub threads: u32,
+    pub exit_code: i64,
+    pub pages: u64,
+    /// Время ЦП ушедших потоков.
+    pub cpu_ns: u64,
+}
+
+/// Занятый слот `pid`; свободный — `None`. Только атомики: годится и на аварийном пути.
+pub fn slot(pid: u32) -> Option<Slot> {
+    let p = get(pid)?;
+    let state = match p.state.load(Ordering::Acquire) {
+        ALIVE => aid_abi::process_state::ALIVE,
+        EXITING | TEARDOWN => aid_abi::process_state::EXITING,
+        DEAD => aid_abi::process_state::DEAD,
+        _ => return None,
+    };
+    Some(Slot {
+        state,
+        generation: p.generation.load(Ordering::Acquire),
+        threads: p.threads.load(Ordering::Relaxed),
+        exit_code: p.exit_code(),
+        pages: p.pages.load(Ordering::Relaxed),
+        cpu_ns: p.cpu_ns.load(Ordering::Relaxed),
+    })
+}
+
+/// Бюджет журнала процесса (ADR 059): ведро `aid_abi::log::BURST` байт, пополнение —
+/// `aid_abi::log::RATE` в секунду.
+const LOG_BUDGET: aid_time::rate::Bucket =
+    aid_time::rate::Bucket::new(aid_abi::log::RATE, aid_abi::log::BURST);
+
+/// Доля консоли процесса (ADR 059): 1/`CONSOLE_SHARE` времени, запас — `CONSOLE_BURST_NS`
+/// занятой консоли; цена — время печати, списывается после неё (`log_charge_busy`).
+const CONSOLE_BUDGET: aid_time::rate::Bucket = aid_time::rate::Bucket::new(
+    1_000_000_000 / aid_abi::log::CONSOLE_SHARE,
+    aid_abi::log::CONSOLE_BURST_NS,
+);
+
+/// Списать с бюджета журнала процесса `cost` байт в момент `now` (нс), если и долг по доле консоли
+/// меньше запаса; `false` — бюджета нет, ничего не списано. Потоки одного процесса списывают
+/// циклом CAS (не `fetch_update`: устарел в rustc 1.99, а `try_update` моложе rust-version 1.88 —
+/// как `ring::try_retain`); долю консоли, проверенную до списания байтов, другой поток мог успеть
+/// занять — перебор не больше одного вызова на поток.
+pub fn log_admit(pid: u32, cost: u64, now: u64) -> bool {
+    if !CONSOLE_BUDGET.has_room(proc(pid).log_busy.load(Ordering::Relaxed), now) {
+        return false;
+    }
+    let word = &proc(pid).log_tat;
+    let mut tat = word.load(Ordering::Relaxed);
+    while let Some(next) = LOG_BUDGET.admit(tat, now, cost) {
+        match word.compare_exchange_weak(tat, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(cur) => tat = cur,
+        }
+    }
+    false
+}
+
+/// Списать с доли консоли процесса `busy` нс печати вызова, начатого в момент `start` (нс).
+pub fn log_charge_busy(pid: u32, start: u64, busy: u64) {
+    let word = &proc(pid).log_busy;
+    let mut tat = word.load(Ordering::Relaxed);
+    loop {
+        let next = CONSOLE_BUDGET.charge(tat, start, busy);
+        match word.compare_exchange_weak(tat, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(cur) => tat = cur,
+        }
+    }
+}
+
 /// Закрепить адресное пространство процесса `pid` для обращения к его памяти с чужого
 /// пути; `false` — процесс уже разбирается. Отпускать — `unpin_aspace`.
 pub fn pin_aspace(pid: u32) -> bool {
@@ -343,6 +458,9 @@ fn take_slot(root: u64, asid: u16) -> Option<u32> {
             // между прибавкой и отказом; обнуление увело бы счёт ниже нуля.
             p.exc_ep.store(thread::NONE, Ordering::Relaxed);
             p.exc_badge.store(0, Ordering::Relaxed);
+            p.log_tat.store(0, Ordering::Relaxed);
+            p.log_busy.store(0, Ordering::Relaxed);
+            p.cpu_ns.store(0, Ordering::Relaxed);
             // Ссылок пока нет: их добавят capabilities и первый поток.
             p.refs.store(0, Ordering::Release);
             return Some(pid as u32);

@@ -30,6 +30,15 @@ pub struct PerCore {
     pub start: AtomicU32,
     /// Пробуждений из простоя.
     pub wakeups: AtomicU64,
+    /// Время простоя (WFI), такты счётчика: пишет только само ЦП-ядро (`add`).
+    pub idle_ticks: AtomicU64,
+    /// Текущий поток + 1 (0 — простой): зеркало планировщика для снимка (ADR 060), пишет
+    /// само ЦП-ядро при смене текущего.
+    pub running: AtomicU32,
+    /// Принятых звонков почтового ящика (SGI): пишет само ЦП-ядро.
+    pub ipis: AtomicU64,
+    /// Остановлено сигналом «стоп» (паника, сторож; ADR 060): 1 — стоит с маской IRQ.
+    pub stopped: AtomicU32,
     /// Готовых потоков с этим домашним ЦП-ядром (включая исполняемый) — по ней
     /// размещаются новые потоки.
     pub load: AtomicU32,
@@ -78,6 +87,10 @@ impl PerCore {
             online: AtomicU32::new(0),
             start: AtomicU32::new(START_WAIT),
             wakeups: AtomicU64::new(0),
+            idle_ticks: AtomicU64::new(0),
+            running: AtomicU32::new(0),
+            ipis: AtomicU64::new(0),
+            stopped: AtomicU32::new(0),
             load: AtomicU32::new(0),
             switches: AtomicU64::new(0),
             preemptions: AtomicU64::new(0),
@@ -113,6 +126,12 @@ pub fn get(index: usize) -> Option<&'static PerCore> {
 #[inline]
 pub fn bump(counter: &AtomicU64) {
     counter.store(counter.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+/// Прибавить `n` к счётчику своего ЦП-ядра (как `bump`).
+#[inline]
+pub fn add(counter: &AtomicU64, n: u64) {
+    counter.store(counter.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);
 }
 
 /// Сумма счётчика по всем ЦП-ядрам.

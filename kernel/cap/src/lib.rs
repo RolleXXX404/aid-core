@@ -103,6 +103,7 @@ pub enum ObjKind {
     Power = obj::POWER,
     Trace = obj::TRACE,
     Pool = obj::POOL,
+    Diag = obj::DIAG,
 }
 
 impl ObjKind {

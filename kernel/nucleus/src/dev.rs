@@ -109,6 +109,8 @@ struct Claim {
     target: Option<Target>,
     /// Вектор MSI функции PCI — с первой привязки прерывания.
     msi: Option<its::Vector>,
+    /// Кто взял (`DEVICE_CLAIM`) — для снимка (ADR 060); свободное — `None`.
+    by: Option<crate::process::Ident>,
 }
 
 impl Claim {
@@ -128,6 +130,7 @@ static CLAIMS: [SpinLock<Claim>; MAX] = [const {
         dma: None,
         target: None,
         msi: None,
+        by: None,
     })
 }; MAX];
 /// Взятые функции PCI, занявшие свои StreamID и DeviceID (ADR 042). У разных функций номера
@@ -407,7 +410,7 @@ pub fn dma_direct(i: u32) -> Result<(), Error> {
 /// а у функции мимо SMMU — по праву доверенного DMA (`trusted`, capability `Dma`), иначе
 /// функции разрешена одна память. Функция за SMMU, которую ядро не ведёт (не запустилась,
 /// выключена, другая), не берётся: без домена её DMA не ограничить.
-pub fn claim(i: u32, trusted: bool) -> Result<Option<u32>, Error> {
+pub fn claim(i: u32, trusted: bool, by: crate::process::Ident) -> Result<Option<u32>, Error> {
     let e = info(i).ok_or(Error::NotFound)?;
     // Область без окна в ядре (не отобразилась) — брать нечего. У моста конфигурация идёт
     // через `Ecam`.
@@ -440,14 +443,16 @@ pub fn claim(i: u32, trusted: bool) -> Result<Option<u32>, Error> {
     c.mmio_refs = 1;
     c.irq_refs = 1;
     c.dma = domain;
+    c.by = Some(by);
     // Под блокировкой взятия: освобождение не выключит функцию у нового владельца.
     pci_enable(i, true, master);
     Ok(domain)
 }
 
 /// Устройство освободилось целиком: функции PCI — запретить память и DMA, отпустить номера.
-fn on_free(i: u32, c: &Claim) {
+fn on_free(i: u32, c: &mut Claim) {
     if c.free() {
+        c.by = None;
         pci_enable(i, false, false);
         drop_ids(i);
     }
@@ -492,7 +497,7 @@ pub fn release_mmio(i: u32) {
     if let Some(c) = CLAIMS.get(i as usize) {
         let mut c = c.lock();
         c.mmio_refs = c.mmio_refs.saturating_sub(1);
-        on_free(i, &c);
+        on_free(i, &mut c);
     }
 }
 
@@ -501,7 +506,7 @@ pub fn release_dma(i: u32) {
     if let Some(c) = CLAIMS.get(i as usize) {
         let mut c = c.lock();
         c.dma = None;
-        on_free(i, &c);
+        on_free(i, &mut c);
     }
 }
 
@@ -571,7 +576,7 @@ fn teardown_irq(i: u32) {
             // Линии нет (INTID 0 у функции PCI и моста) — снимать нечего: 0 — это SGI.
             irq::user_unbind(e.dev.intid, i);
         }
-        on_free(i, &c);
+        on_free(i, &mut c);
         target
     };
     // Ссылку цели — уже после снятия: обработчик прерывания её больше не увидит.
@@ -633,7 +638,17 @@ pub fn mmio_write(i: u32, off: u64, width: u64, value: u64) -> Result<(), Error>
     if e.bridge.is_some() {
         return config_write(&e, off, width, value);
     }
+    // UART консоли (Н2, ADR 059): драйверу — только маска и сброс прерываний приёма, в области 0
+    // (смещение — целиком, с номером области). Передатчик — через `CONSOLE_WRITE` (защита строк
+    // журнала), настройка порта — у ядра: журнал и отчёт о панике идут туда же. Проверка — после
+    // окна: неверные смещение и ширина отвергаются одинаково для всех устройств.
+    let full = off;
     let (m, off) = window(&e, off, width)?;
+    if e.dev.kind == aid_abi::device::UART_PL011
+        && !aid_abi::device::uart_write_allowed(full, width)
+    {
+        return Err(Error::AccessDenied);
+    }
     match width {
         1 => m.write8(off, value as u8),
         2 => m.write16(off, value as u16),
@@ -758,7 +773,7 @@ pub fn irq_bind(i: u32, target: Target) -> Result<Option<Target>, Error> {
                 lpi
             }
         };
-        irq::lpi_bind(lpi, target).map_err(|_| Error::NoResources)?;
+        irq::lpi_bind(lpi, target, i).map_err(|_| Error::NoResources)?;
         return Ok(c.target.replace(target));
     }
     // Без линии — нечего привязывать.
@@ -802,4 +817,21 @@ pub fn irq_ack(i: u32) -> Result<(), Error> {
 /// Взятых устройств.
 pub fn claimed() -> usize {
     CLAIMS.iter().filter(|c| !c.lock().free()).count()
+}
+
+/// Взято ли устройство `i` и кем (снимок, ADR 060); на аварийном пути блокировка не ждётся.
+pub fn claim_info(i: u32, crash: bool) -> Result<(bool, Option<crate::process::Ident>), crate::lock::Busy> {
+    match CLAIMS.get(i as usize) {
+        Some(c) => c.peek(crash, |c| (!c.free(), c.by)),
+        None => Ok((false, None)),
+    }
+}
+
+/// Взятых устройств (снимок): занятое взятие на аварийном пути — `Err(Busy)`.
+pub fn claimed_peek(crash: bool) -> Result<usize, crate::lock::Busy> {
+    let mut n = 0;
+    for c in &CLAIMS[..count().min(MAX)] {
+        n += usize::from(c.peek(crash, |c| !c.free())?);
+    }
+    Ok(n)
 }

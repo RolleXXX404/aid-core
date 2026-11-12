@@ -10,3 +10,4 @@ publish.workspace = true
 aid-abi = { path = "../../abi" }
 aid-bootpkg = { path = "../../kernel/bootpkg", features = ["std"] }
 aid-hwgraph = { path = "../../kernel/hwgraph" }
+aid-diag = { path = "../../kernel/diag" }

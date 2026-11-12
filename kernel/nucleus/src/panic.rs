@@ -2,7 +2,7 @@
 
 use core::panic::PanicInfo;
 use core::ptr::read_volatile;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aid_hwgraph::Mpidr;
 
@@ -16,20 +16,58 @@ static PANIC_CORE: AtomicU64 = AtomicU64::new(0);
 
 const MAX_FRAMES: usize = 32;
 
-/// Вход в панику. Без RMW-атомиков: до MMU память — Device. Отчёт печатает одно ЦП-ядро;
-/// другое, запаниковавшее следом, останавливается, чтобы не оборвать его отчёт. Паника внутри
-/// паники на том же ЦП-ядре (отчёт сломан — например, упала сама печать): ничего не печатать,
-/// но журнал на томе загрузки сохранить — итог и тёплая перезагрузка (иначе плата висела бы
-/// без журнала).
-fn enter() {
+/// Аварийная сводка идёт на завершающем ЦП-ядре (ADR 060): паника внутри неё — не круг паник,
+/// а брошенная сводка (`Entered::DumpAborted`). `DUMPED` — сводка уже была (или брошена).
+static DUMPING: AtomicBool = AtomicBool::new(false);
+static DUMPED: AtomicBool = AtomicBool::new(false);
+/// Сколько ждать ответа остальных ЦП-ядер на «стоп» перед сводкой, мс.
+const STOP_WAIT_MS: u64 = 100;
+
+/// Как вошли в панику.
+enum Entered {
+    /// Первая паника: отчёт — этого ЦП-ядра.
+    First,
+    /// Паника внутри аварийной сводки: сводка брошена, отчёт идёт дальше — хвост самописца,
+    /// итог, QR.
+    DumpAborted,
+}
+
+/// Вход в панику. До MMU — без RMW-атомиков (память Device, работает одно ЦП-ядро), после —
+/// CAS: две паники разом не печатают обе. Отчёт печатает одно ЦП-ядро; остальные получают
+/// «стоп» (ADR 060), а запаниковавшее следом — останавливается, чтобы не оборвать его отчёт.
+/// Паника внутри паники на том же ЦП-ядре: в аварийной сводке — сводка брошена, отчёт
+/// продолжается; иначе (упала сама печать) — ничего не печатать, но журнал на томе загрузки
+/// сохранить — итог и тёплая перезагрузка (иначе плата висела бы без журнала).
+fn enter() -> Entered {
     arch::irq_disable();
     let me = (arch::mpidr() & Mpidr::AFF_MASK) + 1;
     const SAVING: u64 = 1 << 63;
-    match PANIC_CORE.load(Ordering::Relaxed) {
-        0 => {
+    let mmu = crate::console::lock_enabled();
+    let prev = if mmu {
+        match PANIC_CORE.compare_exchange(0, me, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => 0,
+            Err(p) => p,
+        }
+    } else {
+        let p = PANIC_CORE.load(Ordering::Relaxed);
+        if p == 0 {
             PANIC_CORE.store(me, Ordering::Relaxed);
+        }
+        p
+    };
+    match prev {
+        0 => {
             // Отчёт о панике — только с этого ЦП-ядра: вывод других его не перемешает.
             crate::console::freeze();
+            // Остальные — стоп: сводка снимает неподвижную систему (до MMU других ЦП-ядер нет).
+            if mmu {
+                crate::ipi::stop_others();
+            }
+            Entered::First
+        }
+        core if core == me && DUMPING.load(Ordering::Relaxed) => {
+            DUMPING.store(false, Ordering::Relaxed);
+            Entered::DumpAborted
         }
         core if core == me && !bootargs::halt_after_boot() => {
             // Упал и сам итог журнала (метка `SAVING`) — сброс без журнала, а не круг паник.
@@ -48,9 +86,32 @@ fn enter() {
     }
 }
 
+/// Аварийная сводка (ADR 060): разделы `aid.dump` строками `@aid:diag` — один раз, после MMU,
+/// когда остальные ЦП-ядра ответили на «стоп» (или вышел срок).
+fn crash_summary(reason: &str) {
+    if !crate::console::lock_enabled() || DUMPED.load(Ordering::Relaxed) {
+        return;
+    }
+    DUMPED.store(true, Ordering::Relaxed);
+    if crate::ipi::stop_sent() {
+        crate::ipi::wait_stopped(STOP_WAIT_MS);
+    }
+    DUMPING.store(true, Ordering::Relaxed);
+    crate::diag::dump(reason);
+    DUMPING.store(false, Ordering::Relaxed);
+}
+
+/// Паника в аварийной сводке: строка о брошенной сводке, затем обычный конец отчёта.
+fn dump_aborted(msg: core::fmt::Arguments<'_>) -> ! {
+    kprintln!("@aid:diag event=abort msg={}", Quoted(msg));
+    finish(false)
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    enter();
+    if let Entered::DumpAborted = enter() {
+        dump_aborted(format_args!("{}", info.message()));
+    }
     let core = arch::mpidr() & Mpidr::AFF_MASK;
     kprintln!();
     kprintln!("!!! ПАНИКА ядра на ЦП-ядре {core:#x}: {}", info.message());
@@ -76,7 +137,9 @@ pub const STACK_OVERFLOW: &str = "стек ядра переполнен: ука
 /// Переполнение стека ЦП-ядра (вход исключения, ADR 039) — уже на запасном стеке. Первый
 /// кадр бэктрейса — сбойная инструкция, дальше — цепочка кадров прерванного кода.
 pub fn stack_overflow(sp: u64, elr: u64, far: u64, fp: u64) -> ! {
-    enter();
+    if let Entered::DumpAborted = enter() {
+        dump_aborted(format_args!("{STACK_OVERFLOW}"));
+    }
     let core = arch::mpidr() & Mpidr::AFF_MASK;
     kprintln!();
     kprintln!("!!! ПАНИКА ядра на ЦП-ядре {core:#x}: {STACK_OVERFLOW}");
@@ -93,7 +156,9 @@ pub fn stack_overflow(sp: u64, elr: u64, far: u64, fp: u64) -> ! {
 
 /// Необработанное исключение: расшифровка ESR, бэктрейс сквозь исключение.
 pub fn exception(frame: &TrapFrame, vector: Vector) -> ! {
-    enter();
+    if let Entered::DumpAborted = enter() {
+        dump_aborted(format_args!("исключение {} ({})", vector.class(), vector.source()));
+    }
     let ec = (frame.esr >> 26) & 0x3f;
     let elr = arch::link_address(frame.elr);
     kprintln!();
@@ -204,6 +269,9 @@ pub fn finish_ok() -> ! {
     if !claim_end() {
         arch::halt();
     }
+    // Сводка конца работы (ADR 060) — после `@aid:time`, до `@aid:done`.
+    crate::console::freeze();
+    crash_summary("exit");
     finish(true)
 }
 
@@ -215,12 +283,43 @@ pub fn watchdog_end(after_s: u64) {
         return;
     }
     crate::console::freeze();
+    crate::ipi::stop_others();
     kprintln!("@aid:watchdog reason=memlog after_s={after_s}");
     kprintln!("Сторож журнала: ядро не дошло до итога — тёплая перезагрузка.");
+    // Сводка и хвост самописца (ADR 060): что делало ядро, пока не дошло до итога.
+    crash_summary("watchdog");
+    crate::trace::dump_tail(crate::percore::current_index());
+    kprintln!("@aid:done status=watchdog");
     crate::qrlog::show();
     end_pause("перезагрузка");
     crate::console::memlog_finish(aid_bootinfo::memlog::STATE_RUNNING);
     reset_reported_warm();
+    arch::halt()
+}
+
+/// Сторож пользовательской среды (ADR 060): init не гладил его `after_s` секунд (последний раз —
+/// `since_ms` назад). Конец работы уже идёт — ничего. Иначе — `@aid:watchdog reason=user`, сводка,
+/// хвост самописца, итог, QR и тёплая перезагрузка: журнал в ОЗУ — с меткой `STATE_REBOOT`
+/// (`aid-boot` сохранит его и загрузит систему снова), без журнала — холодный сброс.
+pub fn user_watchdog_end(after_s: u64, since_ms: u64) {
+    if !claim_end() {
+        return;
+    }
+    crate::console::freeze();
+    crate::ipi::stop_others();
+    kprintln!("@aid:watchdog reason=user after_s={after_s} since_pet_ms={since_ms}");
+    kprintln!("Сторож среды: init не отвечал {since_ms} мс (срок {after_s} с) — тёплая перезагрузка.");
+    crash_summary("watchdog");
+    crate::trace::dump_tail(crate::percore::current_index());
+    kprintln!("@aid:done status=watchdog");
+    crate::qrlog::show();
+    end_pause("перезагрузка");
+    if crate::console::memlog_active() {
+        crate::console::memlog_finish(aid_bootinfo::memlog::STATE_REBOOT);
+        reset_reported_warm();
+    } else {
+        reset_reported_cold();
+    }
     arch::halt()
 }
 
@@ -295,8 +394,10 @@ pub fn power(reboot: bool, pid: u32) -> ! {
 pub fn finish(ok: bool) -> ! {
     arch::irq_disable();
     crate::console::freeze();
-    // Хвост самописца (18.2): что делали ЦП-ядра перед паникой — и в журнал на плате (QR).
+    // Сводка (ADR 060) и хвост самописца (18.2): что делали ЦП-ядра перед паникой — и в журнал
+    // на плате (QR).
     if !ok {
+        crash_summary("panic");
         crate::trace::dump_tail(crate::percore::current_index());
     }
     kprintln!("@aid:done status={}", if ok { "ok" } else { "panic" });

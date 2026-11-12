@@ -65,6 +65,12 @@ pub fn state() -> &'static MmState {
     }
 }
 
+/// Состояние памяти, если уже настроено (аварийная сводка — и до этого).
+pub fn try_state() -> Option<&'static MmState> {
+    // SAFETY: см. state().
+    unsafe { (*MM.get()).as_ref() }
+}
+
 pub fn state_mut() -> &'static mut MmState {
     // SAFETY: см. state(); зовётся только на загрузочном ЦП-ядре.
     match unsafe { (*MM.get()).as_mut() } {

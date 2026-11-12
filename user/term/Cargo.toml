@@ -8,3 +8,6 @@ publish.workspace = true
 
 [lib]
 bench = false
+
+[dev-dependencies]
+aid-mutfuzz = { path = "../../tools/mutfuzz" }

@@ -6,7 +6,7 @@
 use core::arch::asm;
 
 use aid_abi::ipc::MsgInfo;
-use aid_abi::{Error, StartInfo, sys};
+use aid_abi::{DEBUG_WRITE_MAX, Error, StartInfo, log, sys};
 
 /// Системный вызов: номер (и метка) в x8, аргументы x0–x7; ответ — x0–x3.
 pub fn syscall8(n: u64, a: [u64; 8]) -> [u64; 4] {
@@ -131,11 +131,35 @@ pub fn ipc_caps(nr: u64, h: u64, label: u32, words: u8, caps: u8, w: [u64; 7]) -
     ipc_raw(MsgInfo { label, words, caps }.encode() | nr, h, w)
 }
 
+/// Строка в журнал (`DEBUG_WRITE`, ADR 059): кусками до `DEBUG_WRITE_MAX` по границам знаков;
+/// ядро принимает начало куска (x1) — остаток идёт следующим вызовом. Бюджет процесса исчерпан
+/// (`WOULD_BLOCK`) — подождать пополнения и повторить: у послушной программы ничего не теряется.
+/// Ответ — итог последнего вызова (другой отказ обрывает запись).
 pub fn write(log: u64, s: &str) -> [u64; 4] {
-    syscall(
-        sys::DEBUG_WRITE,
-        [log, s.as_ptr() as u64, s.len() as u64, 0],
-    )
+    let mut rest = s;
+    loop {
+        let mut cut = rest.len().min(DEBUG_WRITE_MAX);
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let r = syscall(sys::DEBUG_WRITE, [log, rest.as_ptr() as u64, cut as u64, 0]);
+        if failed_with(r, Error::WouldBlock) {
+            // Строки журнала из куска — чуть больше двух его длин: столько ведро и наберёт.
+            pause((2 * cut as u64 + 128) * 1_000_000_000 / log::RATE);
+            continue;
+        }
+        let took = r[1] as usize;
+        match rest.get(took..) {
+            Some(tail) if ok(r) && took != 0 && !tail.is_empty() => rest = tail,
+            _ => return r,
+        }
+    }
+}
+
+/// Подождать `ns` без часов: `WAIT_ADDR` со сроком на своём слове (будить его некому).
+fn pause(ns: u64) {
+    let word = core::sync::atomic::AtomicU32::new(0);
+    syscall(sys::WAIT_ADDR, [word.as_ptr() as u64, 0, ns.max(1), 0]);
 }
 
 /// Завершить поток (последний поток — и процесс) с кодом `code`.

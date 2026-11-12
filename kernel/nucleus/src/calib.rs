@@ -10,7 +10,7 @@
 //! Классы, ёмкость, расхождения с декларацией — `aid_hwgraph::calib`.
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use aid_hwgraph::calib::{self, BRANCH, DIM_NAMES, DIMS, FP, INT, MEM, MLP, Sample, UNMEASURED};
 
@@ -57,6 +57,19 @@ struct Slot {
     /// Шум по составляющим и зависимых сложений (по ним частота), процентов.
     noise: [AtomicU32; DIMS],
     noise_dep: AtomicU32,
+}
+
+/// Класс ЦП-ядра по замерам + 1 (0 — не измерен или замер не различает классы): для снимка.
+static MEASURED: [AtomicU8; MAX_CORES] = [const { AtomicU8::new(0) }; MAX_CORES];
+
+/// Класс ЦП-ядра `i` по замерам калибровки.
+pub fn measured_class(i: usize) -> Option<u8> {
+    MEASURED.get(i)?.load(Ordering::Relaxed).checked_sub(1)
+}
+
+/// Частота ЦП-ядра `i` по замеру, МГц (0 — нет замера).
+pub fn mhz(i: usize) -> u32 {
+    SLOTS.get(i).map_or(0, |s| s.mhz.load(Ordering::Relaxed))
 }
 
 static SLOTS: [Slot; MAX_CORES] = [const {
@@ -268,6 +281,7 @@ pub fn run_all(pmu_described: bool) {
     let reliable = m.reliable();
     for (i, c) in t.cpus().iter().enumerate().filter(|(i, _)| samples[*i].measured()) {
         let class = Some(class_of[i]).filter(|&k| reliable && k != UNMEASURED);
+        MEASURED[i].store(class.map_or(0, |k| k.saturating_add(1)), Ordering::Relaxed);
         print_core(i, c, &SLOTS[i], &samples[i], class);
     }
     if implausible != 0 {

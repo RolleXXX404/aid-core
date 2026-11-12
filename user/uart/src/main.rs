@@ -26,8 +26,9 @@ use aid_term::{ERASE, Editor, Input, Output};
 const DR: u64 = 0x000;
 const FR: u64 = 0x018;
 const FR_RXFE: u64 = 1 << 4;
-const IMSC: u64 = 0x038;
-const ICR: u64 = 0x044;
+/// Писать драйверу можно только в маску и сброс прерываний (ADR 059): прочее — `ACCESS_DENIED`.
+const IMSC: u64 = aid_abi::device::UART_IMSC;
+const ICR: u64 = aid_abi::device::UART_ICR;
 /// Прерывания приёма и тайм-аута приёма.
 const RX_IRQS: u64 = (1 << 4) | (1 << 6);
 /// Все источники прерываний PL011 (сброс того, что включила прошивка).
@@ -77,13 +78,14 @@ fn send(d: &Dev, bytes: &[u8]) {
 }
 
 /// Текст в порт через фильтр вывода: кусками до `console::WRITE_MAX`, по возможности —
-/// целыми строками (кусок ядро передаёт целиком; строку, длиннее куска, — частями).
+/// целыми строками (кусок ядро передаёт целиком; строку, длиннее куска, — частями, по
+/// границам знаков: фильтр отдаёт знак UTF-8 целиком).
 fn transmit(d: &mut Dev, data: &[u8]) {
     let mut out = [0u8; console::WRITE_MAX];
     let mut len = 0;
     let mut line_end = 0;
     for &b in data {
-        let mut mapped = [0u8; 2];
+        let mut mapped = [0u8; aid_term::MAP_MAX];
         let n = d.output.map(b, &mut mapped);
         if len + n > out.len() {
             // Отдать до последней целой строки, остаток — в начало следующего куска.

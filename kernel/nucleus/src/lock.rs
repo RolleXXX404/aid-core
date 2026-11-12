@@ -34,6 +34,8 @@ pub mod rank {
     pub const LIFE: u8 = 10;
     /// Запас отправителей-заявок `ipc::SENDS` — лист под точкой входа.
     pub const SENDS: u8 = 11;
+    /// Кольцо журнала ядра (`klog`, ADR 060) — лист: его берёт печать под любой блокировкой.
+    pub const KLOG: u8 = 12;
 }
 
 /// Взятые ранги каждого ЦП-ядра (`aid_sync::ranks::Held`). Слот меняет только его ЦП-ядро
@@ -142,6 +144,38 @@ impl<T> SpinLock<T> {
         }
     }
 
+    /// Взять, только если блокировка свободна и очереди нет (аварийная сводка, ADR 060): без
+    /// ожидания и без сверки рангов — сводка паники не виснет на брошенной блокировке и не
+    /// паникует второй раз в `lock::enter`. Занята — `None`. Только после MMU (CAS).
+    pub fn try_lock(&self) -> Option<TryGuard<'_, T>> {
+        let daif = arch::irq_save();
+        let s = self.serving.load(Ordering::Acquire);
+        if self
+            .next
+            .compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(TryGuard {
+                lock: self,
+                daif,
+                _not_send: PhantomData,
+            });
+        }
+        arch::irq_restore(daif);
+        None
+    }
+
+    /// Прочитать под блокировкой: обычный путь — `lock`, аварийный (`crash`) — `try_lock`, и
+    /// тогда занятая — `Err(Busy)` (снимок, ADR 060).
+    pub fn peek<R>(&self, crash: bool, f: impl FnOnce(&T) -> R) -> Result<R, Busy> {
+        if crash {
+            let g = self.try_lock().ok_or(Busy)?;
+            Ok(f(&g))
+        } else {
+            Ok(f(&self.lock()))
+        }
+    }
+
     #[inline(always)]
     fn acquire(&self) {
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
@@ -220,6 +254,40 @@ impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         self.lock.release();
         leave(self.lock.rank());
+        arch::irq_restore(self.daif);
+    }
+}
+
+/// Блокировка занята (аварийный путь, `SpinLock::peek`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Busy;
+
+/// Владение блокировкой, взятой `try_lock`; ранг не учтён — и не снимается.
+pub struct TryGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+    daif: u64,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl<T> Deref for TryGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: блокировка у нас — изменяемых ссылок на value нет.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for TryGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: блокировка у нас — других ссылок на value нет.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for TryGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.release();
         arch::irq_restore(self.daif);
     }
 }

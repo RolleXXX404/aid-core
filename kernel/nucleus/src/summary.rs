@@ -516,6 +516,28 @@ impl core::fmt::Display for Kfmt {
 /// Счётчик при входе в ядро (0 — не отмечен): этапы печатают и время от него (ADR 050).
 static ENTRY: AtomicU64 = AtomicU64::new(0);
 
+/// Этапы загрузки для снимка (`aid_diag::section::sys::STAGES`): счётчик в момент этапа, 0 — не
+/// пройден. Без RMW — годится до MMU.
+static STAGES: [AtomicU64; aid_diag::section::sys::STAGES.len()] =
+    [const { AtomicU64::new(0) }; aid_diag::section::sys::STAGES.len()];
+
+/// Счётчик при входе в ядро.
+pub fn entry() -> u64 {
+    ENTRY.load(Ordering::Relaxed)
+}
+
+/// Счётчик этапа `i` (`sys::STAGES`), 0 — не пройден.
+pub fn stage_ticks(i: usize) -> u64 {
+    STAGES.get(i).map_or(0, |s| s.load(Ordering::Relaxed))
+}
+
+/// Отметить этап без строки журнала (запуск init: его строка — `@aid:init start`).
+pub fn note_stage(name: &str, at: u64) {
+    if let Some(i) = aid_diag::section::sys::STAGES.iter().position(|&n| n == name) {
+        STAGES[i].store(at, Ordering::Relaxed);
+    }
+}
+
 /// Отметить вход в ядро. Без RMW — годится до MMU.
 pub fn mark_entry(counter: u64) {
     ENTRY.store(counter, Ordering::Relaxed);
@@ -527,6 +549,7 @@ pub fn stage(name: &str) {
 }
 
 pub fn stage_at(name: &str, at: u64) {
+    note_stage(name, at);
     let freq = arch::counter_freq().max(1);
     let since_entry = at.saturating_sub(ENTRY.load(Ordering::Relaxed));
     kprintln!(

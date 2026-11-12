@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::catalog;
 use crate::json::Json;
+use crate::qemu;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -168,26 +169,38 @@ impl Report {
     }
 
     pub fn print_pretty(&self) {
-        println!("aidctl {}", self.command);
+        print!("{}", self.pretty_text());
+    }
+
+    /// Отчёт для терминала. Сообщения и подробности несут вывод гостя (строки журнала, события
+    /// программ): управляющие знаки — записью `\u{…}` (`qemu::printable`), гость терминалом
+    /// разработчика не управляет (ADR 059).
+    pub fn pretty_text(&self) -> String {
+        use std::fmt::Write as _;
+        let safe = |s: &str| s.split('\n').map(qemu::printable).collect::<Vec<_>>().join("\n");
+        let mut out = String::new();
+        let _ = writeln!(out, "aidctl {}", safe(&self.command));
         for c in &self.checks {
-            println!("  ✓ {} — {}", c.name, c.detail);
+            let _ = writeln!(out, "  ✓ {} — {}", safe(&c.name), safe(&c.detail));
         }
         for f in &self.findings {
-            println!("  {} {} {}", f.severity.mark(), f.code, f.message);
+            let _ = writeln!(out, "  {} {} {}", f.severity.mark(), f.code, safe(&f.message));
             for d in &f.details {
-                println!("      {d}");
+                let _ = writeln!(out, "      {}", safe(d));
             }
             if f.severity != Severity::Info
                 && let Some(entry) = catalog::lookup(f.code)
             {
-                println!("      как исправить: {}", entry.fix);
+                let _ = writeln!(out, "      как исправить: {}", entry.fix);
             }
         }
         let (e, w) = (self.count(Severity::Error), self.count(Severity::Warning));
-        println!(
+        let _ = writeln!(
+            out,
             "Итог: ошибок {e}, предупреждений {w} → код выхода {} (подробно: aidctl explain <код>)",
             self.exit_code()
         );
+        out
     }
 
     /// Сохранить `target/aidctl/last-report.json`.
@@ -221,6 +234,21 @@ mod tests {
             findings[1].get("title"),
             Some(&Json::Str("не найден qemu-system-aarch64".into()))
         );
+    }
+
+    #[test]
+    fn pretty_text_does_not_let_the_guest_control_the_terminal() {
+        // Подробности несут вывод гостя (строки журнала кейса, события программ): ESC, OSC, C1 и
+        // CR в терминал разработчика не идут — только записью `\u{…}`.
+        let mut r = Report::new("t");
+        r.ok("проверка", "a\u{1b}]0;заголовок\u{7}");
+        r.error("AID-TST-0002", "кейс\u{9b}6n").details = vec!["лог: \u{1b}[2J\rx".into()];
+        let text = r.pretty_text();
+        assert!(
+            text.chars().all(|c| c == '\n' || !c.is_control()),
+            "{text:?}"
+        );
+        assert!(text.contains("лог: \\u{1b}[2J\\u{d}x"), "{text}");
     }
 
     #[test]

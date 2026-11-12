@@ -22,6 +22,12 @@ use crate::{irq, ktimer, percore, ring, sched};
 /// SGI звонка в почтовый ящик.
 pub const DOORBELL_SGI: u32 = 1;
 const PRIORITY: u8 = 0x90;
+/// SGI «стоп» (ADR 060): паника и сторожа останавливают остальные ЦП-ядра — сводка снимает
+/// неподвижную систему. Приоритет выше всех прерываний ядра.
+pub const STOP_SGI: u32 = 2;
+const STOP_PRIORITY: u8 = 0x40;
+/// «Стоп» разослан: в аварийной сводке ЦП-ядро в сети без отметки `stopped` — не ответило.
+static STOP_SENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Ёмкость не меньше числа ЦП-ядер: широковещательный запрос с ответом от каждого
 /// не переполняет ящик отправителя.
@@ -42,6 +48,7 @@ struct Pending {
     stack_mark: [AtomicU64; 1],
     stack_probe: [AtomicU64; 1],
     calibrate: [AtomicU64; 1],
+    hold: [AtomicU64; 1],
 }
 
 impl Pending {
@@ -56,6 +63,7 @@ impl Pending {
             stack_mark: [const { AtomicU64::new(0) }; 1],
             stack_probe: [const { AtomicU64::new(0) }; 1],
             calibrate: [const { AtomicU64::new(0) }; 1],
+            hold: [const { AtomicU64::new(0) }; 1],
         }
     }
 }
@@ -86,6 +94,8 @@ pub enum Work {
     StackProbe,
     /// Калибровка: замерить себя (`calib::measure_here`, номер — 0).
     Calibrate,
+    /// Самопроверка `diagbusy`: взять блокировку кадров и не отпускать (номер — 0).
+    Hold,
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static PONGS: AtomicU64 = AtomicU64::new(0);
@@ -118,7 +128,8 @@ impl Message {
 }
 
 pub fn init() -> Result<(), &'static str> {
-    irq::register(DOORBELL_SGI, on_doorbell, PRIORITY)
+    irq::register(DOORBELL_SGI, on_doorbell, PRIORITY)?;
+    irq::register(STOP_SGI, on_stop, STOP_PRIORITY)
 }
 
 /// Положить сообщение в ящик ЦП-ядра `to` и позвонить, если звонок ещё не висит.
@@ -151,6 +162,7 @@ pub fn post(to: usize, work: Work, id: u32) {
         Work::StackMark => &p.stack_mark,
         Work::StackProbe => &p.stack_probe,
         Work::Calibrate => &p.calibrate,
+        Work::Hold => &p.hold,
     };
     let Some(word) = set.get(id as usize / 64) else {
         return;
@@ -180,6 +192,9 @@ fn on_doorbell(_intid: u32) {
     let Some(me) = percore::current_index() else {
         return;
     };
+    if let Some(core) = percore::get(me) {
+        percore::bump(&core.ipis);
+    }
     let mailbox = &MAILBOXES[me];
     // Флаг звонка — до разбора: просьба, пришедшая во время разбора, позвонит заново.
     mailbox.answer();
@@ -212,6 +227,52 @@ fn on_doorbell(_intid: u32) {
     drain(&p.stack_mark, percore::measure_stack);
     drain(&p.stack_probe, |id| crate::selftest::overflow_own_stack(id));
     drain(&p.calibrate, crate::calib::measure_here);
+    drain(&p.hold, crate::selftest::hold_frames);
+}
+
+/// «Стоп»: отметиться и стоять с маской IRQ до сброса машины. ЦП-ядро, принявшее прерывание, не
+/// держит ни спин-блокировки, ни заёма `CoreLocal` — они маскируют IRQ.
+fn on_stop(_intid: u32) {
+    if let Some(core) = percore::current() {
+        core.stopped.store(1, Ordering::Release);
+    }
+    crate::arch::halt()
+}
+
+/// Разослать «стоп» всем ЦП-ядрам в сети, кроме своего (без ожидания; годится в панике).
+pub fn stop_others() {
+    let me = percore::current_index();
+    STOP_SENT.store(true, Ordering::Release);
+    for i in 0..MAX_CORES {
+        let online = percore::get(i).is_some_and(|c| c.online.load(Ordering::Acquire) != 0);
+        if online && Some(i) != me {
+            irq::send_sgi(i, STOP_SGI);
+        }
+    }
+}
+
+/// «Стоп» разослан.
+pub fn stop_sent() -> bool {
+    STOP_SENT.load(Ordering::Acquire)
+}
+
+/// Ждать, пока ЦП-ядра в сети (кроме своего) отметятся остановленными, не дольше `ms`; ответ —
+/// сколько не ответило (IRQ замаскированы: висят в ядре).
+pub fn wait_stopped(ms: u64) -> usize {
+    let me = percore::current_index();
+    let deadline = crate::arch::counter()
+        .saturating_add(crate::arch::counter_freq().saturating_mul(ms) / 1000);
+    loop {
+        let late = (0..MAX_CORES)
+            .filter(|&i| Some(i) != me)
+            .filter_map(percore::get)
+            .filter(|c| c.online.load(Ordering::Acquire) != 0 && c.stopped.load(Ordering::Acquire) == 0)
+            .count();
+        if late == 0 || crate::arch::counter() >= deadline {
+            return late;
+        }
+        core::hint::spin_loop();
+    }
 }
 
 pub fn pongs() -> u64 {

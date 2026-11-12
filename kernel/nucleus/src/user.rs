@@ -2,7 +2,7 @@
 //! EL0, процессы из загрузочного пакета (init и `PROCESS_SPAWN`), системные вызовы через
 //! capabilities, потоки, IPC.
 
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_abi::ipc::MsgInfo;
 use aid_abi::{
@@ -352,11 +352,57 @@ pub fn run_init(initrd: Option<(u64, u64)>, exit: fn(i64) -> !) -> ! {
         kprintln!("init: уже запущен");
         exit(-4);
     }
+    crate::summary::note_stage("init-start", arch::counter());
+    // Сторож пользовательской среды (ADR 060) — с запуска init, в режиме службы.
+    crate::watchdog::arm();
     if !sched::start(tid) {
         kprintln!("init: главный поток не запущен");
         exit(-4);
     }
     sched::idle()
+}
+
+/// Биты возможностей ядра (`SYSTEM_INFO`, раздел SYS снимка).
+pub fn features() -> u64 {
+    features::HANDLES
+        | features::THREADS
+        | features::SCHEDCTX
+        | features::IPC
+        | features::WAIT_ADDR
+        | features::SPAWN
+        | features::EXCEPTIONS
+        | features::VM
+        | features::LAUNCH
+        | features::CHANNELS
+        | features::EVENTS
+        | features::DEVICES
+        | features::RINGS
+        | features::RING_MULTISHOT
+        | features::SLEEP
+        | features::RING_DRAIN
+        | features::RING_FIXED
+        | features::RING_DEADLINE
+        | features::RING_POLL
+        | features::RING_WAITING
+        | features::RING_CHAIN
+        | features::DMA_DOMAIN
+        | features::MSI
+        | features::PCI_BUS
+        | features::IPC_CAPS
+        | features::PORTS
+        | features::SYSTEM
+        | features::TRACE
+        | features::CONSOLE
+        | features::POOLS
+        | features::CONSOLE_GUARD
+        | features::DIAG
+        | features::KLOG
+        | features::WATCHDOG
+}
+
+/// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
+pub fn log_refused() -> u64 {
+    LOG_REFUSED.load(Ordering::Relaxed)
 }
 
 /// Строка параметров ядра — в буфер программы (`SYSTEM_ARGS`).
@@ -386,7 +432,8 @@ fn power(pid: u32, h: u64, op: u64) -> Result<[u64; 4], Error> {
 }
 
 /// Вывод драйвера консоли (`CONSOLE_WRITE`, ADR 054): только в UART консоли и только по его
-/// `Mmio` с WRITE; байты копируются из памяти программы один раз.
+/// `Mmio` с WRITE; байты копируются из памяти программы один раз. x3 ← байт, вставленных
+/// защитой строк журнала (ADR 059).
 fn console_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     use aid_abi::console::WRITE_MAX;
     let mmio = lookup(pid, a[0], ObjKind::Mmio, Rights::WRITE)?;
@@ -397,7 +444,8 @@ fn console_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     let len = usize::try_from(a[2]).ok().filter(|&l| l <= WRITE_MAX).ok_or(Error::InvalidArgs)?;
     let mut buf = [0u8; WRITE_MAX];
     read_user(pid, a[1], &mut buf[..len])?;
-    Ok([crate::console::el0_write(&buf[..len]) as u64, 0, 0, 0])
+    let (sent, added) = crate::console::el0_write(&buf[..len]);
+    Ok([sent as u64, 0, added as u64, 0])
 }
 
 /// Буферы трассировки (`TRACE_INFO`, ADR 053): новый дескриптор объекта буфера — только для
@@ -420,7 +468,8 @@ fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
     let mut cs = p.cspace.lock();
     let mut info = StartInfo::default();
     for (kind, id, rights) in [
-        (ObjKind::Log, 0, ROOT_RIGHTS.union(Rights::WRITE)),
+        // Журнал: WRITE — всем, READ (`LOG_READ`, ADR 060) — только init и его администратору.
+        (ObjKind::Log, 0, ROOT_RIGHTS.union(Rights::WRITE).union(Rights::READ)),
         (ObjKind::Clock, 0, ROOT_RIGHTS.union(Rights::READ)),
         (ObjKind::Topology, 0, ROOT_RIGHTS.union(Rights::READ)),
         (ObjKind::Process, pid, THREAD_RIGHTS),
@@ -432,6 +481,8 @@ fn grant_initial(pid: u32, tid: u32) -> Result<StartInfo, Error> {
         (ObjKind::Power, 0, ROOT_RIGHTS.union(Rights::MANAGE)),
         (ObjKind::Trace, 0, ROOT_RIGHTS.union(Rights::READ).union(Rights::MANAGE)),
         (ObjKind::Pool, u32::from(crate::pool::root()), POOL_RIGHTS),
+        // Диагностика (ADR 060): READ, и INSPECT — из `ROOT_RIGHTS`.
+        (ObjKind::Diag, 0, ROOT_RIGHTS.union(Rights::READ)),
     ] {
         let obj = ObjRef { kind, id };
         let h = cs.insert(Cap::new(obj, rights)).map_err(cap::to_abi)?;
@@ -711,6 +762,8 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         crate::dev::claimed(),
         crate::irq::user_fired()
     );
+    // Отказы бюджета журнала (ADR 059): `WOULD_BLOCK` без вывода — программа повторит позже.
+    kprintln!("@aid:log refused={}", LOG_REFUSED.load(Ordering::Relaxed));
     kprintln!("@aid:init exit={code}");
     (init.exit)(code)
 }
@@ -777,41 +830,19 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::TRACE_CONSUMED => lookup(pid, a[0], ObjKind::Trace, Rights::READ)
             .and_then(|_| crate::trace::consumed(a[1], a[2]))
             .map(|_| [0; 4]),
-        sys::SYSTEM_INFO => Ok([
-            u64::from(ABI_VERSION),
-            features::HANDLES
-                | features::THREADS
-                | features::SCHEDCTX
-                | features::IPC
-                | features::WAIT_ADDR
-                | features::SPAWN
-                | features::EXCEPTIONS
-                | features::VM
-                | features::LAUNCH
-                | features::CHANNELS
-                | features::EVENTS
-                | features::DEVICES
-                | features::RINGS
-                | features::RING_MULTISHOT
-                | features::SLEEP
-                | features::RING_DRAIN
-                | features::RING_FIXED
-                | features::RING_DEADLINE
-                | features::RING_POLL
-                | features::RING_WAITING
-                | features::RING_CHAIN
-                | features::DMA_DOMAIN
-                | features::MSI
-                | features::PCI_BUS
-                | features::IPC_CAPS
-                | features::PORTS
-                | features::SYSTEM
-                | features::TRACE
-                | features::CONSOLE
-                | features::POOLS,
-            mm::state().granule.size(),
-            0,
-        ]),
+        sys::SYSTEM_INFO => Ok([u64::from(ABI_VERSION), features(), mm::state().granule.size(), 0]),
+        sys::SYSTEM_SNAPSHOT => {
+            let d = lookup(pid, a[0], ObjKind::Diag, Rights::READ)?;
+            crate::diag::snapshot(pid, d.rights.contains(Rights::INSPECT), a[1], a[2], a[3])
+        }
+        sys::LOG_READ => lookup(pid, a[0], ObjKind::Log, Rights::READ)
+            .and_then(|_| crate::klog::read(pid, a[1], a[2], a[3])),
+        sys::WATCHDOG_PET => lookup(pid, a[0], ObjKind::Power, Rights::MANAGE).and_then(|_| {
+            if a[1] != 0 {
+                return Err(Error::InvalidArgs);
+            }
+            Ok([crate::watchdog::pet(), 0, 0, 0])
+        }),
         sys::CLOCK_READ => {
             lookup(pid, a[0], ObjKind::Clock, Rights::READ).map(|_| [timer::now_ns(), 0, 0, 0])
         }
@@ -1948,22 +1979,42 @@ fn thread_info(pid: u32, h: u64) -> Result<[u64; 4], Error> {
     ])
 }
 
+/// `DEBUG_WRITE`, отказанных бюджетом журнала (ADR 059): итог `@aid:log`.
+static LOG_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Строка программы в журнал (`DEBUG_WRITE`): не длиннее `DEBUG_WRITE_MAX` ни до, ни после
+/// экранирования (длиннее — начало по знакам, x1 ← принято), с бюджета процесса (ADR 059):
+/// байты обеих строк журнала — до печати, время печати (доля консоли) — после; сверх бюджета —
+/// `WOULD_BLOCK` до вывода.
 fn debug_write(pid: u32, h: u64, va: u64, len: u64) -> Result<[u64; 4], Error> {
     lookup(pid, h, ObjKind::Log, Rights::WRITE)?;
-    let len = usize::try_from(len).map_err(|_| Error::InvalidArgs)?;
-    if len > DEBUG_WRITE_MAX {
-        return Err(Error::InvalidArgs);
-    }
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&l| l <= DEBUG_WRITE_MAX)
+        .ok_or(Error::InvalidArgs)?;
     let mut buf = [0u8; DEBUG_WRITE_MAX];
     read_user(pid, va, &mut buf[..len])?;
     let text = core::str::from_utf8(&buf[..len]).map_err(|_| Error::InvalidArgs)?;
+    let text = crate::console::escaped_prefix(text, DEBUG_WRITE_MAX);
     let (name, n) = process::name(pid);
     let name = core::str::from_utf8(&name[..n]).unwrap_or("?");
+    let cost = crate::console::measure(format_args!("[{name}] {}\n", Escaped(text)))
+        + crate::console::measure(format_args!("@aid:user name={name} text={}\n", Quoted(text)));
+    let start = timer::now_ns();
+    if !process::log_admit(pid, cost as u64, start) {
+        LOG_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return Err(Error::WouldBlock);
+    }
     // Текст программы — с экранированными управляющими символами: новую строку журнала (и
     // поддельную машинную строку `@aid:`) он не начнёт.
-    kprintln!("[{name}] {}", Escaped(text));
-    kprintln!("@aid:user name={name} text={}", Quoted(text));
-    Ok([len as u64, 0, 0, 0])
+    let source = crate::klog::Source::process(process::Ident::of(pid));
+    let busy = crate::console::write_fmt_from(source, format_args!("[{name}] {}\n", Escaped(text)))
+        + crate::console::write_fmt_from(
+            source,
+            format_args!("@aid:user name={name} text={}\n", Quoted(text)),
+        );
+    process::log_charge_busy(pid, start, busy);
+    Ok([text.len() as u64, 0, 0, 0])
 }
 
 fn schedctx_create(pid: u32) -> Result<[u64; 4], Error> {
@@ -2747,7 +2798,7 @@ fn device_claim(pid: u32, devs: u64, index: u64, dma: u64) -> Result<[u64; 4], E
         lookup(pid, dma, ObjKind::Dma, Rights::MANAGE)?;
     }
     let i = u32::try_from(index).map_err(|_| Error::NotFound)?;
-    let domain = crate::dev::claim(i, trusted)?.map(|id| ObjRef {
+    let domain = crate::dev::claim(i, trusted, process::Ident::of(pid))?.map(|id| ObjRef {
         kind: ObjKind::DmaDomain,
         id,
     });

@@ -82,6 +82,11 @@ const fn base(kind: usize) -> usize {
 
 const SLOTS: usize = base(KINDS);
 
+/// Слотов вида `kind` (`aid_abi::pool`) в таблицах ядра (снимок, ADR 060).
+pub fn capacity(kind: usize) -> usize {
+    CAPACITY.get(kind).copied().unwrap_or(0)
+}
+
 /// Пул-владелец слота: номер пула + 1 (0 — нет: слот свободен или объект ядра).
 static OWNER: [AtomicU16; SLOTS] = [const { AtomicU16::new(0) }; SLOTS];
 

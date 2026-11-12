@@ -14,7 +14,7 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
-pub const HOST_CRATES: [&str; 19] = [
+pub const HOST_CRATES: [&str; 20] = [
     "aid-abi",
     "aid-bootinfo",
     "aid-fbcon",
@@ -32,6 +32,7 @@ pub const HOST_CRATES: [&str; 19] = [
     "aid-term",
     "aid-qr",
     "aid-trace",
+    "aid-diag",
     "aid-mutfuzz",
     "aidctl",
 ];
@@ -96,6 +97,20 @@ pub fn unit(root: &Path) -> Report {
     r
 }
 
+/// Кейсы из `AIDCTL_CASES` (имена через запятую): только они — для мутантов и разбора одного
+/// кейса. Неизвестное имя — отказ: опечатка не должна давать зелёную матрицу без кейсов.
+pub fn case_filter(spec: &str) -> Result<Vec<&'static str>, Vec<String>> {
+    let mut names = Vec::new();
+    let mut unknown = Vec::new();
+    for name in spec.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        match CASES.iter().find(|c| c.name == name) {
+            Some(c) => names.push(c.name),
+            None => unknown.push(name.to_string()),
+        }
+    }
+    if unknown.is_empty() { Ok(names) } else { Err(unknown) }
+}
+
 pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
     let mut r = Report::new("test integ");
     let Some((ver, _)) = qemu::version() else {
@@ -111,7 +126,24 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
     let models = qemu::cpu_models().unwrap_or_default();
     let mut images: HashMap<IsaLevel, (PathBuf, PathBuf, PathBuf)> = HashMap::new();
     let mut results = Vec::new();
+    let only = match std::env::var("AIDCTL_CASES").map(|spec| case_filter(&spec)) {
+        Ok(Ok(names)) if !names.is_empty() => {
+            r.warn(
+                "AID-TST-0015",
+                format!("матрица не полная — только AIDCTL_CASES: {}", names.join(", ")),
+            );
+            Some(names)
+        }
+        Ok(Err(unknown)) => {
+            r.error("AID-TST-0014", format!("AIDCTL_CASES: нет кейсов {}", unknown.join(", ")));
+            return r;
+        }
+        _ => None,
+    };
     for case in CASES {
+        if only.as_ref().is_some_and(|names| !names.contains(&case.name)) {
+            continue;
+        }
         if !models.iter().any(|m| m == case.cpu) {
             r.warn(
                 "AID-TST-0004",
@@ -155,20 +187,29 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             },
             // Цепочка проверки ОЗУ — несколько перезагрузок прошивки до ядра; показ QR — страницы
             // по кругу.
-            timeout: Duration::from_secs(if case.ramtest || case.qr || case.icount { 400 } else { 90 }),
+            // 64 vCPU под TCG на телефоне: init кончает за ≈ 90 с (2026-11-12) — срок вдвое выше;
+            // это сторож зависания, а не замер.
+            timeout: Duration::from_secs(if case.ramtest || case.qr || case.icount {
+                400
+            } else if case.smp >= 32 {
+                180
+            } else {
+                90
+            }),
             mem_mib: if case.mem_mib != 0 {
                 case.mem_mib
             } else {
                 Machine::default().mem_mib
             },
             initrd: Some(package.clone()),
-            // Режим службы — консоль на UART (ввод — сценарий в порт): virtio не нужны.
-            console: if case.acpi || case.service.is_some() {
+            // Режим службы — консоль на UART (ввод — сценарий в порт): virtio не нужны; кейсу
+            // сторожа (режим службы без сценария) — тоже.
+            console: if case.acpi || case.service.is_some() || case.watchdog {
                 None
             } else {
                 run::console_files(root)
             },
-            disk: if case.uefi || case.service.is_some() {
+            disk: if case.uefi || case.service.is_some() || case.watchdog {
                 None
             } else {
                 run::disk_file(root)
@@ -183,7 +224,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         };
         // Файлы консоли и диска не созданы — кейс провален, а не тихо без проверок сервисов
         // (S10; ACPI — без консоли и диска нарочно, UEFI — без диска).
-        let wants_virtio = case.service.is_none();
+        let wants_virtio = case.service.is_none() && !case.watchdog;
         if wants_virtio
             && ((!case.acpi && machine.console.is_none()) || (!case.uefi && machine.disk.is_none()))
         {
@@ -231,11 +272,13 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         let mut sub = Report::new(case.name);
         let expected = if let Some(spec) = case.service {
             Expected::Service(spec)
+        } else if case.watchdog {
+            Expected::Watchdog
         } else {
             Expected::from_selftest(case.selftest)
         };
         let data = run::analyze(root, &elf, &outcome, expected, &mut sub);
-        if outcome.event("init").is_some() && case.service.is_none() {
+        if outcome.event("init").is_some() && case.service.is_none() && !case.watchdog {
             if run::dma_allowed(&machine) {
                 run::check_console(root, &machine.console, &mut sub);
                 run::check_disk(root, &machine, &mut sub);
@@ -244,13 +287,18 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             }
         }
         if case.esp_log {
-            run::check_esp_log(&esp, &mut sub);
+            run::check_esp_log(&esp, expected, &mut sub);
         }
         if case.ramtest {
             run::check_ramtest(&esp, &mut sub);
         }
         if case.qr {
-            run::check_qr(root, &qr_dir, &outcome, &mut sub);
+            run::check_qr(root, &qr_dir, &outcome, case.qr_expect, &mut sub);
+        }
+        if !case.order.is_empty()
+            && let Some(why) = run::order_problem(&outcome.events, case.order)
+        {
+            sub.error("AID-TST-0016", why);
         }
         let mut failures = Vec::new();
         for f in sub
@@ -287,6 +335,9 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             let what = match expected {
                 Expected::Clean => run::boot_summary(&outcome),
                 Expected::Service(spec) => run::service_summary(spec),
+                Expected::Watchdog => {
+                    "сторож среды сработал: сводка, хвост самописца и итог напечатаны".to_string()
+                }
                 _ => "сбой самопроверки пойман и символизирован, как ожидалось".to_string(),
             };
             r.ok(
@@ -339,5 +390,13 @@ mod tests {
     fn counts_from_test_summary() {
         let line = "test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s";
         assert_eq!((count(line, "passed"), count(line, "failed")), (6, 2));
+    }
+
+    #[test]
+    fn case_filter_takes_known_names_and_refuses_typos() {
+        let (a, b) = (CASES[0].name, CASES[CASES.len() - 1].name);
+        assert_eq!(case_filter(&format!("{a}, {b},")), Ok(vec![a, b]));
+        assert_eq!(case_filter(""), Ok(vec![]));
+        assert_eq!(case_filter(&format!("{a},нет-такого")), Err(vec!["нет-такого".to_string()]));
     }
 }

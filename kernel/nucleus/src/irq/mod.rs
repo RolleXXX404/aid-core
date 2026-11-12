@@ -15,7 +15,7 @@ use crate::platform::Platform;
 use crate::racy::RacyCell;
 use crate::{kprintln, mm};
 
-const MAX_HANDLERS: usize = 16;
+pub const MAX_HANDLERS: usize = 16;
 /// INTID ≥ 1020 — служебные (1023 — «ложное» прерывание).
 const SPECIAL: u32 = 1020;
 
@@ -38,6 +38,9 @@ struct Irq {
 static IRQ: RacyCell<Option<Irq>> = RacyCell::new(None);
 static HANDLED: AtomicU64 = AtomicU64::new(0);
 static SPURIOUS: AtomicU64 = AtomicU64::new(0);
+/// Срабатываний линий SPI у обработчиков ядра (по слоту `handlers`): у SGI и PPI ядра — свои
+/// счётчики ЦП-ядер (`PerCore::timer_irqs`, `ipis`), RMW на них не тратится.
+static KERNEL_FIRED: [AtomicU64; MAX_HANDLERS] = [const { AtomicU64::new(0) }; MAX_HANDLERS];
 
 fn irq() -> Option<&'static Irq> {
     // SAFETY: IRQ пишут init и register только на загрузочном ЦП-ядре до запуска
@@ -140,7 +143,7 @@ static CONFIG: crate::lock::SpinLock<()> = crate::lock::SpinLock::new(());
 
 /// Прерывания драйверов EL0 (12.1): линия → цель событий (уведомление или порт). Ссылку на
 /// цель держит взятие устройства (`dev`), таблица — копию.
-const USER_MAX: usize = 32;
+pub const USER_MAX: usize = 32;
 
 #[derive(Clone, Copy)]
 struct UserIrq {
@@ -148,6 +151,51 @@ struct UserIrq {
     target: crate::port::Target,
     /// Чья привязка: номер устройства (`dev`). Снимать и деактивировать линию — только ему.
     owner: u32,
+    /// Срабатываний с привязки (под блокировкой таблицы, которую разбор и так держит).
+    fired: u64,
+}
+
+/// Линия драйвера для снимка (ADR 060): INTID, устройство, срабатываний.
+#[derive(Clone, Copy, Debug)]
+pub struct Line {
+    pub intid: u32,
+    pub device: u32,
+    pub fired: u64,
+}
+
+impl From<&UserIrq> for Line {
+    fn from(u: &UserIrq) -> Line {
+        Line {
+            intid: u.intid,
+            device: u.owner,
+            fired: u.fired,
+        }
+    }
+}
+
+/// Привязка SPI `i` таблицы драйверов (снимок); на аварийном пути таблица не ждётся.
+pub fn user_line(i: usize, crash: bool) -> Result<Option<Line>, crate::lock::Busy> {
+    USER.peek(crash, |t| t.get(i).copied().flatten().as_ref().map(Line::from))
+}
+
+/// Привязка LPI `i` (снимок).
+pub fn lpi_line(i: usize, crash: bool) -> Result<Option<Line>, crate::lock::Busy> {
+    LPIS.peek(crash, |t| t.get(i).copied().flatten().as_ref().map(Line::from))
+}
+
+/// Привязанных линий SPI и LPI драйверов (снимок).
+pub fn user_lines(crash: bool) -> Result<(usize, usize), crate::lock::Busy> {
+    let spi = USER.peek(crash, |t| t.iter().flatten().count())?;
+    let lpi = LPIS.peek(crash, |t| t.iter().flatten().count())?;
+    Ok((spi, lpi))
+}
+
+/// Линия обработчика ядра `k` (по порядку регистрации): INTID и срабатываний (у SPI; у SGI и
+/// PPI — 0, их считают ЦП-ядра).
+pub fn kernel_handler(k: usize) -> Option<(u32, u64)> {
+    let irq = irq()?;
+    let &(intid, _) = irq.handlers[..irq.count].get(k)?;
+    Some((intid, KERNEL_FIRED[k].load(Ordering::Relaxed)))
 }
 
 static USER: crate::lock::SpinLock<[Option<UserIrq>; USER_MAX]> =
@@ -190,13 +238,13 @@ pub fn user_bind(
     }
     {
         let mut t = USER.lock();
-        let new = Some(UserIrq { intid, target, owner });
         match t.iter_mut().find(|e| e.is_some_and(|u| u.intid == intid)) {
-            Some(e) if e.is_some_and(|u| u.owner == owner) => *e = new,
+            // Своя привязка — новая цель; счёт срабатываний линии остаётся.
+            Some(Some(u)) if u.owner == owner => u.target = target,
             Some(_) => return Err(Error::Busy),
             None => {
                 let e = t.iter_mut().find(|e| e.is_none()).ok_or(Error::NoResources)?;
-                *e = new;
+                *e = Some(UserIrq { intid, target, owner, fired: 0 });
             }
         }
     }
@@ -264,7 +312,7 @@ pub fn user_ack(intid: u32, owner: u32) {
 /// Первый номер LPI (GICv3): MSI устройств через ITS.
 pub const LPI_BASE: u32 = 8192;
 /// LPI драйверов: LPI → уведомление и биты.
-const LPI_MAX: usize = 32;
+pub const LPI_MAX: usize = 32;
 static LPIS: crate::lock::SpinLock<[Option<UserIrq>; LPI_MAX]> =
     crate::lock::SpinLock::new([None; LPI_MAX]);
 
@@ -272,10 +320,11 @@ static LPIS: crate::lock::SpinLock<[Option<UserIrq>; LPI_MAX]> =
 /// Сигнал — под блокировкой таблицы, как у SPI драйверов.
 fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
     {
-        let table = LPIS.lock();
-        match table.iter().flatten().find(|u| u.intid == intid) {
+        let mut table = LPIS.lock();
+        match table.iter_mut().flatten().find(|u| u.intid == intid) {
             Some(u) => {
                 USER_FIRED.fetch_add(1, Ordering::Relaxed);
+                u.fired += 1;
                 u.target.fire(aid_abi::port::IRQ, 0);
             }
             None => {
@@ -289,8 +338,8 @@ fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
     HANDLED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Привязать LPI к цели (её ссылку держит взятие устройства).
-pub fn lpi_bind(lpi: u32, target: crate::port::Target) -> Result<(), &'static str> {
+/// Привязать LPI устройства `owner` к цели (её ссылку держит взятие устройства).
+pub fn lpi_bind(lpi: u32, target: crate::port::Target, owner: u32) -> Result<(), &'static str> {
     if lpi < LPI_BASE {
         return Err("не LPI");
     }
@@ -303,8 +352,8 @@ pub fn lpi_bind(lpi: u32, target: crate::port::Target) -> Result<(), &'static st
         .iter_mut()
         .find(|e| e.is_none())
         .ok_or("таблица LPI драйверов заполнена")?;
-    // Вектор LPI — свой у каждого взятия (ITS), владелец не сверяется.
-    *e = Some(UserIrq { intid: lpi, target, owner: u32::MAX });
+    // Вектор LPI — свой у каждого взятия (ITS): владелец не сверяется, он — для снимка.
+    *e = Some(UserIrq { intid: lpi, target, owner, fired: 0 });
     Ok(())
 }
 
@@ -358,9 +407,11 @@ pub fn handle() {
         SPURIOUS.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    {
-        let table = USER.lock();
-        if let Some(u) = table.iter().flatten().find(|u| u.intid == intid) {
+    // SGI и PPI драйверам не отдаются (`user_bind` — только SPI): к обработчикам ядра без
+    // таблицы драйверов — «стоп» паники не ждёт её блокировку (ADR 060).
+    if intid >= 32 {
+        let mut table = USER.lock();
+        if let Some(u) = table.iter_mut().flatten().find(|u| u.intid == intid) {
             // Только сброс приоритета: линия активна, пока драйвер не скажет IRQ_ACK.
             match &irq.driver {
                 Driver::V2(g) => g.drop_priority(raw),
@@ -368,6 +419,7 @@ pub fn handle() {
             }
             USER_FIRED.fetch_add(1, Ordering::Relaxed);
             HANDLED.fetch_add(1, Ordering::Relaxed);
+            u.fired += 1;
             // Событие — под блокировкой таблицы: снятие привязки (и с ним освобождение
             // цели) не проскочит между поиском и событием.
             u.target.fire(aid_abi::port::IRQ, 0);
@@ -376,9 +428,14 @@ pub fn handle() {
     }
     match irq.handlers[..irq.count]
         .iter()
-        .find(|(id, _)| *id == intid)
+        .position(|(id, _)| *id == intid)
     {
-        Some((_, handler)) => handler(intid),
+        Some(k) => {
+            if intid >= 32 {
+                KERNEL_FIRED[k].fetch_add(1, Ordering::Relaxed);
+            }
+            (irq.handlers[k].1)(intid)
+        }
         None => kprintln!("Предупреждение: прерывание {intid} без обработчика"),
     }
     match &irq.driver {

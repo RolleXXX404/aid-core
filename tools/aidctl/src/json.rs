@@ -103,7 +103,8 @@ fn escape(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // C0, DEL и C1 — записью: отчёт печатают в терминал, а строки несут вывод гостя.
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
@@ -195,5 +196,7 @@ mod tests {
         assert_eq!(Json::from(u64::MAX), Json::Str("0xffffffffffffffff".into()));
         assert_eq!(Json::from("\u{1}"), Json::Str("\u{1}".into()));
         assert_eq!(Json::from("\u{1}").pretty(), "\"\\u0001\"");
+        // C1 (U+009B — CSI для части терминалов) и DEL — тоже записью: отчёт печатают в терминал.
+        assert_eq!(Json::from("\u{9b}6n\u{7f}").pretty(), "\"\\u009b6n\\u007f\"");
     }
 }

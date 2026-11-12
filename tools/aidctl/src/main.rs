@@ -7,6 +7,7 @@
 
 mod audit;
 mod catalog;
+mod diag;
 mod doctor;
 mod elf;
 mod gdb;
@@ -62,6 +63,8 @@ const USAGE: &str = "\
   trace [журнал…] [--out ФАЙЛ]
                             записи @aid:trace (хвост самописца, ADR 053) → трасса Chrome
                             для ui.perfetto.dev (по умолчанию — из last-report.json)
+  diag [журнал…]            аварийные сводки ядра (@aid:diag, ADR 060) таблицами — из порта,
+                            LOG.TXT, журнала из QR (по умолчанию — из last-report.json)
   unsafe-audit              бюджет unsafe и комментарии SAFETY
   explain [код]             объяснить код находки; без кода — список
 
@@ -241,6 +244,10 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             let inputs = std::mem::take(&mut args.items);
             trace::run(root, &inputs, out.as_deref())
         }
+        "diag" => {
+            let inputs = std::mem::take(&mut args.items);
+            diag::run(root, &inputs)
+        }
         "esp" => {
             let release = args.flag("--release");
             let level = match args.value("--level")?.as_deref() {
@@ -381,6 +388,8 @@ fn clippy(root: &Path) -> Report {
                 "aid-qr",
                 "-p",
                 "aid-trace",
+                "-p",
+                "aid-diag",
                 "-p",
                 "aid-mutfuzz",
                 "-p",

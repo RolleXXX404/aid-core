@@ -50,7 +50,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 60] = [
+const CALLS: [u64; 63] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -111,6 +111,9 @@ const CALLS: [u64; 60] = [
     sys::PORT_CREATE,
     sys::PORT_BIND,
     sys::PORT_QUEUE,
+    sys::SYSTEM_SNAPSHOT,
+    sys::LOG_READ,
+    sys::WATCHDOG_PET,
 ];
 
 // ───────────────────────── буфер и стеки ─────────────────────────
@@ -135,13 +138,16 @@ unsafe impl Sync for Stack {}
 static STACKS: [Stack; WORKERS_MAX] =
     [const { Stack(UnsafeCell::new([0; WORKER_STACK])) }; WORKERS_MAX];
 
+/// Кусок буфера рабочего потока, байт (у главного — 4 КиБ; длина-аргумент — не больше этого).
+const BUF_CHUNK: usize = 2048;
+
 /// Кусок буфера потока `w` (0 — главный): базовый адрес.
 fn buf_base(w: usize) -> u64 {
     let base = BUF.0.get() as u64;
     if w == 0 {
         base
     } else {
-        base + 4096 + (w as u64 - 1) * 2048
+        base + 4096 + (w as u64 - 1) * BUF_CHUNK as u64
     }
 }
 
@@ -167,6 +173,10 @@ static CLOCK_RAW: AtomicU64 = AtomicU64::new(0);
 static SELF_RAW: AtomicU64 = AtomicU64::new(0);
 /// Свой пул (ADR 057): из него — объекты памяти и процессы; не закрывать.
 static POOL_RAW: AtomicU64 = AtomicU64::new(0);
+/// Диагностика и журнал с READ от init (ADR 060): копии в пуле вытесняются новыми объектами —
+/// снимок и `LOG_READ` берут эти, если копий нет; не закрывать.
+static DIAG_RAW: AtomicU64 = AtomicU64::new(0);
+static KLOG_RAW: AtomicU64 = AtomicU64::new(0);
 /// Счётчики (общие для всех потоков).
 static N_CALLS: AtomicU64 = AtomicU64::new(0);
 static N_OK: AtomicU64 = AtomicU64::new(0);
@@ -174,7 +184,7 @@ static N_MADE: AtomicU64 = AtomicU64::new(0);
 static N_ODD: AtomicU64 = AtomicU64::new(0);
 static N_BUG: AtomicU64 = AtomicU64::new(0);
 /// Счёт по номерам вызовов (последняя ячейка — номера вне таблицы): всего и успешных.
-const PER_NR: usize = 80;
+const PER_NR: usize = sys::WATCHDOG_PET as usize + 2;
 static PER_CALLS: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 static PER_OK: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 
@@ -324,6 +334,14 @@ fn pick_kind(r: &mut Rng, kind: u16) -> u64 {
             return v & 0xffff_ffff;
         }
     }
+    let raw = match kind {
+        obj::DIAG => DIAG_RAW.load(Ordering::Relaxed),
+        obj::LOG => KLOG_RAW.load(Ordering::Relaxed),
+        _ => 0,
+    };
+    if raw != 0 {
+        return raw;
+    }
     pick_any(r)
 }
 
@@ -367,6 +385,9 @@ fn primary(nr: u64) -> u16 {
         sys::DMA_MAP | sys::DMA_UNMAP | sys::DMA_INFO | sys::DMA_BIND => obj::DMA_DOMAIN,
         sys::MMIO_REGION | sys::PCI_HOST_INFO | sys::PCI_ATTACH => obj::MMIO,
         sys::TOPOLOGY_INFO => obj::TOPOLOGY,
+        sys::SYSTEM_SNAPSHOT => obj::DIAG,
+        sys::LOG_READ => obj::LOG,
+        sys::WATCHDOG_PET => obj::POWER,
         _ => 0,
     }
 }
@@ -455,6 +476,35 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
             }
         }
         sys::MEMOBJ_RESIZE => a[1] = r.size(),
+        // Снимок: длина через раз — вопрос о размере, мала или весь кусок буфера; маска — чаще
+        // известные разделы, изредка с неизвестным битом.
+        sys::SYSTEM_SNAPSHOT => {
+            a[1] = buf;
+            a[2] = match r.below(4) {
+                0 => 0,
+                1 => r.below(256),
+                _ => BUF_CHUNK as u64,
+            };
+            a[3] = match r.below(8) {
+                0 => 0,
+                1 => 1 << (9 + r.below(55)),
+                _ => r.next() & aid_abi::diag::ALL,
+            };
+        }
+        // Журнал: курсор — с начала, случайный или «из будущего»; длина — справка, мала или кусок.
+        sys::LOG_READ => {
+            a[1] = match r.below(4) {
+                0 => 0,
+                1 => u64::MAX,
+                _ => r.below(4096),
+            };
+            a[2] = buf;
+            a[3] = match r.below(4) {
+                0 => 0,
+                1 => r.below(64),
+                _ => BUF_CHUNK as u64,
+            };
+        }
         // Дочерний пул: лимит и мягкий — небольшие, квоты — из своего куска буфера.
         sys::POOL_CREATE => {
             a[1] = r.size();
@@ -541,7 +591,9 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
                 && (a[0] == LOG_RAW.load(Ordering::Relaxed)
                     || a[0] == CLOCK_RAW.load(Ordering::Relaxed)
                     || a[0] == SELF_RAW.load(Ordering::Relaxed)
-                    || a[0] == POOL_RAW.load(Ordering::Relaxed)) =>
+                    || a[0] == POOL_RAW.load(Ordering::Relaxed)
+                    || a[0] == DIAG_RAW.load(Ordering::Relaxed)
+                    || a[0] == KLOG_RAW.load(Ordering::Relaxed)) =>
         {
             a[0] = 0;
         }
@@ -1073,6 +1125,18 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         (pool_dup, obj::POOL),
     ] {
         put(&mut rng, h, k);
+    }
+    // Диагностика (ADR 060) — если init её дал: снимок по своему и чужим процессам.
+    if let Some(d) = info.find(obj::DIAG) {
+        DIAG_RAW.store(u64::from(d), Ordering::Relaxed);
+        put(&mut rng, u64::from(d), obj::DIAG);
+    }
+    // Вторая capability журнала (с READ, ADR 060) — в пул: `LOG_READ` по журналу ядра.
+    for c in &info.caps[..info.count] {
+        if c.kind == obj::LOG && u64::from(c.handle) != log {
+            KLOG_RAW.store(u64::from(c.handle), Ordering::Relaxed);
+            put(&mut rng, u64::from(c.handle), obj::LOG);
+        }
     }
 
     // Выделенное кольцо с настоящей подачей и дескриптор процесса в пуле — только если есть

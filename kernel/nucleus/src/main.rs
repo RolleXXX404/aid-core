@@ -14,6 +14,7 @@ mod cap;
 mod channel;
 mod console;
 mod dev;
+mod diag;
 mod dma;
 mod excmsg;
 mod frames;
@@ -21,6 +22,7 @@ mod handoff;
 mod ipc;
 mod ipi;
 mod irq;
+mod klog;
 mod ktimer;
 mod lock;
 mod mm;
@@ -51,6 +53,7 @@ mod user;
 mod vm;
 mod wait;
 mod waitaddr;
+mod watchdog;
 
 use aid_fdt::Fdt;
 use aid_hwgraph::{BootMode, FeatureSet, IdRegs, IsaLevel};
@@ -162,6 +165,10 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
         }
     }
     bootargs::parse(platform.bootargs);
+    // Режим службы (В6, ADR 059): на экране — сеанс и журнал для человека, без машинных строк.
+    if bootargs::service_mode() && console::quiet_screen() {
+        kprintln!("@aid:fb machine=hidden");
+    }
     psci::set_conduit(platform.psci);
 
     let entry_el = entry_el as u8;
@@ -358,6 +365,8 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     }
     thread::init();
     summary::print_frames();
+    // Журнал ядра для EL0 (ADR 060): строки до него (адреса KASLR в `@aid:mm`) в кольцо не идут.
+    klog::init(bootargs::klog_bytes());
     let vhe = state.mode == BootMode::Vhe;
     if let Err(e) = irq::init(&state.platform).and_then(|_| timer::init(&state.platform, vhe)) {
         panic!("прерывания: {e}");

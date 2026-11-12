@@ -71,6 +71,40 @@ pub fn get() -> &'static Frames {
     }
 }
 
+/// Параметры аллокатора, если он уже запущен (аварийная сводка — и до него).
+pub fn try_get() -> Option<&'static Frames> {
+    FRAMES.get()
+}
+
+/// Свободное и выданное для снимка (ADR 060).
+pub struct Stats {
+    /// Свободных кадров в запасе ядра и в пуле программ.
+    pub kernel_free: u64,
+    pub user_free: u64,
+    /// Выдано ядру, байт.
+    pub kernel_used: u64,
+    /// Корневой пул программ: лимит и занято, байт.
+    pub root: Option<(u64, u64)>,
+}
+
+/// Сводка кадров под блокировкой кадров; на аварийном пути (`crash`) блокировка не ждётся —
+/// занята: `Err(Busy)`. До запуска аллокатора — `Ok(None)`.
+pub fn stats(crash: bool, root: u16) -> Result<Option<Stats>, crate::lock::Busy> {
+    STATE.peek(crash, |s| {
+        s.as_ref().map(|s| Stats {
+            kernel_free: s.kernel.free_frames(),
+            user_free: s.user.free_frames(),
+            kernel_used: s.kernel_used,
+            root: s.pools.get(root).map(|p| (p.limit, p.used)),
+        })
+    })
+}
+
+/// Копия пула `id` (снимок); нет такого — `Ok(None)`.
+pub fn pool(id: u16, crash: bool) -> Result<Option<aid_mm::Pool>, crate::lock::Busy> {
+    STATE.peek(crash, |s| s.as_ref().and_then(|s| s.pools.get(id).copied()))
+}
+
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     match STATE.lock().as_mut() {
         Some(s) => f(s),
@@ -367,6 +401,33 @@ impl Drop for Block {
     fn drop(&mut self) {
         let _ = free(self.pa, self.order, KERNEL);
     }
+}
+
+/// Вечный блок ядра из нулей под `len` элементов `T` (числа — допустим любой набор бит): кольцо
+/// журнала ядра (ADR 060). Блок не возвращается, ссылок на него, кроме ответа, нет. Нет
+/// памяти — `None`.
+fn leak<T: Copy + Default>(len: usize) -> Option<&'static mut [T]> {
+    let bytes = len.checked_mul(core::mem::size_of::<T>())?.max(1);
+    let order = order_for(bytes);
+    let pa = alloc(order, KERNEL).ok()?;
+    let va = mm::phys_to_virt(pa as usize);
+    // SAFETY: блок только что выдан из запаса ядра (никому больше не отдан и не вернётся),
+    // отображён линейно (RW), выровнен по кадру — годится для любого `T` из чисел; размер не
+    // меньше `bytes`. Обнулённый блок — допустимые значения `T`.
+    unsafe {
+        core::ptr::write_bytes(va as *mut u8, 0, (1usize << order) << get().shift);
+        Some(core::slice::from_raw_parts_mut(va as *mut T, len))
+    }
+}
+
+/// Вечный байтовый массив ядра (`leak`).
+pub fn leak_bytes(len: usize) -> Option<&'static mut [u8]> {
+    leak(len)
+}
+
+/// Вечный массив u32 ядра (`leak`).
+pub fn leak_u32(len: usize) -> Option<&'static mut [u32]> {
+    leak(len)
 }
 
 /// Обнулить кадр по физическому адресу (линейное отображение).
