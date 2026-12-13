@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! GICv2 (раздел 12.2, Tier 2): дистрибьютор и memory-mapped интерфейс ЦП.
 
 #![forbid(unsafe_code)]

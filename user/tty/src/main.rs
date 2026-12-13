@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! tty — сервер терминалов AID (Э3, ADR 062; концепт TTY 6). Стоит между драйверами консоли
 //! (`aid.term.Device`: `uart`, `vcon`) и клиентами (`aid.term.Session`: оболочка и программы);
 //! управляет им init (`aid.term.Control`). Вся логика — автомат `aid_term::session::Server`

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Профиль митигаций Spectre v2 и Spectre-BHB класса ЦП-ядра (раздел 6.2, AUD3-01). Источник —
 //! Arm, «Whitepaper Spectre-BHB: Speculative Target Reuse Attacks», версия 1.8-r0p2
 //! (<https://documentation-service.arm.com/static/6582fe1db52744113be61756>), таблица 1 и

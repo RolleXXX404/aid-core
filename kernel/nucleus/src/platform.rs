@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Описание платформы из DT (этап S6): память, GIC, таймер, консоль, PSCI.
 
 #![forbid(unsafe_code)]

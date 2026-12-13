@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Параметры ядра из `/chosen/bootargs`:
 //! `aid.selftest=brk,frames,irq,timers,smp,smmu,panic,undef,rodata,nx|none` (по умолчанию
 //! `brk,frames,irq,timers,smp`), `aid.halt=1`,

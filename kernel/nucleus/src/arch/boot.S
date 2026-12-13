@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // AID Nucleus — вход в ядро (веха M0).
 //
 // Протокол arm64 Image: MMU выключен, x0 = физический адрес DTB, EL2 или EL1.

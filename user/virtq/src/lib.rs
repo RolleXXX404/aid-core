@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! aid-virtq — учёт дескрипторов virtqueue (virtio 1.x, раздельные кольца) для драйверов
 //! EL0 (ADR 041).
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Физическая память: множества диапазонов без выделения памяти (раздел 7.1).
 
 pub const MAX_RANGES: usize = 128;

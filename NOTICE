@@ -1,0 +1,16 @@
+AID Core
+Copyright 2026 RolleXXX404
+
+This product includes software developed as part of the AID Core project
+(https://github.com/RolleXXX404/aid-core), licensed under the Apache License 2.0.
+
+================================================================================
+Third-party components under separate licenses:
+
+The console font glyphs (kernel/fbcon/src/font.rs) are a subset of GNU Unifont
+16.0.04 (https://unifoundry.com/unifont/),
+Copyright (C) 1998-2024 Roman Czyborra, Paul Hardy, Qianqian Fang, Andrew Miller,
+Johnnie Weaver, David Corbett, Nils Moskopp, Rebecca Bettencourt and others.
+Licensed under the SIL Open Font License 1.1 — see kernel/fbcon/FONT-LICENSE.txt.
+These glyphs are NOT covered by the Apache License 2.0; they remain under OFL-1.1.
+================================================================================

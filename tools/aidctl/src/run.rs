@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `aidctl run`: собрать образ, запустить в QEMU, разобрать вывод ядра.
 
 use std::path::{Path, PathBuf};

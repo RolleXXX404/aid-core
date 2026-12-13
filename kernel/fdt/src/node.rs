@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Узлы дерева и их обход.
 
 use crate::prop::{Prop, RegIter, StrList};

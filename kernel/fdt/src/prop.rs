@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Свойства узлов и разбор их значений.
 
 use crate::{CellSizes, be32};

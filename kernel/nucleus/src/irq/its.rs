@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! GICv3 ITS (раздел 12.2, ADR 034): MSI устройств превращаются в LPI.
 //!
 //! Устройство пишет номер события в `GITS_TRANSLATER`; ITS по DeviceID (у PCIe — из RID

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Сборщик DTB для тестов (на хосте нет `dtc`, а блобы нужны точные).
 
 pub struct Builder {

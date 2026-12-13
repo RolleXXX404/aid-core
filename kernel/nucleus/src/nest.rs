@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Вложение capabilities в контейнеры (раздел 11.2, ADR 026).
 //!
 //! Контейнер — объект, который держит capabilities вне CSpace и живёт, пока на него есть

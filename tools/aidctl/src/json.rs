@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Минимальный JSON без внешних зависимостей (только запись).
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `aidctl doctor`: окружение для сборки и запуска ядра.
 
 use std::path::{Path, PathBuf};

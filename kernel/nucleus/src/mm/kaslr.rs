@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Случайность для KASLR (раздел 5.5): RNDRRS → `/chosen/kaslr-seed` и
 //! `/chosen/rng-seed` из DT → счётчик (слабый источник, его видно в сводке).
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Устройства для драйверов EL0 (раздел 12, веха M3.3, ADR 033–035).
 //!
 //! Список устройств: из DT (virtio-mmio), мосты PCIe (`device::PCI_HOST`: окно ECAM — для

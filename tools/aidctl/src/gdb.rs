@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `aidctl gdb`: QEMU на паузе (`-s -S`) и gdb с символами ядра.
 
 use std::path::Path;

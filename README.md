@@ -1,6 +1,7 @@
 # AID Core
 
 [![CI](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml/badge.svg)](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **Микроядро на Rust для ARMv8+ (AArch64).** Capability-модель, событийное ядро, кольца как
 основной интерфейс, драйверы в пользовательском режиме. Это не «ещё один Linux» — попытка
@@ -287,6 +288,19 @@ AID Labs/           программа исследований, аудит, ж�
 Нашли уязвимость — следуйте [`SECURITY.md`](SECURITY.md) (сроки ответа и раскрытия).
 Модель угроз включает скомпрометированный драйвер и вредоносное устройство: драйверы в EL0,
 SMMU по умолчанию блокирует DMA, журнал защищён от подделки машинных строк.
+
+---
+
+## Лицензия
+
+Код AID Core — под [Apache License 2.0](LICENSE): свобода использовать, улучшать и
+встраивать, явный патентный грант и защита от патентных исков, отказ от ответственности.
+Атрибуция — в [NOTICE](NOTICE).
+
+Шрифт консоли (`kernel/fbcon/src/font.rs`, подмножество GNU Unifont) — под
+[SIL Open Font License 1.1](kernel/fbcon/FONT-LICENSE.txt), отдельно от кода.
+
+SPDX-идентификаторы проставлены в исходниках: `Apache-2.0` для кода, `OFL-1.1` для шрифта.
 
 ---
 

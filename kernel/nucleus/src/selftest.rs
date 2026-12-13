@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Самопроверки при загрузке (`aid.selftest=…`): векторы исключений, путь паники,
 //! соблюдение W^X таблицами страниц (`rodata`, `nx`) и SMMU (`smmu`).
 

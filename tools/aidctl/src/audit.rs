@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `aidctl unsafe-audit`: бюджет unsafe и комментарии SAFETY (раздел 15.4).
 
 use std::path::{Path, PathBuf};

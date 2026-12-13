@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Декодер клавиш режима KEYS (Э3, ADR 062; концепт TTY 6.3): байты терминала → `KEY` протокола
 //! сеанса (`aid_abi::term::key`).
 //!

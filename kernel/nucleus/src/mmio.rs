@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Регистры устройств: окно, отображённое `mm::ioremap` как Device-nGnRE.
 
 /// Базовый адрес окна регистров.

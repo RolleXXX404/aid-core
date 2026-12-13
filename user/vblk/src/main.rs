@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! vblk — драйвер virtio-blk в EL0 (раздел 12.7), протокол `aid.block.Device`
 //! (`aid_abi::blk`, раздел 20.3).
 //!

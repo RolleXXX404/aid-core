@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // AID Nucleus — таблицы векторов исключений (вехи M0, M2.3).
 //
 // Две таблицы с общим телом: aid_vectors_el1 (режимы K и E) и aid_vectors_el2

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! GICv3 (раздел 12.2): дистрибьютор, редистрибьютор ЦП-ядра, системные регистры.
 
 #![forbid(unsafe_code)]

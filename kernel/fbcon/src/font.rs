@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: OFL-1.1
 //! Подмножество GNU Unifont 16.0.04 (SIL Open Font License 1.1 — `FONT-LICENSE.txt`):
 //! глифы 8×16. Сгенерировано `gen-font.py` — не править руками.
 

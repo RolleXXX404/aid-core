@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use aid_abi::term::key::*;
 use aid_abi::term::session::{FromServer, parse_from_server};
 

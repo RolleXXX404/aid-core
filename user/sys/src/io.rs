@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Ввод-вывод программы (Э4, ADR 063; концепт TTY 9.3): строки ввода и вывод — с терминала
 //! (сеанс `aid.term.Session`, `crate::session`) или из потоков `aid.stream` (`a | b` у
 //! оболочки) — один код для обоих.

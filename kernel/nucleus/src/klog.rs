@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Журнал ядра для EL0 (`klog`, ADR 060, концепт 7.4): кольцо записей в запасе ядра и
 //! `LOG_READ`.
 //!

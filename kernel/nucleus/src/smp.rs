@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! ЦП-ядра: список из DT, топология из `cpu-map`, зондирование (этап S1).
 
 use core::ptr::{read_volatile, write_volatile};

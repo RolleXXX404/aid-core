@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! pcid — сервис шины PCI (раздел 12.6, ADR 035).
 //!
 //! От супервизора получает capability моста PCIe (`Mmio` устройства `PCI_HOST`: его

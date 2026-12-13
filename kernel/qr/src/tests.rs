@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::qr::{self, Ecc, Matrix, Work};
 use super::*;
 

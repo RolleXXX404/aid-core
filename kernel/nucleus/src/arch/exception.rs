@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Исключения (раздел 6.2): кадр, расшифровка ESR, диспетчер.
 
 use core::mem::{offset_of, size_of};

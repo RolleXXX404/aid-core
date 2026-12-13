@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Интеграционная матрица QEMU: модели ЦП × EL входа × GIC × топология × память.
 
 use aid_hwgraph::IsaLevel;

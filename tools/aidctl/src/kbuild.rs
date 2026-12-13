@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Сборка ядра: cargo под aarch64-unknown-none-softfloat → плоский arm64 Image → проверки.
 
 use std::path::{Path, PathBuf};

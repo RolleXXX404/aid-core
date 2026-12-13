@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use aid_abi::diag;
 use aid_abi::log::{CONT, KERNEL, LEVEL_MACHINE, LEVEL_TEXT, RECORD_MAX, TEXT_MAX};
 

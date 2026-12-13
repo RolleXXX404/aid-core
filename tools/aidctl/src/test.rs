@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `aidctl test`: модульные тесты хоста и интеграционная матрица в QEMU.
 
 use std::collections::HashMap;

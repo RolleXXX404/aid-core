@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! vcon — драйвер virtio-console в EL0 (раздел 12.7, веха M3.4; Э3, ADR 062): устройство
 //! терминала для сервера терминалов `tty` по протоколу `aid.term.Device`.
 //!

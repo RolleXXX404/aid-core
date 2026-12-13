@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! mon — монитор AID (этап Э2, ADR 061; концепт 7.1 и 9.4): разделы снимка состояния ядра
 //! (`SYSTEM_SNAPSHOT` по `Diag`), журнал ядра (`LOG_READ`) и хвост самописца (`Trace`) —
 //! таблицами по-русски до 80 столбцов (`aid_diag::view`) или машинными строками `@mon section=…`

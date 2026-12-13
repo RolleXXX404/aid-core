@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Диагностика ядра AID (ADR 060, концепт TTY 7–8): снимок состояния (`SYSTEM_SNAPSHOT`) и
 //! журнал ядра (`klog`, `LOG_READ`).
 //!

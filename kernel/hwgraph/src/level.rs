@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Уровни ISA образа ядра (раздел 2.2) и режимы привилегий (раздел 3.4).
 
 use crate::features::{Feature, FeatureSet};

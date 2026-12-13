@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Отчёт команды: проверки, находки, данные; вывод для человека и JSON.
 
 use std::path::{Path, PathBuf};

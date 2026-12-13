@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Дескрипторы VMSAv8-64 (64-битный формат, без LPA2) и атрибуты отображений.
 
 use crate::granule::Granule;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Каталог кодов находок: `aidctl explain <код>`.
 
 pub struct Entry {

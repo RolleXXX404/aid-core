@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use crate::builder::{Builder, qemu_virt_like};
 use crate::{CellSizes, Error, Fdt, PciRange, pci_ranges};
 

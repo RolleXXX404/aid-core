@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! AID Nucleus — ядро ОС AID для AArch64 (ARMv8.0+). Веха M1 «Каркас».
 //!
 //! Путь загрузки: `boot.S` (заголовок arm64 Image, .bss, релокации, стек,

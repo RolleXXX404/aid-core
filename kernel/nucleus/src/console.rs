@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Ранняя консоль: PL011 из `/chosen/stdout-path` (раздел 5.4, этап S7) и, если загрузчик
 //! дал буфер (`aid.log=esp`, `aid_bootinfo::memlog`), копия вывода в ОЗУ — её сохранит в
 //! файл `aid-boot` при следующем запуске.

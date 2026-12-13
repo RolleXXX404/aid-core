@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Capabilities AID (раздел 10) без unsafe: всякое действие требует capability —
 //! неподделываемой ссылки на объект с правами.
 //!

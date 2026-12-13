@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 /// Эталон `segno`: (версия, уровень 0=L..3=H, ёмкость, маска, CRC32 матрицы).
 pub const SEGNO: [(u8, u8, u16, u8, u32); 160] = [
     (1, 0, 17, 4, 0xa9b2a430),

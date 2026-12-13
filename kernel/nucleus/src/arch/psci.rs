@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! PSCI через SMCCC: включение и выключение ЦП-ядер, питание системы.
 
 use core::arch::asm;

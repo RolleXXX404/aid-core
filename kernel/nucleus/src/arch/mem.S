@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // AID Nucleus — копирование и заполнение памяти ядра (AID Labs, H22).
 //
 // На цели aarch64-unknown-none-softfloat (без NEON, strict-align) компилятор встраивает

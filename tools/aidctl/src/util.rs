@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Мелочи: корень workspace, запуск внешних программ, версии, память.
 
 use std::path::{Path, PathBuf};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! aidctl — отладочная утилита AID (debugCLI, раздел 18.7 AID-Kernel-Design.md).
 //!
 //! Контракт: отчёт для человека или JSON (`--json`); находки со стабильными

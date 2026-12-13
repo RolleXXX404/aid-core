@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! aid-launch — сборка процессов в EL0 (раздел 8.2): процесс собирается явно, из
 //! capabilities, и ничего не наследует. Ядро даёт пустой процесс (`PROCESS_CREATE`),
 //! объекты памяти и отображения (`MEMOBJ_*`, `ASPACE_MAP`), перемещение capabilities

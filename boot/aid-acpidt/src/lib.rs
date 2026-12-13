@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Мост ACPI → DT (ADR 044). Прошивка в режиме ACPI (на Orange Pi 6 Plus — «System Table
 //! Selection») DT не даёт; ядро же разбирает только DT. Загрузчик строит из таблиц ACPI
 //! минимальное дерево, которое ядру нужно для старта: ЦП-ядра и GIC (MADT), таймер (GTDT),

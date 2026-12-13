@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! `aidctl trace <журнал…> [--out файл]` — записи трассировки ядра из журнала (`@aid:trace`:
 //! хвост самописца при панике, ADR 053) в формат трассы Chrome — его открывает Perfetto UI
 //! (ui.perfetto.dev) и `chrome://tracing`. Дорожка — ЦП-ядро; события — мгновенные отметки с

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Символизация адресов ядра через addr2line (binutils) по ELF.
 
 use std::path::Path;

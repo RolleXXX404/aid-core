@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::*;
 
 fn feed(l: &mut Line, bytes: &[u8]) -> Vec<Edit> {

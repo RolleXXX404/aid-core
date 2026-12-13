@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Кэши ЦП-ядра по CLIDR_EL1 и CCSIDR_EL1.
 //!
 //! Arm не гарантирует, что CCSIDR отражает реальную геометрию кэша (поле

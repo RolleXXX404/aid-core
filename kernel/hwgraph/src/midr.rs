@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! MIDR_EL1: производитель, модель и ревизия ЦП-ядра.
 
 use core::fmt;

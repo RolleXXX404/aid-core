@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Запуск ядра в QEMU `virt`: параметры, таймаут, захват консоли, события `@aid:`.
 
 use std::io::{Read, Write};
