@@ -187,14 +187,15 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             },
             // Цепочка проверки ОЗУ — несколько перезагрузок прошивки до ядра; показ QR — страницы
             // по кругу.
-            // 64 vCPU под TCG на телефоне: init кончает за ≈ 90 с (2026-11-12) — срок вдвое выше;
-            // это сторож зависания, а не замер.
+            // 64 vCPU под TCG на телефоне: init кончает за ≈ 115 с (2026-11-13), прочие кейсы — до
+            // ≈ 60 с, `uefi-qr` — ≈ 375 с вместе с показом QR. Срок — сторож зависания, а не замер:
+            // с запасом на нагруженный хост (до ×2,5).
             timeout: Duration::from_secs(if case.ramtest || case.qr || case.icount {
-                400
+                900
             } else if case.smp >= 32 {
-                180
+                300
             } else {
-                90
+                150
             }),
             mem_mib: if case.mem_mib != 0 {
                 case.mem_mib
@@ -202,19 +203,20 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
                 Machine::default().mem_mib
             },
             initrd: Some(package.clone()),
-            // Режим службы — консоль на UART (ввод — сценарий в порт): virtio не нужны; кейсу
-            // сторожа (режим службы без сценария) — тоже.
-            console: if case.acpi || case.service.is_some() || case.watchdog {
-                None
-            } else {
-                run::console_files(root)
+            // Режим службы — консоль на UART (ввод — сценарий в порт): virtio не нужны, кроме
+            // второго терминала (`Service::console`); кейсу сторожа (режим службы без сценария) —
+            // тоже.
+            console: match case.service.and_then(|s| s.console.as_ref()) {
+                Some(c) => run::console_files_with(root, c.input),
+                None if case.acpi || case.service.is_some() || case.watchdog => None,
+                None => run::console_files(root),
             },
             disk: if case.uefi || case.service.is_some() || case.watchdog {
                 None
             } else {
                 run::disk_file(root)
             },
-            serial_input: case.service.map_or(&[], |s| s.script),
+            serial_steps: case.service.map_or(&[], |s| s.steps),
             smmu: case.smmu,
             edu_pair: case.edu_pair,
             reboot: case.esp_log,

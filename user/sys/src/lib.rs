@@ -3,6 +3,9 @@
 //! — лишние релокации и объём).
 #![no_std]
 
+pub mod io;
+pub mod session;
+
 use core::arch::asm;
 
 use aid_abi::ipc::MsgInfo;
@@ -212,6 +215,34 @@ pub unsafe fn start_info(start: *const u8) -> Option<StartInfo> {
     // SAFETY: условия — в контракте.
     let bytes = unsafe { core::slice::from_raw_parts(start, StartInfo::BYTES) };
     StartInfo::from_bytes(bytes)
+}
+
+/// Свой дескриптор вида `kind` с правами `need` (все биты) — по `HANDLE_LIST` (ADR 061): так
+/// программа находит capability, отданную ей после запуска (`HANDLE_GIVE`). Нет — `None`.
+pub fn find_handle(kind: u16, need: u32) -> Option<u64> {
+    use aid_abi::handle_list::RECORD;
+    let mut buf = [0u8; RECORD * 16];
+    let mut cursor = 0u64;
+    loop {
+        let [st, n, next, _] =
+            syscall(sys::HANDLE_LIST, [buf.as_mut_ptr() as u64, buf.len() as u64, cursor, 0]);
+        if st != 0 {
+            return None;
+        }
+        let (records, _) = buf[..(n as usize * RECORD).min(buf.len())].as_chunks::<RECORD>();
+        for rec in records {
+            let h = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            let k = u16::from_le_bytes([rec[4], rec[5]]);
+            let r = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+            if k == kind && r & need == need {
+                return Some(u64::from(h));
+            }
+        }
+        if next == 0 {
+            return None;
+        }
+        cursor = next;
+    }
 }
 
 /// Подождать `ns` наносекунд по часам `clock` (`CLOCK_SLEEP`).

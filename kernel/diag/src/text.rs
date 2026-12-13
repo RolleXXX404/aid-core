@@ -102,17 +102,27 @@ fn quoted(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     f.write_char('"')
 }
 
-/// Машинная строка записи (без перевода строки).
-pub struct Line<'a, R: Record + ?Sized>(pub &'a Section, pub &'a R);
+/// Поля записи машинной строки без префикса: `section=<раздел> <поле>=<значение> …` (монитор
+/// пишет их со своим префиксом `@mon`).
+pub struct Fields<'a, R: Record + ?Sized>(pub &'a Section, pub &'a R);
 
-impl<R: Record + ?Sized> fmt::Display for Line<'_, R> {
+impl<R: Record + ?Sized> fmt::Display for Fields<'_, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (s, r) = (self.0, self.1);
-        write!(f, "{PREFIX} section={}", s.name)?;
+        write!(f, "section={}", s.name)?;
         for field in s.fields {
             write!(f, " {}={}", field.name, Value(r, field))?;
         }
         Ok(())
+    }
+}
+
+/// Машинная строка записи ядра (без перевода строки).
+pub struct Line<'a, R: Record + ?Sized>(pub &'a Section, pub &'a R);
+
+impl<R: Record + ?Sized> fmt::Display for Line<'_, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{PREFIX} {}", Fields(self.0, self.1))
     }
 }
 
@@ -144,10 +154,14 @@ pub struct Tokens<'a> {
     failed: bool,
 }
 
-/// Токены строки после префикса `@aid:diag` (префикс необязателен).
+/// Токены строки после префикса — первого слова на `@` (`@aid:diag` ядра, `@mon` монитора;
+/// префикс необязателен).
 pub fn tokens(line: &str) -> Tokens<'_> {
     let line = line.trim_end_matches(['\n', '\r']);
-    let rest = line.strip_prefix(PREFIX).unwrap_or(line);
+    let rest = match line.strip_prefix('@') {
+        Some(after) => after.find(' ').map_or("", |i| &after[i..]),
+        None => line,
+    };
     Tokens {
         rest,
         failed: false,

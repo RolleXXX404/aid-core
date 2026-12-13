@@ -939,6 +939,29 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Отчёт монитора с платы без ввода (ADR 061, критерий приёмки Э2): параметры — в
+    // `\AID\CMDLINE.TXT`, как на плате; init в режиме службы запускает `mon` до консоли, отчёт идёт
+    // в журнал, систему выключает сам `mon`, журнал — QR-кодами на экране (ADR 049). Сверка — по
+    // журналу, собранному из QR.
+    Case {
+        name: "uefi-qr-mon",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        smp: 2,
+        uefi: true,
+        esp_log: true,
+        qr: true,
+        service: Some(&run::SERVICE_MON),
+        append: "aid.log=esp aid.qr=1 aid.mon=all aid.mon.then=off",
+        expect: &[("handoff", "kind", "uefi"), ("proc-spawn", "name", "mon"), ("power", "op", "off"), OK],
+        qr_expect: &[
+            ("proc-spawn", "name", "mon"),
+            ("user", "name", "mon"),
+            ("power", "op", "off"),
+            ("done", "status", "ok"),
+        ],
+        ..BASE
+    },
     Case {
         name: "kaslr-off",
         smp: 1,
@@ -1155,6 +1178,117 @@ pub const CASES: &[Case] = &[
         smp: 2,
         service: Some(&run::SERVICE),
         expect: &[MMU_ON, EARLY_MMU, CALIBRATED, RECORDER, ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Медленный порт (ADR 061): вывод драйвера `uart` — темпом 115200 бод, как на плате; большой
+    // вывод `mon` заполняет очередь канала консоли, оболочка ждёт места, а не теряет вывод.
+    Case {
+        name: "service-uart-paced",
+        smp: 2,
+        service: Some(&run::SERVICE_PACED),
+        append: "aid.uart.pace=115200",
+        expect: &[("proc-spawn", "name", "mon"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Ctrl+C (Э3, ADR 062): `hog cpu --deaf` его не слушает — оболочка завершает дерево программы
+    // через 2 с, по второму Ctrl+C — сразу (`@aid:proc-terminate by=<оболочка> code=137`); `mon
+    // log -f` следит до Ctrl+C; `hog keys` получает стрелку. Вердикт — `run::SERVICE_INTR`.
+    Case {
+        name: "service-intr",
+        smp: 2,
+        service: Some(&run::SERVICE_INTR),
+        expect: &[("proc-terminate", "code", "137"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // SAK (Э3, ADR 062; концепт TTY 3.6): BREAK линии через мультиплексор QEMU при программе, которая
+    // Ctrl+C не слушает, — `tty` обрывает стек, init завершает дерево сеанса (`proc-terminate by=0
+    // code=129`) и запускает новую оболочку. Вердикт — `run::SERVICE_SAK`.
+    Case {
+        name: "service-sak",
+        smp: 2,
+        service: Some(&run::SERVICE_SAK),
+        expect: &[("proc-terminate", "code", "129"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Два терминала (Э3, ADR 062; С8): UART и virtio-console, у каждого своя оболочка; ответы не
+    // перепутаны. Вердикт — `run::SERVICE_TWO_TTY` (вывод второго терминала — `vcon.out`).
+    Case {
+        name: "service-two-tty",
+        smp: 2,
+        service: Some(&run::SERVICE_TWO_TTY),
+        expect: &[("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Правка строки и история (Э4, ADR 063): ↑, курсор внутри строки, End. Вердикт —
+    // `run::SERVICE_EDIT`.
+    Case {
+        name: "service-edit",
+        smp: 2,
+        service: Some(&run::SERVICE_EDIT),
+        expect: &[("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Каналы и capabilities по просьбе (Э4, ADR 063): `hog emit | hog count` в два и три звена,
+    // `run … +diag`, отказ `+power`, `caps`, Ctrl+C на конвейере. Вердикт — `run::SERVICE_PIPE`.
+    Case {
+        name: "service-pipe",
+        smp: 2,
+        service: Some(&run::SERVICE_PIPE),
+        expect: &[("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Живость `tty` (Э3, ADR 062): первый `tty` не отвечает на PING (`aid.tty.stall=1`) — init
+    // завершает его (код 124) и запускает стек терминалов заново. Вердикт — `run::SERVICE_TTY_STALL`.
+    Case {
+        name: "service-tty-stall",
+        smp: 2,
+        service: Some(&run::SERVICE_TTY_STALL),
+        append: "aid.tty.stall=1",
+        expect: &[("proc-terminate", "code", "124"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Перерисовка строки ввода (Э3, ADR 062): строка журнала init раз в секунду рвёт набранное;
+    // сервер терминалов узнаёт о ней от драйвера (`KLINES` — проба перед вводом) и рисует
+    // приглашение с набранным заново. Вердикт сценария — `run::SERVICE_REDRAW`.
+    Case {
+        name: "service-redraw",
+        smp: 2,
+        service: Some(&run::SERVICE_REDRAW),
+        append: "aid.init.tick=1000",
+        expect: &[("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Пакетный монитор (ADR 061, В10): init в режиме службы запускает `mon` до консоли; отчёт —
+    // в журнал (на плате — HDMI, журнал в ОЗУ и QR), систему выключает сам `mon` (`--then off`,
+    // копия `Power` — ему). Вердикт сценария — `run::SERVICE_MON`.
+    Case {
+        name: "service-mon",
+        smp: 2,
+        service: Some(&run::SERVICE_MON),
+        append: "aid.mon=all aid.mon.then=off",
+        expect: &[("proc-spawn", "name", "mon"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Пакетный монитор в режиме проверок: после проверок init, до его выхода; код `mon` — проверка
+    // init («aid.mon: пакетный монитор отработал»), после него всё убрано, как в любом прогоне.
+    Case {
+        name: "mon-batch",
+        smp: 2,
+        append: "aid.mon=all",
+        expect: &[
+            ("proc-spawn", "name", "mon"),
+            INIT_OK,
+            INIT_SPOKE,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            POOLS_LIVE,
+            POOLS_MONEY,
+            POOLS_OBJS,
+            POOLS_FRAMES,
+            OK,
+        ],
         ..BASE
     },
     // Сторож пользовательской среды (ADR 060): init ждёт 5 с до консоли (`aid.init.hold`) при

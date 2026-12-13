@@ -1,11 +1,18 @@
-//! vcon — драйвер virtio-console в EL0 (раздел 12.7, веха M3.4).
+//! vcon — драйвер virtio-console в EL0 (раздел 12.7, веха M3.4; Э3, ADR 062): устройство
+//! терминала для сервера терминалов `tty` по протоколу `aid.term.Device`.
 //!
 //! Стартовые capabilities: журнал и управляющий канал от init. Первым сообщением по нему
 //! приходит конфигурация: адрес отображённого объекта памяти (данные) и capabilities —
-//! регистры устройства, его прерывание, `Dma`, сам объект памяти и конец клиентского
-//! канала. Дальше драйвер переносит байты: из клиентского канала — в очередь передачи
-//! устройства, из очереди приёма — в клиентский канал. Всё ожидание — одно уведомление:
-//! бит 1 — прерывание устройства, бит 2 — сообщения клиента, бит 4 — команды init.
+//! регистры устройства, его прерывание, `Dma`, сам объект памяти и конец канала Device (другой
+//! его конец init отдаёт `tty`). Драйвер называет себя (`INFO`) и переносит байты как есть:
+//! вывод `tty` (`OUTPUT`) — в очередь передачи устройства, принятое — `tty` (`INPUT`); на
+//! `BARRIER` отвечает, когда устройство забрало все буферы передачи. Строку он не ведёт и вывод
+//! не толкует: это дело `tty`. Между сообщениями вывода драйвер смотрит очередь приёма — Ctrl+C
+//! не ждёт конца потока вывода. Всё ожидание — одно уведомление: бит 1 — прерывание
+//! устройства, бит 2 — канал Device, бит 4 — команды init.
+//!
+//! Размера экрана устройство в QEMU не сообщает (`VIRTIO_CONSOLE_F_SIZE` не предлагается):
+//! `INFO` несёт нули, `tty` считает 80 столбцов (остаток В-Э3-3, раздел 23).
 //!
 //! Буферы приёма выставляются устройству только по команде `rx-on`: ввод ждёт в устройстве,
 //! пока к консоли не подключён потребитель (иначе его съел бы драйвер без клиента).
@@ -13,10 +20,11 @@
 //! обработчику процесса, и тот решает судьбу драйвера.
 //!
 //! Устройство недоверенное (ADR 041): номера used-колец проверяются (в пределах очереди, у
-//! устройства), нарушение — устройство останавливается, выход с кодом 95. Клиент ушёл —
-//! сначала сброс (буферы приёма у устройства: без сброса оно писало бы в память, которую
-//! супервизор освободит), и только подтверждённый сброс разрешает выход; не подтвердился —
-//! драйвер не выходит и сообщает супервизору `reset-failed`.
+//! устройства), нарушение — устройство останавливается, выход с кодом 95; так же кончается
+//! нарушение протокола Device со стороны `tty`. `tty` закрыл канал — сначала сброс (буферы
+//! приёма у устройства: без сброса оно писало бы в память, которую супервизор освободит), и
+//! только подтверждённый сброс разрешает выход; не подтвердился — драйвер не выходит и сообщает
+//! супервизору `reset-failed`.
 #![no_std]
 #![no_main]
 
@@ -24,6 +32,8 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use aid_abi::term::device::{self, FromDriver, Info, ToDriver};
+use aid_abi::term::{HEADER, INPUT_MAX};
 use aid_abi::{Error, channel, obj, sys};
 use aid_sys::{call1, exit, failed_with, new_handle, ok, start_info, syscall, syscall8, write};
 
@@ -54,6 +64,9 @@ const DESC_WRITE: u16 = 2;
 /// Размер очереди и буфера.
 const N: u16 = 16;
 const BUF: u64 = 256;
+
+// Буфер приёма — одно сообщение `INPUT`.
+const _: () = assert!(BUF as usize <= INPUT_MAX);
 /// Раскладка объекта памяти: каждая структура — в своей странице (4 КиБ хватает всем).
 const RX_DESC: u64 = 0x0000;
 const RX_AVAIL: u64 = 0x1000;
@@ -267,7 +280,19 @@ fn used_id(raw: u32, at_device: &[bool; N as usize]) -> Option<u16> {
         .filter(|&i| i < N && at_device[usize::from(i)])
 }
 
-/// Принятое устройством — клиенту; буферы — обратно устройству. `false` — протокол нарушен.
+/// Сообщение `tty`; очередь полна — подождать места, но не вечно (как ввод в `drain_rx`).
+fn tell(d: &Dev, m: FromDriver<'_>) {
+    let mut msg = [0u8; 32];
+    let Some(n) = m.encode(&mut msg) else { return };
+    for _ in 0..1000 {
+        if !failed_with(ch_write(d.client, &msg[..n]), Error::WouldBlock) {
+            break;
+        }
+        call1(sys::THREAD_YIELD, 0);
+    }
+}
+
+/// Принятое устройством — `tty`; буферы — обратно устройству. `false` — протокол нарушен.
 fn drain_rx(d: &mut Dev) -> bool {
     loop {
         let used = get16(d, RX_USED + 2);
@@ -288,12 +313,16 @@ fn drain_rx(d: &mut Dev) -> bool {
                 len as usize,
             )
         };
-        // Клиент не успевает — ждём его, но не вечно: консоль не теряет ввод зря.
-        for _ in 0..1000 {
-            if !failed_with(ch_write(d.client, data), Error::WouldBlock) {
-                break;
+        // Принятое — `tty` как есть. Он не успевает — ждём его, но не вечно: консоль не теряет
+        // ввод зря. Пустой буфер (устройство вернуло нулевую длину) — не сообщение.
+        let mut msg = [0u8; HEADER + BUF as usize];
+        if let Some(n) = FromDriver::Input(data).encode(&mut msg).filter(|_| !data.is_empty()) {
+            for _ in 0..1000 {
+                if !failed_with(ch_write(d.client, &msg[..n]), Error::WouldBlock) {
+                    break;
+                }
+                call1(sys::THREAD_YIELD, 0);
             }
-            call1(sys::THREAD_YIELD, 0);
         }
         d.rx_seen = d.rx_seen.wrapping_add(1);
         d.rx_posted[usize::from(id)] = true;
@@ -502,6 +531,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     }
     syscall(sys::CHANNEL_BIND, [d.client, n, CLIENT_BIT, 0]);
     syscall(sys::CHANNEL_BIND, [ctl, n, CONTROL_BIT, 0]);
+    // Первым драйвер называет себя: за устройством — ANSI-терминал, размера оно не сообщает,
+    // BREAK у него нет, порт с ядром не делится (кусок вывода — любой).
+    tell(&d, FromDriver::Info(Info { kind: device::VIRTIO, flags: device::ANSI, cols: 0, rows: 0, chunk: 0 }));
     write(log, "vcon: virtio-console готов");
     ch_write(ctl, b"ready");
     let mut buf = [0u8; channel::DATA_MAX];
@@ -532,9 +564,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                     0,
                 ],
             );
-            // Канал клиента несёт только текст: capabilities в нём — закрыть.
+            // Capabilities в протоколе Device нет: закрыть (и это нарушение).
+            let count = (r[2] as usize).min(caps.len());
             if r[0] == 0 {
-                for &h in &caps[..r[2] as usize] {
+                for &h in &caps[..count] {
                     call1(sys::HANDLE_CLOSE, u64::from(h));
                 }
             } else {
@@ -545,23 +578,35 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                     }
                     write(
                         log,
-                        "vcon: клиент закрыл канал — устройство сброшено, драйвер завершается",
+                        "vcon: tty закрыл канал — устройство сброшено, драйвер завершается",
                     );
                     exit(0);
                 }
                 break;
             }
-            let len = r[1] as usize;
-            // Барьер вывода (протокол — `aid-term`): ответить, когда устройство забрало все
-            // буферы передачи.
-            if len == 0 {
-                if !tx_idle(&mut d) {
-                    corrupt(&d, n, ctl, log);
+            match device::parse_to_driver(&buf[..(r[1] as usize).min(buf.len())], count) {
+                Ok(ToDriver::Output(data)) => {
+                    if !transmit(&mut d, data) {
+                        corrupt(&d, n, ctl, log);
+                    }
                 }
-                ch_write(d.client, &[]);
-                continue;
+                // Барьер вывода: ответить, когда устройство забрало все буферы передачи.
+                Ok(ToDriver::Barrier) => {
+                    if !tx_idle(&mut d) {
+                        corrupt(&d, n, ctl, log);
+                    }
+                    tell(&d, FromDriver::Barrier);
+                }
+                Err(_) => {
+                    write(log, "vcon: tty нарушил протокол — устройство останавливается");
+                    if !reset(&d) {
+                        park(n, ctl, log);
+                    }
+                    exit(EXIT_CORRUPT);
+                }
             }
-            if !transmit(&mut d, &buf[..len]) {
+            // Между сообщениями вывода — приём: ввод (Ctrl+C) не ждёт конца потока вывода.
+            if !drain_rx(&mut d) {
                 corrupt(&d, n, ctl, log);
             }
         }

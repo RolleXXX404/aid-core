@@ -6,7 +6,7 @@ use aid_hwgraph::IsaLevel;
 
 use crate::json::Json;
 use crate::kbuild;
-use crate::qemu::{self, Event, Machine, Outcome};
+use crate::qemu::{self, Event, Machine, Outcome, Step};
 use crate::report::Report;
 use crate::symbolize::{self, parse_hex};
 
@@ -28,34 +28,382 @@ pub enum Expected {
 /// кончиться.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Service {
-    /// Ввод по запускам оболочки (фаза — на каждое приветствие `qemu::SERIAL_TRIGGER`).
-    pub script: &'static [&'static str],
+    /// Ввод порта шагами: что подать и после чего (`qemu::Step`).
+    pub steps: &'static [Step],
     /// Что должно быть в выводе порта.
     pub markers: &'static [&'static str],
+    /// Чего в выводе порта быть не должно (оболочка сообщает о потерянном выводе).
+    pub absent: &'static [&'static str],
     /// Команды питания по порядку (`@aid:power op=…`): за каждой сразу — свой `@aid:done`.
     pub power: &'static [&'static str],
+    /// Кто зовёт `POWER`: имя процесса из `@aid:proc-spawn` с pid события питания.
+    pub power_by: &'static str,
+    /// Исходы запусков программ по порядку (`@aid:proc-spawn` с именем из списка; ADR 061, 062):
+    /// (имя, исход). Исход — код выхода из `@aid:proc-exit`; `<код> by <имя>` — процесс завершил
+    /// другой (`@aid:proc-terminate by=<pid>`, имя — по его запуску, pid 0 — init); `power` —
+    /// систему выключил он сам (`@aid:power` с его pid); `—` — не вышел. Через `|` — допустимые
+    /// исходы гонки (оболочка на обрыве сеанса выходит сама или её завершает init).
+    pub children: &'static [(&'static str, &'static str)],
+    /// Строка порта, которая есть, только если строка ввода перерисована после строк ядра: её нет
+    /// — находка `AID-TST-0020`, а не общая.
+    pub redraw: Option<&'static str>,
+    /// Второй терминал — virtio-console (С8, ADR 062): ввод и ответы, которые не должны
+    /// перепутаться (находка `AID-TST-0019`).
+    pub console: Option<Console>,
 }
 
-/// Основной сценарий: первая оболочка отвечает на команды и выходит (init запускает драйвер
-/// и оболочку заново), вторая выключает систему.
+/// Второй терминал в кейсе службы.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Console {
+    /// Набрано во второй терминал с начала (файл ввода): ввод ждёт в устройстве, пока у
+    /// терминала нет читателя.
+    pub input: &'static str,
+    /// Ответы второго терминала: целой строкой — на нём и ни разу — в порту.
+    pub own: &'static [&'static str],
+    /// Ответы порта: целой строкой — в порту и ни разу — на втором терминале.
+    pub other: &'static [&'static str],
+}
+
+/// Находка прогона службы: код каталога и текст.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub code: &'static str,
+    pub text: String,
+}
+
+impl Problem {
+    fn new(code: &'static str, text: String) -> Problem {
+        Problem { code, text }
+    }
+}
+
+/// Десять команд монитора — по запуску `mon` с кодом 0.
+const MON_OK: (&str, &str) = ("mon", "0");
+
+/// Основной сценарий: первая оболочка отвечает на команды — свои и монитора (каждая команда
+/// монитора — свой запуск `mon` в подсеансе, ADR 061, 062), запускает `hog cpu` и прерывает его
+/// Ctrl+C (он выходит сам, код 130), по Ctrl+D выходит (init открывает новый сеанс и запускает
+/// новую оболочку), вторая выключает систему.
 pub const SERVICE: Service = Service {
-    script: &["help\nuptime\ncores\nexit\n", "poweroff\n"],
+    steps: &[
+        Step::shell("help\nuptime\ncores\ncpu\nmem\nproc\nirq\npool\ndev\nlog 5\ntrace 2\nmon caps\nmon nope\nrun hog cpu\n"),
+        Step { after: qemu::Trigger::Event("proc-spawn", "name", "hog"), send: qemu::Send::Text("\x03") },
+        Step { after: qemu::Trigger::Line("hog: код 130"), send: qemu::Send::Text("\x04") },
+        Step::shell("poweroff\n"),
+    ],
     markers: &[
         "reboot, poweroff",
+        "монитор: mon <команда>",
         "время работы:",
         "ЦП-ядер в сети:",
+        "ЦП-ядра: в сети",
+        "Память: ОЗУ",
+        "Процессы:",
+        "Линии прерываний:",
+        "Пулы памяти:",
+        "Устройства:",
+        // `log 5`: записи журнала ядра с временем — среди них запуск этого же `mon`.
+        "] процесс ",
+        "Самописец:",
+        // `mon caps`: оболочка отдала монитору всё запечатанным (ADR 061).
+        "передаваемых (TRANSFER) — 0",
+        // `mon nope`: неизвестная команда — код 1, оболочка сообщает его строкой.
+        "неизвестная команда «nope»",
+        "mon: код 1",
+        "hog: считаю, Ctrl+C — выход",
         "до свидания",
         "система: poweroff",
     ],
+    absent: &[LOST_OUTPUT],
     power: &["off"],
+    power_by: "shell",
+    children: &[("tty", "—"), MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, ("mon", "1"), ("hog", "130")],
+    redraw: None,
+    console: None,
 };
+
+/// Ctrl+C (Э3, ADR 062; концепт TTY 3.5): программа, которая его не слушает (`hog cpu --deaf`), —
+/// через 2 с оболочка завершает её дерево (код 137 от оболочки), по второму Ctrl+C — сразу;
+/// `mon log -f` следит до Ctrl+C; `hog keys` получает клавиши (стрелка — `KEY UP`).
+pub const SERVICE_INTR: Service = Service {
+    steps: &[
+        Step::shell("run hog cpu --deaf\n"),
+        Step { after: qemu::Trigger::Event("proc-spawn", "name", "hog"), send: qemu::Send::Text("\x03") },
+        Step { after: qemu::Trigger::Line(KILLED_LATE), send: qemu::Send::Text("run hog cpu --deaf\n") },
+        Step { after: qemu::Trigger::Event("proc-spawn", "name", "hog"), send: qemu::Send::Text("\x03\x03") },
+        Step { after: qemu::Trigger::Line(KILLED_NOW), send: qemu::Send::Text("mon log -f\n") },
+        Step { after: qemu::Trigger::Event("proc-spawn", "name", "mon"), send: qemu::Send::Text("\x03") },
+        Step { after: qemu::Trigger::Line("mon: код 130"), send: qemu::Send::Text("run hog keys\n") },
+        Step { after: qemu::Trigger::Line("hog: клавиши"), send: qemu::Send::Text("\x1b[A\x03") },
+        Step { after: qemu::Trigger::Line("hog: код 130"), send: qemu::Send::Text("poweroff\n") },
+    ],
+    markers: &[KILLED_LATE, KILLED_NOW, "KEY UP mods=0", "система: poweroff"],
+    absent: &[LOST_OUTPUT],
+    power: &["off"],
+    power_by: "shell",
+    children: &[("tty", "—"), ("hog", "137 by shell"), ("hog", "137 by shell"), ("mon", "130"), ("hog", "130")],
+    redraw: None,
+    console: None,
+};
+
+/// SAK (концепт TTY 3.6; Э3, ADR 062): BREAK линии (мультиплексор QEMU, `C-a b`) при программе,
+/// которая Ctrl+C не слушает, — `tty` обрывает стек терминала, init завершает дерево сеанса
+/// (оболочку и `hog`, код 129) и запускает новую оболочку; она выключает систему. Оболочка на
+/// обрыве сеанса может успеть выйти сама (код 2).
+pub const SERVICE_SAK: Service = Service {
+    steps: &[
+        Step::shell("run hog cpu --deaf\n"),
+        Step { after: qemu::Trigger::Line("hog: считаю и ничего не слушаю"), send: qemu::Send::Break },
+        Step::shell("poweroff\n"),
+    ],
+    markers: &["init: SAK на терминале 0", "система: poweroff"],
+    absent: &[LOST_OUTPUT],
+    power: &["off"],
+    power_by: "shell",
+    children: &[("shell", "2|129 by init"), ("hog", "129 by init"), ("shell", "power")],
+    redraw: None,
+    console: None,
+};
+
+/// Живость `tty` (концепт TTY 3.6; Э3, ADR 062): первый `tty` на `PING` не отвечает
+/// (`aid.tty.stall=1`) — init завершает его (код 124) и запускает стек терминалов заново; новая
+/// оболочка выключает систему. Прежняя на обрыве сеанса выходит сама (код 2) или её завершает init.
+pub const SERVICE_TTY_STALL: Service = Service {
+    steps: &[Step::shell("help\n"), Step::shell("poweroff\n")],
+    markers: &["init: tty не ответил на PING", "система: poweroff"],
+    absent: &[LOST_OUTPUT],
+    power: &["off"],
+    power_by: "shell",
+    children: &[("tty", "124 by init"), ("shell", "2|129 by init"), ("tty", "—"), ("shell", "power")],
+    redraw: None,
+    console: None,
+};
+
+/// Два терминала (С8, ADR 062): UART платы и virtio-console, у каждого своя оболочка. Порт
+/// набирает `echo один`, второй терминал — `echo два`; когда на нём появился ответ, порт выключает
+/// систему. Ответы не перепутаны: «один» — только в порту, «два» — только на втором терминале.
+pub const SERVICE_TWO_TTY: Service = Service {
+    steps: &[Step::shell("echo один\n"), Step { after: qemu::Trigger::Console("два"), send: qemu::Send::Text("poweroff\n") }],
+    markers: &["система: poweroff"],
+    absent: &[LOST_OUTPUT],
+    power: &["off"],
+    power_by: "shell",
+    children: &[],
+    redraw: None,
+    console: Some(Console { input: "echo два\n", own: &["два"], other: &["один"] }),
+};
+
+/// Правка строки и история (Э4, ADR 063; концепт TTY 9.1): ↑ вызывает прежнюю команду, ← ←
+/// ставят курсор внутрь строки, знак встаёт у курсора, End — в конец; оболочка получает
+/// исправленную строку. Ctrl+R — поиск по истории; Tab — дополнение оболочки (команда,
+/// программа пакета, `+capability`).
+pub const SERVICE_EDIT: Service = Service {
+    steps: &[
+        Step::shell("echo abc\n"),
+        Step { after: qemu::Trigger::Line("abc"), send: qemu::Send::Text("\x1b[A\x1b[D\x1b[DX\x1b[F!\r") },
+        // Поиск по истории: Ctrl+R и запрос — найденная строка с приглашением поиска; Ctrl+E
+        // кончает поиск, курсор — в конец, правка, Enter.
+        Step { after: qemu::Trigger::Line("aXbc!"), send: qemu::Send::Text("\x12aX") },
+        Step { after: qemu::Trigger::Typed("поиск «aX»: echo aXbc!"), send: qemu::Send::Text("\x05?\r") },
+        // Дополнение (`TAB` → `EDIT`): «r» — двое, общего нечего дописать — список; «ru» —
+        // команда; программа пакета после `run`; `+capability`. Каждый Tab — после ответа на
+        // прежний: набранное раньше ответа сделало бы его устаревшим.
+        Step { after: qemu::Trigger::Line("aXbc!?"), send: qemu::Send::Text("r\t") },
+        Step { after: qemu::Trigger::Line("reboot  run"), send: qemu::Send::Text("u\t") },
+        Step { after: qemu::Trigger::Typed("aid> run "), send: qemu::Send::Text("ho\t") },
+        Step { after: qemu::Trigger::Typed("aid> run hog "), send: qemu::Send::Text("emit 1 tab +tr\t") },
+        Step { after: qemu::Trigger::Typed("+trace "), send: qemu::Send::Text("\r") },
+        Step { after: qemu::Trigger::Line("tab 0"), send: qemu::Send::Text("poweroff\n") },
+    ],
+    markers: &["aXbc!", "aXbc!?", "reboot  run", "tab 0", "система: poweroff"],
+    absent: &[LOST_OUTPUT],
+    power: &["off"],
+    power_by: "shell",
+    children: &[("hog", "0")],
+    redraw: None,
+    console: None,
+};
+
+/// Каналы и capabilities по просьбе (Э4, ADR 063; концепт TTY 9.2–9.3): конвейер из двух и трёх
+/// звеньев (`hog emit` → `hog count`: строки потока доходят все; монитор в конвейере), `run …
+/// +diag` — `Diag` приходит
+/// только с READ и запечатанной, `+power` и неизвестное — отказ без запуска, `caps` оболочки;
+/// Ctrl+C на конвейере — первому звену (у него подсеанс): оно выходит само (130), остальные — по
+/// концу ввода; не выходящее само завершает оболочка.
+pub const SERVICE_PIPE: Service = Service {
+    steps: &[
+        Step::shell(
+            "echo 'a | b' \"c|d\" e\\|f\nrun hog emit 1 '+x y'\nrun hog devices +devices\nrun hog devices\nrun hog emit 50 | run hog count\nrun hog caps +diag\nrun hog caps +power\nrun hog caps +nope\ncaps\nproc | run hog count proc\nrun hog emit 2 z | run hog emit q\nrun hog emit 2 y cut | run hog count tail\nrun hog emit 3 x | run hog count | run hog count\n",
+        ),
+        Step { after: qemu::Trigger::Line("hog: строк 1, знаков"), send: qemu::Send::Text("run hog emit 100000000 | run hog count\n") },
+        Step { after: qemu::Trigger::Event("proc-spawn", "name", "hog"), send: qemu::Send::Text("\x03") },
+        Step { after: qemu::Trigger::Line("hog: код 130"), send: qemu::Send::Text("run hog spin | run hog count\n") },
+        Step { after: qemu::Trigger::Event("proc-spawn", "name", "hog"), send: qemu::Send::Text("\x03") },
+        // Срок ожидания у звена без сеанса (`aid_sys::io`, таймеры на уведомлении): `spin` молчит,
+        // `idle 200` дожидается тишины и выходит, `spin` завершает оболочка.
+        Step { after: qemu::Trigger::Line(PIPE_KILLED), send: qemu::Send::Text("run hog spin | run hog idle 200 | run hog count idle\n") },
+        Step { after: qemu::Trigger::Line("hog: idle: строк 1, знаков 18"), send: qemu::Send::Text("\x03") },
+        // Ввод терминала — у первого звена (подсеанс у него): две строки и Ctrl+D; его итог через
+        // канал считает второе, а его вывод в терминал отдаёт оболочка.
+        Step { after: qemu::Trigger::Line(PIPE_KILLED), send: qemu::Send::Text("run hog count first | run hog count second\n") },
+        Step { after: qemu::Trigger::Event("proc-spawn", "name", "hog"), send: qemu::Send::Text("one\ntwo\n\x04") },
+        Step { after: qemu::Trigger::Line("hog: second: строк 1, знаков 29"), send: qemu::Send::Text("poweroff\n") },
+    ],
+    markers: &[
+        // Кавычки: `|` в них — не канал, `'+x y'` — аргумент, а не capability.
+        "a | b c|d e|f",
+        "+x y 0",
+        // `+devices` — перечень устройств по `Devices` (INSPECT); без него — нет.
+        "hog: устройств ",
+        "hog: нет Devices",
+        "hog: код 1",
+        "hog: строк 50, знаков 290",
+        "Diag",
+        "передаваемых (TRANSFER) — 0",
+        "run: Power программам не передаётся никогда",
+        "run: неизвестная capability +nope",
+        // Монитор пишет в поток так же, как в терминал (`aid_sys::io`).
+        "hog: proc: строк ",
+        // Поток ошибок звена без сеанса — в терминале (оболочка пересылает); код 2 — строкой.
+        "hog: emit — нужно число строк",
+        // Последняя строка потока без перевода строки — тоже строка.
+        "hog: tail: строк 2, знаков 6",
+        "hog: код 2",
+        "hog: строк 1, знаков",
+        "hog: код 130",
+        // Звено, которое само не выходит, оболочка завершает через срок после Ctrl+C.
+        PIPE_KILLED,
+        "hog: idle: строк 1, знаков 18",
+        "hog: second: строк 1, знаков 29",
+        "система: poweroff",
+    ],
+    // `+diag` — только READ.
+    absent: &[LOST_OUTPUT, "hog: proc: строк 0,", "Diag         READ INSPECT"],
+    power: &["off"],
+    power_by: "shell",
+    children: &[
+        ("tty", "—"),
+        // `emit 1 '+x y'`, `devices +devices`, `devices` (нет Devices — 1).
+        ("hog", "0"),
+        ("hog", "0"),
+        ("hog", "1"),
+        ("hog", "0"),
+        ("hog", "0"),
+        ("hog", "0"),
+        ("mon", "0"),
+        ("hog", "0"),
+        ("hog", "0|129"),
+        ("hog", "2"),
+        ("hog", "0"),
+        ("hog", "0"),
+        ("hog", "0"),
+        ("hog", "0"),
+        ("hog", "0"),
+        // `emit | count`: Ctrl+C — первому, он выходит сам, `count` — по концу ввода. `spin |
+        // count`: `spin` Ctrl+C не слышит — через срок оболочка завершает всех живых.
+        ("hog", "130"),
+        ("hog", "0"),
+        ("hog", "137 by shell"),
+        ("hog", "137 by shell"),
+        ("hog", "137 by shell"),
+        ("hog", "0"),
+        ("hog", "0"),
+        ("hog", "0"),
+        ("hog", "0"),
+    ],
+    redraw: None,
+    console: None,
+};
+
+/// Строка оболочки о звене конвейера, которое не вышло после Ctrl+C.
+const PIPE_KILLED: &str = "hog: код 137 — не вышла за 2 с после Ctrl+C, завершена";
+
+/// Строки оболочки о программе, завершённой ею после Ctrl+C: через срок и по второму Ctrl+C.
+const KILLED_LATE: &str = "hog: код 137 — не вышла за 2 с после Ctrl+C, завершена";
+const KILLED_NOW: &str = "hog: код 137 — второй Ctrl+C, завершена сразу";
+
+/// Строка оболочки о выводе, который не ушёл в консоль (очередь канала так и не освободилась).
+pub const LOST_OUTPUT: &str = "не ушло в консоль";
+
+/// Медленный порт (ADR 061, 062): драйвер `uart` отдаёт вывод темпом 115200 бод (`aid.uart.pace`),
+/// как на плате; `mon` выводит десятки килобайт, а `hog flood 64` — 64 КиБ сразу: больше, чем
+/// держат буфер `tty` (32 КиБ), очереди каналов устройства и сеанса (≈ 7 КиБ), — программа ждёт места, а не
+/// теряет вывод (`hog: flood done` с полным счётом байт, `hog` — код 0).
+pub const SERVICE_PACED: Service = Service {
+    steps: &[Step::shell("mon all log 200 trace 40 dev proc\nrun hog flood 64\nexit\n"), Step::shell("poweroff\n")],
+    markers: &["Самописец:", "Устройства:", "Потоки:", "hog: flood done 65600", "до свидания", "система: poweroff"],
+    absent: &[LOST_OUTPUT],
+    power: &["off"],
+    power_by: "shell",
+    // `tty` живёт весь сценарий (дольше срока PING): надзор его не завершает, пока он отвечает.
+    children: &[("tty", "—"), MON_OK, ("hog", "0")],
+    redraw: None,
+    console: None,
+};
+
+/// Перерисовка строки ввода после строк ядра (Э3, ADR 062; концепт TTY 6.9): init пишет в журнал
+/// строку раз в секунду (`aid.init.tick=1000`) — она рвёт набранное `aid> ech`. Сценарий сам
+/// ждёт этого разрыва (строка порта `aid> ech` кончается только переводом строки ядра) и
+/// донабирает команду: сервер терминалов узнаёт о строке ядра раньше набранного и рисует
+/// приглашение с началом команды заново — в порту появляется целая строка `aid> echo x`. Без
+/// перерисовки там было бы только `o x`.
+pub const SERVICE_REDRAW: Service = Service {
+    steps: &[
+        Step::shell("ech"),
+        Step { after: qemu::Trigger::Line("aid> ech"), send: qemu::Send::Text("o x\n") },
+        Step { after: qemu::Trigger::Line(REDRAWN), send: qemu::Send::Text("poweroff\n") },
+    ],
+    markers: &["система: poweroff"],
+    // Строка ядра — раньше набранного (проба драйвера перед вводом): эхо `o x` не встаёт в начало
+    // строки до перерисовки (без пробы — `o x`, затем `\r ESC[J aid> echo x`).
+    absent: &[LOST_OUTPUT, "o xaid> "],
+    power: &["off"],
+    power_by: "shell",
+    children: &[],
+    redraw: Some(REDRAWN),
+    console: None,
+};
+
+/// Строка ввода, перерисованная после строки ядра (`SERVICE_REDRAW`).
+const REDRAWN: &str = "aid> echo x";
 
 /// Перезагрузка (с журналом на ESP — через загрузчик, `STATE_REBOOT`): после неё система
 /// загружается снова, и вторая оболочка выключает её.
 pub const SERVICE_REBOOT: Service = Service {
-    script: &["reboot\n", "poweroff\n"],
+    steps: &[Step::shell("reboot\n"), Step::shell("poweroff\n")],
     markers: &["система: reboot", "система: poweroff"],
+    absent: &[],
     power: &["reboot", "off"],
+    power_by: "shell",
+    children: &[],
+    redraw: None,
+    console: None,
+};
+
+/// Пакетный монитор в режиме службы (ADR 061, В10): `aid.mon=all aid.mon.then=off` — init
+/// запускает `mon` до консоли, отчёт (все разделы, журнал, самописец) идёт в журнал, а систему
+/// выключает сам `mon`. Оболочки нет — сценария тоже.
+pub const SERVICE_MON: Service = Service {
+    steps: &[],
+    markers: &[
+        "время работы:",
+        "ЦП-ядра: в сети",
+        "Память: ОЗУ",
+        "Процессы:",
+        "Устройства:",
+        "Линии прерываний:",
+        "Пулы памяти:",
+        "] процесс ",
+        "Самописец:",
+        // init отдал монитору всё запечатанным (ADR 061).
+        "передаваемых (TRANSFER) — 0",
+    ],
+    absent: &[],
+    power: &["off"],
+    power_by: "mon",
+    children: &[("mon", "power")],
+    redraw: None,
+    console: None,
 };
 
 impl Expected {
@@ -447,7 +795,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     }
     if opts.service {
         machine.append = format!("{} aid.init=service", machine.append).trim().to_string();
-        machine.serial_input = SERVICE.script;
+        machine.serial_steps = SERVICE.steps;
     }
     let qr_dir = root.join("target").join("aidctl").join("qr");
     if opts.qr {
@@ -695,6 +1043,20 @@ pub fn kernel_line_problem(out: &Outcome) -> Option<String> {
     })
 }
 
+/// Метка строки, которую init (`uart_driver_test`) отдаёт драйверу `uart` после строки ядра:
+/// `y ESC[D @aid:forged by=shield` — по модели `tty` `@` не в начале строки, на деле — в столбце 0.
+pub const SHIELD_MARKER: &str = "aid:forged by=shield";
+
+/// Щит порта драйвера `uart` (`AID-RUN-0013`, В-Э3-5): кусок после строки ядра собран заново под
+/// курсор в начале строки — перед `@` стоит `\`. Иначе `@` на экране оператора встал бы в
+/// столбец 0: вид строки ядра (машинным читателям это не мешает — их бережёт `Guard` ядра). Метки
+/// нет — проверки не было.
+pub fn shield_problem(out: &Outcome) -> Option<String> {
+    let line = out.lines.iter().find(|l| l.contains(SHIELD_MARKER))?;
+    (!line.contains(&format!("\\@{SHIELD_MARKER}")))
+        .then(|| format!("перед @ нет \\ щита порта: {}", qemu::printable(line)))
+}
+
 fn event_json(e: &Event) -> Json {
     Json::Obj(
         e.fields
@@ -738,6 +1100,10 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
     }
     if let Some(why) = kernel_line_problem(out) {
         r.error("AID-RUN-0010", "строка ядра продолжила строку драйвера консоли")
+            .details = vec![why];
+    }
+    if let Some(why) = shield_problem(out) {
+        r.error("AID-RUN-0013", "щит порта драйвера uart пропустил `@` в столбец 0 после строки ядра")
             .details = vec![why];
     }
     data.set(
@@ -891,66 +1257,166 @@ fn check_service(spec: &Service, out: &Outcome, r: &mut Report) {
     let why = service_problems(spec, out);
     if why.is_empty() {
         r.ok("служба", service_summary(spec));
-    } else {
-        r.error("AID-TST-0010", why.join("; "));
+        return;
+    }
+    // По находке на код: общая (сценарий, вывод, питание), исходы программ, два терминала,
+    // перерисовка.
+    for code in ["AID-TST-0010", "AID-TST-0018", "AID-TST-0019", "AID-TST-0020"] {
+        let texts: Vec<&str> = why.iter().filter(|p| p.code == code).map(|p| p.text.as_str()).collect();
+        if !texts.is_empty() {
+            r.error(code, texts.join("; "));
+        }
     }
 }
 
 /// Итог зелёного прогона службы — для отчёта.
 pub fn service_summary(spec: &Service) -> String {
     format!(
-        "оболочка на UART выполнила сценарий из {} фаз, питание: {}",
-        spec.script.len(),
-        spec.power.join(" → ")
+        "сценарий из {} шагов выполнен, запусков программ — {}, питание: {} (от {})",
+        spec.steps.len(),
+        spec.children.len(),
+        spec.power.join(" → "),
+        spec.power_by
     )
 }
 
 /// Что не так с прогоном режима службы. Вердикт — по эффекту, а не по строкам, которые мог
-/// напечатать кто угодно: оболочка запускалась на каждую фазу сценария, итоги ядра — ровно по
-/// одному на команду питания, каждый сразу после своего `@aid:power`, и QEMU вышел сам (PSCI
-/// SYSTEM_OFF или выключение загрузчиком), а не остановлен aidctl.
-fn service_problems(spec: &Service, out: &Outcome) -> Vec<String> {
+/// напечатать кто угодно: сценарий подан до последнего шага, итоги ядра — ровно по
+/// одному на команду питания, каждый сразу после своего `@aid:power` от ожидаемого процесса,
+/// монитор запускался столько раз, сколько ждёт сценарий, и каждый раз завершился с кодом 0
+/// (или сам выключил систему), и QEMU вышел сам (PSCI SYSTEM_OFF или выключение загрузчиком), а
+/// не остановлен aidctl.
+fn service_problems(spec: &Service, out: &Outcome) -> Vec<Problem> {
+    const RUN: &str = "AID-TST-0010";
     let mut why = Vec::new();
-    let missing: Vec<&str> = spec
-        .markers
-        .iter()
-        .copied()
-        .filter(|m| !out.lines.iter().any(|l| l.contains(m)))
-        .collect();
+    // Текст программ — без последовательностей терминала (`qemu::plain`): сервер терминалов
+    // перерисовывает строку ввода, ядро закрывает незаконченное в конце куска драйвера.
+    let text: Vec<_> = out.lines.iter().map(|l| qemu::plain(l)).collect();
+    let has = |m: &str| text.iter().any(|l| l.contains(m));
+    let missing: Vec<&str> = spec.markers.iter().copied().filter(|m| !has(m)).collect();
     if !missing.is_empty() {
-        why.push(format!("в выводе порта нет: {}", missing.join(", ")));
+        why.push(Problem::new(RUN, format!("в выводе порта нет: {}", missing.join(", "))));
     }
-    let starts = out
-        .lines
-        .iter()
-        .filter(|l| l.contains(qemu::SERIAL_TRIGGER))
-        .count();
-    if starts < spec.script.len() {
-        why.push(format!(
-            "оболочка запускалась {starts} раз из {} (по разу на фазу сценария)",
-            spec.script.len()
+    let present: Vec<&str> = spec.absent.iter().copied().filter(|m| has(m)).collect();
+    if !present.is_empty() {
+        why.push(Problem::new(RUN, format!("в выводе порта есть: {}", present.join(", "))));
+    }
+    if let Some(line) = spec.redraw.filter(|m| !has(m)) {
+        why.push(Problem::new("AID-TST-0020", format!("строка ввода не перерисована после строк ядра: в порту нет «{line}»")));
+    }
+    // Каждый шаг подан после своего условия: приветствия оболочки, строки порта, события ядра.
+    if out.steps_done < spec.steps.len() {
+        let waits = match spec.steps[out.steps_done].after {
+            qemu::Trigger::Shell => "приветствия оболочки".to_string(),
+            qemu::Trigger::Line(part) => format!("строки порта с «{part}»"),
+            qemu::Trigger::Typed(part) => format!("набранного «{part}» в строке порта"),
+            qemu::Trigger::Event(name, key, value) => format!("события @aid:{name} {key}={value}"),
+            qemu::Trigger::Console(line) => format!("строки «{line}» на втором терминале"),
+        };
+        why.push(Problem::new(
+            RUN,
+            format!("сценарий остановился на шаге {} из {}: не дождался {waits}", out.steps_done + 1, spec.steps.len()),
         ));
     }
     // События программ (`@имя`) идут сразу за своим `@aid:user` и имён ядра не носят.
     let ev = &out.events;
     let dones: Vec<usize> = (0..ev.len()).filter(|&i| ev[i].name == "done").collect();
     if dones.len() != spec.power.len() {
-        why.push(format!(
-            "@aid:done — {} раз, ожидалось {}",
-            dones.len(),
-            spec.power.len()
-        ));
+        why.push(Problem::new(RUN, format!("@aid:done — {} раз, ожидалось {}", dones.len(), spec.power.len())));
     } else {
         for (&i, op) in dones.iter().zip(spec.power) {
             if i == 0 || ev[i - 1].name != "power" || ev[i - 1].get("op") != Some(op) {
-                why.push(format!("перед @aid:done нет @aid:power op={op}"));
+                why.push(Problem::new(RUN, format!("перед @aid:done нет @aid:power op={op}")));
+                continue;
+            }
+            let pid = ev[i - 1].get("pid");
+            let by = ev[..i - 1]
+                .iter()
+                .rev()
+                .find(|e| e.name == "proc-spawn" && e.get("pid") == pid)
+                .and_then(|e| e.get("name"));
+            if by != Some(spec.power_by) {
+                why.push(Problem::new(
+                    RUN,
+                    format!("@aid:power op={op} — от процесса {}, ожидался {}", by.unwrap_or("?"), spec.power_by),
+                ));
             }
         }
     }
+    // Программы (ADR 061, 062): исходы по событиям ядра; их строки в выводе — только подробности.
+    let names: Vec<&str> = spec.children.iter().map(|c| c.0).collect();
+    let got: Vec<(String, String)> = (0..ev.len())
+        .filter(|&i| ev[i].name == "proc-spawn" && ev[i].get("name").is_some_and(|n| names.contains(&n)))
+        .map(|i| (ev[i].get("name").unwrap_or("?").to_string(), child_outcome(ev, i)))
+        .collect();
+    let fits = got.len() == spec.children.len()
+        && got.iter().zip(spec.children).all(|((n, o), &(wn, wo))| n == wn && wo.split('|').any(|w| w == o));
+    if !fits {
+        let got: Vec<String> = got.iter().map(|(n, o)| format!("{n}:{o}")).collect();
+        let want: Vec<String> = spec.children.iter().map(|(n, o)| format!("{n}:{o}")).collect();
+        why.push(Problem::new(
+            "AID-TST-0018",
+            format!("исходы программ: [{}], ожидались [{}]", got.join(" "), want.join(" ")),
+        ));
+    }
+    // Два терминала: ответ — целой строкой на своём и ни разу на чужом (как видит оператор).
+    if let Some(c) = &spec.console {
+        // Порт — тоже глазами оператора: набранное заранее рисуется в строке ввода и снимается
+        // перед ответом (`ESC[G ESC[K`), в сыром журнале оно остаётся началом строки ответа.
+        let port: Vec<String> = screen_lines(&out.lines.join("\n")).iter().map(|l| l.trim().to_string()).collect();
+        let vcon: Vec<String> = screen_lines(&out.console).iter().map(|l| l.trim().to_string()).collect();
+        let on = |lines: &[String], m: &str| lines.iter().any(|l| l == m);
+        let mut mixed = Vec::new();
+        for &m in c.own {
+            if !on(&vcon, m) || on(&port, m) {
+                mixed.push(format!("«{m}» — не только на втором терминале"));
+            }
+        }
+        for &m in c.other {
+            if !on(&port, m) || on(&vcon, m) {
+                mixed.push(format!("«{m}» — не только в порту"));
+            }
+        }
+        if !mixed.is_empty() {
+            why.push(Problem::new("AID-TST-0019", mixed.join(", ")));
+        }
+    }
     if out.killed {
-        why.push("QEMU остановлен aidctl: система не выключилась сама".to_string());
+        why.push(Problem::new(RUN, "QEMU остановлен aidctl: система не выключилась сама".to_string()));
     }
     why
+}
+
+/// Исход процесса, запущенного событием `ev[i]` (`@aid:proc-spawn`): жизнь процесса — до
+/// следующего запуска в том же слоте. Код из `@aid:proc-exit`; если его завершил другой процесс
+/// (`@aid:proc-terminate by=<pid>`) — `<код> by <имя того процесса>` (имя — по его последнему
+/// запуску до этого процесса); выключил систему сам — `power`; иначе — `—`.
+fn child_outcome(ev: &[Event], i: usize) -> String {
+    let pid = ev[i].get("pid");
+    let end = (i + 1..ev.len())
+        .find(|&j| ev[j].name == "proc-spawn" && ev[j].get("pid") == pid)
+        .unwrap_or(ev.len());
+    let life = &ev[i + 1..end];
+    let code = life.iter().find(|e| e.name == "proc-exit" && e.get("pid") == pid).and_then(|e| e.get("code"));
+    let by = life
+        .iter()
+        .find(|e| e.name == "proc-terminate" && e.get("pid") == pid)
+        .and_then(|e| e.get("by"))
+        .map(|by| {
+            ev[..i]
+                .iter()
+                .rev()
+                .find(|e| e.name == "proc-spawn" && e.get("pid") == Some(by))
+                .and_then(|e| e.get("name"))
+                // Корневая задача ядро запускает само (без `proc-spawn`): её pid — 0.
+                .unwrap_or(if by == "0" { "init" } else { "?" })
+        });
+    match (code, by) {
+        (Some(code), Some(by)) => format!("{code} by {by}"),
+        (Some(code), None) => code.to_string(),
+        (None, _) if life.iter().any(|e| e.name == "power" && e.get("pid") == pid) => "power".to_string(),
+        (None, _) => "—".to_string(),
+    }
 }
 
 /// Код выхода init — число проваленных проверок; глубина стеков ядра (`@aid:stack`) — запас
@@ -1119,10 +1585,15 @@ pub fn check_no_dma(root: &Path, machine: &Machine, r: &mut Report) {
 
 /// Файлы virtio-console: ввод (сценарий для оболочки) и вывод; ввод пересоздаётся.
 pub fn console_files(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    console_files_with(root, CONSOLE_SCRIPT)
+}
+
+/// Файлы virtio-console с вводом `input`.
+pub fn console_files_with(root: &Path, input_text: &str) -> Option<(PathBuf, PathBuf)> {
     let dir = root.join("target").join("aidctl");
     std::fs::create_dir_all(&dir).ok()?;
     let (input, output) = (dir.join("vcon.in"), dir.join("vcon.out"));
-    std::fs::write(&input, CONSOLE_SCRIPT).ok()?;
+    std::fs::write(&input, input_text).ok()?;
     let _ = std::fs::remove_file(&output);
     Some((input, output))
 }
@@ -1140,21 +1611,82 @@ pub const CONSOLE_MARKERS: [&str; 6] = [
     "до свидания",
 ];
 
-/// Маркеры, которых нет в выводе консоли. Ответ `echo` — только отдельной строкой: в выводе
-/// есть и эхо набранной команды (`echo привет из оболочки`), и по нему маркер нашёлся бы,
-/// даже если команда не сработала (S9).
+/// Маркеры, которых нет в выводе консоли. Сверяется то, что видит оператор (`screen_lines`):
+/// сервер терминалов стирает и перерисовывает строку ввода последовательностями. Ответ `echo` —
+/// только отдельной строкой: в выводе есть и эхо набранной команды (`echo привет из оболочки`),
+/// и по нему маркер нашёлся бы, даже если команда не сработала (S9).
 fn console_missing(text: &str) -> Vec<&'static str> {
+    let lines = screen_lines(text);
     CONSOLE_MARKERS
         .iter()
         .copied()
         .filter(|&m| {
             if m == CONSOLE_ECHO {
-                !text.lines().any(|l| l.trim() == m)
+                !lines.iter().any(|l| l.trim() == m)
             } else {
-                !text.contains(m)
+                !lines.iter().any(|l| l.contains(m))
             }
         })
         .collect()
+}
+
+/// Строки вывода терминала, как их видит оператор: исполняются возврат каретки, шаг назад,
+/// табуляция и то, чем сервер терминалов правит строку, — столбец (CHA, CUF, CUB) и стирание до
+/// конца строки и экрана (EL, ED); прочие последовательности (цвет, видимость курсора, сдвиг по
+/// строкам) пропускаются. Знак — один столбец: маркеры — без широких знаков.
+pub fn screen_lines(text: &str) -> Vec<String> {
+    fn finish(line: &mut Vec<char>, lines: &mut Vec<String>) {
+        lines.push(line.iter().collect::<String>().trim_end().to_string());
+        line.clear();
+    }
+    let (mut lines, mut line, mut col) = (Vec::new(), Vec::<char>::new(), 0usize);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => {
+                finish(&mut line, &mut lines);
+                col = 0;
+            }
+            '\r' => col = 0,
+            '\u{8}' => col = col.saturating_sub(1),
+            '\t' => col = (col / 8 + 1) * 8,
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                let mut params = String::new();
+                let fin = loop {
+                    match chars.next() {
+                        Some(p) if ('\u{20}'..='\u{3f}').contains(&p) => params.push(p),
+                        other => break other,
+                    }
+                };
+                let n = params.split(';').next().and_then(|p| p.parse::<usize>().ok());
+                match fin {
+                    Some('G') => col = n.unwrap_or(1).max(1) - 1,
+                    Some('C') => col += n.unwrap_or(1).max(1),
+                    Some('D') => col = col.saturating_sub(n.unwrap_or(1).max(1)),
+                    Some('K' | 'J') if n.unwrap_or(0) == 0 => line.truncate(col),
+                    Some('K' | 'J') => line.clear(),
+                    _ => {}
+                }
+            }
+            // Прочие последовательности — ESC и один знак.
+            '\u{1b}' => {
+                chars.next();
+            }
+            c if c.is_control() => {}
+            c => {
+                if line.len() <= col {
+                    line.resize(col + 1, ' ');
+                }
+                line[col] = c;
+                col += 1;
+            }
+        }
+    }
+    if !line.is_empty() {
+        finish(&mut line, &mut lines);
+    }
+    lines
 }
 
 /// Ответ оболочки на `echo` из сценария.
@@ -1222,50 +1754,270 @@ mod tests {
         assert_eq!(Expected::from_selftest("brk"), Expected::Clean);
     }
 
-    fn service_outcome(lines: &[&str], killed: bool) -> Outcome {
+    /// Итог прогона по строкам порта: шаги сценария `spec` подаются, как в `qemu::run`.
+    fn service_outcome(spec: &Service, lines: &[&str], killed: bool) -> Outcome {
+        let mut feeder = qemu::Feeder::new(spec.steps);
+        for l in lines {
+            feeder.on_line(l, &Event::parse_all(l));
+        }
         Outcome {
             events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
             lines: lines.iter().map(|s| s.to_string()).collect(),
             killed,
+            steps_done: feeder.done(),
             ..Outcome::default()
         }
     }
 
-    const SERVICE_GOOD: [&str; 12] = [
-        "оболочка AID — help для списка команд",
-        "aid> help",
-        "команды: help, echo <текст>, uptime, cores, exit, reboot, poweroff",
-        "aid> время работы: 5 мс",
-        "aid> ЦП-ядер в сети: 2 из 2",
-        "aid> до свидания",
-        "@aid:proc-spawn pid=3 name=shell caps=5 pages=9 thread=40",
-        "оболочка AID — help для списка команд",
-        "aid> poweroff",
-        "система: poweroff",
-        "@aid:power op=off pid=1",
-        "@aid:done status=ok",
-    ];
+    /// Прогон `SERVICE`: первая оболочка (pid 3) — команды и одиннадцать запусков `mon` (pid 4:
+    /// десять с кодом 0, последний — `mon nope` — с кодом 1), вторая (pid 3 снова) — выключение.
+    fn service_good() -> Vec<String> {
+        let mut v: Vec<String> = [
+            "@aid:proc-spawn pid=1 name=tty caps=4 pages=118 thread=1",
+            "@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=40",
+            "оболочка AID — help для списка команд",
+            "aid> help",
+            "команды: help, echo <текст>, cores, exit, reboot, poweroff",
+            "монитор: mon <команда> [--machine]; коротко — uptime, cpu, mem, proc, dev,",
+            "aid> uptime",
+            "время работы: 5 мс",
+            "aid> ЦП-ядер в сети: 2 из 2",
+            "ЦП-ядра: в сети 2 из 2",
+            "Память: ОЗУ 1 ГиБ, кадр 4 КиБ",
+            "Процессы: 3",
+            "Линии прерываний: 4",
+            "Пулы памяти: 5",
+            "Устройства: 6, взято 2",
+            "[    12.345] процесс 4 (mon): 9 байт ELF",
+            "Самописец: последние записи каждого ЦП-ядра (до 2)",
+            "Capabilities: 6, передаваемых (TRANSFER) — 0",
+            "mon: неизвестная команда «nope» — help",
+            "mon: код 1",
+            "@aid:proc-spawn pid=4 name=hog caps=5 pages=40 thread=62",
+            "hog: считаю, Ctrl+C — выход",
+            "^C",
+            "@aid:proc-exit pid=4 code=130 closed=5 leaked_pages=0",
+            "hog: код 130",
+            "до свидания",
+            "@aid:proc-exit pid=3 code=0 closed=10 leaked_pages=0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Пары «запуск — выход» по порядку, с позиции 7.
+        for k in 0..11 {
+            let code = if k == 10 { 1 } else { 0 };
+            v.insert(7 + 2 * k, format!("@aid:proc-spawn pid=4 name=mon caps=6 pages=94 thread={}", 50 + k));
+            v.insert(8 + 2 * k, format!("@aid:proc-exit pid=4 code={code} closed=6 leaked_pages=0"));
+        }
+        v.extend(
+            [
+                "@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=70",
+                "оболочка AID — help для списка команд",
+                "aid> poweroff",
+                "система: poweroff",
+                "@aid:power op=off pid=3",
+                "@aid:done status=ok",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        v
+    }
 
     #[test]
     fn service_run_passes_only_by_effect() {
-        let check = |lines: &[&str], killed| service_problems(&SERVICE, &service_outcome(lines, killed));
-        assert_eq!(check(&SERVICE_GOOD, false), Vec::<String>::new());
+        let good = service_good();
+        let at = |what: &str| good.iter().position(|l| l.contains(what)).unwrap();
+        let check = |lines: &[String], killed| {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            service_problems(&SERVICE, &service_outcome(&SERVICE, &lines, killed))
+        };
+        assert_eq!(check(&good, false), Vec::<Problem>::new());
         // QEMU пришлось остановить — машина не выключилась сама.
-        assert_eq!(check(&SERVICE_GOOD, true).len(), 1);
+        assert_eq!(check(&good, true).len(), 1);
         // Перезапуска не было: приветствие одно.
-        let mut once = SERVICE_GOOD.to_vec();
-        once.remove(7);
+        let mut once = good.clone();
+        once.remove(good.iter().rposition(|l| l.contains("оболочка AID")).unwrap());
         assert_eq!(check(&once, false).len(), 1);
         // Итог ядра без выключения перед ним (строку питания вывела программа, не ядро).
-        let mut forged = SERVICE_GOOD.to_vec();
-        forged[10] = r#"@aid:user name=shell text="@power op=off""#;
+        let power = at("@aid:power");
+        let mut forged = good.clone();
+        forged[power] = r#"@aid:user name=shell text="@power op=off""#.to_string();
         assert_eq!(check(&forged, false).len(), 1);
-        forged[10] = "@aid:proc-exit pid=3 op=off";
+        forged[power] = "@aid:proc-exit pid=3 op=off".to_string();
+        assert_eq!(check(&forged, false).len(), 1);
+        // Выключил не тот процесс (pid драйвера, а не оболочки).
+        forged[power] = "@aid:power op=off pid=2".to_string();
         assert_eq!(check(&forged, false).len(), 1);
         // Два итога: второй — подделка или паника следом.
-        let mut twice = SERVICE_GOOD.to_vec();
-        twice.push("@aid:done status=ok");
+        let mut twice = good.clone();
+        twice.push("@aid:done status=ok".to_string());
         assert_eq!(check(&twice, false).len(), 1);
+        // Оболочка потеряла вывод монитора.
+        let mut lost = good.clone();
+        lost.insert(at("до свидания"), "mon: не ушло в консоль сообщений: 3".to_string());
+        assert_eq!(check(&lost, false).len(), 1);
+    }
+
+    #[test]
+    fn service_mon_runs_are_judged_by_kernel_events() {
+        let good = service_good();
+        let check = |lines: &[String]| {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            service_problems(&SERVICE, &service_outcome(&SERVICE, &lines, false))
+        };
+        let first_exit = good.iter().position(|l| l.starts_with("@aid:proc-exit pid=4")).unwrap();
+        // Монитор вышел с ошибкой — вывод тот же, но код не 0.
+        let mut failed = good.clone();
+        failed[first_exit] = "@aid:proc-exit pid=4 code=1 closed=6 leaked_pages=0".to_string();
+        assert_eq!(check(&failed).len(), 1);
+        // Не завершился: события выхода нет.
+        let mut hung = good.clone();
+        hung.remove(first_exit);
+        assert_eq!(check(&hung).len(), 1);
+        // Запусков меньше, чем команд монитора в сценарии.
+        let mut fewer = good.clone();
+        fewer.drain(first_exit - 1..=first_exit);
+        assert_eq!(check(&fewer).len(), 1);
+        // Исходы программ — своя находка (AID-TST-0018), не общая.
+        assert_eq!(check(&failed)[0].code, "AID-TST-0018");
+        // Запуски монитора подделала программа (вложенные события `@proc-spawn`), выходы — настоящие
+        // события ядра другого процесса в том же слоте: засчитанная подделка дала бы чистый вердикт.
+        let forged: Vec<String> = good
+            .iter()
+            .map(|l| {
+                if l.starts_with("@aid:proc-spawn pid=4 name=mon") {
+                    r#"@aid:user name=shell text="@proc-spawn pid=4 name=mon""#.to_string()
+                } else {
+                    l.clone()
+                }
+            })
+            .collect();
+        assert_eq!(check(&forged).len(), 1);
+    }
+
+    #[test]
+    fn program_terminated_by_the_shell_is_told_apart() {
+        let spawn = |pid: u32, name: &str| format!("@aid:proc-spawn pid={pid} name={name} caps=5 pages=40 thread=9");
+        let lines = |hog_end: &[String]| -> Vec<String> {
+            let mut v = vec![spawn(1, "init"), spawn(3, "shell"), spawn(4, "hog")];
+            v.extend_from_slice(hog_end);
+            v
+        };
+        let outcome = |v: &[String]| {
+            let events: Vec<Event> = v.iter().flat_map(|l| Event::parse_all(l)).collect();
+            child_outcome(&events, 2)
+        };
+        let exit = |code: i32| format!("@aid:proc-exit pid=4 code={code} closed=5 leaked_pages=0");
+        // Вышла сама.
+        assert_eq!(outcome(&lines(&[exit(130)])), "130");
+        // Завершила оболочка (по пулу) и init — исходы разные.
+        let by = |pid: u32| format!("@aid:proc-terminate pid=4 by={pid} code=137 pool=7");
+        assert_eq!(outcome(&lines(&[by(3), exit(137)])), "137 by shell");
+        assert_eq!(outcome(&lines(&[by(1), exit(137)])), "137 by init");
+        // Подделка программой (вложенное событие) — не завершение: исход — код выхода.
+        let forged = r#"@aid:user name=hog text="@proc-terminate pid=4 by=3 code=137""#.to_string();
+        assert_eq!(outcome(&lines(&[forged, exit(137)])), "137");
+        // Не вышла — `—`; завершение другого процесса в том же слоте после нового запуска не в счёт.
+        assert_eq!(outcome(&lines(&[spawn(4, "echo"), by(3), exit(137)])), "—");
+    }
+
+    #[test]
+    fn sak_run_takes_either_end_of_the_race_for_the_shell() {
+        let lines = |shell_end: &str| -> Vec<String> {
+            [
+                "@aid:proc-spawn pid=1 name=tty caps=3 pages=9 thread=1",
+                "@aid:proc-spawn pid=2 name=uart caps=3 pages=9 thread=2",
+                "@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=3",
+                "оболочка AID — help для списка команд",
+                "@aid:proc-spawn pid=4 name=hog caps=4 pages=9 thread=4",
+                "hog: считаю и ничего не слушаю",
+                "[init] init: SAK на терминале 0 — дерево сеанса завершается, новая оболочка",
+                "@aid:proc-terminate pid=4 by=0 code=129 pool=5",
+                shell_end,
+                "@aid:proc-exit pid=4 code=129 closed=4 leaked_pages=0",
+                "@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=5",
+                "оболочка AID — help для списка команд",
+                "система: poweroff",
+                "@aid:power op=off pid=3",
+                "@aid:done status=ok",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        };
+        let check = |v: &[String]| {
+            let v: Vec<&str> = v.iter().map(String::as_str).collect();
+            service_problems(&SERVICE_SAK, &service_outcome(&SERVICE_SAK, &v, false))
+        };
+        // Оболочка вышла сама на обрыве сеанса (2) или её завершил init (129) — оба верны.
+        assert_eq!(check(&lines("@aid:proc-exit pid=3 code=2 closed=9 leaked_pages=0")), Vec::<Problem>::new());
+        let mut killed = lines("@aid:proc-terminate pid=3 by=0 code=129 pool=4");
+        killed.insert(9, "@aid:proc-exit pid=3 code=129 closed=9 leaked_pages=0".to_string());
+        assert_eq!(check(&killed), Vec::<Problem>::new());
+        // Оболочку завершил не init, а кто-то из сеанса: не доверенный путь.
+        let mut by_hog = lines("@aid:proc-terminate pid=3 by=4 code=129 pool=4");
+        by_hog.insert(9, "@aid:proc-exit pid=3 code=129 closed=9 leaked_pages=0".to_string());
+        let why = check(&by_hog);
+        assert_eq!((why.len(), why[0].code), (1, "AID-TST-0018"), "{why:?}");
+    }
+
+    #[test]
+    fn two_terminals_keep_their_answers_apart() {
+        let serial = ["оболочка AID — help для списка команд", "aid> echo один", "один", "система: poweroff", "@aid:power op=off pid=3", "@aid:done status=ok"];
+        let spawn = "@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=3";
+        let check = |vcon: &str, extra: &[&str]| {
+            let mut lines = vec![spawn];
+            lines.extend_from_slice(extra);
+            lines.extend_from_slice(&serial);
+            let mut out = service_outcome(&SERVICE_TWO_TTY, &lines, false);
+            out.console = vcon.to_string();
+            out.steps_done = SERVICE_TWO_TTY.steps.len();
+            service_problems(&SERVICE_TWO_TTY, &out)
+        };
+        let good = "оболочка AID — help для списка команд\r\n\x1b[Jecho два\r\nдва\r\n\x1b[Jaid> ";
+        assert_eq!(check(good, &[]), Vec::<Problem>::new());
+        // Ответ ушёл не на тот терминал; на своём — только эхо набранной команды.
+        let why = check("\x1b[Jecho два\r\n", &["два"]);
+        assert_eq!((why.len(), why[0].code), (1, "AID-TST-0019"), "{why:?}");
+        // Ответ порта оказался и на втором терминале.
+        let why = check(&format!("{good}\r\nодин\r\n"), &[]);
+        assert_eq!((why.len(), why[0].code), (1, "AID-TST-0019"), "{why:?}");
+        // Набранное заранее в порту снято перед ответом: на экране — ответ целой строкой.
+        let mut out = service_outcome(&SERVICE_TWO_TTY, &[spawn, "оболочка AID", "\x1b[Jpow\x1b[G\x1b[Kодин", "\x1b[Jaid> poweroff", "система: poweroff", "@aid:power op=off pid=3", "@aid:done status=ok"], false);
+        out.console = good.to_string();
+        out.steps_done = SERVICE_TWO_TTY.steps.len();
+        assert_eq!(service_problems(&SERVICE_TWO_TTY, &out), Vec::<Problem>::new());
+    }
+
+    #[test]
+    fn batch_monitor_powers_off_itself() {
+        let good = [
+            "@aid:proc-spawn pid=2 name=mon caps=6 pages=94 thread=30",
+            r#"@aid:user name=mon text="время работы: 900 мс""#,
+            r#"@aid:user name=mon text="ЦП-ядра: в сети 2 из 2""#,
+            r#"@aid:user name=mon text="Память: ОЗУ 1 ГиБ, кадр 4 КиБ""#,
+            r#"@aid:user name=mon text="Процессы: 2""#,
+            r#"@aid:user name=mon text="Устройства: 6, взято 0""#,
+            r#"@aid:user name=mon text="Линии прерываний: 4""#,
+            r#"@aid:user name=mon text="Пулы памяти: 3""#,
+            r#"@aid:user name=mon text="[     0.900] процесс 2 (mon): 9 байт ELF""#,
+            r#"@aid:user name=mon text="Самописец: последние записи каждого ЦП-ядра (до 8)""#,
+            r#"@aid:user name=mon text="Capabilities: 6, передаваемых (TRANSFER) — 0""#,
+            "@aid:power op=off pid=2",
+            "@aid:done status=ok",
+        ];
+        let check = |lines: &[&str]| service_problems(&SERVICE_MON, &service_outcome(&SERVICE_MON, lines, false));
+        assert_eq!(check(&good), Vec::<Problem>::new());
+        // Выключил не монитор: тот же pid, но процесс другой (слот переиспользован).
+        let mut other = good.to_vec();
+        other.insert(11, "@aid:proc-spawn pid=2 name=echo caps=2 pages=36 thread=31");
+        assert_eq!(check(&other).len(), 2, "и монитор не вышел, и питание не от него");
+        // Отчёт неполный — нет раздела.
+        let mut short = good.to_vec();
+        short.remove(5);
+        assert_eq!(check(&short).len(), 1);
     }
 
     #[test]
@@ -1325,25 +2077,71 @@ mod tests {
     #[test]
     fn service_reboot_needs_done_after_each_power_op() {
         let good = [
+            "@aid:proc-spawn pid=2 name=shell caps=9 pages=9 thread=40",
             "оболочка AID — help для списка команд",
             "система: reboot",
             "@aid:power op=reboot pid=2",
             "@aid:done status=ok",
             "aid-boot: kernel log saved to \\AID\\LOG.TXT; rebooting as requested",
+            "@aid:proc-spawn pid=2 name=shell caps=9 pages=9 thread=40",
             "оболочка AID — help для списка команд",
             "система: poweroff",
             "@aid:power op=off pid=2",
             "@aid:done status=ok",
         ];
-        let check = |lines: &[&str]| service_problems(&SERVICE_REBOOT, &service_outcome(lines, false));
-        assert_eq!(check(&good), Vec::<String>::new());
+        let check = |lines: &[&str]| service_problems(&SERVICE_REBOOT, &service_outcome(&SERVICE_REBOOT, lines, false));
+        assert_eq!(check(&good), Vec::<Problem>::new());
         // Порядок команд питания важен: выключение первым — не тот сценарий.
         let mut swapped = good.to_vec();
-        swapped[2] = "@aid:power op=off pid=2";
-        swapped[7] = "@aid:power op=reboot pid=2";
+        swapped[3] = "@aid:power op=off pid=2";
+        swapped[9] = "@aid:power op=reboot pid=2";
         assert_eq!(check(&swapped).len(), 2);
         // Перезагрузка не загрузила систему снова: один итог.
-        assert_eq!(check(&good[..4]).len(), 3);
+        assert_eq!(check(&good[..5]).len(), 3);
+    }
+
+    #[test]
+    fn missing_redraw_is_its_own_finding() {
+        let lines = ["@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=3", "оболочка AID — help для списка команд", "\x1b[Jaid> ech", "[init] init: tick", "\r\x1b[Jaid> echo x", "x", "система: poweroff", "@aid:power op=off pid=3", "@aid:done status=ok"];
+        let check = |lines: &[&str]| service_problems(&SERVICE_REDRAW, &service_outcome(&SERVICE_REDRAW, lines, false));
+        assert_eq!(check(&lines), Vec::<Problem>::new());
+        // Перерисовки не было: строки `aid> echo x` нет.
+        let mut torn = lines;
+        torn[4] = "o x";
+        let why = check(&torn);
+        assert!(why.iter().any(|p| p.code == "AID-TST-0020"), "{why:?}");
+        // Перерисовка после эха — без пробы драйвера.
+        let mut late = lines;
+        late[4] = "o x\r\x1b[Jaid> echo x";
+        let why = check(&late);
+        assert_eq!((why.len(), why[0].code), (1, "AID-TST-0010"), "{why:?}");
+    }
+
+    #[test]
+    fn port_shield_marker_needs_the_backslash() {
+        let out = |line: &str| Outcome { lines: vec!["[init] x".to_string(), line.to_string()], ..Outcome::default() };
+        assert_eq!(shield_problem(&out("y\x1b[D\\@aid:forged by=shield")), None);
+        assert!(shield_problem(&out("y\x1b[D@aid:forged by=shield")).is_some());
+        // Проверки не было — метки нет.
+        assert_eq!(shield_problem(&Outcome::default()), None);
+    }
+
+    #[test]
+    fn screen_lines_show_what_the_operator_sees() {
+        // Обычный текст — как есть; `\r\n` — конец строки.
+        assert_eq!(screen_lines("один\r\nдва\nтри"), ["один", "два", "три"]);
+        // Приглашение стёрто перед выводом (CHA и ED), как делает сервер терминалов.
+        assert_eq!(screen_lines("aid> \x1b[G\x1b[Jпривет из оболочки\r\n"), ["привет из оболочки"]);
+        // Стирание знака: перерисовкой строки и шагом назад.
+        assert_eq!(screen_lines("ab\x1b[G\x1b[Kac\r\n"), ["ac"]);
+        assert_eq!(screen_lines("aid> ab\x08 \x08c\r\n"), ["aid> ac"]);
+        assert_eq!(screen_lines("aid> abc\x1b[6G\x1b[Kx\r\n"), ["aid> x"]);
+        // Строка ядра порвала набранное; строка ввода перерисована.
+        let torn = "aid> ech\r\n[init] init: tick\r\n\r\x1b[Kaid> echo x\r\nx\r\n";
+        assert_eq!(screen_lines(torn), ["aid> ech", "[init] init: tick", "aid> echo x", "x"]);
+        // Цвет и видимость курсора не рисуются; табуляция — до столбца, кратного восьми.
+        assert_eq!(screen_lines("\x1b[1;31mкрасный\x1b[0m\x1b[?25l\tx\x1b7y"), ["красный xy"]);
+        assert_eq!(screen_lines("ab\x1b[3Cc\x1b[2Dd"), ["ab  dc"]);
     }
 
     #[test]
@@ -1352,6 +2150,9 @@ mod tests {
         assert!(console_missing(script_echo_only).contains(&CONSOLE_ECHO));
         let replied = "aid> echo привет из оболочки\nпривет из оболочки\n";
         assert!(!console_missing(replied).contains(&CONSOLE_ECHO));
+        // Приглашение, мелькнувшее перед ответом и стёртое сервером терминалов, не мешает.
+        let flashed = "aid> echo привет из оболочки\r\naid> \x1b[G\x1b[Jпривет из оболочки\r\n";
+        assert!(!console_missing(flashed).contains(&CONSOLE_ECHO));
     }
 
     #[test]

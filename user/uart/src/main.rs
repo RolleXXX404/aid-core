@@ -1,17 +1,33 @@
-//! uart — драйвер UART PL011 консоли в EL0 (веха M-b): оболочка на последовательном порту
-//! платы. Ядро продолжает писать в тот же порт свой журнал; драйвер принимает ввод по
-//! прерыванию и передаёт ответы клиента.
+//! uart — драйвер UART PL011 консоли в EL0 (веха M-b; Э3, ADR 062): устройство терминала для
+//! сервера терминалов `tty` по протоколу `aid.term.Device`. Ядро продолжает писать в тот же порт
+//! свой журнал.
 //!
-//! Протокол — как у `vcon`, но без памяти очередей и DMA (UART они не нужны, супервизор их
-//! не даёт): супервизор передаёт регистры, прерывание и конец канала клиента; клиент пишет
-//! текст, получает строки ввода. Терминал по ту сторону порта сам ввод не отражает: драйвер
-//! ведёт строку (`aid_term::Editor`: эхо, `Backspace`, `Enter`, escape-последовательности
-//! клавиш) и отдаёт клиенту готовую строку с `\r` (как терминал по `Enter`): по нему оболочка
-//! знает, что строка уже отражена. Вывод — через `aid_term::Output`: `\n` → `\r\n`,
-//! управляющие байты отброшены, `@` в начале строки экранирован (строки `@aid:` — только у
-//! ядра). В порт вывод уходит через ядро (`CONSOLE_WRITE`, ADR 054): тот же UART пишет журнал
-//! ядра, и ядро передаёт куски драйвера и свои строки, не перемешивая. Приём — регистры
-//! устройства напрямую; устройство недоверенное: разбор приёма за прерывание ограничен.
+//! Супервизор (init) передаёт регистры, прерывание и конец канала Device (другой его конец он
+//! отдаёт `tty`); памяти очередей и DMA у UART нет. Драйвер строку не ведёт и вывод не толкует:
+//! принятые байты уходят `tty` как есть (`INPUT`), BREAK линии — отдельным сообщением (`BREAK`,
+//! это SAK), вывод `tty` (`OUTPUT`) — в порт.
+//!
+//! В порт вывод идёт через ядро (`CONSOLE_WRITE`, ADR 054): тот же UART пишет журнал ядра, и
+//! ядро не даёт кускам драйвера и своим строкам перемешаться. Драйвер — последняя ступень
+//! фильтра вывода (`aid_term::port::Shield`, В-Э3-5): о строке ядра вовремя знает только тот, кто
+//! пишет в порт. Готовый вывод `tty` проходит модель экрана ещё раз, куски пишутся с
+//! `console::QUIET` — и `@` не встаёт в столбец 0 экрана оператора, что бы ни прислал `tty`. О
+//! строках ядра `tty` узнаёт сообщением `KLINES` (перерисовать строку ввода); перед вводом
+//! драйвер спрашивает ядро пробой — пустым куском, — и `KLINES` приходит раньше набранного.
+//!
+//! Приём — регистры устройства напрямую; устройство недоверенное: разбор приёма за проход
+//! ограничен (`RX_BURST`). Сообщение вывода — одно за проход: между ними драйвер смотрит приём,
+//! Ctrl+C и BREAK не ждут конца потока вывода. Очередь к `tty` полна — ввод отбрасывается со
+//! счётом, а `BREAK`, `KLINES` и ответ на барьер ждут места (`WRITABLE`). Пока `BREAK` не ушёл,
+//! ввод не идёт вовсе: набранное после SAK прежнему сеансу не достаётся.
+//!
+//! `aid.uart.pace=<бод>` (проверка, ADR 061) — отдавать вывод темпом настоящего порта (10 бит на
+//! байт): в QEMU порт мгновенный, и очереди каналов не заполняются — так проверяется, что
+//! клиенты ждут места, а не теряют вывод (на плате — 115200 бод).
+//!
+//! Коды выхода: 0 — `tty` закрыл канал; 95 — `tty` нарушил протокол или паника (прерывания
+//! замаскированы); 90–94 — запуск (стартовое сообщение, журнал и канал, конфигурация, порт,
+//! прерывание); 101 — паника до получения устройства.
 
 #![no_std]
 #![no_main]
@@ -19,11 +35,18 @@
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use aid_abi::term::INPUT_MAX;
+use aid_abi::term::device::{self, FromDriver, Info, ToDriver};
 use aid_abi::{Error, channel, console, obj, sys};
-use aid_sys::{call1, exit, new_handle, ok, start_info, syscall, syscall8, write};
-use aid_term::{ERASE, Editor, Input, Output};
+use aid_sys::{call1, decimal, exit, new_handle, ok, start_info, syscall, syscall8, write, write_parts};
+use aid_term::port::{Port, Shield, Wrote};
 
 const DR: u64 = 0x000;
+/// `DR`: ошибка кадра, чётности, BREAK линии, переполнение FIFO (PL011 TRM, 3.3.1).
+const DR_FE: u64 = 1 << 8;
+const DR_PE: u64 = 1 << 9;
+const DR_BE: u64 = 1 << 10;
+const DR_OE: u64 = 1 << 11;
 const FR: u64 = 0x018;
 const FR_RXFE: u64 = 1 << 4;
 /// Писать драйверу можно только в маску и сброс прерываний (ADR 059): прочее — `ACCESS_DENIED`.
@@ -34,23 +57,42 @@ const RX_IRQS: u64 = (1 << 4) | (1 << 6);
 /// Все источники прерываний PL011 (сброс того, что включила прошивка).
 const ALL_IRQS: u64 = 0x7ff;
 
-const IRQ_BIT: u64 = 1;
-const CLIENT_BIT: u64 = 2;
-const CONTROL_BIT: u64 = 4;
+/// Ключи пакетов порта: прерывание устройства, канал Device (`tty`), команды супервизора.
+const KEY_IRQ: u64 = 0;
+const KEY_TTY: u64 = 1;
+const KEY_CTL: u64 = 2;
 
-/// Байт приёма за одно прерывание: устройство, вечно сообщающее «FIFO не пуст», не вешает
-/// драйвер; остаток поднимет прерывание снова.
-const RX_BURST: u32 = 64;
+/// Байт приёма за один проход: устройство, вечно сообщающее «FIFO не пуст», не вешает драйвер;
+/// остаток поднимет прерывание снова.
+const RX_BURST: usize = 64;
+/// Данных в одном `OUTPUT` (`INFO.chunk`): сообщение `tty` — один кусок `CONSOLE_WRITE`, с
+/// запасом под `\` щита.
+const CHUNK: u16 = 480;
+
+const _: () = assert!(CHUNK as usize <= console::WRITE_MAX && RX_BURST <= INPUT_MAX);
 
 /// Регистры устройства — для паники: замаскировать прерывания перед выходом.
 static MMIO: AtomicU64 = AtomicU64::new(0);
 
-struct Dev {
-    mmio: u64,
-    irq: u64,
-    client: u64,
-    editor: Editor,
-    output: Output,
+/// `aid.uart.pace=<бод>` из параметров ядра: наносекунд на байт (10 бит); нет или меньше 300 —
+/// 0.
+fn pace_ns() -> u64 {
+    let mut buf = [0u8; 1024];
+    let [st, len, _, _] = syscall(sys::SYSTEM_ARGS, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]);
+    let args = buf.get(..len as usize).filter(|_| st == 0).unwrap_or(&[]);
+    core::str::from_utf8(args)
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .find_map(|a| a.strip_prefix("aid.uart.pace="))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&baud| baud >= 300)
+        .map_or(0, |baud| 10_000_000_000 / baud)
+}
+
+/// Подождать `ns` без часов: `WAIT_ADDR` со сроком на своём слове.
+fn pause(ns: u64) {
+    let word = AtomicU64::new(0);
+    syscall(sys::WAIT_ADDR, [word.as_ptr() as u64, 0, ns.max(1), 0]);
 }
 
 fn r32(mmio: u64, off: u64) -> u64 {
@@ -68,57 +110,171 @@ fn ch_write(end: u64, data: &[u8]) -> [u64; 4] {
     )
 }
 
-/// Байты в порт — через ядро (`CONSOLE_WRITE`, ADR 054): тот же UART пишет журнал ядра, и
-/// ядро не даёт их строкам перемешаться. Порт мёртв — ядро вернёт 0, вывод теряется (как у
-/// ядра).
-fn send(d: &Dev, bytes: &[u8]) {
-    if !bytes.is_empty() {
-        syscall(sys::CONSOLE_WRITE, [d.mmio, bytes.as_ptr() as u64, bytes.len() as u64, 0]);
+/// Порт через ядро (`CONSOLE_WRITE`, ADR 054): тот же UART пишет журнал ядра, и ядро не даёт
+/// их строкам перемешаться. Порт мёртв — ядро вернёт 0, вывод теряется (как у ядра).
+struct Wire {
+    mmio: u64,
+    /// Наносекунд на байт вывода (`aid.uart.pace`); 0 — темп порта.
+    pace_ns: u64,
+}
+
+impl Port for Wire {
+    fn write(&mut self, chunk: &[u8], quiet: bool) -> Wrote {
+        let flags = if quiet { console::QUIET } else { 0 };
+        let [st, sent, lines, added] =
+            syscall(sys::CONSOLE_WRITE, [self.mmio, chunk.as_ptr() as u64, chunk.len() as u64, flags]);
+        if st != 0 {
+            return Wrote::default();
+        }
+        if self.pace_ns != 0 && sent != 0 {
+            pause(self.pace_ns.saturating_mul(sent));
+        }
+        Wrote {
+            sent: sent as usize,
+            lines: lines as u32,
+            added: added as usize,
+        }
     }
 }
 
-/// Текст в порт через фильтр вывода: кусками до `console::WRITE_MAX`, по возможности —
-/// целыми строками (кусок ядро передаёт целиком; строку, длиннее куска, — частями, по
-/// границам знаков: фильтр отдаёт знак UTF-8 целиком).
-fn transmit(d: &mut Dev, data: &[u8]) {
-    let mut out = [0u8; console::WRITE_MAX];
-    let mut len = 0;
-    let mut line_end = 0;
-    for &b in data {
-        let mut mapped = [0u8; aid_term::MAP_MAX];
-        let n = d.output.map(b, &mut mapped);
-        if len + n > out.len() {
-            // Отдать до последней целой строки, остаток — в начало следующего куска.
-            let cut = if line_end != 0 { line_end } else { len };
-            send(d, &out[..cut]);
-            out.copy_within(cut..len, 0);
-            len -= cut;
-            line_end = 0;
-        }
-        out[len..len + n].copy_from_slice(&mapped[..n]);
-        len += n;
-        if b == b'\n' {
-            line_end = len;
-        }
-    }
-    send(d, &out[..len]);
+struct Dev {
+    wire: Wire,
+    irq: u64,
+    /// Конец канала Device (к `tty`).
+    tty: u64,
+    log: u64,
+    shield: Shield,
+    /// Не отправленное `tty` (его очередь была полна): BREAK, строки ядра, ответы на барьер.
+    breaks: bool,
+    klines: u32,
+    barriers: u32,
+    /// Ввода отброшено (сообщений): очередь `tty` полна или `BREAK` ещё не ушёл.
+    dropped: u32,
+    /// Байт с ошибкой кадра или чётности отброшено; переполнений FIFO приёма.
+    errors: u32,
+    overruns: u32,
+    /// О чём в журнал уже сказано (по разу: журнал программы ограничен бюджетом, ADR 059).
+    told: u8,
 }
 
-/// Принятый байт: правка строки и эхо; `Enter` — строка клиенту.
-fn receive(d: &mut Dev, b: u8) {
-    match d.editor.feed(b) {
-        Input::Nothing => {}
-        Input::Echo(c) => transmit(d, &[c]),
-        Input::Erase => send(d, ERASE),
-        Input::Enter => {
-            transmit(d, b"\n");
-            let line = d.editor.line();
-            let mut out = [0u8; aid_term::LINE_MAX + 1];
-            out[..line.len()].copy_from_slice(line);
-            out[line.len()] = b'\r';
-            ch_write(d.client, &out[..=line.len()]);
-            d.editor.clear();
+/// Биты `Dev::told`.
+const TOLD_DROPPED: u8 = 1;
+const TOLD_ERRORS: u8 = 2;
+const TOLD_MISMATCH: u8 = 4;
+const TOLD_REJECTED: u8 = 8;
+
+impl Dev {
+    /// Сообщение `tty`; `false` — не ушло (очередь полна или канал закрыт: закрытие увидит
+    /// чтение).
+    fn tell(&self, m: FromDriver<'_>) -> bool {
+        let mut b = [0u8; aid_abi::term::HEADER + INPUT_MAX];
+        m.encode(&mut b).is_some_and(|n| ok(ch_write(self.tty, &b[..n])))
+    }
+
+    /// В журнал — один раз на вид события.
+    fn tell_once(&mut self, bit: u8, text: &str) {
+        if self.told & bit == 0 {
+            self.told |= bit;
+            write(self.log, text);
         }
+    }
+
+    /// Отложенное `tty` — пока его очередь берёт.
+    fn flush(&mut self) {
+        if self.breaks && self.tell(FromDriver::Break) {
+            self.breaks = false;
+        }
+        if !self.breaks && self.klines != 0 && self.tell(FromDriver::Klines(self.klines)) {
+            self.klines = 0;
+        }
+        while !self.breaks && self.klines == 0 && self.barriers != 0 && self.tell(FromDriver::Barrier) {
+            self.barriers -= 1;
+        }
+    }
+
+    /// Принятые байты — `tty`.
+    fn input(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Строки ядра — `tty` раньше набранного: строка ввода перерисуется до эха.
+        let w = self.wire.write(&[], false);
+        if w.lines != 0 {
+            self.shield.kernel_lines();
+            self.klines = self.klines.saturating_add(w.lines);
+        }
+        self.flush();
+        // `BREAK` ещё не ушёл: набранное после SAK прежний сеанс не получит.
+        if self.breaks || !self.tell(FromDriver::Input(bytes)) {
+            self.dropped = self.dropped.saturating_add(1);
+            self.tell_once(TOLD_DROPPED, "uart: ввод отброшен — очередь tty полна (дальше — счётом)");
+        }
+    }
+
+    /// Приём: не больше `RX_BURST` байт за проход.
+    fn receive(&mut self) {
+        let mut bytes = [0u8; RX_BURST];
+        let mut n = 0;
+        for _ in 0..RX_BURST {
+            if r32(self.wire.mmio, FR) & FR_RXFE != 0 {
+                break;
+            }
+            let dr = r32(self.wire.mmio, DR);
+            if dr & DR_BE != 0 {
+                // BREAK линии (байт данных при нём — ноль, не ввод): принятое до него — раньше.
+                self.input(&bytes[..n]);
+                n = 0;
+                self.breaks = true;
+                self.flush();
+                continue;
+            }
+            if dr & DR_OE != 0 {
+                // Сам байт верен: потеряны следующие за ним.
+                self.overruns = self.overruns.saturating_add(1);
+            }
+            if dr & (DR_FE | DR_PE) != 0 {
+                self.errors = self.errors.saturating_add(1);
+                continue;
+            }
+            bytes[n] = dr as u8;
+            n += 1;
+        }
+        self.input(&bytes[..n]);
+        if self.errors != 0 || self.overruns != 0 {
+            self.tell_once(TOLD_ERRORS, "uart: ошибки приёма (кадр, чётность или переполнение FIFO) — дальше счётом");
+        }
+    }
+
+    /// Вывод `tty` — в порт через щит.
+    fn output(&mut self, data: &[u8]) {
+        let lines = self.shield.output(data, &mut self.wire);
+        self.klines = self.klines.saturating_add(lines);
+        if self.shield.mismatched() != 0 {
+            self.tell_once(TOLD_MISMATCH, "uart: вставки ядра разошлись с моделью экрана — порт выровнен переводом строки");
+        }
+        if self.shield.rejected() != 0 {
+            self.tell_once(TOLD_REJECTED, "uart: в выводе tty — единицы не из канонического вывода, отброшены");
+        }
+    }
+
+    /// Конец работы: прерывания устройства замаскированы (DMA у UART нет — это и есть сброс).
+    fn leave(&mut self, why: &str, code: u64) -> ! {
+        w32(self.wire.mmio, IMSC, 0);
+        write(self.log, why);
+        let counts = [
+            ("uart: ввода отброшено сообщений — ", self.dropped),
+            ("uart: байт с ошибкой приёма — ", self.errors),
+            ("uart: переполнений FIFO приёма — ", self.overruns),
+            ("uart: расхождений с защитой ядра — ", self.shield.mismatched()),
+            ("uart: единиц вывода отброшено — ", self.shield.rejected()),
+        ];
+        for (what, n) in counts {
+            if n != 0 {
+                let mut d = [0u8; 20];
+                write_parts(self.log, &[what, decimal(u64::from(n), &mut d)]);
+            }
+        }
+        exit(code)
     }
 }
 
@@ -156,85 +312,107 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         exit(92);
     }
     let mut d = Dev {
-        mmio: u64::from(caps[0]),
+        wire: Wire {
+            mmio: u64::from(caps[0]),
+            pace_ns: pace_ns(),
+        },
         irq: u64::from(caps[1]),
-        client: u64::from(caps[2]),
-        editor: Editor::new(),
-        output: Output::new(),
+        tty: u64::from(caps[2]),
+        log,
+        // Размера терминал за портом не сообщает: и щит, и `tty` считают по умолчанию.
+        shield: Shield::new(true, 0),
+        breaks: false,
+        klines: 0,
+        barriers: 0,
+        dropped: 0,
+        errors: 0,
+        overruns: 0,
+        told: 0,
     };
-    MMIO.store(d.mmio, Ordering::Relaxed);
-    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
-    if !ok(syscall(sys::IRQ_BIND, [d.irq, n, IRQ_BIT, 0])) {
+    MMIO.store(d.wire.mmio, Ordering::Relaxed);
+    let port = new_handle(call1(sys::PORT_CREATE, 0));
+    if port == 0 {
+        exit(93);
+    }
+    if !ok(syscall(sys::PORT_BIND, [port, d.irq, KEY_IRQ, 0])) {
         write(log, "uart: прерывание не привязано");
         exit(94);
     }
     // Источники, включённые прошивкой (передача и прочие), — выключить: обработчик снимает
     // только приём.
-    w32(d.mmio, ICR, ALL_IRQS);
-    w32(d.mmio, IMSC, RX_IRQS);
-    syscall(sys::CHANNEL_BIND, [d.client, n, CLIENT_BIT, 0]);
-    syscall(sys::CHANNEL_BIND, [ctl, n, CONTROL_BIT, 0]);
+    w32(d.wire.mmio, ICR, ALL_IRQS);
+    w32(d.wire.mmio, IMSC, RX_IRQS);
+    syscall(sys::PORT_BIND, [port, d.tty, KEY_TTY, 0]);
+    syscall(sys::PORT_BIND, [port, ctl, KEY_CTL, 0]);
+    // Первым драйвер называет себя: ANSI-терминал за портом, BREAK бывает, порт делится с ядром.
+    d.tell(FromDriver::Info(Info {
+        kind: device::UART,
+        flags: device::ANSI | device::HAS_BREAK | device::GUARDED,
+        cols: 0,
+        rows: 0,
+        chunk: CHUNK,
+    }));
+    d.shield.start(&mut d.wire);
     write(log, "uart: консоль PL011 готова");
     ch_write(ctl, b"ready");
     let mut buf = [0u8; channel::DATA_MAX];
     let mut caps = [0u32; channel::CAPS_MAX];
+    // В канале `tty` могут быть сообщения: читать по одному, между ними — только забирать пакеты.
+    let mut more = true;
     loop {
-        let bits = call1(sys::NOTIFY_WAIT, n)[1];
-        if bits & IRQ_BIT != 0 {
-            // Сначала снять прерывание, потом читать FIFO: байт, пришедший после последнего
-            // чтения, поднимет тайм-аут приёма снова, а не застрянет до следующего нажатия.
-            w32(d.mmio, ICR, RX_IRQS);
-            for _ in 0..RX_BURST {
-                if r32(d.mmio, FR) & FR_RXFE != 0 {
-                    break;
+        let [st, key, _, _] = syscall(sys::PORT_WAIT, [port, u64::from(more), 0, 0]);
+        if st == 0 {
+            match key {
+                KEY_IRQ => {
+                    // Сначала снять прерывание, потом читать FIFO: байт, пришедший после
+                    // последнего чтения, поднимет тайм-аут приёма снова, а не застрянет до
+                    // следующего нажатия.
+                    w32(d.wire.mmio, ICR, RX_IRQS);
+                    d.receive();
+                    syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
                 }
-                let b = r32(d.mmio, DR) as u8;
-                receive(&mut d, b);
+                // Сообщения, место в очереди к `tty` или закрытие — покажет чтение.
+                KEY_TTY => more = true,
+                KEY_CTL => {
+                    // Команд от супервизора у UART нет: прочитать и отбросить.
+                    let r = syscall8(
+                        sys::CHANNEL_READ,
+                        [ctl, buf.as_mut_ptr() as u64, buf.len() as u64, caps.as_mut_ptr() as u64, caps.len() as u64, 0, 0, 0],
+                    );
+                    if r[0] == 0 {
+                        for &h in &caps[..(r[2] as usize).min(caps.len())] {
+                            call1(sys::HANDLE_CLOSE, u64::from(h));
+                        }
+                    }
+                }
+                _ => {}
             }
-            syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
         }
-        // Ответы клиента; capabilities в канале консоли не нужны — закрыть.
-        loop {
+        if more {
             let r = syscall8(
                 sys::CHANNEL_READ,
-                [
-                    d.client,
-                    buf.as_mut_ptr() as u64,
-                    buf.len() as u64,
-                    caps.as_mut_ptr() as u64,
-                    caps.len() as u64,
-                    0,
-                    0,
-                    0,
-                ],
+                [d.tty, buf.as_mut_ptr() as u64, buf.len() as u64, caps.as_mut_ptr() as u64, caps.len() as u64, 0, 0, 0],
             );
-            if r[0] != 0 {
-                if r[0] as i64 == Error::PeerClosed.status() {
-                    // DMA у UART нет: сброс — только маска прерываний.
-                    w32(d.mmio, IMSC, 0);
-                    write(log, "uart: клиент закрыл канал — драйвер завершается");
-                    exit(0);
+            if r[0] == 0 {
+                let (len, n) = ((r[1] as usize).min(buf.len()), (r[2] as usize).min(caps.len()));
+                // Capabilities в протоколе нет: закрыть (и это нарушение).
+                for &h in &caps[..n] {
+                    call1(sys::HANDLE_CLOSE, u64::from(h));
                 }
-                break;
+                match device::parse_to_driver(&buf[..len], n) {
+                    Ok(ToDriver::Output(data)) => d.output(data),
+                    // Всё прежнее уже отдано порту (запись в него — до конца): ответить.
+                    Ok(ToDriver::Barrier) => d.barriers = d.barriers.saturating_add(1),
+                    Err(_) => d.leave("uart: tty нарушил протокол — драйвер завершается", 95),
+                }
+            } else {
+                more = false;
+                if r[0] as i64 == Error::PeerClosed.status() {
+                    d.leave("uart: tty закрыл канал — драйвер завершается", 0);
+                }
             }
-            for &h in &caps[..r[2] as usize] {
-                call1(sys::HANDLE_CLOSE, u64::from(h));
-            }
-            // Барьер вывода (`aid_term::BARRIER`): всё прежнее уже в FIFO порта — ответить.
-            if r[1] == 0 {
-                ch_write(d.client, aid_term::BARRIER);
-                continue;
-            }
-            transmit(&mut d, &buf[..r[1] as usize]);
         }
-        // Команд от супервизора у UART нет: прочитать и отбросить.
-        if bits & CONTROL_BIT != 0 {
-            let mut none = [0u32; 1];
-            syscall8(
-                sys::CHANNEL_READ,
-                [ctl, buf.as_mut_ptr() as u64, buf.len() as u64, none.as_mut_ptr() as u64, 1, 0, 0, 0],
-            );
-        }
+        d.flush();
     }
 }
 

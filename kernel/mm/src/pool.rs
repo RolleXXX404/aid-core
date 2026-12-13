@@ -36,6 +36,9 @@ pub struct Pool {
     pub refs: u32,
     /// Занятое выше мягкого лимита — сообщено.
     pub pressure: bool,
+    /// Завершается (`PROCESS_TERMINATE` по пулу, ADR 062) — навсегда: в его поддереве нет новых
+    /// процессов и дочерних пулов.
+    pub dying: bool,
 }
 
 impl Pool {
@@ -54,6 +57,8 @@ pub enum PoolError {
     TooManyPools,
     /// Мягкий лимит выше жёсткого или вид вне `KINDS`.
     InvalidArgs,
+    /// Пул или его предок завершается (ADR 062).
+    Dying,
 }
 
 pub struct Pools {
@@ -109,6 +114,7 @@ impl Pools {
             objs: [0; KINDS],
             refs: 1,
             pressure: false,
+            dying: false,
         });
         Ok(slot as u16)
     }
@@ -127,6 +133,9 @@ impl Pools {
             return Err(PoolError::InvalidArgs);
         }
         let p = *self.get(parent).ok_or(PoolError::NoSuchPool)?;
+        if self.dying(parent) {
+            return Err(PoolError::Dying);
+        }
         if p.used.checked_add(limit).is_none_or(|u| u > p.limit) {
             return Err(PoolError::LimitExceeded(parent));
         }
@@ -150,6 +159,7 @@ impl Pools {
             objs: [0; KINDS],
             refs: 1,
             pressure: false,
+            dying: false,
         });
         let p = self.get_mut(parent)?;
         p.used += limit;
@@ -161,6 +171,38 @@ impl Pools {
             p.pressure = true;
         }
         Ok((slot as u16, crossed))
+    }
+
+    /// Пул `id` — `root` или его потомок (цепочка родителей не длиннее `MAX_POOLS`).
+    pub fn in_subtree(&self, id: u16, root: u16) -> bool {
+        let mut cur = Some(id);
+        for _ in 0..MAX_POOLS {
+            match cur {
+                Some(c) if c == root => return true,
+                Some(c) => cur = self.get(c).and_then(|p| p.parent),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Пул `id` или его предок завершается.
+    pub fn dying(&self, id: u16) -> bool {
+        let mut cur = Some(id);
+        for _ in 0..MAX_POOLS {
+            match cur.and_then(|c| self.get(c)) {
+                Some(p) if p.dying => return true,
+                Some(p) => cur = p.parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Пометить пул завершающимся — навсегда (ADR 062).
+    pub fn mark_dying(&mut self, id: u16) -> Result<(), PoolError> {
+        self.get_mut(id)?.dying = true;
+        Ok(())
     }
 
     pub fn retain(&mut self, id: u16) -> Result<(), PoolError> {
@@ -268,6 +310,27 @@ mod tests {
         let mut p = Pools::new();
         let r = p.create_root(limit, [100; KINDS]).unwrap();
         (p, r)
+    }
+
+    #[test]
+    fn dying_pool_covers_its_subtree_only() {
+        let (mut p, r) = root(1000);
+        // Внукам — квоты меньше: дочерний пул занимает у родителя свою квоту пулов и ещё слот.
+        let q1 = [1; KINDS];
+        let (a, _) = p.create_child(r, 300, 0, Q).unwrap();
+        let (b, _) = p.create_child(a, 100, 0, q1).unwrap();
+        let (c, _) = p.create_child(r, 100, 0, Q).unwrap();
+        assert!(p.in_subtree(b, a) && p.in_subtree(a, a) && p.in_subtree(b, r));
+        assert!(!p.in_subtree(c, a) && !p.in_subtree(r, a));
+        assert!(!p.dying(b));
+        p.mark_dying(a).unwrap();
+        assert!(p.dying(a) && p.dying(b), "пометка наследуется поддеревом");
+        assert!(!p.dying(r) && !p.dying(c), "соседи и предки не задеты");
+        assert_eq!(p.create_child(b, 10, 0, [0; KINDS]).map(|v| v.0), Err(PoolError::Dying));
+        assert!(p.create_child(c, 10, 0, q1).is_ok());
+        assert_eq!(p.mark_dying(77), Err(PoolError::NoSuchPool));
+        p.mark_dying(a).unwrap();
+        assert!(p.dying(a), "повторная пометка — та же");
     }
 
     #[test]

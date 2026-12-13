@@ -63,6 +63,11 @@ static EL0_MID_LINE: AtomicBool = AtomicBool::new(false);
 /// Защита строк журнала от вывода драйвера консоли (`aid_fbcon::Guard::to_bits`, Н1 в ADR 059):
 /// где его строка для разбора журнала. Меняется под блокировкой консоли.
 static GUARD: AtomicU32 = AtomicU32::new(0);
+/// Печатей ядра в порт (`start_kernel_line`) и их счёт к прошлому куску драйвера консоли
+/// (`el0_write`): x2 `CONSOLE_WRITE` (Э3, ADR 062). Меняются под блокировкой консоли, без RMW —
+/// печать бывает и до MMU.
+static KLINES: AtomicU32 = AtomicU32::new(0);
+static KLINES_MARK: AtomicU32 = AtomicU32::new(0);
 
 /// Подключить PL011. Скорость уже настроила прошивка (как earlycon в Linux),
 /// поэтому делитель и формат кадра не трогаем.
@@ -371,6 +376,7 @@ pub fn freeze() {
 /// блокировкой консоли.
 fn start_kernel_line() {
     // Без RMW: печать бывает и до MMU (память Device, CLAUDE.md); под блокировкой — гонки нет.
+    KLINES.store(KLINES.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed);
     if GUARD.load(Ordering::Relaxed) != 0 {
         let mut g = aid_fbcon::Guard::from_bits(GUARD.load(Ordering::Relaxed));
         g.kernel_line();
@@ -415,15 +421,27 @@ pub fn frozen() -> bool {
 /// защищает само, драйверу не доверяя (Н1, ADR 059): перед `@`, с которого вывод начал бы
 /// строку для разбора журнала, — `\` (посреди последовательности — сначала её закрытие ST),
 /// последовательность, не законченная к концу куска, закрывается ST (`aid_fbcon::Guard`). Ответ —
-/// (передано байт программы, вставлено байт ядром); порт не передаёт или консоль отдана
-/// завершающему ЦП-ядру — передано 0.
-pub fn el0_write(bytes: &[u8]) -> (usize, usize) {
+/// (передано байт программы, вставлено байт ядром, печатей ядра с прошлого куска — ADR 062); порт
+/// не передаёт или консоль отдана завершающему ЦП-ядру — передано 0.
+///
+/// `quiet` (`console::QUIET`, ADR 062): ядро печатало с прошлого куска — кусок не передаётся
+/// (драйвер собирал его под курсор, которого там уже нет: `@` мог бы встать в начало строки
+/// экрана). Счёт печатей при этом начат заново, как и после пустого куска (пробы): защита и
+/// «строка драйвера не закончена» остаются как были.
+pub fn el0_write(bytes: &[u8], quiet: bool) -> (usize, usize, u32) {
     let base = PL011_BASE.load(Ordering::Relaxed);
-    if base == 0 || bytes.is_empty() {
-        return (0, 0);
+    if base == 0 {
+        return (0, 0, 0);
     }
-    let mut out = (0, 0);
+    let mut out = (0, 0, 0);
     locked(|| {
+        let now = KLINES.load(Ordering::Relaxed);
+        let lines = now.wrapping_sub(KLINES_MARK.load(Ordering::Relaxed));
+        KLINES_MARK.store(now, Ordering::Relaxed);
+        if bytes.is_empty() || (quiet && lines != 0) {
+            out = (0, 0, lines);
+            return;
+        }
         let mut g = aid_fbcon::Guard::from_bits(GUARD.load(Ordering::Relaxed));
         let mut added = 0;
         for chunk in bytes.utf8_chunks() {
@@ -458,7 +476,7 @@ pub fn el0_write(bytes: &[u8]) -> (usize, usize) {
         // Перевод строки внутри закрытой последовательности терминал мог пропустить.
         EL0_MID_LINE.store(!close.is_empty() || bytes.last() != Some(&b'\n'), Ordering::Relaxed);
         let sent = if STALLS.load(Ordering::Relaxed) >= DEAD_AFTER { 0 } else { bytes.len() };
-        out = (sent, added);
+        out = (sent, added, lines);
     });
     out
 }

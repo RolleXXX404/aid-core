@@ -80,6 +80,20 @@ struct Dir {
     ring: [u8; RING],
     ring_head: usize,
     ring_used: usize,
+    /// Вынуто, но ещё не доставлено (сообщений и байт; ADR 062): их место держится до исхода
+    /// доставки — неудача возвращает сообщение в голову очереди, и занять его место писатель не
+    /// может (иначе возврат не влез бы, и сообщение пропало бы — `requeue`).
+    inflight: usize,
+    inflight_bytes: usize,
+    /// Писатель получил `WOULD_BLOCK`: когда место освободится, его концу — `WRITABLE`.
+    blocked: bool,
+}
+
+impl Dir {
+    /// Есть место хоть для какого-то сообщения (с учётом резерва вынутых).
+    fn room(&self) -> bool {
+        self.count + self.inflight < QUEUE && RING > self.ring_used + self.inflight_bytes
+    }
 }
 
 /// Хранилище канала. Нулевые байты — пустое хранилище (`Cap::NULL` — тоже нули).
@@ -341,9 +355,10 @@ pub fn release(id: u32) {
     }
 }
 
-/// Положить сообщение в очередь конца `to` (под блокировкой).
+/// Положить сообщение в очередь конца `to` (под блокировкой). Место вынутых, но ещё не
+/// доставленных — занято (возврат в голову, `requeue`, сначала снимает свой резерв).
 fn push(d: &mut Dir, data: &[u8], caps: &[Cap], front: bool) -> bool {
-    if d.count == QUEUE || RING - d.ring_used < data.len() {
+    if d.count + d.inflight >= QUEUE || RING - d.ring_used - d.inflight_bytes < data.len() {
         return false;
     }
     let slot = if front {
@@ -395,7 +410,34 @@ fn pop(d: &mut Dir, out: &mut Msg) -> bool {
     d.ring_used -= out.len;
     out.ncaps = m.ncaps as usize;
     out.caps = m.caps;
+    // Место вынутого — за ним до исхода доставки (`commit` или `requeue`).
+    d.inflight += 1;
+    d.inflight_bytes += out.len;
     true
+}
+
+/// Вынутое `pop` сообщение длины `len` доставлено: снять резерв его места. Писатель, упиравшийся
+/// в полную очередь (`blocked`) и привязавший конец, получает `WRITABLE` — цель в ответе, слать
+/// без блокировок (`wake`); без привязки отметка остаётся до неё (`bind`).
+fn commit(c: &Channel, end: usize, len: usize) -> Binding {
+    let mut q = c.q.lock();
+    let writer = q.bind[1 - end];
+    let d = q.dir(end)?;
+    d.inflight = d.inflight.saturating_sub(1);
+    d.inflight_bytes = d.inflight_bytes.saturating_sub(len);
+    if d.blocked && writer.is_some() && d.room() {
+        d.blocked = false;
+        writer
+    } else {
+        None
+    }
+}
+
+/// Разбудить писателя (`commit`): событие `WRITABLE` его концу.
+fn wake(writer: Binding) {
+    if let Some(t) = writer {
+        t.fire(aid_abi::port::WRITABLE, 0);
+    }
 }
 
 /// Аргументы чтения читателя (из его регистров при вызове).
@@ -504,6 +546,8 @@ pub fn push_msg(id: u32, data: &[u8], caps: &[Cap]) -> Result<Pushed, Error> {
         return Err(Error::PeerClosed);
     };
     if !push(dir, data, caps, false) {
+        // Место освободится — `WRITABLE` этому концу (`commit`).
+        dir.blocked = true;
         return Err(Error::WouldBlock);
     }
     let reader = q.readers[peer].take_claim(|t| wait::claim(t, wait::CHANNEL));
@@ -635,7 +679,7 @@ pub fn pump(id: u32) {
         let Some(rr) = next else {
             return;
         };
-        let outcome = match rr.once {
+        let (outcome, writer) = match rr.once {
             None => deliver_buffer(c, end, rr, &msg),
             Some((args, who)) => deliver_once(c, end, rr.origin, args, who, &msg),
         };
@@ -643,35 +687,36 @@ pub fn pump(id: u32) {
             back = Some(rr);
         }
         drop(nesting);
+        wake(writer);
     }
 }
 
 /// Доставить сообщение `m` однократной заявке `o` — как вызову: данные в буфер, capabilities
 /// в CSpace процесса `who`, размеры — в завершении; не вышло — сообщение возвращается в
 /// голову очереди, а завершение несёт ошибку и нужные размеры.
-fn deliver_once(c: &Channel, end: usize, o: Origin, a: ReadArgs, who: Ident, m: &Msg) -> Outcome {
+fn deliver_once(c: &Channel, end: usize, o: Origin, a: ReadArgs, who: Ident, m: &Msg) -> (Outcome, Binding) {
     if !ring::begin(o) {
         requeue(c, end, m);
-        return Outcome::Gone;
+        return (Outcome::Gone, None);
     }
-    let (status, v) = deliver_or_requeue(c, end, who, a, m);
-    ring::deliver(o, status as i32, 0, v)
+    let (status, v, writer) = deliver_or_requeue(c, end, who, a, m, false);
+    (ring::deliver(o, status as i32, 0, v), writer)
 }
 
 /// Доставить сообщение `m` многократной заявке `rr` — в буфер её группы — и положить
 /// завершение. Пока данные не видны программе, неудача возвращает сообщение в голову
 /// очереди и буфер — в группу.
-fn deliver_buffer(c: &Channel, end: usize, rr: RingRead, m: &Msg) -> Outcome {
+fn deliver_buffer(c: &Channel, end: usize, rr: RingRead, m: &Msg) -> (Outcome, Binding) {
     let o = rr.origin;
     let b = match ring::take_buffer(o) {
         Ok(b) => b,
         Err(NoBuffer::Gone) => {
             requeue(c, end, m);
-            return Outcome::Gone;
+            return (Outcome::Gone, None);
         }
         Err(NoBuffer::Fail(e)) => {
             requeue(c, end, m);
-            return ring::end(o, e);
+            return (ring::end(o, e), None);
         }
     };
     if BUF_DATA + m.len as u64 > b.size {
@@ -682,7 +727,7 @@ fn deliver_buffer(c: &Channel, end: usize, rr: RingRead, m: &Msg) -> Outcome {
             Error::BufferTooSmall,
             [m.len as u64, m.ncaps as u64],
         );
-        return Outcome::Done;
+        return (Outcome::Done, None);
     }
     // Буферы — в памяти читателя (возможно, другого процесса): не разобрать её, пока пишем;
     // номер процесса группы ушёл другому — писать некуда.
@@ -698,16 +743,18 @@ fn deliver_buffer(c: &Channel, end: usize, rr: RingRead, m: &Msg) -> Outcome {
     if let Err(e) = written {
         requeue(c, end, m);
         ring::fail_buffer(o, b.slot, e, [0, 0]);
-        return Outcome::Done;
+        return (Outcome::Done, None);
     }
+    let writer = commit(c, end, m.len);
     // Данные и capabilities уже у программы: завершение кладётся всегда (отменённой во
     // время доставки заявке — без `MORE`); разобранному кольцу оно уже не нужно.
-    ring::deliver(
+    let outcome = ring::deliver(
         o,
         0,
         aid_abi::ring::BUFFER,
         [m.len as u64 | ((m.ncaps as u64) << 32), u64::from(b.slot)],
-    )
+    );
+    (outcome, writer)
 }
 
 /// Кольцо `ring` поколения `version` разобрано: снять его заявки с конца `id`.
@@ -746,6 +793,16 @@ pub fn bind(id: u32, to: Binding) -> Result<(Binding, u16), Error> {
     }
     if q.closed[1 - end] {
         now |= aid_abi::port::PEER_CLOSED;
+    }
+    // Конец упирался в полную очередь, а место уже есть (привязка — после `WOULD_BLOCK`).
+    let bound = to.is_some();
+    if let Some(d) = q.dir(1 - end)
+        && bound
+        && d.blocked
+        && d.room()
+    {
+        d.blocked = false;
+        now |= aid_abi::port::WRITABLE;
     }
     Ok((old, now))
 }
@@ -789,8 +846,9 @@ pub fn complete_for(end_id: u32, mut r: wait::Claimed) {
         caps: f.x[3],
         caps_len: f.x[4],
     };
-    let (status, v) = deliver_or_requeue(c, end, who, a, &m);
+    let (status, v, writer) = deliver_or_requeue(c, end, who, a, &m, false);
     drop(nesting);
+    wake(writer);
     r.set_result(status, &v);
     wait::finish(r);
 }
@@ -803,26 +861,46 @@ fn deliver_or_requeue(
     who: Ident,
     a: ReadArgs,
     m: &Msg,
-) -> (i64, [u64; 2]) {
+    pause: bool,
+) -> (i64, [u64; 2], Binding) {
     match deliver(who, a, m) {
-        Ok(()) => (0, [m.len as u64, m.ncaps as u64]),
+        Ok(()) => (0, [m.len as u64, m.ncaps as u64], commit(c, end, m.len)),
         Err((e, need_len, need_caps)) => {
+            if pause {
+                fault_pause();
+            }
             requeue(c, end, m);
-            (e.status(), [need_len, need_caps])
+            (e.status(), [need_len, need_caps], None)
         }
     }
 }
 
-/// Вернуть недоставленное сообщение в голову очереди.
+/// Заказанная пауза между неудачной доставкой и возвратом в голову очереди (отладочное ядро,
+/// `channel_fault::REQUEUE_PAUSE`): писатель на другом ЦП-ядре успевает попробовать занять место
+/// вынутого — проверка резерва (ADR 062).
+fn fault_pause() {
+    let until = crate::timer::now_ns()
+        .saturating_add(aid_abi::channel_fault::PAUSE_MS * 1_000_000);
+    while crate::timer::now_ns() < until {
+        core::hint::spin_loop();
+    }
+}
+
+/// Вернуть недоставленное сообщение в голову очереди: его место держал резерв (`pop`) —
+/// снять резерв и положить сообщение туда же; писатель это место занять не мог.
 fn requeue(c: &Channel, end: usize, m: &Msg) {
     let mut q = c.q.lock();
+    if let Some(d) = q.dir(end) {
+        d.inflight = d.inflight.saturating_sub(1);
+        d.inflight_bytes = d.inflight_bytes.saturating_sub(m.len);
+    }
     // Конец закрыли, пока сообщение доставлялось: его очередь разобрана, и положенное в
     // неё не забрал бы никто.
     let back = !q.closed[end]
         && q.dir(end)
             .is_some_and(|d| push(d, &m.data[..m.len], &m.caps[..m.ncaps], true));
     if !back {
-        // Закрыт или места не стало (не бывает: только что вынули) — ссылки не теряем молча.
+        // Закрыт (места по резерву хватает всегда) — ссылки не теряем молча.
         for cap in &m.caps[..m.ncaps] {
             cap::defer_release(cap.obj);
         }
@@ -836,6 +914,7 @@ pub fn read(
     me: u32,
     a: ReadArgs,
     wait_flag: bool,
+    pause: bool,
 ) -> Result<crate::ipc::Flow, Error> {
     let c = chan(id)?;
     let end = (id & 1) as usize;
@@ -866,8 +945,9 @@ pub fn read(
         sched::block_current(me);
         return Ok(crate::ipc::Flow::Blocked);
     }
-    let (status, v) = deliver_or_requeue(c, end, Ident::of(pid), a, &m);
+    let (status, v, writer) = deliver_or_requeue(c, end, Ident::of(pid), a, &m, pause);
     drop(nesting);
+    wake(writer);
     Ok(crate::ipc::Flow::done(status, v, 2))
 }
 
@@ -895,9 +975,10 @@ pub fn try_read(id: u32, pid: u32, a: ReadArgs) -> Result<(i64, [u64; 2]), Error
             Error::WouldBlock
         });
     }
-    let done = deliver_or_requeue(c, end, Ident::of(pid), a, &m);
+    let (status, v, writer) = deliver_or_requeue(c, end, Ident::of(pid), a, &m, false);
     drop(nesting);
-    Ok(done)
+    wake(writer);
+    Ok((status, v))
 }
 
 /// Снятие потока: убрать из очереди читателей.

@@ -11,13 +11,48 @@
 //! Отчёт — сообщение в канал: пять слов `[код, лимит, занято, точек входа, потоков]`; затем
 //! программа ждёт ответа init (пустое сообщение) и выходит с тем же кодом. Код 0 — все её
 //! проверки прошли; иначе — номер первой проваленной.
+//!
+//! С аргументом — режимы проверки терминала (Э3, ADR 062; оболочка: `run hog <режим>`). Канал из
+//! стартового сообщения тогда — сеанс терминала (`aid_sys::session`):
+//! - `cpu` — счёт кусками, между ними — неблокирующее чтение сеанса: Ctrl+C (`INTR`) — выход с
+//!   кодом 130 (программа выходит сама);
+//! - `cpu --deaf` — счёт без системных вызовов: Ctrl+C она не услышит, и через срок её завершает
+//!   поставивший подсеанс (`PROCESS_TERMINATE`, код 137);
+//! - `keys` — режим клавиш: каждая клавиша — строкой `KEY <имя> mods=<число>`, Ctrl+C — выход
+//!   с кодом 130;
+//! - `flood <КиБ>` — столько текста строками как можно быстрее, затем `hog: flood done <байт>`:
+//!   обратное давление на медленном порту (вывод не теряется — сеанс ждёт места).
+//!
+//! Режимы ввода-вывода (Э4, ADR 063; `aid_sys::io`: терминал или поток конвейера `a | b`):
+//! - `emit <N> [текст] [cut]` — N строк `<текст> <номер>` в вывод (по умолчанию текст — `hog`;
+//!   с `cut` последняя — без перевода строки: конец потока без `\n`);
+//! - `count [метка]` — строки ввода до конца (Ctrl+D в терминале, закрытый поток), затем
+//!   `hog: [<метка>: ]строк <N>, знаков <M>` в вывод;
+//! - `caps` — свои capabilities (`HANDLE_LIST`, как `mon caps`) в вывод: проверка `run … +capability`;
+//! - `spin` — счёт без системных вызовов и без ввода-вывода: в конвейере такое звено само не
+//!   выходит, его завершает оболочка;
+//! - `devices` — сколько устройств видно по переданной capability `Devices` (INSPECT,
+//!   `DEVICE_INFO`): `hog: устройств <N>`; без неё — `hog: нет Devices`, код 1;
+//! - `idle <мс>` — ждать строку ввода не дольше `мс` тишины: срок вышел — `hog: тишина <мс> мс`
+//!   в вывод (срок соблюдается и у звена конвейера без сеанса), ввод кончился — `hog: конец ввода`.
+//!
+//! Ошибка аргумента режима — строкой в поток ошибок (`err`; в конвейере — оболочке, она отдаёт его
+//! в терминал), код 2.
+//!
+//! Коды режимов терминала: 130 — прерван, 129 — сеанс оборван или читатель потока ушёл, 94 —
+//! сеанс не начат (или нет ни сеанса, ни потока вывода), 95 — неизвестный режим, 1 — никто не
+//! прервал за срок.
 #![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
 
-use aid_abi::{Error, channel, obj, rights, sys, vm};
-use aid_sys::{call1, decimal, exit, ok, start_info, syscall, syscall8, write, write_parts};
+use aid_abi::term::key;
+use aid_abi::term::session::{self as term, FromServer};
+use aid_abi::{Error, args, channel, obj, rights, sys, vm};
+use aid_sys::io::{Input, Io};
+use aid_sys::session::{MSG_MAX, Next, Session};
+use aid_sys::{call1, decimal, exit, new_handle, ok, start_info, syscall, syscall8, write, write_parts};
 
 /// Окно отображений пожирателя.
 const VA: u64 = vm::MAP_BASE;
@@ -82,14 +117,26 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let Some(si) = (unsafe { start_info(start) }) else {
         exit(90)
     };
-    let (Some(pool), Some(log), Some(end)) = (
-        si.find(obj::POOL),
-        si.find(obj::LOG),
-        si.find(obj::CHANNEL),
-    ) else {
+    let (Some(pool), Some(log)) = (si.find(obj::POOL), si.find(obj::LOG)) else {
         exit(91)
     };
-    let (pool, log, end) = (u64::from(pool), u64::from(log), u64::from(end));
+    let (pool, log) = (u64::from(pool), u64::from(log));
+    let mut words = args::split(si.args());
+    if let Some(mode) = words.next() {
+        let (a, b, c) = (words.next(), words.next(), words.next());
+        if mode == b"spin" {
+            loop {
+                spin();
+            }
+        }
+        if matches!(mode, b"emit" | b"count" | b"caps" | b"idle" | b"devices") {
+            streams(&si, mode, [a, b, c], log);
+        }
+        let Some(end) = si.find(obj::CHANNEL) else { exit(94) };
+        terminal(mode, a, u64::from(end), log);
+    }
+    let Some(end) = si.find(obj::CHANNEL) else { exit(91) };
+    let end = u64::from(end);
     let me = receive_self_proc(end);
     if me == 0 {
         exit(92);
@@ -117,6 +164,261 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         [end, buf.as_mut_ptr() as u64, 8, 0, 0, channel::WAIT, 0, 0],
     );
     exit(code)
+}
+
+/// Сколько ждать начала сеанса и сколько считать, если никто не прервал.
+const HELLO_WAIT_NS: u64 = 20_000_000_000;
+const CPU_ROUNDS: u32 = 120_000;
+/// Оборотов пустого цикла в куске счёта (на плате — доли миллисекунды, под TCG — около неё).
+const SPIN: u32 = 200_000;
+
+/// Кусок счёта без системных вызовов.
+fn spin() {
+    for _ in 0..SPIN {
+        core::hint::spin_loop();
+    }
+}
+
+/// Текст в буфер фиксированного размера (не влезшее отбрасывается).
+struct Text<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> core::fmt::Write for Text<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Выход после вывода: всё написанное дошло (`finish`), код `code`.
+fn done(io: &mut Io, code: u64) -> ! {
+    io.finish(BARRIER_NS);
+    exit(code)
+}
+
+/// Режимы ввода-вывода (`aid_sys::io`): терминал или потоки конвейера.
+fn streams(si: &aid_abi::StartInfo, mode: &[u8], [a, b, c]: [Option<&[u8]>; 3], log: u64) -> ! {
+    use core::fmt::Write;
+    let mut io = Io::new();
+    if !io.open(si, HELLO_WAIT_NS) {
+        write(log, "hog: нет ни сеанса, ни потока вывода");
+        exit(94)
+    }
+    let hangup = aid_abi::exit::HANGUP as u64;
+    match mode {
+        b"emit" => {
+            let Some(n) = a.and_then(|n| core::str::from_utf8(n).ok()).and_then(|n| n.parse::<u64>().ok()) else {
+                io.error("hog: emit — нужно число строк\n".as_bytes());
+                done(&mut io, 2)
+            };
+            let text = b.and_then(|t| core::str::from_utf8(t).ok()).unwrap_or("hog");
+            let cut = c == Some(b"cut");
+            for i in 0..n {
+                let mut line = Text { buf: [0u8; 128], len: 0 };
+                let _ = write!(line, "{text} {i}");
+                if !(cut && i + 1 == n) {
+                    let _ = writeln!(line);
+                }
+                if !io.write(&line.buf[..line.len]) {
+                    exit(hangup);
+                }
+                if let Some(Input::Intr) = io.poll() {
+                    exit(aid_abi::exit::INTERRUPTED as u64);
+                }
+            }
+            done(&mut io, 0)
+        }
+        b"devices" => {
+            let mut out = Text { buf: [0u8; 128], len: 0 };
+            let Some(devs) = si.find(obj::DEVICES) else {
+                io.error("hog: нет Devices\n".as_bytes());
+                done(&mut io, 1)
+            };
+            let mut n = 0u64;
+            while syscall(sys::DEVICE_INFO, [u64::from(devs), n, 0, 0])[0] == 0 {
+                n += 1;
+            }
+            let _ = writeln!(out, "hog: устройств {n}");
+            if !io.write(&out.buf[..out.len]) {
+                exit(hangup);
+            }
+            done(&mut io, 0)
+        }
+        b"idle" => {
+            let ms = a.and_then(|n| core::str::from_utf8(n).ok()).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0).max(1);
+            let mut out = Text { buf: [0u8; 128], len: 0 };
+            loop {
+                match io.next_line(ms * 1_000_000) {
+                    Input::Line(_) => continue,
+                    Input::Timeout => {
+                        let _ = writeln!(out, "hog: тишина {ms} мс");
+                        break;
+                    }
+                    Input::Eof => {
+                        let _ = writeln!(out, "hog: конец ввода");
+                        break;
+                    }
+                    Input::Intr => exit(aid_abi::exit::INTERRUPTED as u64),
+                    Input::Closed => exit(hangup),
+                }
+            }
+            if !io.write(&out.buf[..out.len]) {
+                exit(hangup);
+            }
+            done(&mut io, 0)
+        }
+        b"count" => {
+            let (mut lines, mut chars) = (0u64, 0u64);
+            loop {
+                match io.next_line(0) {
+                    Input::Line(l) => {
+                        lines += 1;
+                        chars += l.chars().count() as u64;
+                    }
+                    Input::Eof => break,
+                    Input::Intr => exit(aid_abi::exit::INTERRUPTED as u64),
+                    Input::Closed | Input::Timeout => exit(hangup),
+                }
+            }
+            let mut out = Text { buf: [0u8; 128], len: 0 };
+            let label = a.and_then(|l| core::str::from_utf8(l).ok());
+            let _ = match label {
+                Some(l) => writeln!(out, "hog: {l}: строк {lines}, знаков {chars}"),
+                None => writeln!(out, "hog: строк {lines}, знаков {chars}"),
+            };
+            if !io.write(&out.buf[..out.len]) {
+                exit(hangup);
+            }
+            done(&mut io, 0)
+        }
+        _ => {
+            use aid_abi::handle_list::RECORD;
+            let mut list = [0u8; RECORD * 32];
+            let [st, got, _, _] = syscall(sys::HANDLE_LIST, [list.as_mut_ptr() as u64, list.len() as u64, 0, 0]);
+            let mut out = Text { buf: [0u8; 2048], len: 0 };
+            if st != 0 || aid_diag::view::caps(&mut out, &list[..(got as usize * RECORD).min(list.len())]).is_err() {
+                io.error("hog: HANDLE_LIST не удался\n".as_bytes());
+                done(&mut io, 1)
+            }
+            if !io.write(&out.buf[..out.len]) {
+                exit(hangup);
+            }
+            done(&mut io, 0)
+        }
+    }
+}
+
+/// Сколько ждать подтверждения барьера вывода перед выходом.
+const BARRIER_NS: u64 = 2_000_000_000;
+
+/// Режимы проверки терминала (см. описание программы): сеанс — конец канала `end`.
+fn terminal(mode: &[u8], flag: Option<&[u8]>, end: u64, log: u64) -> ! {
+    let port = new_handle(call1(sys::PORT_CREATE, 0));
+    let Some(mut sess) = Session::open(end, port, 0, HELLO_WAIT_NS).filter(|_| port != 0) else {
+        write(log, "hog: сеанс терминала не начат");
+        exit(94)
+    };
+    let mut msg = [0u8; MSG_MAX];
+    match (mode, flag) {
+        (b"cpu", Some(b"--deaf")) => {
+            sess.write("hog: считаю и ничего не слушаю\n".as_bytes());
+            loop {
+                spin();
+            }
+        }
+        (b"cpu", None) => {
+            sess.write("hog: считаю, Ctrl+C — выход\n".as_bytes());
+            for _ in 0..CPU_ROUNDS {
+                spin();
+                match sess.wait(&mut msg, 1) {
+                    Next::Event(FromServer::Intr) => exit(aid_abi::exit::INTERRUPTED as u64),
+                    Next::Closed => exit(aid_abi::exit::HANGUP as u64),
+                    _ => {}
+                }
+            }
+            exit(1)
+        }
+        (b"keys", None) => {
+            sess.mode(term::MODE_KEYS, 0);
+            sess.write("hog: клавиши, Ctrl+C — выход\n".as_bytes());
+            loop {
+                match sess.wait(&mut msg, 0) {
+                    Next::Event(FromServer::Key(k)) => {
+                        let mut ch = [0u8; 4];
+                        let name = match k.code {
+                            key::CHAR => char::from_u32(k.ch).unwrap_or('?').encode_utf8(&mut ch),
+                            key::ENTER => "ENTER",
+                            key::TAB => "TAB",
+                            key::BACKSPACE => "BACKSPACE",
+                            key::ESC => "ESC",
+                            key::UP => "UP",
+                            key::DOWN => "DOWN",
+                            key::RIGHT => "RIGHT",
+                            key::LEFT => "LEFT",
+                            key::HOME => "HOME",
+                            key::END => "END",
+                            key::INSERT => "INSERT",
+                            key::DELETE => "DELETE",
+                            key::PAGE_UP => "PAGE_UP",
+                            key::PAGE_DOWN => "PAGE_DOWN",
+                            _ => "F",
+                        };
+                        // Строка — одним сообщением: строка ядра в общем порту встаёт только между
+                        // кусками вывода и не рвёт её посередине.
+                        let mut d = [0u8; 20];
+                        let mut line = [0u8; 64];
+                        let mut len = 0;
+                        for part in ["KEY ", name, " mods=", decimal(u64::from(k.mods), &mut d), "\n"] {
+                            let n = part.len().min(line.len() - len);
+                            line[len..len + n].copy_from_slice(&part.as_bytes()[..n]);
+                            len += n;
+                        }
+                        sess.write(&line[..len]);
+                    }
+                    Next::Event(FromServer::Intr) => exit(aid_abi::exit::INTERRUPTED as u64),
+                    Next::Closed => exit(aid_abi::exit::HANGUP as u64),
+                    _ => {}
+                }
+            }
+        }
+        (b"flood", Some(kib)) => {
+            let kib = core::str::from_utf8(kib).ok().and_then(|k| k.parse::<u64>().ok()).unwrap_or(0).min(4096);
+            // Строка — 100 байт: номер и заполнитель.
+            let mut line = [b'x'; 100];
+            line[..11].copy_from_slice(b"hog: flood ");
+            line[99] = b'\n';
+            let (mut sent, mut n) = (0u64, 0u64);
+            while sent < kib * 1024 {
+                let mut d = [0u8; 20];
+                let num = decimal(n, &mut d).as_bytes();
+                line[11..11 + num.len()].copy_from_slice(num);
+                line[11 + num.len()] = b' ';
+                if !sess.write(&line) {
+                    exit(aid_abi::exit::HANGUP as u64);
+                }
+                sent += line.len() as u64;
+                n += 1;
+            }
+            let mut d = [0u8; 20];
+            let mut done = [0u8; 64];
+            let mut len = 0;
+            for part in ["hog: flood done ", decimal(sent, &mut d), "\n"] {
+                done[len..len + part.len()].copy_from_slice(part.as_bytes());
+                len += part.len();
+            }
+            sess.write(&done[..len]);
+            sess.barrier(0);
+            exit(0)
+        }
+        _ => {
+            sess.write("hog: режимы — cpu [--deaf], keys, flood <КиБ>, emit <N> [текст], count, caps\n".as_bytes());
+            exit(95)
+        }
+    }
 }
 
 /// Потратить деньги пула объектами памяти (крупными, потом мельче), заполнив первые `MAPS`

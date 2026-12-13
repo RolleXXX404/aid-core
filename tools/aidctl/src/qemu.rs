@@ -1,6 +1,6 @@
 //! Запуск ядра в QEMU `virt`: параметры, таймаут, захват консоли, события `@aid:`.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -71,10 +71,9 @@ pub struct Machine {
     /// С `uefi`: прошивка отдаёт таблицы ACPI, а не DT (как плата в режиме ACPI) — дерево
     /// строит `aid-boot` (ADR 044).
     pub acpi: bool,
-    /// Ввод последовательного порта по фазам (оболочка на UART, режим службы init): фаза k
-    /// подаётся в stdin QEMU при k-м появлении `SERIAL_TRIGGER` в выводе (k-й запуск
-    /// оболочки). Пусто — stdin закрыт.
-    pub serial_input: &'static [&'static str],
+    /// Ввод последовательного порта шагами (режим службы init): очередной шаг подаётся в stdin
+    /// QEMU, когда строка порта выполнила его условие (`Trigger`). Пусто — stdin закрыт.
+    pub serial_steps: &'static [Step],
     /// Снимки экрана (журнал QR-кодами, ADR 049): монитор QEMU на своём сокете, `screendump`
     /// с появления строки-триггера до строки конца.
     pub screenshots: Option<Screens>,
@@ -126,9 +125,162 @@ fn take_screens(screens: Screens, stop: std::sync::Arc<std::sync::atomic::Atomic
     }
 }
 
-/// Строка вывода, после которой подаётся очередная фаза `Machine::serial_input`: приветствие
-/// оболочки.
+/// Приветствие оболочки в выводе порта (`Trigger::Shell`).
 pub const SERIAL_TRIGGER: &str = "оболочка AID";
+
+/// Шаг ввода последовательного порта: что подать и после чего (Э3, ADR 062).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub after: Trigger,
+    pub send: Send,
+}
+
+/// Условие шага — по целой строке порта, пришедшей после прошлого шага (приглашение оболочки
+/// строку не кончает и условием быть не может).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    /// Очередное приветствие оболочки (`SERIAL_TRIGGER`).
+    Shell,
+    /// Строка порта с этой подстрокой.
+    Line(&'static str),
+    /// Подстрока в строке порта, ещё не законченной переводом строки (`plain`): строка ввода, как
+    /// её рисует `tty`, — например, после ответа оболочки на Tab (`EDIT`). Законченная строка
+    /// тоже годится.
+    Typed(&'static str),
+    /// Событие ядра `@aid:<имя>` с полем `ключ=значение` (например, `proc-spawn name=hog`).
+    /// События программ (`@имя`) не годятся: их пишет кто угодно (S3).
+    Event(&'static str, &'static str, &'static str),
+    /// Строка второго терминала (virtio-console, файл вывода `Machine::console`) — целиком, как
+    /// её видит оператор (`run::screen_lines`): ответ оболочки, а не эхо набранной команды.
+    Console(&'static str),
+}
+
+/// Что подать в порт.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Send {
+    /// Байты как есть: Ctrl+C — `\x03`, Ctrl+D — `\x04`, стрелка — `\x1b[A`. Терминала между
+    /// aidctl и QEMU нет, управляющие байты никто не толкует.
+    Text(&'static str),
+    /// BREAK линии (SAK): через мультиплексор знаков QEMU — `C-a b`.
+    Break,
+}
+
+impl Step {
+    /// Текст после очередного приветствия оболочки.
+    pub const fn shell(text: &'static str) -> Step {
+        Step { after: Trigger::Shell, send: Send::Text(text) }
+    }
+}
+
+impl Trigger {
+    /// Строка порта (и её события) выполняет условие. Текст ищется в строке без
+    /// последовательностей терминала (`plain`).
+    pub fn fires(&self, line: &str, events: &[Event]) -> bool {
+        match *self {
+            Trigger::Shell => plain(line).contains(SERIAL_TRIGGER),
+            Trigger::Line(part) | Trigger::Typed(part) => plain(line).contains(part),
+            Trigger::Event(name, key, value) => events.iter().any(|e| e.name == name && e.get(key) == Some(value)),
+            Trigger::Console(_) => false,
+        }
+    }
+}
+
+/// Строка порта без последовательностей терминала (CSI; ESC со следующим знаком) и возвратов
+/// каретки. Сервер терминалов перерисовывает строку ввода последовательностями, а ядро в конце
+/// куска драйвера закрывает незаконченное (`ESC \`, ADR 059) — в тексте, который ищут сценарии
+/// и вердикты, этого нет. Что видит оператор построчно — `run::screen_lines`.
+pub fn plain(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.contains(['\u{1b}', '\r']) {
+        return line.into();
+    }
+    let mut text = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' if chars.peek() == Some(&'[') => {
+                chars.next();
+                // Параметры и промежуточные — до завершающего знака.
+                while chars.next().is_some_and(|p| ('\u{20}'..='\u{3f}').contains(&p)) {}
+            }
+            '\u{1b}' => {
+                chars.next();
+            }
+            '\r' => {}
+            c => text.push(c),
+        }
+    }
+    text.into()
+}
+
+impl Send {
+    /// Байты для stdin QEMU. С мультиплексором (`mux`) знак `C-a` (0x01) — его команда: в тексте
+    /// он удваивается, BREAK — `C-a b`.
+    pub fn bytes(&self, mux: bool) -> Vec<u8> {
+        match *self {
+            Send::Text(text) if mux => text.bytes().flat_map(|b| std::iter::repeat_n(b, if b == 1 { 2 } else { 1 })).collect(),
+            Send::Text(text) => text.as_bytes().to_vec(),
+            Send::Break => b"\x01b".to_vec(),
+        }
+    }
+}
+
+/// Шаги сценария по ходу вывода порта: не больше одного шага на строку, каждый — после своего
+/// условия.
+pub struct Feeder {
+    steps: &'static [Step],
+    next: usize,
+    mux: bool,
+}
+
+impl Feeder {
+    pub fn new(steps: &'static [Step]) -> Feeder {
+        Feeder { steps, next: 0, mux: needs_mux(steps) }
+    }
+
+    /// Строка порта: что подать в ответ (если условие очередного шага выполнено).
+    pub fn on_line(&mut self, line: &str, events: &[Event]) -> Option<Vec<u8>> {
+        let step = self.steps.get(self.next).filter(|s| s.after.fires(line, events))?;
+        self.next += 1;
+        Some(step.send.bytes(self.mux))
+    }
+
+    /// Незаконченная строка порта (с её начала): что подать, если очередной шаг ждёт её
+    /// (`Trigger::Typed`).
+    pub fn on_partial(&mut self, line: &str) -> Option<Vec<u8>> {
+        let step = self.steps.get(self.next).filter(|s| matches!(s.after, Trigger::Typed(part) if plain(line).contains(part)))?;
+        self.next += 1;
+        Some(step.send.bytes(self.mux))
+    }
+
+    /// Сколько шагов подано.
+    pub fn done(&self) -> usize {
+        self.next
+    }
+
+    /// Очередной шаг ждёт строку второго терминала: какую.
+    pub fn console_wait(&self) -> Option<&'static str> {
+        match self.steps.get(self.next)?.after {
+            Trigger::Console(line) => Some(line),
+            _ => None,
+        }
+    }
+
+    /// Вывод второго терминала — строками, как видит оператор: что подать в ответ.
+    pub fn on_console(&mut self, lines: &[String]) -> Option<Vec<u8>> {
+        let want = self.console_wait()?;
+        if !lines.iter().any(|l| l.trim() == want) {
+            return None;
+        }
+        let step = self.steps[self.next];
+        self.next += 1;
+        Some(step.send.bytes(self.mux))
+    }
+}
+
+/// Сценарию нужен мультиплексор знаков QEMU (есть BREAK).
+pub fn needs_mux(steps: &[Step]) -> bool {
+    steps.iter().any(|s| s.send == Send::Break)
+}
 
 /// Загрузка через UEFI: прошивка EDK2 и каталог, который QEMU отдаёт ей как диск FAT.
 #[derive(Clone, Debug)]
@@ -181,7 +333,9 @@ impl Default for Machine {
             el2: true,
             mem_mib: 512,
             append: String::new(),
-            timeout: Duration::from_secs(60),
+            // Сторож зависания, не замер: проверки init в госте идут ≈ 50 с, срок — с запасом на
+            // нагруженный хост (параллельная сборка — до ×2,5).
+            timeout: Duration::from_secs(150),
             serial: None,
             initrd: None,
             console: None,
@@ -191,7 +345,7 @@ impl Default for Machine {
             edu_pair: false,
             reboot: false,
             acpi: false,
-            serial_input: &[],
+            serial_steps: &[],
             screenshots: None,
             icount: false,
         }
@@ -221,7 +375,14 @@ impl Machine {
         } else {
             self.smp.to_string()
         };
-        let serial = self.serial.as_deref().unwrap_or("stdio");
+        // BREAK в сценарии — консоль через мультиплексор знаков (`C-a b`), иначе — прямо в stdio:
+        // без него `C-a` в выводе и вводе ничего не значит.
+        let mux = needs_mux(self.serial_steps);
+        let serial = match self.serial.as_deref() {
+            Some(s) => s,
+            None if mux => "chardev:ser0",
+            None => "stdio",
+        };
         // Отладка: `AIDCTL_QEMU_MONITOR=<сокет>` — монитор QEMU на unix-сокете (например, снимок
         // экрана `screendump` при проверке консоли на кадровом буфере). Только для одной машины:
         // параллельные QEMU матрицы делили бы один сокет.
@@ -254,6 +415,10 @@ impl Machine {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        if mux && self.serial.is_none() {
+            // `signal=off`: Ctrl+C из сценария — байт гостю, а не сигнал QEMU.
+            args.extend(["-chardev", "stdio,id=ser0,mux=on,signal=off"].map(String::from));
+        }
         if !self.reboot {
             args.push("-no-reboot".into());
         }
@@ -456,6 +621,10 @@ pub struct Outcome {
     pub killed: bool,
     pub stderr: String,
     pub spawn_error: Option<String>,
+    /// Сколько шагов сценария ввода подано (`Machine::serial_steps`).
+    pub steps_done: usize,
+    /// Вывод virtio-console после прогона (`Machine::console`; пусто — консоли нет).
+    pub console: String,
 }
 
 impl Outcome {
@@ -513,7 +682,7 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     let mut cmd = Command::new(binary());
     cmd.args(machine.args(image))
         .args(extra)
-        .stdin(if !machine.serial_input.is_empty() {
+        .stdin(if !machine.serial_steps.is_empty() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -527,19 +696,32 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
             return out;
         }
     };
-    let (tx, rx) = mpsc::channel::<String>();
+    // Строки порта; незаконченная (`Err`) — после каждого чтения, пока перевода строки нет: её
+    // ждут шаги `Trigger::Typed`.
+    let (tx, rx) = mpsc::channel::<Result<String, String>>();
     let stdout = child.stdout.take().expect("stdout piped");
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
-        while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-            let line = String::from_utf8_lossy(&buf)
-                .trim_end_matches(['\n', '\r'])
-                .to_string();
-            if tx.send(line).is_err() {
-                break;
+        let mut reader = stdout;
+        let (mut pending, mut chunk) = (Vec::new(), [0u8; 4096]);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches(['\n', '\r']).to_string();
+        loop {
+            let n = match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            pending.extend_from_slice(&chunk[..n]);
+            while let Some(i) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=i).collect();
+                if tx.send(Ok(text(&line))).is_err() {
+                    return;
+                }
             }
-            buf.clear();
+            if !pending.is_empty() && tx.send(Err(text(&pending))).is_err() {
+                return;
+            }
+        }
+        if !pending.is_empty() {
+            let _ = tx.send(Ok(text(&pending)));
         }
     });
     let mut stderr = child.stderr.take().expect("stderr piped");
@@ -553,21 +735,29 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     // Ввод порта — после запуска оболочки (раньше его некому читать); QEMU принимает его не
     // быстрее, чем FIFO PL011, так что потерь нет. stdin держится открытым до конца.
     let mut serial = child.stdin.take();
-    let mut phase = 0;
+    let mut feeder = Feeder::new(machine.serial_steps);
     let shots_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut shots: Option<std::thread::JoinHandle<()>> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => {
+            Ok(Err(partial)) => {
+                if let (Some(bytes), Some(pipe)) = (feeder.on_partial(&partial), serial.as_mut()) {
+                    use std::io::Write;
+                    let _ = pipe.write_all(&bytes).and_then(|()| pipe.flush());
+                    out.steps_done = feeder.done();
+                }
+                continue;
+            }
+            Ok(Ok(line)) => {
                 if echo {
                     println!("│ {}", printable(&line));
                 }
-                for ev in Event::parse_all(&line) {
-                    if ev.name == "done" {
-                        done_at = Some(Instant::now());
-                    }
-                    out.events.push(ev);
+                let events = Event::parse_all(&line);
+                if events.iter().any(|ev| ev.name == "done") {
+                    done_at = Some(Instant::now());
                 }
+                let input = feeder.on_line(&line, &events);
+                out.events.extend(events);
                 if let Some(s) = &machine.screenshots {
                     if shots.is_none() && line.contains(s.trigger) {
                         let (s, stop) = (s.clone(), shots_stop.clone());
@@ -576,22 +766,29 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                         shots_stop.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                if let Some(text) = machine.serial_input.get(phase)
-                    && line.contains(SERIAL_TRIGGER)
-                {
-                    if let Some(pipe) = serial.as_mut() {
-                        use std::io::Write;
-                        let _ = pipe.write_all(text.as_bytes()).and_then(|()| pipe.flush());
-                    }
-                    phase += 1;
+                if let (Some(bytes), Some(pipe)) = (input, serial.as_mut()) {
+                    use std::io::Write;
+                    let _ = pipe.write_all(&bytes).and_then(|()| pipe.flush());
                 }
+                out.steps_done = feeder.done();
                 out.lines.push(line);
+                continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Шаг ждёт ответа второго терминала: его вывод — файл, смотреть раз в такт.
+                if let (Some(_), Some((_, output)), Some(pipe)) = (feeder.console_wait(), &machine.console, serial.as_mut()) {
+                    let text = String::from_utf8_lossy(&std::fs::read(output).unwrap_or_default()).into_owned();
+                    if let Some(bytes) = feeder.on_console(&crate::run::screen_lines(&text)) {
+                        use std::io::Write;
+                        let _ = pipe.write_all(&bytes).and_then(|()| pipe.flush());
+                        out.steps_done = feeder.done();
+                    }
+                }
                 if let Ok(Some(_)) = child.try_wait() {
                     // Дочитать хвост и выйти.
-                    while let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+                    while let Ok(got) = rx.recv_timeout(Duration::from_millis(100)) {
+                        let Ok(line) = got else { continue };
                         out.events.extend(Event::parse_all(&line));
                         out.lines.push(line);
                     }
@@ -616,12 +813,105 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     }
     out.exit = child.wait().ok().and_then(|s| s.code());
     out.stderr = err_thread.join().unwrap_or_default();
+    if let Some((_, output)) = &machine.console {
+        out.console = String::from_utf8_lossy(&std::fs::read(output).unwrap_or_default()).into_owned();
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_trigger_fires_on_an_unfinished_line() {
+        const STEPS: &[Step] = &[
+            Step { after: Trigger::Typed("aid> run "), send: Send::Text("ho\t") },
+            Step { after: Trigger::Typed("+trace "), send: Send::Text("\r") },
+            Step { after: Trigger::Line("tab 0"), send: Send::Text("x") },
+        ];
+        let mut f = Feeder::new(STEPS);
+        assert_eq!(f.on_partial("\u{1b}[Jaid> ru"), None);
+        assert_eq!(f.on_partial("\u{1b}[Jaid> ru\u{1b}[Kn "), Some(b"ho\t".to_vec()));
+        // Законченная строка тоже годится; `Line` незаконченной — нет.
+        assert_eq!(f.on_line("aid> run hog emit 1 tab +trace ", &[]), Some(b"\r".to_vec()));
+        assert_eq!(f.on_partial("tab 0"), None);
+        assert_eq!(f.on_line("tab 0", &[]), Some(b"x".to_vec()));
+    }
+
+    #[test]
+    fn steps_fire_in_order_one_per_line_each_after_its_trigger() {
+        const STEPS: &[Step] = &[
+            Step::shell("run hog\n"),
+            Step { after: Trigger::Event("proc-spawn", "name", "hog"), send: Send::Text("\x03") },
+            Step { after: Trigger::Line("hog: код 130"), send: Send::Text("\x04") },
+            Step::shell("poweroff\n"),
+        ];
+        let mut f = Feeder::new(STEPS);
+        let mut feed = |line: &str| f.on_line(line, &Event::parse_all(line));
+        // Условие будущего шага раньше времени ничего не подаёт.
+        assert_eq!(feed("hog: код 130"), None);
+        assert_eq!(feed("@aid:proc-spawn pid=5 name=hog caps=3"), None);
+        assert_eq!(feed("оболочка AID — help для списка команд"), Some(b"run hog\n".to_vec()));
+        // Событие программы (`@имя`) условием ядра не служит; событие с другим значением — тоже.
+        assert_eq!(feed(r#"@aid:user name=hog text="@proc-spawn name=hog""#), None);
+        assert_eq!(feed("@aid:proc-spawn pid=5 name=mon caps=3"), None);
+        assert_eq!(feed("@aid:proc-spawn pid=5 name=hog caps=3"), Some(b"\x03".to_vec()));
+        assert_eq!(feed("оболочка AID"), None);
+        assert_eq!(feed("hog: код 130"), Some(b"\x04".to_vec()));
+        assert_eq!(feed("оболочка AID"), Some(b"poweroff\n".to_vec()));
+        assert_eq!(feed("оболочка AID"), None);
+        assert_eq!(f.done(), 4);
+    }
+
+    #[test]
+    fn plain_line_has_no_terminal_sequences() {
+        assert_eq!(plain("обычная строка"), "обычная строка");
+        // Перерисовка строки ввода, цвет, закрытие ядром незаконченного посреди слова.
+        assert_eq!(plain("aid> \r\u{1b}[Kaid> ech"), "aid> aid> ech");
+        assert_eq!(plain("\u{1b}[1;31mСамоп\u{1b}\\роверка\u{1b}[0m mem"), "Самопроверка mem");
+        assert_eq!(plain("хвост \u{1b}["), "хвост ");
+        // Условия шагов ищут текст в такой строке.
+        assert!(Trigger::Shell.fires("\u{1b}[?25hоболо\u{1b}\\чка AID — help", &[]));
+        assert!(Trigger::Line("aid> echo x").fires("\r\u{1b}[Kaid> echo x", &[]));
+    }
+
+    #[test]
+    fn console_step_waits_for_a_whole_line_of_the_second_terminal() {
+        const STEPS: &[Step] = &[Step::shell("echo один\n"), Step { after: Trigger::Console("два"), send: Send::Text("poweroff\n") }];
+        let mut f = Feeder::new(STEPS);
+        assert_eq!(f.console_wait(), None);
+        assert!(f.on_line("оболочка AID", &[]).is_some());
+        assert_eq!(f.console_wait(), Some("два"));
+        // Строка порта условием не служит; эхо набранной команды — тоже.
+        assert_eq!(f.on_line("два", &[]), None);
+        assert_eq!(f.on_console(&["aid> echo два".to_string()]), None);
+        assert_eq!(f.on_console(&["echo два".to_string(), " два ".to_string()]), Some(b"poweroff\n".to_vec()));
+        assert_eq!((f.done(), f.console_wait()), (2, None));
+    }
+
+    #[test]
+    fn break_needs_the_mux_and_ctrl_a_is_doubled_there() {
+        const PLAIN: &[Step] = &[Step::shell("a\x01b\x03\n")];
+        const SAK: &[Step] = &[Step::shell("a\x01b\x03\n"), Step { after: Trigger::Line("готов"), send: Send::Break }];
+        // Без BREAK — консоль прямо в stdio, байты как есть.
+        let mut plain = Feeder::new(PLAIN);
+        assert_eq!(plain.on_line("оболочка AID", &[]), Some(b"a\x01b\x03\n".to_vec()));
+        let m = Machine { serial_steps: PLAIN, ..Machine::default() };
+        let args = m.args(Path::new("k.img")).join(" ");
+        assert!(args.contains("-serial stdio") && !args.contains("mux=on"), "{args}");
+        // С BREAK — мультиплексор: `C-a` в тексте удвоен, BREAK — `C-a b`, Ctrl+C — байт гостю.
+        let mut sak = Feeder::new(SAK);
+        assert_eq!(sak.on_line("оболочка AID", &[]), Some(b"a\x01\x01b\x03\n".to_vec()));
+        assert_eq!(sak.on_line("готов", &[]), Some(b"\x01b".to_vec()));
+        let m = Machine { serial_steps: SAK, ..Machine::default() };
+        let args = m.args(Path::new("k.img")).join(" ");
+        assert!(args.contains("-chardev stdio,id=ser0,mux=on,signal=off") && args.contains("-serial chardev:ser0"), "{args}");
+        assert!(!args.contains("-serial stdio"), "{args}");
+        // Консоль, уведённая в файл, мультиплексором не подменяется.
+        let m = Machine { serial_steps: SAK, serial: Some("file:x".into()), ..Machine::default() };
+        assert!(!m.args(Path::new("k.img")).join(" ").contains("mux=on"));
+    }
 
     #[test]
     fn nested_user_event() {

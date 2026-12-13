@@ -15,7 +15,9 @@ use crate::mm::FrameStore;
 use crate::port::Target;
 use crate::{arch, frames, mm, sched, thread};
 
-pub const MAX_PROCESSES: usize = 8;
+/// Слотов процессов (Н9, ADR 061): init, драйверы, `tty`, оболочка, `mon`, программы из оболочки
+/// — восьми не хватало. Квоты делят их по пулам (ADR 057).
+pub const MAX_PROCESSES: usize = 32;
 /// Длина имени процесса в журнале.
 pub const NAME_MAX: usize = 16;
 
@@ -23,7 +25,8 @@ const FREE: u32 = 0;
 const ALIVE: u32 = 1;
 /// Завершается: новых потоков не запускает, оставшиеся снимаются.
 const EXITING: u32 = 2;
-/// Завершён; слот освободится с последней ссылкой.
+/// Завершён, и ссылку процесса на себя разбор уже отпустил (`publish_dead`): слот освободится с
+/// последней ссылкой держателей.
 const DEAD: u32 = 3;
 /// Разбирается: capabilities закрываются, адресное пространство снимается. Снаружи —
 /// `EXITING`: `DEAD` значит, что разбор кончен и капабилити процесса уже закрыты (иначе
@@ -412,14 +415,20 @@ static SKIPPED_NOTED: AtomicBool = AtomicBool::new(false);
 /// Новый процесс с готовым адресным пространством, привязанный к пулу `pool` (ADR 057): его
 /// квота процессов — до слота; кадры адресного пространства и объекты процесса списываются с
 /// него (`pool::of_process`). Квоты или слота нет — `None`.
-pub fn create(root: u64, asid: u16, pool: u16) -> Option<u32> {
-    crate::pool::take(pool, crate::pool::Kind::Process).ok()?;
-    let pid = take_slot(root, asid);
-    match pid {
-        Some(pid) => crate::pool::bind(crate::pool::Kind::Process, pid, pool),
-        None => crate::pool::untake(pool, crate::pool::Kind::Process),
+pub fn create(root: u64, asid: u16, pool: u16) -> Result<u32, aid_abi::Error> {
+    crate::pool::take(pool, crate::pool::Kind::Process)?;
+    let Some(pid) = take_slot(root, asid) else {
+        crate::pool::untake(pool, crate::pool::Kind::Process);
+        return Err(aid_abi::Error::NoResources);
+    };
+    crate::pool::bind(crate::pool::Kind::Process, pid, pool);
+    // Пул завершается (ADR 062): пометка могла встать между `take` и `bind`, и перебор владельцев
+    // в `pool::terminate` этот слот не застал — не создавать.
+    if crate::pool::dying(pool) {
+        free_slot(pid);
+        return Err(aid_abi::Error::BadState);
     }
-    pid
+    Ok(pid)
 }
 
 fn take_slot(root: u64, asid: u16) -> Option<u32> {
@@ -501,20 +510,55 @@ pub fn retain(pid: u32) {
 
 /// Последняя ссылка: завершённый процесс освобождает слот; так и не запущенный
 /// (никто больше не сможет дать ему поток) — разбирается, но позже, в `reap`: здесь
-/// вызывающий может держать блокировки CSpace и таблицы объектов.
+/// вызывающий может держать блокировки CSpace и таблицы объектов. Ссылка и состояние — под
+/// `Process::life`: `publish_dead` меняет их тем же шагом, и последней ссылкой здесь может
+/// оказаться только ссылка держателя, а не разбора (ADR 061).
 pub fn release(pid: u32) {
     let p = proc(pid);
-    if p.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
-        return;
-    }
-    if p.state.load(Ordering::Acquire) == DEAD {
-        // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
-        let quota = crate::pool::unbind(crate::pool::Kind::Process, pid);
-        p.state.store(FREE, Ordering::Release);
-        quota.finish();
+    let dead = {
+        let _g = p.life.lock();
+        if p.refs.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        p.state.load(Ordering::Acquire) == DEAD
+    };
+    if dead {
+        free_slot(pid);
     } else {
         ORPHANS.fetch_or(1 << pid, Ordering::AcqRel);
         crate::cap::note_pending();
+    }
+}
+
+/// Освободить слот без ссылок: владелец пула — до того, как слот снова станет свободным,
+/// квота — после (ADR 057).
+fn free_slot(pid: u32) {
+    let quota = crate::pool::unbind(crate::pool::Kind::Process, pid);
+    proc(pid).state.store(FREE, Ordering::Release);
+    quota.finish();
+}
+
+/// Конец разбора (`teardown`, `discard`): процесс мёртв для всех. Состояние DEAD и отпуск ссылки
+/// разбора на процесс (`self_ref`) — одним шагом под `Process::life` (под ней же решает
+/// `release`), цель события — под `exit_watch` (под ней новая привязка читает состояние);
+/// событие — последним. Кто узнал о смерти (`TERMINATED`, `PROCESS_INFO`) и закрыл свои
+/// дескрипторы, получает слот и квоту назад в том же вызове: их уже не держит ничто, кроме
+/// дескрипторов (ADR 061; раньше событие и DEAD шли до отпуска ссылки и строк журнала, и
+/// оболочка, запускавшая `mon` подряд, получала `NO_RESOURCES`).
+fn publish_dead(p: &Process, pid: u32, code: i64, self_ref: bool) {
+    let (watch, last) = {
+        let mut w = p.exit_watch.lock();
+        let _g = p.life.lock();
+        p.state.store(DEAD, Ordering::Release);
+        let last = self_ref && p.refs.fetch_sub(1, Ordering::AcqRel) == 1;
+        (w.take(), last)
+    };
+    if last {
+        free_slot(pid);
+    }
+    if let Some(w) = watch {
+        w.fire(aid_abi::port::TERMINATED, code as u64);
+        w.release();
     }
 }
 
@@ -602,13 +646,13 @@ fn leave(pid: u32, code: Option<i64>) {
 }
 
 /// Принудительно завершить процесс с кодом `code`: все его запущенные потоки — и
-/// готовые, и ждущие — снимаются на своих ЦП-ядрах.
-pub fn kill(pid: u32, code: i64) {
+/// готовые, и ждущие — снимаются на своих ЦП-ядрах. `false` — уже не живой.
+pub fn kill(pid: u32, code: i64) -> bool {
     let p = proc(pid);
     {
         let _g = p.life.lock();
         if !p.is_alive() {
-            return;
+            return false;
         }
         // Код — до публикации `EXITING` (как у потока, F11): `info` читает его без блокировки.
         p.exit_code.store(code, Ordering::Relaxed);
@@ -616,29 +660,95 @@ pub fn kill(pid: u32, code: i64) {
             .compare_exchange(ALIVE, EXITING, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
-            return;
+            return false;
         }
     }
-    // Поток, учтённый до перехода, но ещё не исполняемый, перебор не застанет — его снимет
-    // сам `sched::start`, увидев, что процесс уже не живой.
+    kill_threads(pid);
+    true
+}
+
+/// Снять все потоки процесса, уже `EXITING`. Поток, учтённый до перехода, но ещё не исполняемый,
+/// перебор не застанет — его снимет сам `sched::start`, увидев, что процесс уже не живой.
+fn kill_threads(pid: u32) {
     for tid in thread::live_of(pid) {
         sched::kill(tid);
+    }
+}
+
+/// Решение `PROCESS_TERMINATE` (ADR 062) под `life`: запущенный — `EXITING` (код — до публикации,
+/// как в `kill`), не запущенный (поток ни разу не стартовал) — сразу `TEARDOWN`: `add_thread` поток
+/// больше не учтёт (`THREAD_START` — `BAD_STATE`). `Some(запущен)`; `None` — уже завершается или
+/// мёртв. Действие — `terminate_end`; между ними вызывающий пишет строку журнала, так что она
+/// всегда раньше строк о завершении.
+pub fn terminate_begin(pid: u32, code: i64) -> Option<bool> {
+    let p = proc(pid);
+    let _g = p.life.lock();
+    if !p.is_alive() {
+        return None;
+    }
+    p.exit_code.store(code, Ordering::Relaxed);
+    if p.started.load(Ordering::Acquire) {
+        p.state
+            .compare_exchange(ALIVE, EXITING, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| true)
+    } else {
+        p.state.store(TEARDOWN, Ordering::SeqCst);
+        Some(false)
+    }
+}
+
+/// Завершить процесс поддерева завершаемого пула (ADR 062). Запущенный — как `kill`. Не
+/// запущенный — только `EXITING`, без разбора: его может прямо сейчас строить чужой
+/// `PROCESS_SPAWN`; поток ему больше не запустить, а разбор пройдёт с последней ссылкой
+/// (`discard` — с этим кодом). `false` — уже не живой.
+pub fn terminate_in_pool(pid: u32, code: i64) -> bool {
+    let p = proc(pid);
+    let started = {
+        let _g = p.life.lock();
+        if !p.is_alive() {
+            return false;
+        }
+        p.exit_code.store(code, Ordering::Relaxed);
+        p.state.store(EXITING, Ordering::SeqCst);
+        p.started.load(Ordering::Acquire)
+    };
+    if started {
+        kill_threads(pid);
+    }
+    true
+}
+
+/// Действие `PROCESS_TERMINATE` после `terminate_begin`: запущенному — снять потоки (разбор —
+/// после ухода последнего), не запущенному — разбор здесь же. Вызывающий держит capability на
+/// процесс (ссылку): слот не освободится посреди разбора.
+pub fn terminate_end(pid: u32, code: i64, started: bool) {
+    if started {
+        kill_threads(pid);
+    } else {
+        finish(pid, code, false);
     }
 }
 
 /// Последний поток ушёл: закрыть все capabilities процесса, разобрать адресное
 /// пространство и сообщить о завершении.
 fn teardown(pid: u32) {
+    finish(pid, proc(pid).exit_code(), true);
+}
+
+/// Разбор процесса без потоков: после ухода последнего (`teardown`, `self_ref` — отпустить ссылку
+/// процесса на себя) или так и не запущенного по `PROCESS_TERMINATE` (`terminate`, своей ссылки у
+/// него нет). Состояние уже `TEARDOWN` (записано под `Process::life`).
+fn finish(pid: u32, code: i64, self_ref: bool) {
     let p = proc(pid);
-    // `TEARDOWN` уже записал `leave` под `Process::life`; повтор — на случай будущих
-    // вызывающих, разбору он не вредит.
+    // `TEARDOWN` уже записан под `Process::life`; повтор — на случай будущих вызывающих,
+    // разбору он не вредит.
     p.state.store(TEARDOWN, Ordering::SeqCst);
     p.generation.fetch_add(1, Ordering::Release);
     let closed = p.cspace.lock().clear(&mut *OBJECTS.lock());
     // Разбор доменов DMA и линий, чью последнюю ссылку держал процесс (MDI-12), — до события
     // о завершении: супервизор, узнав о нём, сразу берёт устройство снова.
     crate::user::settle_teardowns();
-    let code = p.exit_code();
     crate::excmsg::forget_process(pid);
     // Регионы — первыми: их кадры принадлежат объектам памяти, не процессу.
     wait_aspace_users(p);
@@ -647,11 +757,26 @@ fn teardown(pid: u32) {
     // Объекты памяти, чьи последние ссылки держал процесс, — разобраны до события о выходе:
     // наблюдатель видит деньги пула уже возвращёнными (ADR 057).
     crate::vm::settle();
-    // Разбор кончен: снаружи процесс мёртв, его capabilities закрыты.
-    p.state.store(DEAD, Ordering::Release);
-    exited(p, code);
+    // Строки о завершении — пока слот занят: новый процесс в нём их не обгонит (aidctl сверяет
+    // запуск и завершение по номеру процесса).
     crate::user::on_process_exit(pid, code, closed, leaked);
-    release(pid);
+    // Разбор кончен: снаружи процесс мёртв, его capabilities закрыты, ссылка разбора отпущена.
+    publish_dead(p, pid, code, self_ref);
+    exit_pause();
+}
+
+/// Проверка порядка (отладочное ядро, `aid.exit_pause=<мкс>`): после `publish_dead` наблюдателю
+/// смерти процесса ждать нечего — пауза здесь растянула бы окно любого шага, перенесённого за
+/// событие (так поймана бы и гонка ADR 061 без строк журнала в окне).
+fn exit_pause() {
+    let us = crate::bootargs::exit_pause_us();
+    if us == 0 {
+        return;
+    }
+    let until = crate::timer::now_ns().saturating_add(u64::from(us) * 1_000);
+    while crate::timer::now_ns() < until {
+        core::hint::spin_loop();
+    }
 }
 
 /// Разобрать адресное пространство: кадры страниц и таблиц — в пул, ASID — из TLB всех
@@ -727,11 +852,11 @@ pub fn discard(pid: u32) {
     wait_aspace_users(p);
     crate::vm::release_process(pid);
     free_aspace(pid);
-    exited(p, 0);
+    // Ссылок нет (сирота или так и не названный никому), своей на себя у него тоже нет. Код —
+    // записанный завершением пула (ADR 062), иначе 0.
+    publish_dead(p, pid, p.exit_code(), false);
     p.refs.store(0, Ordering::Relaxed);
-    let quota = crate::pool::unbind(crate::pool::Kind::Process, pid);
-    p.state.store(FREE, Ordering::Release);
-    quota.finish();
+    free_slot(pid);
 }
 
 /// Самопроверка (группа `ports`): держатель устаревшего `Ident` прибавил `aspace_users` в
@@ -743,13 +868,13 @@ pub fn selftest() -> Result<(), &'static str> {
     if live() != 0 {
         return Err("таблица процессов не пуста");
     }
-    let old = create(0, 0, crate::pool::NONE).ok_or("процесс не создан")?;
+    let old = create(0, 0, crate::pool::NONE).map_err(|_| "процесс не создан")?;
     let stale = Ident::of(old);
     discard(old);
     let p = proc(old);
     // Запоздалый держатель: прибавка — до пересоздания слота…
     p.aspace_users.fetch_add(1, Ordering::SeqCst);
-    let new = create(0, 0, crate::pool::NONE);
+    let new = create(0, 0, crate::pool::NONE).ok();
     // …проверка — после: процесс в слоте жив, но поколение уже чужое — отказ.
     let refused = p.accepts_caps() && !stale.current();
     unpin_aspace(old);
@@ -770,24 +895,16 @@ pub fn selftest() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Процесс `p` кончился: событие его цели — с кодом `code`.
-fn exited(p: &Process, code: i64) {
-    let watch = p.exit_watch.lock().take();
-    if let Some(w) = watch {
-        w.fire(aid_abi::port::TERMINATED, code as u64);
-        w.release();
-    }
-}
-
 /// Цель события о завершении процесса `pid` (`None` — снять); прежняя — в ответе (её
-/// отпускает вызывающий). Процесс уже разбирается или мёртв — событие сразу, и новая цель
-/// не хранится.
+/// отпускает вызывающий). Процесс уже мёртв — событие сразу, и новая цель не хранится; ещё
+/// разбирается — хранится до `publish_dead`.
 pub fn watch_exit(pid: u32, target: Option<Target>) -> Result<Option<Target>, aid_abi::Error> {
     let p = get(pid).ok_or(aid_abi::Error::BadState)?;
     let mut w = p.exit_watch.lock();
     let old = core::mem::replace(&mut *w, target);
-    // Разбирается или разобран: его событие уже отдано (или вот-вот отдано без этой цели).
-    let now = if matches!(p.state.load(Ordering::Acquire), ALIVE | EXITING) {
+    // Живой или ещё разбирается — цель хранится, событие пошлёт `publish_dead` (DEAD он ставит
+    // под этой же блокировкой); мёртв — событие отдано без этой цели, послать сразу.
+    let now = if matches!(p.state.load(Ordering::Acquire), ALIVE | EXITING | TEARDOWN) {
         None
     } else {
         w.take()

@@ -112,7 +112,7 @@ fn to_abi(e: PoolError) -> Error {
         PoolError::LimitExceeded(_) => Error::NoMemory,
         PoolError::QuotaExceeded(_) | PoolError::TooManyPools => Error::NoResources,
         PoolError::InvalidArgs => Error::InvalidArgs,
-        PoolError::NoSuchPool => Error::BadState,
+        PoolError::NoSuchPool | PoolError::Dying => Error::BadState,
     }
 }
 
@@ -182,8 +182,37 @@ pub fn take(pool: u16, kind: Kind) -> Result<(), Error> {
         return Ok(());
     }
     frames::with_pools(|p| {
+        // Поддерево завершается (ADR 062): новых процессов в нём нет — `BAD_STATE`.
+        if kind == Kind::Process && p.dying(pool) {
+            return Err(aid_mm::pool::PoolError::Dying);
+        }
         p.charge_obj(pool, kind as usize)?;
         p.retain(pool)
+    })
+    .map_err(to_abi)
+}
+
+/// Пул `pool` или его предок завершается (ADR 062).
+pub fn dying(pool: u16) -> bool {
+    pool != NONE && frames::with_pools(|p| p.dying(pool))
+}
+
+/// Завершить пул (`PROCESS_TERMINATE` по пулу, ADR 062): пометить навсегда — в поддереве больше
+/// не будет процессов и дочерних пулов — и вернуть маску процессов поддерева. Пометка и перебор
+/// владельцев — под блокировкой учёта: процесс, привязанный до неё, — в маске, а привязанный после
+/// откатит сам `process::create` (повторная проверка `dying` после `bind`).
+pub fn terminate(id: u16) -> Result<u32, Error> {
+    const _: () = assert!(crate::process::MAX_PROCESSES <= 32, "маска процессов — u32");
+    frames::with_pools(|p| {
+        p.mark_dying(id)?;
+        let mut mask = 0u32;
+        for pid in 0..crate::process::MAX_PROCESSES as u32 {
+            let owner = of_process(pid);
+            if owner != NONE && p.in_subtree(owner, id) {
+                mask |= 1 << pid;
+            }
+        }
+        Ok(mask)
     })
     .map_err(to_abi)
 }

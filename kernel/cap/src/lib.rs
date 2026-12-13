@@ -61,6 +61,11 @@ impl Rights {
         Rights(self.0 | other.0)
     }
 
+    /// Права без битов `other`.
+    pub const fn without(self, other: Rights) -> Rights {
+        Rights(self.0 & !other.0)
+    }
+
     /// Права копии по маске из ABI: `SAME` — без изменений, иначе пересечение.
     pub const fn narrow(self, mask: u32) -> Option<Rights> {
         if mask == r::SAME {
@@ -201,6 +206,14 @@ impl Cap {
 
     pub const fn is_null(&self) -> bool {
         matches!(self.obj.kind, ObjKind::Null)
+    }
+
+    /// Запечатанная копия (ADR 061): без `TRANSFER` — получатель не передаст её дальше.
+    pub const fn sealed(self) -> Cap {
+        Cap {
+            rights: self.rights.without(Rights::TRANSFER),
+            ..self
+        }
     }
 
     pub const fn granted(&self) -> Granted {
@@ -493,6 +506,19 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
         Handle(((tag & Self::GENERATION) << Self::INDEX_BITS) | i as u32)
     }
 
+    /// Дескриптор действующей capability в слоте `i` (перечисление своих дескрипторов,
+    /// `HANDLE_LIST`); пустой, скрытый или вне таблицы — `None`. Отзыв не сверяется (это дело
+    /// `inspect`). `i` — курсор от программы: маска, как у индекса дескриптора (AUD-05) — за
+    /// таблицей и спекулятивно читается слот 0.
+    pub fn handle_at(&self, i: usize) -> Option<Handle> {
+        if i >= N {
+            return None;
+        }
+        let i = G::clamp(i, N);
+        let slot = &self.slots[i];
+        (i != 0 && !slot.cap.is_null() && slot.tag & Self::HIDDEN == 0).then(|| Self::handle(i, slot.tag))
+    }
+
     /// Занять свободный слот; ссылку на объект вызывающий уже учёл.
     fn place(&mut self, cap: Cap) -> Result<usize, CapError> {
         if self.closed {
@@ -770,18 +796,20 @@ impl<const N: usize, G: IndexGuard> CSpace<N, G> {
 }
 
 /// Передать capability в другую CSpace (нужно TRANSFER). Ссылка на объект переезжает
-/// вместе с ней; если в приёмнике нет места, capability остаётся у отправителя.
+/// вместе с ней; если в приёмнике нет места, capability остаётся у отправителя. `seal` —
+/// приходит запечатанной (`Cap::sealed`, без TRANSFER; ADR 061).
 pub fn transfer<const A: usize, const B: usize, G: IndexGuard, H: IndexGuard>(
     from: &mut CSpace<A, G>,
     h: Handle,
     to: &mut CSpace<B, H>,
     objs: &mut impl Objects,
+    seal: bool,
 ) -> Result<Handle, CapError> {
     let cap = from.resolve(h, objs)?;
     if !cap.rights.contains(Rights::TRANSFER) {
         return Err(CapError::AccessDenied);
     }
-    let new = to.insert(cap)?;
+    let new = to.insert(if seal { cap.sealed() } else { cap })?;
     let i = from.index(h)?;
     from.take_slot(i);
     Ok(new)
@@ -1285,10 +1313,10 @@ mod tests {
         let h = o.grant(&mut a, LOG, Rights::TRANSFER);
         let k = o.grant(&mut a, CLOCK, Rights::READ);
         assert_eq!(
-            transfer(&mut a, k, &mut b, &mut o),
+            transfer(&mut a, k, &mut b, &mut o, false),
             Err(CapError::AccessDenied)
         );
-        let moved = transfer(&mut a, h, &mut b, &mut o).unwrap();
+        let moved = transfer(&mut a, h, &mut b, &mut o, false).unwrap();
         assert_eq!(
             a.get(h),
             Err(CapError::InvalidHandle),
@@ -1297,8 +1325,38 @@ mod tests {
         assert_eq!(b.get(moved).unwrap().obj, LOG);
         assert_eq!(o.log_refs(), 1, "ссылка переехала, а не размножилась");
         let h2 = o.grant(&mut a, LOG, Rights::TRANSFER);
-        assert_eq!(transfer(&mut a, h2, &mut b, &mut o), Err(CapError::Full));
+        assert_eq!(transfer(&mut a, h2, &mut b, &mut o, false), Err(CapError::Full));
         assert!(a.get(h2).is_ok(), "при нехватке места capability остаётся");
+    }
+
+    #[test]
+    fn sealed_transfer_arrives_without_transfer_right() {
+        let mut o = Objs::default();
+        let (mut a, mut b, mut c) = (CSpace::<4>::new(), CSpace::<4>::new(), CSpace::<4>::new());
+        let rights = Rights::READ.union(Rights::DUPLICATE).union(Rights::TRANSFER);
+        let h = o.grant(&mut a, LOG, rights);
+        let moved = transfer(&mut a, h, &mut b, &mut o, true).unwrap();
+        let got = b.get(moved).unwrap();
+        assert_eq!(got.obj, LOG);
+        assert_eq!(
+            got.rights,
+            Rights::READ.union(Rights::DUPLICATE),
+            "запечатана: без TRANSFER, остальное — как было"
+        );
+        assert_eq!(
+            transfer(&mut b, moved, &mut c, &mut o, false),
+            Err(CapError::AccessDenied),
+            "запечатанную дальше не передать"
+        );
+        let k = o.grant(&mut a, CLOCK, rights);
+        let open = transfer(&mut a, k, &mut b, &mut o, false).unwrap();
+        assert_eq!(b.get(open).unwrap().rights, rights, "без печати права те же");
+        assert_eq!(
+            Cap::new(LOG, Rights::ALL).sealed().rights,
+            Rights::from_bits(r::ALL & !r::TRANSFER).unwrap()
+        );
+        assert_eq!(Cap::new(LOG, Rights::READ).sealed().rights, Rights::READ, "печать прав не добавляет");
+        assert!(!Rights::ALL.without(Rights::READ).contains(Rights::READ));
     }
 
     #[test]
@@ -1315,6 +1373,24 @@ mod tests {
             1,
             "ссылка ушла вместе с capability, не отпущена"
         );
+    }
+
+    #[test]
+    fn handle_at_lists_live_slots_only() {
+        let (mut cs, mut o) = (CSpace::<8>::new(), Objs::default());
+        assert_eq!(cs.handle_at(0), None, "слот 0 не выдаётся");
+        let a = o.grant(&mut cs, LOG, Rights::TRANSFER);
+        let b = o.grant(&mut cs, CLOCK, Rights::READ);
+        let found: Vec<Handle> = (0..8).filter_map(|i| cs.handle_at(i)).collect();
+        assert_eq!(found, [a, b]);
+        cs.close(b, &mut o).unwrap();
+        let c = o.grant(&mut cs, CLOCK, Rights::READ);
+        assert_ne!(c, b, "новое поколение");
+        assert!((0..8).filter_map(|i| cs.handle_at(i)).any(|h| h == c));
+        cs.hide(a, Rights::TRANSFER, &mut o).unwrap();
+        assert!(!(0..8).filter_map(|i| cs.handle_at(i)).any(|h| h == a), "скрытая не видна");
+        assert_eq!(cs.handle_at(8), None);
+        assert_eq!(cs.handle_at(usize::MAX), None);
     }
 
     #[test]
@@ -1433,7 +1509,7 @@ mod tests {
         assert!(cs.is_closed());
         assert_eq!(cs.insert(Cap::new(LOG, Rights::ALL)), Err(CapError::Closed));
         assert_eq!(cs.insert_hidden(Cap::new(LOG, Rights::ALL)), Err(CapError::Closed));
-        assert_eq!(transfer(&mut other, src, &mut cs, &mut o), Err(CapError::Closed));
+        assert_eq!(transfer(&mut other, src, &mut cs, &mut o, false), Err(CapError::Closed));
         assert_eq!(other.get(src).unwrap().obj, CLOCK, "отказ переноса оставил её у отправителя");
         assert_eq!(cs.count(), 0);
         assert!(cs.reopen(), "пустую открывает новый процесс");

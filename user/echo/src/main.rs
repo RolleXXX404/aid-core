@@ -40,6 +40,22 @@ const LABEL_FLOOD: u32 = 0xffff_0008;
 /// Одна строка журнала во всю длину сырым `DEBUG_WRITE` (ADR 059): ответ x1 — статус. Так init
 /// видит бюджет нового процесса в слоте, где прежний echo бюджет исчерпал.
 const LABEL_LOG_ONCE: u32 = 0xffff_0009;
+/// Вернуть свои аргументы из стартового сообщения (ADR 061): x1 — длина, x2–x7 — первые 48 байт.
+const LABEL_ARGS: u32 = 0xffff_000a;
+/// Права своих capabilities (печать, ADR 061): x1 запроса — дескриптор или 0. Для 0 — пришедшие
+/// в стартовом сообщении: ответ x1 — сколько их, x2–x7 — права первых шести по порядку
+/// (`HANDLE_INSPECT`; отказ — `u64::MAX`); для дескриптора — x1 — статус `HANDLE_INSPECT`, x2 —
+/// вид, x3 — права.
+const LABEL_RIGHTS: u32 = 0xffff_000b;
+/// Ответить и крутиться в EL0 без системных вызовов (Э3, ADR 062): такой процесс завершит только
+/// `PROCESS_TERMINATE` — поток не ждёт в ядре и сам не выйдет.
+const LABEL_SPIN: u32 = 0xffff_000c;
+/// Завершить себя `PROCESS_TERMINATE` по своей capability: x1 запроса — её дескриптор, x2 — код.
+/// Удалось — потоки снимаются, ответа нет; нет — ответ x1 — статус.
+const LABEL_TERMINATE_SELF: u32 = 0xffff_000d;
+/// Роли записей стартового сообщения (ADR 063): ответ x1 — сколько записей, x2 — роли словом
+/// (`role::with` по порядку записей), x3 — виды первых четырёх записей по 16 бит.
+const LABEL_ROLES: u32 = 0xffff_000e;
 /// Попыток после первого отказа (повтор без пополнения бюджета не возвращает).
 const FLOOD_REFUSALS: u64 = 8;
 /// Вызовов не больше: без бюджета флуд кончится здесь.
@@ -166,6 +182,48 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 line[..7].copy_from_slice(b"@probe ");
                 let st = syscall(sys::DEBUG_WRITE, [log, line.as_ptr() as u64, line.len() as u64, 0])[0];
                 r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_LOG_ONCE + 1, 1, [st, 0, 0, 0, 0, 0, 0]);
+            }
+            LABEL_ARGS => {
+                let a = info.args();
+                let mut w = [a.len() as u64, 0, 0, 0, 0, 0, 0];
+                for (i, b) in a.iter().take(48).enumerate() {
+                    w[1 + i / 8] |= u64::from(*b) << (8 * (i % 8));
+                }
+                r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_ARGS + 1, 7, w);
+            }
+            LABEL_RIGHTS => {
+                let mut w = [0u64; 7];
+                if r.w[0] == 0 {
+                    w[0] = info.count as u64;
+                    for (i, c) in info.caps[..info.count].iter().take(6).enumerate() {
+                        let [st, _, rights, _] = syscall(sys::HANDLE_INSPECT, [u64::from(c.handle), 0, 0, 0]);
+                        w[1 + i] = if st == 0 { rights } else { u64::MAX };
+                    }
+                } else {
+                    let [st, kind, rights, _] = syscall(sys::HANDLE_INSPECT, [r.w[0], 0, 0, 0]);
+                    w[..3].copy_from_slice(&[st, kind, rights]);
+                }
+                r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_RIGHTS + 1, 7, w);
+            }
+            LABEL_ROLES => {
+                let caps = &info.caps[..info.count];
+                let roles = caps.iter().enumerate().fold(0u32, |w, (i, c)| aid_abi::role::with(w, i, c.role));
+                let kinds = caps.iter().take(4).enumerate().fold(0u64, |w, (i, c)| w | u64::from(c.kind) << (16 * i));
+                r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_ROLES + 1, 3, [info.count as u64, u64::from(roles), kinds, 0, 0, 0, 0]);
+            }
+            LABEL_SPIN => {
+                ipc(sys::IPC_REPLY, 0, LABEL_SPIN + 1, 0, [0; 7]);
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
+            LABEL_TERMINATE_SELF => {
+                let st = syscall(sys::PROCESS_TERMINATE, [r.w[0], r.w[1], 0, 0])[0];
+                if st == 0 {
+                    // Код процесса уже записан вызовом; этот — не в счёт.
+                    exit(0);
+                }
+                r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_TERMINATE_SELF + 1, 1, [st, 0, 0, 0, 0, 0, 0]);
             }
             LABEL_WAIT => {
                 let st = syscall(

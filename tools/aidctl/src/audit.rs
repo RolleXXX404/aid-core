@@ -7,7 +7,7 @@ use crate::report::Report;
 use crate::util;
 
 /// Крейты ядра; `false` — unsafe запрещён.
-const CRATES: [(&str, bool); 17] = [
+const CRATES: [(&str, bool); 18] = [
     ("kernel/nucleus", true),
     ("kernel/fdt", true),
     // Привязки UEFI и переход в ядро — весь unsafe загрузчика в его модуле `uefi`.
@@ -26,6 +26,8 @@ const CRATES: [(&str, bool); 17] = [
     ("kernel/bootpkg", false),
     ("kernel/trace", false),
     ("kernel/diag", false),
+    // Терминал EL0: разбор недоверенного ввода и вывода (ADR 047, 062).
+    ("user/term", false),
 ];
 /// Модули ядра, которым unsafe разрешён (раздел 15.4: arch, кадры и таблицы страниц,
 /// переключение контекста, MMIO, ячейки и блокировки; остальное — пока не вынесено за

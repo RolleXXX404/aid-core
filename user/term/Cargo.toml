@@ -1,6 +1,6 @@
 [package]
 name = "aid-term"
-description = "AID: дисциплина строки терминала для драйверов консоли EL0 — правка строки, CRLF, escape-последовательности, фильтр вывода (ADR 047)"
+description = "AID: терминал в EL0 — редактор строки, декодер клавиш, фильтр вывода ANSI с моделью колонки (ADR 047, 062)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,11 @@ publish.workspace = true
 
 [lib]
 bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+# Зеркало защиты строк журнала ядра (`Guard`): тот же код, что в `CONSOLE_WRITE`.
+aid-fbcon = { path = "../../kernel/fbcon" }
 
 [dev-dependencies]
 aid-mutfuzz = { path = "../../tools/mutfuzz" }

@@ -5,8 +5,10 @@
 //! рядом), обрезка, удаление, вставка, повтор куска. Разборщик не должен паниковать ни на одном
 //! входе: паника ловится, вход сохраняется в `target/mutfuzz/<имя>-<итерация>.bin`, тест падает
 //! с зерном и итерацией. `AID_MUTFUZZ_ITERS` — больше итераций (долгий прогон), `AID_MUTFUZZ_SEED`
-//! — другое зерно.
+//! — другое зерно, `AID_MUTFUZZ_INPUT=<файл>` — повтор сохранённого входа: фаззер, чьё имя стоит в
+//! имени файла, проверяет только его (паника `check` видна как есть).
 
+use std::ffi::OsString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
@@ -134,11 +136,23 @@ fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
+/// Файл сохранённого входа для фаззера `name`: `<имя>-<итерация>.bin` (имя другого фаззера —
+/// не его вход).
+fn replay_path(name: &str, input: Option<OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(input?);
+    let iter = path.file_name()?.to_str()?.strip_prefix(name)?.strip_prefix('-')?.strip_suffix(".bin")?;
+    (!iter.is_empty() && iter.bytes().all(|b| b.is_ascii_digit())).then_some(path)
+}
+
 /// Прогнать `iters` мутированных входов (из `seeds` по кругу) через `check`; `prepare` правит
 /// мутированный вход перед разбором (пересчитать контрольную сумму — иначе разбор отбросит почти
 /// всё на первой проверке). Паника `check` — провал теста: вход сохраняется для повтора.
 pub fn run(name: &str, seeds: &[Vec<u8>], iters: usize, prepare: impl Fn(&mut Rng, &mut Vec<u8>), check: impl Fn(&[u8])) {
     assert!(!seeds.is_empty(), "{name}: нет исходных входов");
+    if let Some(path) = replay_path(name, std::env::var_os("AID_MUTFUZZ_INPUT")) {
+        let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{name}: вход {}: {e}", path.display()));
+        return check(&data);
+    }
     let iters = env_u64("AID_MUTFUZZ_ITERS").map_or(iters, |n| n as usize);
     let seed = env_u64("AID_MUTFUZZ_SEED").unwrap_or(0x41_49_44_5f_46_55_5a_5a);
     let mut rng = Rng::new(seed ^ name.bytes().fold(0u64, |h, b| h.rotate_left(5) ^ u64::from(b)));
@@ -196,6 +210,18 @@ mod tests {
         let mut empty = Vec::new();
         mutate_once(&mut r, &mut empty);
         assert_eq!(empty.len(), 1);
+    }
+
+    #[test]
+    fn replay_takes_only_own_saved_input() {
+        let path = |name: &str, file: &str| replay_path(name, Some(OsString::from(file)));
+        assert_eq!(path("term-ansi", "target/mutfuzz/term-ansi-240.bin"), Some(PathBuf::from("target/mutfuzz/term-ansi-240.bin")));
+        // Имя — начало чужого имени, не тот вид файла, без переменной.
+        assert_eq!(path("term", "target/mutfuzz/term-ansi-240.bin"), None);
+        assert_eq!(path("term-ansi", "term-ansi-.bin"), None);
+        assert_eq!(path("term-ansi", "term-ansi-240.txt"), None);
+        assert_eq!(path("term-ansi", "term-keys-3.bin"), None);
+        assert_eq!(replay_path("term-ansi", None), None);
     }
 
     #[test]

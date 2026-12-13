@@ -5,8 +5,9 @@
 //! спекулятивной непривилегированной загрузки на всех ЦП-ядрах — проверить его в QEMU, где
 //! нет затронутых моделей), `aid.pci_rid_mask=0x…` (только отладочное ядро: маска RID поверх
 //! `iommu-map-mask` и `msi-map-mask` из DT — функции PCI с общим StreamID и DeviceID в QEMU).
-//! Отладочное ядро ещё: `aid.spi_alias=<k>` (устройству k — SPI устройства k − 1, AUD2-01) и
-//! `aid.smp_delay=<i>` (вход ЦП-ядра i позже срока ожидания, AUD2-03).
+//! Отладочное ядро ещё: `aid.spi_alias=<k>` (устройству k — SPI устройства k − 1, AUD2-01),
+//! `aid.smp_delay=<i>` (вход ЦП-ядра i позже срока ожидания, AUD2-03) и `aid.exit_pause=<мкс>`
+//! (пауза в конце разбора процесса после публикации его смерти, ADR 061).
 //! Журнал ядра: `aid.klog=<КиБ>` (кольцо `LOG_READ`, ADR 060; 16 … 16384, по умолчанию 256).
 //! Аварийная сводка: `aid.dump=sys,cpu,mem,obj,proc,thread,pool,irq,dev|all|off` (по умолчанию
 //! all). Самопроверки сводки: `diagbusy`, `diagabort`. Сторож пользовательской среды:
@@ -100,6 +101,10 @@ static SPI_ALIAS: AtomicU32 = AtomicU32::new(0);
 /// `aid.smp_delay=<i>` (отладочное ядро, AUD2-03): ЦП-ядро с номером `i` входит на 1,5 с позже
 /// срока ожидания (0 — не задан: загрузочное ЦП-ядро не задерживается).
 static SMP_DELAY: AtomicU32 = AtomicU32::new(0);
+/// `aid.exit_pause=<мкс>` (отладочное ядро, ADR 061): разбор процесса после `publish_dead` ждёт
+/// столько (0 — не ждёт). Всё, на что опирается наблюдатель смерти процесса, сделано до этой
+/// точки — пауза растягивает окно, если порядок нарушат (проверка init `exit_release_test`).
+static EXIT_PAUSE_US: AtomicU32 = AtomicU32::new(0);
 /// `aid.pause=<с>`: пауза перед перезагрузкой или выключением (0 — без неё).
 static PAUSE_S: AtomicU32 = AtomicU32::new(0);
 /// `aid.qr=1`: в конце работы журнал — QR-кодами на экране (ADR 049).
@@ -205,6 +210,10 @@ pub fn parse(args: &str) {
                 Ok(i) => SMP_DELAY.store(i, Ordering::Relaxed),
                 Err(_) => kprintln!("Предупреждение: aid.smp_delay «{value}» — не номер ЦП-ядра"),
             },
+            "aid.exit_pause" if cfg!(debug_assertions) => match value.parse::<u32>() {
+                Ok(us) => EXIT_PAUSE_US.store(us.min(1_000_000), Ordering::Relaxed),
+                Err(_) => kprintln!("Предупреждение: aid.exit_pause «{value}» — не число микросекунд"),
+            },
             "aid.qr" => QR_LOG.store(u32::from(value == "1"), Ordering::Relaxed),
             "aid.dump" => {
                 let mut mask = 0u32;
@@ -282,6 +291,11 @@ pub fn pci_rid_mask() -> Option<u32> {
 /// совпадение линий, как в DT с двумя узлами на одном SPI (AUD2-01).
 pub fn spi_alias() -> Option<usize> {
     Some(SPI_ALIAS.load(Ordering::Relaxed) as usize).filter(|&k| k != 0)
+}
+
+/// `aid.exit_pause=<мкс>` (отладочное ядро): пауза разбора процесса после `publish_dead`.
+pub fn exit_pause_us() -> u32 {
+    EXIT_PAUSE_US.load(Ordering::Relaxed)
 }
 
 /// `aid.smp_delay=<i>` (отладочное ядро): ЦП-ядро, которому опоздать со входом.

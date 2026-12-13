@@ -234,8 +234,10 @@ fn render_survives_mutated_text() {
         let (w, h) = (s.cols * W, s.rows * H);
         let text = String::from_utf8_lossy(data);
         let mut put = |x: u32, y: u32, _on: bool| assert!(x < w && y < h, "пиксель ({x}, {y}) за экраном");
-        let mut term = Term::default();
-        term.quiet = data.first().is_some_and(|b| b & 1 != 0);
+        let mut term = Term {
+            quiet: data.first().is_some_and(|b| b & 1 != 0),
+            ..Term::default()
+        };
         for (i, piece) in text.split_inclusive(['\n', '\u{1b}']).enumerate() {
             if i % 2 == 0 {
                 write(s, &mut term, piece, &mut put);

@@ -90,7 +90,12 @@ const MEMOBJ_RIGHTS: Rights = ROOT_RIGHTS
     .union(Rights::MANAGE);
 /// Права capability пула: тратить (`pool::ALLOC` = WRITE), вырезать дочерние и привязывать
 /// давление (`pool::CHILD` = MANAGE), сведения (INSPECT в `ROOT_RIGHTS`).
-const POOL_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::WRITE).union(Rights::MANAGE);
+/// Права пула: выделять, вырезать дочерние, сведения, а с ADR 062 — завершить поддерево
+/// (`PROCESS_TERMINATE`; программе init отдаёт её пул без TERMINATE).
+const POOL_RIGHTS: Rights = ROOT_RIGHTS
+    .union(Rights::WRITE)
+    .union(Rights::MANAGE)
+    .union(Rights::TERMINATE);
 /// Права capability конца канала.
 const CHANNEL_RIGHTS: Rights = ROOT_RIGHTS
     .union(Rights::READ)
@@ -302,7 +307,7 @@ pub fn run_init(initrd: Option<(u64, u64)>, exit: fn(i64) -> !) -> ! {
         }
     };
     let Some(pid) =
-        process::asid_alloc().and_then(|asid| process::create(mapper.root, asid, root))
+        process::asid_alloc().and_then(|asid| process::create(mapper.root, asid, root).ok())
     else {
         kprintln!("init: нет слота процесса");
         exit(-4);
@@ -398,6 +403,13 @@ pub fn features() -> u64 {
         | features::DIAG
         | features::KLOG
         | features::WATCHDOG
+        | features::HANDLE_LIST
+        | features::SEAL
+        | features::TERMINATE
+        | features::CONSOLE_REDRAW
+        | features::CHANNEL_WRITABLE
+        | features::CONSOLE_QUIET
+        | features::BOOTPKG_LIST
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -432,20 +444,25 @@ fn power(pid: u32, h: u64, op: u64) -> Result<[u64; 4], Error> {
 }
 
 /// Вывод драйвера консоли (`CONSOLE_WRITE`, ADR 054): только в UART консоли и только по его
-/// `Mmio` с WRITE; байты копируются из памяти программы один раз. x3 ← байт, вставленных
-/// защитой строк журнала (ADR 059).
+/// `Mmio` с WRITE; байты копируются из памяти программы один раз. x1 ← передано, x2 ← печатей
+/// ядра в порт с прошлого куска (ADR 062), x3 ← байт, вставленных защитой строк журнала
+/// (ADR 059). Флаги — x3: `console::QUIET` (кусок — только если ядро не печатало); пустой кусок —
+/// проба (только x2).
 fn console_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
-    use aid_abi::console::WRITE_MAX;
+    use aid_abi::console::{QUIET, WRITE_MAX};
     let mmio = lookup(pid, a[0], ObjKind::Mmio, Rights::WRITE)?;
     let e = crate::dev::info(mmio.obj.id).ok_or(Error::NotFound)?;
     if e.dev.kind != aid_abi::device::UART_PL011 {
         return Err(Error::NotSupported);
     }
     let len = usize::try_from(a[2]).ok().filter(|&l| l <= WRITE_MAX).ok_or(Error::InvalidArgs)?;
+    if a[3] & !QUIET != 0 {
+        return Err(Error::InvalidArgs);
+    }
     let mut buf = [0u8; WRITE_MAX];
     read_user(pid, a[1], &mut buf[..len])?;
-    let (sent, added) = crate::console::el0_write(&buf[..len]);
-    Ok([sent as u64, 0, added as u64, 0])
+    let (sent, added, lines) = crate::console::el0_write(&buf[..len], a[3] & QUIET != 0);
+    Ok([sent as u64, u64::from(lines), added as u64, 0])
 }
 
 /// Буферы трассировки (`TRACE_INFO`, ADR 053): новый дескриптор объекта буфера — только для
@@ -850,6 +867,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::HANDLE_DUP => handle_mint(pid, a[0], a[1], 0, 0),
         sys::HANDLE_MINT => handle_mint(pid, a[0], a[1], a[2], a[3]),
         sys::HANDLE_INSPECT => handle_inspect(pid, a[0]),
+        sys::HANDLE_LIST => handle_list(pid, a[0], a[1], a[2]),
         sys::REVOKER_CREATE => revoker_create(pid),
         sys::REVOKE => revoke(pid, a[0]),
         sys::TOPOLOGY_INFO => lookup(pid, a[0], ObjKind::Topology, Rights::READ).map(|_| {
@@ -950,8 +968,9 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|c| crate::dev::region(c.obj.id, a[1]))
             .map(|(base, size)| [base, size, 0, 0]),
         sys::PROCESS_CREATE => process_create(pid, a),
-        sys::HANDLE_GIVE => handle_give(pid, a[0], a[1], false).map(|(v, _)| v),
+        sys::HANDLE_GIVE => handle_give(pid, a[0], a[1], a[2], false).map(|(v, _)| v),
         sys::BOOTPKG_READ => bootpkg_read(pid, a),
+        sys::BOOTPKG_LIST => bootpkg_list(pid, a),
         sys::MEMOBJ_CREATE => memobj_create(pid, a),
         sys::MEMOBJ_INFO => lookup(pid, a[0], ObjKind::MemObj, Rights::INSPECT)
             .and_then(|c| crate::vm::info(c.obj.id))
@@ -985,6 +1004,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::ASPACE_PROTECT => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
             .and_then(|c| pinned(c.obj.id, || crate::vm::protect(c.obj.id, a[1], a[2], a[3])))
             .map(|_| [0; 4]),
+        sys::PROCESS_TERMINATE => process_terminate(pid, a),
         sys::PROCESS_INFO => lookup(pid, a[0], ObjKind::Process, Rights::INSPECT).map(|c| {
             let (state, code, threads) = process::info(c.obj.id);
             [state, code as u64, u64::from(threads), process::pages(c.obj.id)]
@@ -1373,7 +1393,7 @@ fn call_undo(pid: u32, nr: u64, a: [u64; 8]) -> Result<([u64; 4], Undo), Error> 
             Ok(([0; 4], Undo::Closed { pid, h: h.0 }))
         }
         sys::HANDLE_GIVE => {
-            let (v, undo) = handle_give(pid, a[0], a[1], true)?;
+            let (v, undo) = handle_give(pid, a[0], a[1], a[2], true)?;
             Ok((v, undo.ok_or(Error::Internal)?))
         }
         sys::ASPACE_MAP => {
@@ -1521,6 +1541,12 @@ fn waiting(tid: u32, pid: u32, nr: u64, x8: u64, a: [u64; 8]) -> Result<Flow, Er
             waitaddr::wait_on(tid, pid, a[0], expected, a[2])
         }
         sys::CHANNEL_READ => {
+            let pause = match a[6] {
+                0 => false,
+                _ if !cfg!(debug_assertions) => return Err(Error::NotSupported),
+                aid_abi::channel_fault::REQUEUE_PAUSE => true,
+                _ => return Err(Error::InvalidArgs),
+            };
             let end = lookup(pid, a[0], ObjKind::Channel, Rights::READ)?;
             let args = crate::channel::ReadArgs {
                 buf: a[1],
@@ -1534,6 +1560,7 @@ fn waiting(tid: u32, pid: u32, nr: u64, x8: u64, a: [u64; 8]) -> Result<Flow, Er
                 tid,
                 args,
                 a[5] & aid_abi::channel::WAIT != 0,
+                pause,
             )
         }
         sys::CLOCK_SLEEP => {
@@ -1835,6 +1862,91 @@ fn handle_mint(pid: u32, h: u64, mask: u64, badge: u64, revoker: u64) -> Result<
     Ok([new.raw(), 0, 0, 0])
 }
 
+/// `HANDLE_LIST` (ADR 061): свои действующие capabilities записями `handle_list::RECORD` байт —
+/// кусками по 16 под блокировками CSpace и таблицы объектов, `write_user` — без них.
+fn handle_list(pid: u32, ptr: u64, len: u64, cursor: u64) -> Result<[u64; 4], Error> {
+    use aid_abi::handle_list::RECORD;
+    const CHUNK: usize = 16;
+    let slots = crate::cap::CSPACE_SLOTS;
+    if len == 0 {
+        return Ok([cspace(pid).lock().count() as u64, 0, 0, 0]);
+    }
+    let room = usize::try_from(len / RECORD as u64).unwrap_or(usize::MAX);
+    if room == 0 {
+        return Err(Error::BufferTooSmall);
+    }
+    let mut index = usize::try_from(cursor).map_err(|_| Error::InvalidArgs)?.max(1);
+    let mut written = 0usize;
+    while index < slots && written < room {
+        let mut recs = [0u8; RECORD * CHUNK];
+        let mut n = 0;
+        {
+            let mut cs = cspace(pid).lock();
+            let mut objs = OBJECTS.lock();
+            while n < CHUNK && written + n < room && index < slots {
+                if let Some(h) = cs.handle_at(index)
+                    && let Ok((kind, rights)) = cs.inspect(h, &mut *objs)
+                {
+                    let r = &mut recs[n * RECORD..(n + 1) * RECORD];
+                    r[0..4].copy_from_slice(&h.0.to_le_bytes());
+                    r[4..6].copy_from_slice(&kind.code().to_le_bytes());
+                    r[8..12].copy_from_slice(&rights.bits().to_le_bytes());
+                    n += 1;
+                }
+                index += 1;
+            }
+        }
+        let at = ptr
+            .checked_add((written * RECORD) as u64)
+            .ok_or(Error::OutOfRange)?;
+        write_user(pid, at, &recs[..n * RECORD])?;
+        written += n;
+    }
+    let next = if index >= slots { 0 } else { index as u64 };
+    Ok([written as u64, next, 0, 0])
+}
+
+/// `PROCESS_TERMINATE` (ADR 062): код — `i32` в 64 битах со знаком, резерв x2–x3 — нули; цель —
+/// `Process` с TERMINATE (уже завершается или мёртв — `BAD_STATE`) или `Pool` с TERMINATE — все
+/// процессы его поддерева (x1 ← сколько начали завершаться).
+fn process_terminate(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let code = i32::try_from(a[1] as i64).map_err(|_| Error::InvalidArgs)?;
+    if a[2] != 0 || a[3] != 0 {
+        return Err(Error::InvalidArgs);
+    }
+    let target = match lookup(pid, a[0], ObjKind::Process, Rights::TERMINATE) {
+        Err(Error::WrongType) => return pool_terminate(pid, a[0], code),
+        r => r?,
+    };
+    let victim = target.obj.id;
+    let started = process::terminate_begin(victim, i64::from(code)).ok_or(Error::BadState)?;
+    crate::trace::trace!(proc::terminate { pid: victim, by: pid, code: code as u64 });
+    kprintln!("процесс {victim}: завершается по capability процессом {pid}, код {code}");
+    kprintln!("@aid:proc-terminate pid={victim} by={pid} code={code}");
+    process::terminate_end(victim, i64::from(code), started);
+    Ok([0; 4])
+}
+
+/// `PROCESS_TERMINATE` по пулу (ADR 062): пул помечается навсегда, процессы поддерева завершаются
+/// (запущенные — снятием потоков, не запущенные — `EXITING`, разбор с последней ссылкой).
+fn pool_terminate(pid: u32, h: u64, code: i32) -> Result<[u64; 4], Error> {
+    let pool = lookup(pid, h, ObjKind::Pool, Rights::TERMINATE)?;
+    let id = u16::try_from(pool.obj.id).map_err(|_| Error::BadState)?;
+    let mut mask = crate::pool::terminate(id)?;
+    let mut count = 0u64;
+    while mask != 0 {
+        let victim = mask.trailing_zeros();
+        mask &= mask - 1;
+        if process::terminate_in_pool(victim, i64::from(code)) {
+            count += 1;
+            crate::trace::trace!(proc::terminate { pid: victim, by: pid, code: code as u64 });
+            kprintln!("@aid:proc-terminate pid={victim} by={pid} code={code} pool={id}");
+        }
+    }
+    kprintln!("пул {id}: завершается по capability процессом {pid}, код {code}, процессов {count}");
+    Ok([count, 0, 0, 0])
+}
+
 fn handle_inspect(pid: u32, h: u64) -> Result<[u64; 4], Error> {
     let h = handle(h)?;
     let mut cs = cspace(pid).lock();
@@ -2070,6 +2182,22 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         _ => return Err(Error::InvalidArgs),
     };
     lookup(pid, a[0], ObjKind::BootPackage, Rights::READ)?;
+    // Аргументы (x7, ADR 061) — сразу в стартовое сообщение, роли дескрипторов (ADR 063) — к
+    // записям: отказ — до всякой сборки.
+    let mut info = StartInfo::default();
+    let mut roles = 0u32;
+    if a[7] != 0 {
+        let mut head = [0u8; 8];
+        read_user(pid, a[7], &mut head)?;
+        let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        roles = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        if len > aid_abi::ARGS_MAX {
+            return Err(Error::InvalidArgs);
+        }
+        let mut args = [0u8; aid_abi::ARGS_MAX];
+        read_user(pid, a[7].checked_add(8).ok_or(Error::OutOfRange)?, &mut args[..len])?;
+        info.set_args(&args[..len]);
+    }
     let len = usize::try_from(a[2])
         .ok()
         .filter(|&l| l > 0 && l <= aid_bootpkg::NAME_BYTES)
@@ -2082,10 +2210,15 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         .filter(|e| e.kind == Kind::Program)
         .ok_or(Error::NotFound)?;
     let prog = Program::parse(elf.data).map_err(|_| Error::BadState)?;
-    let n = usize::try_from(a[4])
+    // x4: число дескрипторов, выше — маска запечатанных (ADR 061); бит за числом — отказ.
+    let n = usize::try_from(a[4] & 0xffff_ffff)
         .ok()
         .filter(|&n| (1..=SPAWN_CAPS_MAX).contains(&n))
         .ok_or(Error::InvalidArgs)?;
+    let sealed = a[4] >> aid_abi::seal::SPAWN_SHIFT;
+    if sealed >> n != 0 || u64::from(roles) >> (aid_abi::role::BITS as usize * n) != 0 {
+        return Err(Error::InvalidArgs);
+    }
     let mut raw = [0u8; 4 * SPAWN_CAPS_MAX];
     read_user(pid, a[3], &mut raw[..4 * n])?;
     let mut handles = [Handle::INVALID; SPAWN_CAPS_MAX];
@@ -2109,10 +2242,13 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
             return Err(Error::NoMemory);
         }
     };
-    let Some(child) = process::create(mapper.root, asid, pool_id) else {
-        process::destroy_tree(mapper.root, pool_id);
-        process::asid_release(asid);
-        return Err(Error::NoResources);
+    let child = match process::create(mapper.root, asid, pool_id) {
+        Ok(child) => child,
+        Err(e) => {
+            process::destroy_tree(mapper.root, pool_id);
+            process::asid_release(asid);
+            return Err(e);
+        }
     };
     process::add_pages(child, pages);
     process::set_name(child, name);
@@ -2138,13 +2274,12 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     {
         return abort(Error::Busy);
     }
-    let mut info = StartInfo::default();
     let staged = {
         let mut pcs = cspace(pid).lock();
         let mut ccs = cspace(child).lock();
         let mut objs = OBJECTS.lock();
         stage_spawn(
-            &mut pcs, &mut ccs, &mut objs, handles, child, tid, &mut info,
+            &mut pcs, &mut ccs, &mut objs, (handles, sealed, roles), child, tid, &mut info,
         )
     };
     let (ph, th) = match staged {
@@ -2198,12 +2333,14 @@ fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
 /// своя ссылка; дескрипторы процесса и потока ложатся родителю тоже скрытыми — ссылку на
 /// поток переносит его дескриптор. Решает запуск: успех открывает дескрипторы и снимает
 /// скрытое, отказ — наоборот. Отказ здесь возвращает всё, кроме ссылки на поток (её
-/// отпускает вызывающий) и копий у потомка (их разберут с ним).
+/// отпускает вызывающий) и копий у потомка (их разберут с ним). Бит i `sealed` — копия i-й
+/// приходит потомку запечатанной (без TRANSFER, ADR 061); скрытая у родителя — как была.
+/// `roles` — роли записей стартового сообщения (`aid_abi::role`, ADR 063).
 fn stage_spawn(
     pcs: &mut cap::KCSpace,
     ccs: &mut cap::KCSpace,
     objs: &mut cap::KernelObjects,
-    handles: &[Handle],
+    (handles, sealed, roles): (&[Handle], u64, u32),
     child: u32,
     tid: u32,
     info: &mut StartInfo,
@@ -2231,7 +2368,7 @@ fn stage_spawn(
     };
     let mut hidden = 0;
     let mut staged = Ok(());
-    for &h in handles {
+    for (i, &h) in handles.iter().enumerate() {
         let cap = match pcs.hide(h, Rights::TRANSFER, objs) {
             Ok(cap) => cap,
             Err(e) => {
@@ -2240,10 +2377,11 @@ fn stage_spawn(
             }
         };
         hidden += 1;
+        let cap = if sealed >> i & 1 != 0 { cap.sealed() } else { cap };
         match ccs.insert(cap) {
             Ok(ch) => {
                 objs.retain(cap.obj);
-                info.push(cap.obj.kind.code(), ch.0);
+                info.push_role(cap.obj.kind.code(), aid_abi::role::of(roles, i), ch.0);
             }
             Err(e) => {
                 staged = Err(cap::to_abi(e));
@@ -2383,10 +2521,13 @@ fn process_create(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         process::asid_release(asid);
         return Err(Error::NoMemory);
     };
-    let Some(child) = process::create(mapper.root, asid, pool_id) else {
-        process::destroy_tree(mapper.root, pool_id);
-        process::asid_release(asid);
-        return Err(Error::NoResources);
+    let child = match process::create(mapper.root, asid, pool_id) {
+        Ok(child) => child,
+        Err(e) => {
+            process::destroy_tree(mapper.root, pool_id);
+            process::asid_release(asid);
+            return Err(e);
+        }
     };
     process::add_pages(child, s.count as u64);
     process::set_name(child, name);
@@ -2419,8 +2560,15 @@ fn handle_give(
     pid: u32,
     target_h: u64,
     h: u64,
+    flags: u64,
     undo: bool,
 ) -> Result<([u64; 4], Option<Undo>), Error> {
+    // x2: 0 или печать (ADR 061) — копия приходит без TRANSFER.
+    let seal = match flags {
+        0 => false,
+        aid_abi::seal::GIVE => true,
+        _ => return Err(Error::InvalidArgs),
+    };
     let target_cap = lookup(pid, target_h, ObjKind::Process, Rights::MANAGE)?;
     let target = target_cap.obj.id;
     let h = handle(h)?;
@@ -2453,13 +2601,13 @@ fn handle_give(
     }
     let mut objs = OBJECTS.lock();
     if !undo {
-        let new = aid_cap::transfer(from, h, to, &mut *objs).map_err(cap::to_abi)?;
+        let new = aid_cap::transfer(from, h, to, &mut *objs, seal).map_err(cap::to_abi)?;
         return Ok(([new.raw(), 0, 0, 0], None));
     }
     let cap = from
         .hide(h, Rights::TRANSFER, &mut *objs)
         .map_err(cap::to_abi)?;
-    match to.insert(cap) {
+    match to.insert(if seal { cap.sealed() } else { cap }) {
         Ok(copy) => {
             // У копии своя ссылка на объект; скрытая держит свою до исхода цепочки.
             objs.retain(cap.obj);
@@ -2504,6 +2652,31 @@ fn bootpkg_read(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         .min(size - offset);
     write_user(pid, a[4], &entry.data[offset..offset + count])?;
     Ok([count as u64, size as u64, 0, 0])
+}
+
+// Пределы пакета в ABI — те же, что у разборщика.
+const _: () = assert!(
+    aid_abi::bootpkg::NAME_BYTES == aid_bootpkg::NAME_BYTES
+        && aid_abi::bootpkg::ENTRIES_MAX == aid_bootpkg::MAX_ENTRIES
+        && aid_abi::bootpkg::PROGRAM == aid_bootpkg::Kind::Program as u64
+        && aid_abi::bootpkg::MANIFEST == aid_bootpkg::Kind::Manifest as u64
+        && aid_abi::bootpkg::DATA == aid_bootpkg::Kind::Data as u64
+);
+
+/// Запись пакета по номеру (`BOOTPKG_LIST`, ADR 063): имя — в буфер программы.
+fn bootpkg_list(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    lookup(pid, a[0], ObjKind::BootPackage, Rights::READ)?;
+    let pkg = package().ok_or(Error::NotFound)?;
+    // Номер от программы — смещение записи в памяти пакета: без спекуляции за край (AUD-05).
+    let entry = crate::arch::index_nospec(a[1], pkg.len())
+        .and_then(|i| pkg.get(i))
+        .ok_or(Error::NotFound)?;
+    let name = entry.name.as_bytes();
+    if usize::try_from(a[3]).map_or(true, |l| l < name.len()) {
+        return Err(Error::BufferTooSmall);
+    }
+    write_user(pid, a[2], name)?;
+    Ok([name.len() as u64, entry.kind as u64, entry.data.len() as u64, 0])
 }
 
 /// Канал: два конца — две capability у вызывающего.

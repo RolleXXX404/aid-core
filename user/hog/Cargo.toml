@@ -14,4 +14,5 @@ bench = false
 
 [dependencies]
 aid-abi = { path = "../../abi" }
+aid-diag = { path = "../../kernel/diag" }
 aid-sys = { path = "../sys" }

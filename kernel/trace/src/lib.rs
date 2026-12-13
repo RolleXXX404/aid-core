@@ -114,6 +114,8 @@ pub mod events {
         pub const spawn: Event = Event { id: 6, cat: cat::PROC, name: "proc.spawn", fields: &["pid", "thread"] };
         /// Завершение процесса: номер, код.
         pub const exit: Event = Event { id: 7, cat: cat::PROC, name: "proc.exit", fields: &["pid", "code"] };
+        /// Процесс завершают по capability (`PROCESS_TERMINATE`, ADR 062): номер, кто, код.
+        pub const terminate: Event = Event { id: 10, cat: cat::PROC, name: "proc.terminate", fields: &["pid", "by", "code"] };
     }
 
     pub mod sys {
@@ -138,6 +140,7 @@ pub const ALL_EVENTS: &[&Event] = &[
     &events::vm::fault,
     &events::proc::spawn,
     &events::proc::exit,
+    &events::proc::terminate,
     &events::sys::enter,
     &events::ipi::post,
 ];

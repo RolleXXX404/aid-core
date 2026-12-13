@@ -6,6 +6,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod term;
+
 /// Мажорная версия ABI: номера вызовов никогда не переиспользуются (раздел 19.5).
 /// 2 (ADR 057): `MEMOBJ_CREATE`, `PROCESS_CREATE` и `PROCESS_SPAWN` первым аргументом берут
 /// `Pool`; прежние сигнатуры версии 1 не поддерживаются (переходных обёрток нет).
@@ -119,11 +121,16 @@ pub mod sys {
     pub const WAKE_ADDR: u64 = 31;
     /// Новый процесс из программы загрузочного пакета: x0 — `BootPackage` (READ),
     /// x1–x2 — имя программы (адрес, длина), x3–x4 — массив дескрипторов u32 (адрес,
-    /// число, от 1 до 8) — они *перемещаются* в процесс (нужно право TRANSFER) и
-    /// приходят ему в стартовом сообщении; первый — `Pool` (`pool::ALLOC`): процесс привязан к
+    /// число, от 1 до `SPAWN_CAPS_MAX`) — они *перемещаются* в процесс (нужно право TRANSFER) и
+    /// приходят ему в стартовом сообщении; биты 32–47 x4 — маска запечатанных
+    /// (`seal::spawn_count`, ADR 061): такие приходят без TRANSFER, бит за числом дескрипторов —
+    /// `INVALID_ARGS`; первый — `Pool` (`pool::ALLOC`): процесс привязан к
     /// нему (образ, стек, таблицы и объекты процесса — с его денег и квот, ADR 057); x5 — `SchedCtx` главного потока (MANAGE) или 0;
-    /// x6 — 0 (отладочное ядро: отказ на шаге `spawn_fault`). Ничего другого процесс не
-    /// получает. x1 ← `Process`, x2 ← главный `Thread`. Вызов целиком или никак (19.3): при
+    /// x6 — 0 (отладочное ядро: отказ на шаге `spawn_fault`); x7 — адрес блока аргументов
+    /// (`args::SpawnBlock`: `len: u32, roles: u32`, байты) или 0 — аргументы придут в стартовом
+    /// сообщении (`StartInfo::args`, ADR 061), роли — в записях дескрипторов (`role`, ADR 063);
+    /// `len > ARGS_MAX` или роль за числом дескрипторов — `INVALID_ARGS`.
+    /// Ничего другого процесс не получает. x1 ← `Process`, x2 ← главный `Thread`. Вызов целиком или никак (19.3): при
     /// любом отказе capabilities остаются у родителя на тех же номерах, а контекст
     /// свободен; родителю нужны два свободных слота.
     pub const PROCESS_SPAWN: u64 = 32;
@@ -168,7 +175,8 @@ pub mod sys {
     /// иначе `INVALID_ARGS`). x1 ← `Process` нового.
     pub const PROCESS_CREATE: u64 = 40;
     /// Переместить capability в процесс: x0 — `Process` (MANAGE), x1 — дескриптор
-    /// (TRANSFER). x1 ← дескриптор в CSpace того процесса. Процессу, которому ещё не
+    /// (TRANSFER), x2 — 0 или `seal::GIVE` (приходит запечатанной — без TRANSFER, ADR 061;
+    /// другое — `INVALID_ARGS`). x1 ← дескриптор в CSpace того процесса. Процессу, которому ещё не
     /// запускали поток, capability на не запущенный процесс (в том числе на него самого) и
     /// на поток такого процесса не отдаётся — `BAD_STATE`: его CSpace держат ссылки, и цикл
     /// через неё не разобрался бы (ADR 026).
@@ -180,7 +188,8 @@ pub mod sys {
     pub const CHANNEL_CREATE: u64 = 43;
     /// Записать сообщение: x0 — конец (WRITE), x1–x2 — данные (до `channel::DATA_MAX`),
     /// x3–x4 — дескрипторы u32 (до `channel::CAPS_MAX`; *перемещаются*, нужно TRANSFER).
-    /// Очередь полна — `WOULD_BLOCK`, другой конец закрыт — `PEER_CLOSED`. Цикл не
+    /// Очередь полна — `WOULD_BLOCK` (когда место освободится, этому концу — `WRITABLE`: пакет
+    /// порта или биты уведомления; ADR 062), другой конец закрыт — `PEER_CLOSED`. Цикл не
     /// допускается (ADR 026): конец этого же канала и контейнер (конец канала, кольцо), из
     /// которого достижим другой конец, — `INVALID_ARGS`; capability не запущенного процесса
     /// или его потока — `BAD_STATE`.
@@ -190,11 +199,14 @@ pub mod sys {
     /// дескрипторов. Буфер мал — `BUFFER_TOO_SMALL` (x1, x2 — сколько нужно, сообщение
     /// остаётся); очередь пуста — `WOULD_BLOCK` или ожидание; другой конец закрыт и
     /// сообщений нет — `PEER_CLOSED`. В кольце с `WAIT` — ждущая заявка: сообщение в её
-    /// буфер кладёт писатель, завершение — как x0–x2 вызова.
+    /// буфер кладёт писатель, завершение — как x0–x2 вызова. Место сообщения держится, пока
+    /// идёт доставка: неудача возвращает его в голову очереди, и писатель его не займёт (ADR 062).
+    /// x6 — 0 (отладочное ядро: `channel_fault`; release — `NOT_SUPPORTED`).
     pub const CHANNEL_READ: u64 = 45;
     /// Привязать конец канала к уведомлению: x0 — конец (READ), x1 — `Notification`
     /// (SIGNAL) или 0 — отвязать, x2 — биты. Биты выставляются, когда в конце появилось
-    /// сообщение и когда другой конец закрыт.
+    /// сообщение, когда другой конец закрыт и когда освободилось место, в которое конец упёрся
+    /// (`WOULD_BLOCK` у `CHANNEL_WRITE`, ADR 062).
     pub const CHANNEL_BIND: u64 = 46;
     /// Таймер (13.2), привязанный к уведомлению: x0 — `Notification` (SIGNAL), x1 —
     /// биты; x0 = 0 — таймер без цели (её даст `PORT_BIND`). x1 ← дескриптор `Timer`.
@@ -336,7 +348,7 @@ pub mod sys {
     pub const PORT_CREATE: u64 = 71;
     /// Привязать события объекта к порту: x0 — `Port` (MANAGE) или 0 (снять привязку), x1 —
     /// объект, x2 — ключ (его вернёт каждый пакет). Объекты и их сигналы (`port::*`): конец
-    /// канала (READ) — `READABLE`, `PEER_CLOSED`; таймер (MANAGE) — `TIMER`; прерывание
+    /// канала (READ) — `READABLE`, `PEER_CLOSED`, `WRITABLE`; таймер (MANAGE) — `TIMER`; прерывание
     /// (MANAGE) — `IRQ`; домен DMA (MANAGE) — `DMA_FAULT`; поток и процесс (INSPECT) —
     /// `TERMINATED` (значение — код завершения); пул (`pool::CHILD`) — `PRESSURE` (занятое
     /// перешло мягкий лимит; уже выше него — пакет сразу). У объекта одна цель событий: привязка к
@@ -377,8 +389,10 @@ pub mod sys {
     /// защищает само (ADR 059, `features::CONSOLE_GUARD`): перед `@`, с которого вывод начал бы
     /// строку для разбора журнала, вставляет `\` (посреди последовательности — после ST,
     /// `ESC \`), а последовательность или строку-последовательность, не законченную к концу
-    /// куска, закрывает ST. x1 ← передано байт программы (порт не передаёт — 0), x2 — 0
-    /// (резерв), x3 ← байт, вставленных ядром. Другое устройство — `NOT_SUPPORTED`.
+    /// куска, закрывает ST. x1 ← передано байт программы (порт не передаёт — 0), x2 ← сколько раз
+    /// ядро печатало в порт с прошлого куска (≈ строк журнала; Э3, ADR 062: сервер терминалов по
+    /// нему перерисует строку ввода, разорванную журналом), x3 ← байт, вставленных ядром. Другое
+    /// устройство — `NOT_SUPPORTED`.
     pub const CONSOLE_WRITE: u64 = 80;
     /// Дочерний пул памяти (7.2, ADR 057): x0 — родитель (`pool::CHILD`), x1 — жёсткий лимит,
     /// байт (вырезается у родителя: не больше его свободного, иначе `NO_MEMORY`), x2 — мягкий
@@ -434,6 +448,46 @@ pub mod sys {
     /// `aid.wdog=off`). Сторож взводится при запуске init в режиме службы (`aid.wdog=<с>`, по
     /// умолчанию 60 с); не гладили дольше срока — аварийная сводка и тёплая перезагрузка.
     pub const WATCHDOG_PET: u64 = 88;
+    /// Свои дескрипторы (ADR 061): x0–x1 — буфер, x2 — курсор (номер слота, с которого
+    /// продолжать; 0 — сначала). В буфер — записи `handle_list::RECORD` байт (`handle: u32,
+    /// kind: u16, reserved: u16 = 0, rights: u32, reserved: u32 = 0`) по действующим capabilities
+    /// своей CSpace, по порядку слотов: x1 ← записей, x2 ← следующий курсор (0 — всё). Буфер
+    /// длины 0 — x1 ← занятых слотов; короче записи — `BUFFER_TOO_SMALL`. Так программа находит
+    /// capability, отданную ей после запуска (`HANDLE_GIVE`): номер слота известен, поколение — нет.
+    pub const HANDLE_LIST: u64 = 89;
+    /// Завершить процесс (Э3, ADR 062; концепт TTY 6.6): x0 — `Process` (TERMINATE), x1 — код
+    /// (`i32` в 64 битах со знаком; вне — `INVALID_ARGS`), x2–x3 — 0 (резерв, иначе
+    /// `INVALID_ARGS`). Запущенный — все его потоки снимаются (асинхронно), разбор — как после
+    /// ухода последнего потока; не запущенный (поток ни разу не стартовал) — разбирается сразу.
+    /// Событие `TERMINATED` (порт) приходит один раз, с этим кодом; уже завершается или мёртв —
+    /// `BAD_STATE`. Свой процесс — можно: потоки снимаются асинхронно, программа после вызова зовёт
+    /// `THREAD_EXIT`. В кольце с `UNDO` — `INVALID_ARGS`. x1 ← 0.
+    pub const PROCESS_TERMINATE: u64 = 90;
+    /// Запись загрузочного пакета по номеру (Э4, ADR 063; дополнение имён программ): x0 —
+    /// `BootPackage` (READ), x1 — номер записи, x2–x3 — буфер имени (адрес, длина). x1 ← длина
+    /// имени, x2 ← вид (`bootpkg::PROGRAM`, `MANIFEST`, `DATA`), x3 ← размер данных. Номер за
+    /// последней записью — `NOT_FOUND`; буфер короче имени — `BUFFER_TOO_SMALL` (имя не длиннее
+    /// `bootpkg::NAME_BYTES`).
+    pub const BOOTPKG_LIST: u64 = 91;
+}
+
+/// Записи загрузочного пакета (`BOOTPKG_LIST`).
+pub mod bootpkg {
+    /// Программа (ELF).
+    pub const PROGRAM: u64 = 1;
+    /// Системный манифест.
+    pub const MANIFEST: u64 = 2;
+    pub const DATA: u64 = 3;
+    /// Имя записи — не длиннее.
+    pub const NAME_BYTES: usize = 40;
+    /// Записей в пакете не больше.
+    pub const ENTRIES_MAX: usize = 64;
+}
+
+/// Записи `HANDLE_LIST`.
+pub mod handle_list {
+    /// Байт в записи.
+    pub const RECORD: usize = 16;
 }
 
 /// Консоль (ADR 054).
@@ -441,6 +495,13 @@ pub mod console {
     /// Байт за один `CONSOLE_WRITE` не больше: столько ядро передаёт с замаскированными
     /// прерываниями (при 115200 бод — 44 мс, как длинная строка журнала).
     pub const WRITE_MAX: usize = 512;
+    /// Флаг `CONSOLE_WRITE` (x3; Э3, ADR 062): кусок уходит в порт, только если ядро с прошлого
+    /// куска драйвера в порт не печатало. Печатало — не передано ничего (x1 = 0), x2 — сколько
+    /// раз, счёт начат заново: драйвер собирает кусок под курсор в начале строки и пишет его уже
+    /// без флага (после любого числа строк ядра состояние порта то же). Так последняя ступень
+    /// фильтра вывода (`aid_term::port`) узнаёт о строке ядра до своего куска, а не после.
+    /// Пустой кусок (с флагом или без) — проба: только x2.
+    pub const QUIET: u64 = 1;
 }
 
 /// Трассировка (18.1, ADR 053).
@@ -474,6 +535,9 @@ pub mod port {
     /// Пул: занятое перешло мягкий лимит (значение — занятое, КиБ). Повторно — после того как
     /// занятое опустилось до мягкого лимита.
     pub const PRESSURE: u16 = 1 << 7;
+    /// Конец канала: освободилось место в очереди к собеседнику, в которое этот конец упёрся
+    /// (`WOULD_BLOCK`; ADR 062). Привязка после упора, когда место уже есть, — пакет сразу.
+    pub const WRITABLE: u16 = 1 << 8;
 
     /// Слово пакета: `[значение : 32 | счётчик : 16 | сигналы : 16]`. Пока пакет ждёт
     /// выдачи, события источника сливаются в него: сигналы — по OR, счётчик — до 0xffff,
@@ -759,6 +823,15 @@ pub mod spawn_fault {
     pub const START_INFO: u64 = 1;
     /// Запуск главного потока.
     pub const START: u64 = 2;
+}
+
+/// Заказанная пауза `CHANNEL_READ` (x6, ADR 062) — проверка резерва места вынутого сообщения.
+/// Только отладочная сборка ядра; release-ядро на ненулевой x6 отвечает `NOT_SUPPORTED`.
+pub mod channel_fault {
+    /// Доставка не удалась (буфер мал): пауза `PAUSE_MS` до возврата сообщения в голову очереди —
+    /// писатель на другом ЦП-ядре успевает попробовать занять его место.
+    pub const REQUEUE_PAUSE: u64 = 1;
+    pub const PAUSE_MS: u64 = 20;
 }
 
 /// Заказанный отказ `DMA_MAP` (x6) — проверка отката. Только отладочная сборка ядра;
@@ -1062,6 +1135,36 @@ pub mod features {
     pub const KLOG: u64 = 1 << 32;
     /// Сторож пользовательской среды (ADR 060): `WATCHDOG_PET`.
     pub const WATCHDOG: u64 = 1 << 33;
+    /// Перечень своих дескрипторов (ADR 061): `HANDLE_LIST`; аргументы в `PROCESS_SPAWN` (x7) и
+    /// `StartInfo` версии 3.
+    pub const HANDLE_LIST: u64 = 1 << 34;
+    /// Запечатывание при переносе (ADR 061): маска в x4 `PROCESS_SPAWN`, `seal::GIVE` в x2
+    /// `HANDLE_GIVE`.
+    pub const SEAL: u64 = 1 << 35;
+    /// Завершение процесса по capability (Э3, ADR 062): `PROCESS_TERMINATE`.
+    pub const TERMINATE: u64 = 1 << 36;
+    /// Строки ядра между кусками драйвера консоли (Э3, ADR 062): x2 `CONSOLE_WRITE`.
+    pub const CONSOLE_REDRAW: u64 = 1 << 37;
+    /// Канал (Э3, ADR 062): `port::WRITABLE` и место сообщения, вынутого на доставку.
+    pub const CHANNEL_WRITABLE: u64 = 1 << 38;
+    /// Кусок драйвера консоли «только если ядро не печатало» и проба пустым куском (Э3, ADR 062):
+    /// `console::QUIET` в x3 `CONSOLE_WRITE`.
+    pub const CONSOLE_QUIET: u64 = 1 << 39;
+    /// Перечень записей загрузочного пакета (Э4, ADR 063): `BOOTPKG_LIST`.
+    pub const BOOTPKG_LIST: u64 = 1 << 40;
+}
+
+/// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;
+/// числа — как `$?` POSIX (128 + номер сигнала), сигналов в AID нет.
+pub mod exit {
+    /// `tty` не ответил на проверку живости (`PING`) — его завершил init.
+    pub const UNRESPONSIVE: i32 = 124;
+    /// Сеанс оборван: SAK, закрыт корень, умер `tty` — дерево сеанса завершил init.
+    pub const HANGUP: i32 = 129;
+    /// Программа вышла сама по прерыванию (`INTR`, Ctrl+C).
+    pub const INTERRUPTED: i32 = 130;
+    /// Программа не вышла за срок после Ctrl+C — её завершил родитель.
+    pub const KILLED: i32 = 137;
 }
 
 /// Кольца AID (раздел 11.4): заявки (SQ) и завершения (CQ) в объекте памяти, общем для
@@ -1297,8 +1400,54 @@ pub mod ring {
     }
 }
 
-/// Дескрипторов, перемещаемых в новый процесс, не больше.
-pub const SPAWN_CAPS_MAX: usize = 8;
+/// Дескрипторов, перемещаемых в новый процесс, не больше (16 — с ADR 061: кошелёк администратора
+/// оболочки).
+pub const SPAWN_CAPS_MAX: usize = 16;
+
+/// Запечатывание при переносе (ADR 061, концепт TTY 9.2): capability приходит без `TRANSFER` —
+/// получатель не передаст её дальше. Перенос по-прежнему требует `TRANSFER` у отдающего; так
+/// родитель сужает права потомка до конца — `HANDLE_DUP` убрать `TRANSFER` у переносимой копии
+/// не может. Бит `features::SEAL`.
+/// Роли capabilities в стартовом сообщении (ADR 063; концепт TTY 9.3): потоки программы
+/// названы ролью записи, а не номерами дескрипторов. Родитель задаёт их в блоке аргументов
+/// `PROCESS_SPAWN` (`args::SpawnBlock::with_roles`): по `BITS` бит на перемещаемый дескриптор,
+/// i-й — с бита `BITS * i`; бит за числом дескрипторов — `INVALID_ARGS`. Ядро роли не толкует.
+pub mod role {
+    /// Без роли (сеанс, журнал, часы…).
+    pub const NONE: u16 = 0;
+    /// Поток ввода (`aid.stream`: программа читает).
+    pub const IN: u16 = 1;
+    /// Поток вывода (программа пишет).
+    pub const OUT: u16 = 2;
+    /// Поток ошибок (программа пишет).
+    pub const ERR: u16 = 3;
+    pub const MAX: u16 = ERR;
+    pub const BITS: u32 = 2;
+
+    /// Роль `i`-го дескриптора в слове ролей.
+    pub const fn of(roles: u32, i: usize) -> u16 {
+        if i >= (32 / BITS) as usize { NONE } else { ((roles >> (BITS * i as u32)) & ((1 << BITS) - 1)) as u16 }
+    }
+
+    /// Слово ролей с ролью `r` у `i`-го дескриптора (прочие — как в `roles`).
+    pub const fn with(roles: u32, i: usize, r: u16) -> u32 {
+        let shift = BITS * i as u32;
+        (roles & !(((1 << BITS) - 1) << shift)) | ((r as u32 & ((1 << BITS) - 1)) << shift)
+    }
+}
+
+pub mod seal {
+    /// `PROCESS_SPAWN` x4: маска запечатанных — с этого бита (бит `SPAWN_SHIFT + i` — i-я
+    /// capability массива).
+    pub const SPAWN_SHIFT: u32 = 32;
+    /// `HANDLE_GIVE` x2: capability приходит запечатанной.
+    pub const GIVE: u64 = 1;
+
+    /// x4 `PROCESS_SPAWN`: `n` дескрипторов, из них запечатаны биты `mask`.
+    pub const fn spawn_count(n: usize, mask: u16) -> u64 {
+        n as u64 | ((mask as u64) << SPAWN_SHIFT)
+    }
+}
 
 /// `x6` у `SCHEDCTX_CONFIGURE`: ЦП-ядро не задано.
 pub const ANY_CORE: u64 = u64::MAX;
@@ -1476,48 +1625,198 @@ pub mod diag {
     pub const TRUNCATED: u32 = 2;
 }
 
-/// Версия 2 (ADR 060): записей стало 16 — у init их 13 (с `Diag`).
-pub const START_INFO_VERSION: u16 = 2;
+/// Версия 2 (ADR 060): записей стало 16 — у init их 13 (с `Diag`). Версия 3 (ADR 061): за
+/// записями — блок аргументов. Версия 4 (ADR 063): у записи — роль (`role`).
+pub const START_INFO_VERSION: u16 = 4;
 /// Записей capability в стартовом сообщении.
 pub const START_CAPS_MAX: usize = 16;
+/// Байт аргументов в стартовом сообщении (`PROCESS_SPAWN` x7, ADR 061).
+pub const ARGS_MAX: usize = 512;
 
-/// Capability из стартового сообщения: тип объекта и дескриптор.
+/// Аргументы программы (ADR 061): строки UTF-8, каждая с NUL в конце (как `argv`), — в
+/// стартовом сообщении (`StartInfo::args`); родитель передаёт их `PROCESS_SPAWN` блоком
+/// (`SpawnBlock`). Ядро байты не проверяет: разбирает программа.
+pub mod args {
+    use super::ARGS_MAX;
+
+    /// Аргументы по порядку (без NUL); хвост без NUL в конце — тоже аргумент.
+    pub fn split(a: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
+        let mut rest = a;
+        core::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            match rest.iter().position(|&b| b == 0) {
+                Some(i) => {
+                    let arg = &rest[..i];
+                    rest = &rest[i + 1..];
+                    Some(arg)
+                }
+                None => {
+                    let arg = rest;
+                    rest = &[];
+                    Some(arg)
+                }
+            }
+        })
+    }
+
+    /// Сборка аргументов без кучи.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Builder {
+        buf: [u8; ARGS_MAX],
+        len: usize,
+    }
+
+    impl Default for Builder {
+        fn default() -> Builder {
+            Builder::new()
+        }
+    }
+
+    impl Builder {
+        pub const fn new() -> Builder {
+            Builder {
+                buf: [0; ARGS_MAX],
+                len: 0,
+            }
+        }
+
+        /// Добавить аргумент; не влезает или в нём NUL — `false`, ничего не добавлено.
+        pub fn push(&mut self, arg: &str) -> bool {
+            let a = arg.as_bytes();
+            if a.contains(&0) || self.len + a.len() + 1 > ARGS_MAX {
+                return false;
+            }
+            self.buf[self.len..self.len + a.len()].copy_from_slice(a);
+            self.buf[self.len + a.len()] = 0;
+            self.len += a.len() + 1;
+            true
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.buf[..self.len]
+        }
+    }
+
+    /// Блок аргументов для `PROCESS_SPAWN` (x7 — его адрес): `len: u32, roles: u32` (роли
+    /// перемещаемых дескрипторов, `role`; ADR 063), затем `len` байт.
+    #[derive(Clone, Copy, Debug)]
+    pub struct SpawnBlock {
+        raw: [u8; 8 + ARGS_MAX],
+    }
+
+    impl SpawnBlock {
+        /// Блок из байт аргументов; длиннее `ARGS_MAX` — `None`.
+        pub fn new(args: &[u8]) -> Option<SpawnBlock> {
+            SpawnBlock::with_roles(args, 0)
+        }
+
+        /// Блок с ролями дескрипторов (`role`: слово — `role::with`).
+        pub fn with_roles(args: &[u8], roles: u32) -> Option<SpawnBlock> {
+            if args.len() > ARGS_MAX {
+                return None;
+            }
+            let mut raw = [0u8; 8 + ARGS_MAX];
+            raw[0..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
+            raw[4..8].copy_from_slice(&roles.to_le_bytes());
+            raw[8..8 + args.len()].copy_from_slice(args);
+            Some(SpawnBlock { raw })
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            &self.raw
+        }
+
+        /// Адрес для x7.
+        pub fn addr(&self) -> u64 {
+            self.raw.as_ptr() as u64
+        }
+    }
+}
+
+/// Capability из стартового сообщения: тип объекта, роль (`role`) и дескриптор.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StartCap {
     pub kind: u16,
+    pub role: u16,
     pub handle: u32,
 }
 
 /// Стартовое сообщение процесса (раздел 8.2): ядро кладёт его в стек и передаёт адрес
 /// в x0. Формат (little-endian): `size: u32`, `version: u16`, `count: u16`, затем
-/// `START_CAPS_MAX` записей `{ kind: u16, reserved: u16 = 0, handle: u32 }`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// `START_CAPS_MAX` записей `{ kind: u16, role: u16, handle: u32 }` (роль — `role`, не больше
+/// `role::MAX`), затем
+/// `args_len: u32, reserved: u32 = 0` и `ARGS_MAX` байт аргументов (нули за длиной; `args`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StartInfo {
     pub count: usize,
     pub caps: [StartCap; START_CAPS_MAX],
+    args_len: usize,
+    args: [u8; ARGS_MAX],
+}
+
+impl Default for StartInfo {
+    fn default() -> StartInfo {
+        StartInfo {
+            count: 0,
+            caps: [StartCap::default(); START_CAPS_MAX],
+            args_len: 0,
+            args: [0; ARGS_MAX],
+        }
+    }
 }
 
 impl StartInfo {
-    pub const BYTES: usize = 8 + START_CAPS_MAX * 8;
+    /// Где в сообщении блок аргументов.
+    pub const ARGS_OFFSET: usize = 8 + START_CAPS_MAX * 8;
+    pub const BYTES: usize = Self::ARGS_OFFSET + 8 + ARGS_MAX;
 
-    /// Добавить запись; `false` — места нет.
+    /// Аргументы (`args::split` — по одному); длиннее `ARGS_MAX` — `false`, ничего не меняется.
+    pub fn set_args(&mut self, a: &[u8]) -> bool {
+        if a.len() > ARGS_MAX {
+            return false;
+        }
+        self.args = [0; ARGS_MAX];
+        self.args[..a.len()].copy_from_slice(a);
+        self.args_len = a.len();
+        true
+    }
+
+    /// Байты аргументов.
+    pub fn args(&self) -> &[u8] {
+        &self.args[..self.args_len]
+    }
+
+    /// Добавить запись без роли; `false` — места нет.
     pub fn push(&mut self, kind: u16, handle: u32) -> bool {
+        self.push_role(kind, role::NONE, handle)
+    }
+
+    /// Добавить запись с ролью; `false` — места нет или роль больше `role::MAX`.
+    pub fn push_role(&mut self, kind: u16, role: u16, handle: u32) -> bool {
         match self.caps.get_mut(self.count) {
-            Some(slot) => {
-                *slot = StartCap { kind, handle };
+            Some(slot) if role <= role::MAX => {
+                *slot = StartCap { kind, role, handle };
                 self.count += 1;
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
-    /// Дескриптор первой capability данного типа.
+    /// Дескриптор первой capability данного типа без роли: канал-поток (`role::IN`…) не
+    /// спутать с сеансом.
     pub fn find(&self, kind: u16) -> Option<u32> {
         self.caps[..self.count]
             .iter()
-            .find(|c| c.kind == kind)
+            .find(|c| c.kind == kind && c.role == role::NONE)
             .map(|c| c.handle)
+    }
+
+    /// Первая capability с ролью `role`.
+    pub fn find_role(&self, role: u16) -> Option<StartCap> {
+        self.caps[..self.count].iter().find(|c| c.role == role && role != role::NONE).copied()
     }
 
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
@@ -1525,10 +1824,14 @@ impl StartInfo {
         b[0..4].copy_from_slice(&(Self::BYTES as u32).to_le_bytes());
         b[4..6].copy_from_slice(&START_INFO_VERSION.to_le_bytes());
         b[6..8].copy_from_slice(&(self.count as u16).to_le_bytes());
-        for (cap, rec) in self.caps.iter().zip(b[8..].as_chunks_mut::<8>().0) {
+        for (cap, rec) in self.caps.iter().zip(b[8..Self::ARGS_OFFSET].as_chunks_mut::<8>().0) {
             rec[0..2].copy_from_slice(&cap.kind.to_le_bytes());
+            rec[2..4].copy_from_slice(&cap.role.to_le_bytes());
             rec[4..8].copy_from_slice(&cap.handle.to_le_bytes());
         }
+        let a = Self::ARGS_OFFSET;
+        b[a..a + 4].copy_from_slice(&(self.args_len as u32).to_le_bytes());
+        b[a + 8..a + 8 + self.args_len].copy_from_slice(self.args());
         b
     }
 
@@ -1543,17 +1846,25 @@ impl StartInfo {
             return None;
         }
         let mut info = StartInfo::default();
-        for (i, rec) in b[8..].as_chunks::<8>().0.iter().enumerate() {
+        for (i, rec) in b[8..Self::ARGS_OFFSET].as_chunks::<8>().0.iter().enumerate() {
             let kind = u16::from_le_bytes([rec[0], rec[1]]);
-            let reserved = u16::from_le_bytes([rec[2], rec[3]]);
+            let r = u16::from_le_bytes([rec[2], rec[3]]);
             let handle = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
-            if reserved != 0 || (i >= count && (kind != 0 || handle != 0)) {
+            if r > role::MAX || (i >= count && (kind != 0 || r != 0 || handle != 0)) {
                 return None;
             }
             if i < count {
-                info.push(kind, handle);
+                info.push_role(kind, r, handle);
             }
         }
+        let a = Self::ARGS_OFFSET;
+        let args_len = u32::from_le_bytes([b[a], b[a + 1], b[a + 2], b[a + 3]]) as usize;
+        let reserved = u32::from_le_bytes([b[a + 4], b[a + 5], b[a + 6], b[a + 7]]);
+        let data = &b[a + 8..];
+        if args_len > ARGS_MAX || reserved != 0 || data[args_len..].iter().any(|&x| x != 0) {
+            return None;
+        }
+        info.set_args(&data[..args_len]);
         Some(info)
     }
 }
@@ -1588,12 +1899,70 @@ mod tests {
     }
 
     #[test]
+    fn start_info_v3_carries_arguments() {
+        assert_eq!(START_INFO_VERSION, 4);
+        assert_eq!(StartInfo::BYTES, 8 + 16 * 8 + 8 + ARGS_MAX);
+        let mut info = StartInfo::default();
+        assert!(info.push(obj::LOG, 7));
+        assert!(info.set_args(b"cpu\0log\0-n\0\xd1\x8f\0"));
+        let bytes = info.to_bytes();
+        let back = StartInfo::from_bytes(&bytes).unwrap();
+        assert_eq!(back.args(), info.args());
+        assert!(args::split(back.args()).eq([&b"cpu"[..], b"log", b"-n", "я".as_bytes()]));
+        assert!(!info.set_args(&[b'x'; ARGS_MAX + 1]), "длиннее предела");
+        assert_eq!(info.args().len(), 14, "отказ ничего не меняет");
+        let off = StartInfo::ARGS_OFFSET;
+        let mut bad = bytes;
+        bad[off..off + 4].copy_from_slice(&(ARGS_MAX as u32 + 1).to_le_bytes());
+        assert_eq!(StartInfo::from_bytes(&bad), None, "длина за пределом");
+        let mut bad = bytes;
+        bad[off + 4] = 1;
+        assert_eq!(StartInfo::from_bytes(&bad), None, "резерв");
+        let mut bad = bytes;
+        bad[off + 8 + 100] = 1;
+        assert_eq!(StartInfo::from_bytes(&bad), None, "байт за длиной аргументов");
+    }
+
+    #[test]
+    fn seal_mask_sits_above_the_count() {
+        assert_eq!(seal::spawn_count(3, 0), 3);
+        assert_eq!(seal::spawn_count(16, 0xffff), 16 | (0xffff << 32));
+        assert_eq!(seal::spawn_count(4, 0b1100) >> seal::SPAWN_SHIFT, 0b1100);
+        assert_eq!(seal::spawn_count(4, 0b1100) & 0xffff_ffff, 4);
+    }
+
+    #[test]
+    fn argument_builder_and_spawn_block() {
+        let mut b = args::Builder::new();
+        assert!(b.push("mon") && b.push("всё") && b.push(""));
+        assert_eq!(b.as_bytes(), "mon\0всё\0\0".as_bytes());
+        let long = [b'x'; ARGS_MAX];
+        assert!(!b.push(core::str::from_utf8(&long).unwrap()), "не влезает — целиком нет");
+        assert!(!b.push("a\0b"), "NUL внутри аргумента");
+        assert_eq!(args::split(b.as_bytes()).count(), 3);
+        assert_eq!(args::split(b"\0").count(), 1, "пустой аргумент");
+        assert_eq!(args::split(b"").count(), 0);
+        assert!(args::split(b"tail").eq([&b"tail"[..]]), "без NUL в конце");
+        let blk = args::SpawnBlock::new(b.as_bytes()).unwrap();
+        let raw = blk.as_bytes();
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize, b.as_bytes().len());
+        assert_eq!(&raw[4..8], &[0; 4], "ролей нет");
+        let roles = role::with(role::with(0, 1, role::IN), 15, role::ERR);
+        let blk = args::SpawnBlock::with_roles(b"x", roles).unwrap();
+        assert_eq!(u32::from_le_bytes(blk.as_bytes()[4..8].try_into().unwrap()), roles);
+        assert_eq!((role::of(roles, 0), role::of(roles, 1), role::of(roles, 15), role::of(roles, 16)), (0, 1, 3, 0));
+        assert_eq!(role::with(roles, 1, role::OUT), role::with(role::with(0, 1, role::OUT), 15, role::ERR));
+        assert_eq!(&raw[8..8 + b.as_bytes().len()], b.as_bytes());
+        assert!(args::SpawnBlock::new(&[0; ARGS_MAX + 1]).is_none());
+    }
+
+    #[test]
     fn start_info_roundtrip() {
         let mut info = StartInfo::default();
         assert!(info.push(obj::LOG, 0x101));
         assert!(info.push(obj::CLOCK, 0x201));
         let bytes = info.to_bytes();
-        assert_eq!((StartInfo::BYTES, bytes[4]), (8 + 16 * 8, 2), "версия 2: 16 записей");
+        assert_eq!((StartInfo::BYTES, bytes[4]), (8 + 16 * 8 + 8 + ARGS_MAX, 4), "версия 4: 16 записей с ролями и аргументы");
         let back = StartInfo::from_bytes(&bytes).unwrap();
         assert_eq!(back, info);
         assert_eq!(back.find(obj::CLOCK), Some(0x201));
@@ -1607,11 +1976,24 @@ mod tests {
         bad[4] = 9;
         assert_eq!(StartInfo::from_bytes(&bad), None, "чужая версия");
         let mut bad = bytes;
-        bad[8 + 2] = 1;
-        assert_eq!(StartInfo::from_bytes(&bad), None, "резервное поле");
+        bad[8 + 2] = 4;
+        assert_eq!(StartInfo::from_bytes(&bad), None, "роль больше role::MAX");
         let mut bad = bytes;
         bad[8 + 7 * 8] = 3;
         assert_eq!(StartInfo::from_bytes(&bad), None, "запись за count");
+        let mut bad = bytes;
+        bad[8 + 7 * 8 + 2] = 1;
+        assert_eq!(StartInfo::from_bytes(&bad), None, "роль у записи за count");
+        // Роли: канал-поток не принимается за сеанс, поток находится по роли.
+        let mut s = StartInfo::default();
+        assert!(s.push_role(obj::CHANNEL, role::OUT, 5) && s.push(obj::CHANNEL, 6) && s.push_role(obj::CHANNEL, role::IN, 7));
+        assert!(!s.push_role(obj::CHANNEL, role::MAX + 1, 8), "роль за пределом");
+        let back = StartInfo::from_bytes(&s.to_bytes()).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.find(obj::CHANNEL), Some(6));
+        assert_eq!(back.find_role(role::IN).map(|c| c.handle), Some(7));
+        assert_eq!(back.find_role(role::ERR), None);
+        assert_eq!(back.find_role(role::NONE), None);
         let mut full = StartInfo::default();
         for i in 0..START_CAPS_MAX {
             assert!(full.push(obj::LOG, i as u32));

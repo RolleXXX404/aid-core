@@ -384,7 +384,9 @@ fn hostile_dbg2_without_panic() {
     let good = dbg2(0x040d_0000);
     // (таблица, ожидаемая консоль): испорченные записи — нет консоли; огромный счётчик —
     // первая запись годная, дальше обход обрывается на границе таблицы.
-    let mut cases: Vec<(Vec<u8>, Option<(u64, &str)>)> = Vec::new();
+    // (таблица, ожидаемая консоль: адрес и вид).
+    type Case = (Vec<u8>, Option<(u64, &'static str)>);
+    let mut cases: Vec<Case> = Vec::new();
     let mut zero_len = good.clone();
     zero_len[44 + 1] = 0;
     zero_len[44 + 2] = 0;
@@ -666,7 +668,7 @@ fn split(blob: &[u8]) -> Vec<Vec<u8>> {
 
 /// Пересчитать суммы таблиц блоба (иначе мост отбросил бы почти всё на первой проверке); один
 /// вход из восьми — с суммами как есть.
-fn fix_sums(rng: &mut aid_mutfuzz::Rng, blob: &mut Vec<u8>) {
+fn fix_sums(rng: &mut aid_mutfuzz::Rng, blob: &mut [u8]) {
     if rng.below(8) == 0 {
         return;
     }
@@ -690,7 +692,7 @@ fn mutational_fuzz_bridge_without_panic() {
     if let Ok(path) = std::env::var("AID_ACPI_BIN") {
         seeds.push(std::fs::read(path).expect("ACPI.BIN"));
     }
-    aid_mutfuzz::run("acpidt", &seeds, 3000, fix_sums, |blob| {
+    aid_mutfuzz::run("acpidt", &seeds, 3000, |rng, blob| fix_sums(rng, blob), |blob| {
         let mem = firmware(&split(blob));
         let Ok(a) = parse(&mem.phys(), RSDP_AT) else {
             return;

@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "aid-abi"
 version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
 
 [[package]]
 name = "aid-acpidt"
@@ -102,6 +105,7 @@ name = "aid-hog"
 version = "0.1.0"
 dependencies = [
  "aid-abi",
+ "aid-diag",
  "aid-sys",
 ]
 
@@ -132,6 +136,16 @@ dependencies = [
 [[package]]
 name = "aid-mm"
 version = "0.1.0"
+
+[[package]]
+name = "aid-mon"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-diag",
+ "aid-sys",
+ "aid-trace",
+]
 
 [[package]]
 name = "aid-mutfuzz"
@@ -195,7 +209,9 @@ name = "aid-shell"
 version = "0.1.0"
 dependencies = [
  "aid-abi",
+ "aid-diag",
  "aid-sys",
+ "aid-term",
 ]
 
 [[package]]
@@ -221,6 +237,8 @@ dependencies = [
 name = "aid-term"
 version = "0.1.0"
 dependencies = [
+ "aid-abi",
+ "aid-fbcon",
  "aid-mutfuzz",
 ]
 
@@ -233,6 +251,15 @@ name = "aid-trace"
 version = "0.1.0"
 dependencies = [
  "aid-mutfuzz",
+]
+
+[[package]]
+name = "aid-tty"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+ "aid-term",
 ]
 
 [[package]]

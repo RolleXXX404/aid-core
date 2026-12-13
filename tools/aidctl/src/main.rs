@@ -71,7 +71,7 @@ const USAGE: &str = "\
 Параметры машины:
   --cpu МОДЕЛЬ (cortex-a53)   --smp N (4)   --clusters N   --gic 2|3 (3)
   --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
-  --release   --selftest brk,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (60)
+  --release   --selftest brk,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (150)
   --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
   --acpi (путь UEFI, прошивка в режиме ACPI: дерево строит aid-boot из таблиц, ADR 044)
   --service (aid.init=service: без проверок init, оболочка на UART; сценарий — в порт)
@@ -162,7 +162,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         el2: !args.flag("--el1"),
         mem_mib: args.number("--mem", defaults.mem_mib)?,
         append: args.value("--append")?.unwrap_or_default(),
-        timeout: Duration::from_secs(u64::from(args.number("--timeout", 60)?)),
+        timeout: Duration::from_secs(u64::from(args.number("--timeout", 150)?)),
         serial: None,
         initrd: None,
         console: None,
@@ -172,7 +172,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         edu_pair,
         reboot: false,
         acpi: args.flag("--acpi"),
-        serial_input: &[],
+        serial_steps: &[],
         screenshots: None,
         icount: args.flag("--icount"),
     };
@@ -366,80 +366,18 @@ fn check(root: &Path) -> Report {
 fn clippy(root: &Path) -> Report {
     let mut r = Report::new("clippy");
     let jobs = util::jobs().to_string();
+    // Списки — не руками: хост — участники рабочего пространства по умолчанию (`default-members`,
+    // те же, что у модульных тестов), ядро и EL0 — ядро, библиотеки программ и все программы
+    // пакета (`kbuild::PROGRAMS`). Ручной список пропускал новые крейты (`aid-mon`, `aid-uart`,
+    // `aid-fbcon`…).
+    let mut el0 = vec!["-p", "aid-nucleus", "-p", "aid-sys", "-p", "aid-launch"];
+    for (package, _) in kbuild::PROGRAMS {
+        el0.extend(["-p", package]);
+    }
+    el0.extend(["--target", kbuild::TARGET]);
     let runs: [(&str, Vec<&str>); 3] = [
-        (
-            "хост",
-            vec![
-                "-p",
-                "aid-hwgraph",
-                "-p",
-                "aid-fdt",
-                "-p",
-                "aid-mm",
-                "-p",
-                "aid-time",
-                "-p",
-                "aid-sync",
-                "-p",
-                "aid-virtq",
-                "-p",
-                "aid-term",
-                "-p",
-                "aid-qr",
-                "-p",
-                "aid-trace",
-                "-p",
-                "aid-diag",
-                "-p",
-                "aid-mutfuzz",
-                "-p",
-                "aid-abi",
-                "-p",
-                "aid-elf",
-                "-p",
-                "aid-cap",
-                "-p",
-                "aid-sched",
-                "-p",
-                "aid-bootpkg",
-                "-p",
-                "aid-bootinfo",
-                "-p",
-                "aidctl",
-                "--all-targets",
-            ],
-        ),
-        (
-            "ядро и EL0",
-            vec![
-                "-p",
-                "aid-nucleus",
-                "-p",
-                "aid-init",
-                "-p",
-                "aid-sys",
-                "-p",
-                "aid-launch",
-                "-p",
-                "aid-echo",
-                "-p",
-                "aid-probe",
-                "-p",
-                "aid-shm",
-                "-p",
-                "aid-chan",
-                "-p",
-                "aid-vcon",
-                "-p",
-                "aid-shell",
-                "-p",
-                "aid-fuzz",
-                "-p",
-                "aid-hog",
-                "--target",
-                kbuild::TARGET,
-            ],
-        ),
+        ("хост", vec!["--all-targets"]),
+        ("ядро и EL0", el0),
         (
             "загрузчик UEFI",
             vec!["-p", "aid-boot", "--target", kbuild::UEFI_TARGET],
@@ -546,6 +484,10 @@ fn check_fuzz(r: &mut Report) {
         if num(key) != "0" {
             problems.push(format!("@fuzz {key}={}", num(key)));
         }
+    }
+    // Ни одного вызова — фаззер ничего не проверил (бюджет съели подготовка и зонды).
+    if num("calls") == "0" {
+        problems.push("@fuzz calls=0: ни одного вызова".to_string());
     }
     // Зонд кода выхода потока (F11): расхождения — код ещё не записан, а `Dead` уже виден.
     if let Some(m) = find("@fuzz-race", "mismatches").filter(|m| m != "0") {

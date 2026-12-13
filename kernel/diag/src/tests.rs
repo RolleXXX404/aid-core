@@ -472,3 +472,330 @@ fn log_buffer_parser_rejects_damage() {
     assert_eq!(log::record_len(0), 32);
     assert_eq!(log::record_len(9), 48);
 }
+
+mod view_tests {
+    use aid_abi::diag;
+
+    use crate::field::Rec;
+    use crate::section::{self, Section, cpu, dev, irq, mem, obj, pool, proc, sys, thread};
+    use crate::snap::{Builder, Snapshot};
+    use crate::view::{self, WIDTH};
+
+    /// Снимок из записей разделов (по возрастанию кода); `busy` — разделы с флагом BUSY.
+    fn snapshot(parts: &[(&Section, Vec<Rec>)], busy: u64) -> Vec<u8> {
+        let mask = parts.iter().fold(0, |m, (s, _)| m | diag::bit(s.kind));
+        let mut buf = vec![0u8; 1 << 16];
+        let mut b = Builder::new(buf.len(), mask).unwrap();
+        for (s, recs) in parts {
+            assert!(b.begin(s));
+            for r in recs {
+                let at = b.record().unwrap();
+                buf[at..at + s.stride as usize].copy_from_slice(r.bytes(s.stride as usize));
+            }
+            let flags = if busy & diag::bit(s.kind) != 0 { diag::BUSY } else { 0 };
+            let (at, e) = b.end(recs.len() as u32, flags).unwrap();
+            buf[at..at + diag::ENTRY].copy_from_slice(&e);
+        }
+        let head = b.finish(5_000_000_000);
+        buf[..diag::HEADER].copy_from_slice(&head);
+        buf.truncate(b.size());
+        buf
+    }
+
+    fn system() -> Rec {
+        let mut r = Rec::new();
+        r.set(&sys::UPTIME_NS, 4_000_000_000);
+        r.set(&sys::ENTRY_NS, 512_000_000);
+        r.set(&sys::INIT_NS, 1_234_000_000);
+        r.set(&sys::ABI, 2);
+        r.set(&sys::CORES, 12);
+        r.set(&sys::ONLINE, 11);
+        r.set(&sys::MODE, sys::SERVICE);
+        r.set(&sys::PROCS, 6);
+        r.set(&sys::THREADS, 40);
+        r.set_text(&sys::VERSION, b"0.1.0");
+        for i in 0..9 {
+            r.set_item(&sys::STAGES_US, i, 100_000 * (i as u64 + 1));
+        }
+        r
+    }
+
+    fn cores() -> Vec<Rec> {
+        (0..12)
+            .map(|i| {
+                let mut r = Rec::new();
+                r.set(&cpu::N, i);
+                r.set(&cpu::CLUSTER, i / 4);
+                r.set(&cpu::CLASS, u64::from(i >= 8));
+                r.set(&cpu::MCLASS, if i == 9 { 0 } else { u64::from(u8::MAX) });
+                r.set(&cpu::STATE, if i == 11 { cpu::RUNNING } else { cpu::ONLINE });
+                r.set(&cpu::MHZ, 2_600);
+                r.set(&cpu::IDLE_NS, 1_000_000_000 * (i % 5));
+                r.set(&cpu::SWITCHES, 1_234_567 * i);
+                r.set(&cpu::TIMER_IRQS, 99_999);
+                r.set(&cpu::IPIS, 12_345);
+                r.set(&cpu::IPC_FAST, 4_000_000);
+                r.set(&cpu::CURRENT, if i == 0 { 17 } else { u64::from(u32::MAX) });
+                r
+            })
+            .collect()
+    }
+
+    fn procs() -> Vec<Rec> {
+        ["init", "uart", "shell", "mon", "vblk-драйвер-16", "fuzz"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut r = Rec::new();
+                r.set(&proc::PID, i as u64);
+                r.set(&proc::GENERATION, 3);
+                r.set(&proc::STATE, 1);
+                r.set(&proc::THREADS, 4);
+                r.set(&proc::PAGES, 4_321);
+                r.set(&proc::CPU_NS, 987_654_321);
+                r.set(&proc::POOL, i as u64);
+                r.set(&proc::HANDLES, 200);
+                r.set_signed(&proc::EXIT_CODE, -9);
+                r.set_text(&proc::NAME, n.as_bytes());
+                r
+            })
+            .collect()
+    }
+
+    fn threads() -> Vec<Rec> {
+        (0..40)
+            .map(|i| {
+                let mut r = Rec::new();
+                r.set(&thread::TID, i);
+                r.set(&thread::PID, i % 6);
+                r.set(&thread::STATE, 4);
+                r.set(&thread::WAIT, 1 + i % 10);
+                r.set(&thread::BLOCKED_ON, if i % 2 == 0 { 101 } else { u64::from(u32::MAX) });
+                r.set(&thread::HOME, i % 12);
+                r.set(&thread::CPU_NS, 1_500_000 * i);
+                r
+            })
+            .collect()
+    }
+
+    fn devs() -> Vec<Rec> {
+        (0..34)
+            .map(|i| {
+                let mut r = Rec::new();
+                r.set(&dev::N, i);
+                r.set(&dev::KIND, if i < 32 { 1 } else { 2 });
+                r.set(&dev::BASE, 0x1_0a00_0000 + 0x200 * i);
+                r.set(&dev::SIZE, 0x200);
+                r.set(&dev::INTID, 48 + i);
+                let claimed = i == 3;
+                r.set(&dev::FLAGS, dev::COHERENT | if claimed { dev::CLAIMED } else { 0 });
+                r.set(&dev::OWNER, if claimed { 3 } else { u64::from(u32::MAX) });
+                r.set(&dev::OWNER_GEN, if claimed { 3 } else { 0 });
+                r
+            })
+            .collect()
+    }
+
+    fn render(f: fn(&mut dyn core::fmt::Write, &Snapshot<'_>) -> core::fmt::Result, buf: &[u8]) -> String {
+        let s = Snapshot::parse(buf).unwrap();
+        let mut out = String::new();
+        f(&mut out, &s).unwrap();
+        out
+    }
+
+    fn assert_fits(out: &str) {
+        for line in out.lines() {
+            assert!(line.chars().count() <= WIDTH, "шире {WIDTH}: «{line}» ({})", line.chars().count());
+            assert!(!line.ends_with(' '), "пробел в хвосте: «{line}»");
+        }
+    }
+
+    #[test]
+    fn every_view_fits_eighty_columns() {
+        let mut m = Rec::new();
+        m.set(&mem::RAM, 16 << 30);
+        m.set(&mem::FRAME_BYTES, 4096);
+        m.set(&mem::KERNEL, 2 << 30);
+        let objs: Vec<Rec> = (0..16)
+            .map(|k| {
+                let mut r = Rec::new();
+                r.set(&obj::KIND, k);
+                r.set(&obj::LIVE, if k == 11 { u64::from(u32::MAX) } else { k * 3 });
+                r.set(&obj::CAPACITY, 256);
+                r
+            })
+            .collect();
+        let pools: Vec<Rec> = (0..5)
+            .map(|i| {
+                let mut r = Rec::new();
+                r.set(&pool::ID, i);
+                r.set(&pool::PARENT, if i == 0 { u64::from(u16::MAX) } else { 0 });
+                r.set(&pool::LIMIT, 15 << 30);
+                r.set(&pool::USED, 1 << 30);
+                r.set(&pool::PEAK, 3 << 29);
+                r.set_item(&pool::QUOTA, 0, 32);
+                r.set_item(&pool::OBJS, 0, 7);
+                r
+            })
+            .collect();
+        let lines: Vec<Rec> = (0..20)
+            .map(|i| {
+                let mut r = Rec::new();
+                r.set(&irq::INTID, if i < 3 { i } else { 8192 + i });
+                r.set(&irq::KIND, if i < 3 { irq::SGI } else { irq::LPI });
+                r.set(&irq::OWNER, if i < 3 { irq::IPI } else { irq::DEVICE_OWNED });
+                r.set(&irq::DEVICE, if i < 3 { u64::from(u32::MAX) } else { i });
+                r.set(&irq::FIRED, 123_456_789);
+                r
+            })
+            .collect();
+        let buf = snapshot(
+            &[
+                (&section::SYS, vec![system()]),
+                (&section::CPU, cores()),
+                (&section::MEM, vec![m]),
+                (&section::OBJ, objs),
+                (&section::PROC, procs()),
+                (&section::THREAD, threads()),
+                (&section::POOL, pools),
+                (&section::IRQ, lines),
+                (&section::DEV, devs()),
+            ],
+            diag::bit(diag::MEM),
+        );
+        for (name, _, f) in view::COMMANDS {
+            let out = render(f, &buf);
+            assert!(!out.is_empty(), "{name}: пусто");
+            assert_fits(&out);
+        }
+    }
+
+    #[test]
+    fn cpu_view_shows_states_idle_share_and_current_thread() {
+        let buf = snapshot(&[(&section::SYS, vec![system()]), (&section::CPU, cores())], 0);
+        let out = render(view::cpus, &buf);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "ЦП-ядра: в сети 11 из 12");
+        assert!(lines[1].contains("простой") && lines[1].contains("поток"), "{}", lines[1]);
+        assert!(lines[2].trim_start().starts_with("0 в сети") && lines[2].ends_with(" 17"), "{}", lines[2]);
+        assert!(lines[4].contains(" 50%"), "ЦП-ядро 2: 2 с простоя из 4 с — {}", lines[4]);
+        assert!(lines[11].contains("1/0"), "класс по замеру отличается: {}", lines[11]);
+        assert!(lines[13].contains("висит"), "{}", lines[13]);
+    }
+
+    #[test]
+    fn uptime_view_lists_boot_stages() {
+        let buf = snapshot(&[(&section::SYS, vec![system()])], 0);
+        let out = render(view::uptime, &buf);
+        assert!(out.starts_with("время работы: 4000 мс\n"), "{out}");
+        assert!(out.contains("режим: служба") && out.contains("в сети 11 из 12"), "{out}");
+        assert!(out.contains("init — через 1,2 с после входа"), "{out}");
+        assert!(out.contains("probe 100") && out.contains("init-start 900"), "{out}");
+        assert!(!out.contains(" init 0"), "непройденный этап не печатается: {out}");
+        assert_fits(&out);
+    }
+
+    #[test]
+    fn device_view_names_the_owner_process() {
+        let buf = snapshot(&[(&section::PROC, procs()), (&section::DEV, devs())], 0);
+        let out = render(view::devices, &buf);
+        assert!(out.starts_with("Устройства: 34, взято 1\n"), "{out}");
+        let row = out.lines().find(|l| l.trim_start().starts_with("3 ")).unwrap();
+        assert!(row.ends_with("3 mon"), "{row}");
+        assert!(out.contains("PCIe") && out.contains("0x10a000000"), "{out}");
+    }
+
+    #[test]
+    fn views_say_what_is_missing_or_incomplete() {
+        let buf = snapshot(&[(&section::SYS, vec![system()])], 0);
+        let out = render(view::processes, &buf);
+        assert_eq!(out, "Процессы: нет в снимке (нужно право INSPECT у Diag)\n");
+        let mut m = Rec::new();
+        m.set(&mem::RAM, 1 << 30);
+        let buf = snapshot(&[(&section::MEM, vec![m])], diag::bit(diag::MEM));
+        let out = render(view::memory, &buf);
+        assert!(out.ends_with("(данные неполны: блокировка была занята)\n"), "{out}");
+        let (mask, _) = view::command("cpu").unwrap();
+        assert_eq!(mask, diag::bit(diag::SYS) | diag::bit(diag::CPU));
+        assert!(view::command("nope").is_none());
+    }
+
+    /// Запись `HANDLE_LIST`: дескриптор, вид, права (резервы — нули).
+    fn cap(h: u32, kind: u16, rights: u32) -> [u8; aid_abi::handle_list::RECORD] {
+        let mut r = [0u8; aid_abi::handle_list::RECORD];
+        r[0..4].copy_from_slice(&h.to_le_bytes());
+        r[4..6].copy_from_slice(&kind.to_le_bytes());
+        r[8..12].copy_from_slice(&rights.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn caps_view_counts_transferable_and_wraps_rights() {
+        use aid_abi::{obj, rights as r};
+        let render = |list: &[u8]| {
+            let mut out = String::new();
+            view::caps(&mut out, list).unwrap();
+            assert_fits(&out);
+            out
+        };
+        let mut list = Vec::new();
+        list.extend(cap(1, obj::LOG, r::READ | r::WRITE));
+        list.extend(cap(258, obj::DIAG, r::READ | r::INSPECT | r::TRANSFER));
+        list.extend(cap(7, 99, 0));
+        list.extend([1, 2, 3]);
+        let out = render(&list);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "Capabilities: 3, передаваемых (TRANSFER) — 1",
+                "  дескр. вид          права",
+                "       1 Log          READ WRITE",
+                "     258 Diag         READ TRANSFER INSPECT",
+                "       7 ?            —",
+            ],
+            "хвост короче записи не читается"
+        );
+        // Все права и неизвестный бит: перенос под столбец прав; дескриптор шире — столбцы шире у
+        // всех строк.
+        let mut list = Vec::new();
+        list.extend(cap(4_000_000_000, obj::POOL, r::ALL | 1 << 20));
+        list.extend(cap(3, obj::CLOCK, r::READ));
+        let out = render(&list);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "    дескр. вид          права",
+                "4000000000 Pool         READ WRITE EXECUTE MAP DUPLICATE TRANSFER SIGNAL WAIT",
+                "                        MANAGE INSPECT TERMINATE 0x100000",
+                "         3 Clock        READ",
+            ]
+        );
+    }
+
+    #[test]
+    fn kind_and_right_names_follow_the_abi() {
+        use aid_abi::{obj, rights as r};
+        assert_eq!(view::KIND_NAMES.len(), usize::from(obj::DIAG) + 1);
+        for (kind, name) in [(obj::LOG, "Log"), (obj::PROCESS, "Process"), (obj::BOOT_PACKAGE, "BootPackage"), (obj::POOL, "Pool"), (obj::DIAG, "Diag")] {
+            assert_eq!(view::KIND_NAMES[usize::from(kind)], name);
+        }
+        assert_eq!(r::ALL, (1 << view::RIGHT_NAMES.len()) - 1);
+        for (bit, name) in [(r::READ, "READ"), (r::TRANSFER, "TRANSFER"), (r::INSPECT, "INSPECT"), (r::TERMINATE, "TERMINATE")] {
+            assert_eq!(view::RIGHT_NAMES[bit.trailing_zeros() as usize], name);
+        }
+    }
+}
+
+#[test]
+fn monitor_lines_parse_like_kernel_lines() {
+    use crate::text::Fields;
+    let r = sample(&section::PROC, 4);
+    let mon = format!("@mon {}", Fields(&section::PROC, &r));
+    let (s, got) = text::parse_line(&mon).unwrap();
+    assert_eq!(s.name, "proc");
+    assert_eq!(got.bytes(64), r.bytes(64));
+    assert_eq!(Line(&section::PROC, &r).to_string(), format!("@aid:diag {}", Fields(&section::PROC, &r)));
+    assert!(text::parse_line("@mon").is_err());
+}

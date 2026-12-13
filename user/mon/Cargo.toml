@@ -1,0 +1,19 @@
+[package]
+name = "aid-mon"
+description = "AID: монитор — снимок состояния ядра, журнал ядра и хвост самописца таблицами по-русски (Э2, ADR 061)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aid-mon"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }
+aid-diag = { path = "../../kernel/diag" }
+aid-trace = { path = "../../kernel/trace" }

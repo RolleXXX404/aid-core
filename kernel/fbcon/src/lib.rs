@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn backspace_steps_back_and_erase_leaves_blank_cell() {
-        // Стирание знака драйвером терминала (`aid_term::ERASE`): назад, пробел, назад.
+        // Стирание знака на терминале: назад, пробел, назад.
         let s = Screen { cols: 4, rows: 3 };
         let mut fb = Fb::new(s);
         let at = run_at(&mut fb, s, Cursor::default(), "ab\x08 \x08");
@@ -481,8 +481,10 @@ mod tests {
         // Режим службы (В6): строки `@aid:` — для aidctl и разбора QR, человеку на экране — нет.
         let s = Screen { cols: 8, rows: 4 };
         let mut fb = Fb::new(s);
-        let mut term = Term::default();
-        term.quiet = true;
+        let mut term = Term {
+            quiet: true,
+            ..Term::default()
+        };
         run(&mut fb, s, &mut term, "@aid:x y\nok\n@aid:z\n");
         assert_eq!(term.at, Cursor { col: 0, row: 1 }, "скрытые строки не двигают курсор");
         row_is(&fb, 0, "ok");

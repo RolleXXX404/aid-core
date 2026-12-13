@@ -50,7 +50,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 63] = [
+const CALLS: [u64; 66] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -114,6 +114,9 @@ const CALLS: [u64; 63] = [
     sys::SYSTEM_SNAPSHOT,
     sys::LOG_READ,
     sys::WATCHDOG_PET,
+    sys::HANDLE_LIST,
+    sys::PROCESS_TERMINATE,
+    sys::BOOTPKG_LIST,
 ];
 
 // ───────────────────────── буфер и стеки ─────────────────────────
@@ -184,7 +187,7 @@ static N_MADE: AtomicU64 = AtomicU64::new(0);
 static N_ODD: AtomicU64 = AtomicU64::new(0);
 static N_BUG: AtomicU64 = AtomicU64::new(0);
 /// Счёт по номерам вызовов (последняя ячейка — номера вне таблицы): всего и успешных.
-const PER_NR: usize = sys::WATCHDOG_PET as usize + 2;
+const PER_NR: usize = sys::PROCESS_TERMINATE as usize + 2;
 static PER_CALLS: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 static PER_OK: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 
@@ -363,7 +366,7 @@ fn primary(nr: u64) -> u16 {
         sys::CLOCK_READ => obj::CLOCK,
         sys::REVOKE => obj::REVOKER,
         sys::THREAD_INFO => obj::THREAD,
-        sys::THREAD_CREATE | sys::PROCESS_INFO | sys::HANDLE_GIVE => obj::PROCESS,
+        sys::THREAD_CREATE | sys::PROCESS_INFO | sys::HANDLE_GIVE | sys::PROCESS_TERMINATE => obj::PROCESS,
         sys::MEMOBJ_CREATE | sys::PROCESS_CREATE | sys::POOL_CREATE | sys::POOL_INFO => obj::POOL,
         sys::SCHEDCTX_CONFIGURE => obj::SCHED_CONTROL,
         sys::SCHEDCTX_BIND | sys::SCHEDCTX_INFO => obj::SCHED_CTX,
@@ -489,6 +492,37 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
                 0 => 0,
                 1 => 1 << (9 + r.below(55)),
                 _ => r.next() & aid_abi::diag::ALL,
+            };
+        }
+        // Завершение процесса (ADR 062): код — обычный, отрицательный или вне i32; резерв — чаще 0.
+        // Свой процесс фаззер получил без TERMINATE, завершает только созданные им.
+        sys::PROCESS_TERMINATE => {
+            a[1] = match r.below(4) {
+                0 => r.below(256),
+                1 => (-(r.below(200) as i64)) as u64,
+                2 => r.next(),
+                _ => 0,
+            };
+            a[2] = if r.below(8) == 0 { r.next() } else { 0 };
+            a[3] = 0;
+        }
+        // Свои дескрипторы: длина — справка, мала или кусок; курсор — сначала, случайный.
+        sys::HANDLE_LIST => {
+            a[0] = buf;
+            a[1] = match r.below(4) {
+                0 => 0,
+                1 => r.below(32),
+                _ => BUF_CHUNK as u64,
+            };
+            a[2] = if r.below(2) == 0 { 0 } else { r.below(300) };
+        }
+        // Записи пакета: номер — в пакете и за ним, буфер — мал или достаточен.
+        sys::BOOTPKG_LIST => {
+            a[1] = r.below(80);
+            a[2] = buf;
+            a[3] = match r.below(3) {
+                0 => r.below(8),
+                _ => BUF_CHUNK as u64,
             };
         }
         // Журнал: курсор — с начала, случайный или «из будущего»; длина — справка, мала или кусок.
@@ -1043,11 +1077,10 @@ fn exit_code_probe(self_proc: u64, clock: u64) {
 fn find_self_proc(clock: u64) -> u64 {
     let t0 = call1(sys::CLOCK_READ, clock)[1];
     loop {
-        for h in 1..=255u64 {
-            let r = call1(sys::HANDLE_INSPECT, h);
-            if r[0] == 0 && r[1] as u16 == obj::PROCESS && r[2] as u32 & rights::MANAGE != 0 {
-                return h;
-            }
+        // По `HANDLE_LIST` (ADR 061): перебор номеров 1..255 не находил дескриптор в слоте
+        // процесса, занятом не впервые, — у слотов CSpace поколение растёт.
+        if let Some(h) = aid_sys::find_handle(obj::PROCESS, rights::MANAGE) {
+            return h;
         }
         if call1(sys::CLOCK_READ, clock)[1].saturating_sub(t0) > 1_000_000_000 {
             return 0;
@@ -1126,6 +1159,20 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ] {
         put(&mut rng, h, k);
     }
+    // Два не запущенных процесса (с TERMINATE): цели `PROCESS_TERMINATE` и прочих вызовов над
+    // процессом — свои фаззер создаёт редко (квота процессов его пула быстро кончается).
+    let mut seeded = [0u64; 2];
+    for (st, name) in seeded.iter_mut().zip([&b"fz0"[..], b"fz1"]) {
+        let pc = syscall8(
+            sys::PROCESS_CREATE,
+            [own_pool, name.as_ptr() as u64, name.len() as u64, 0, 0, 0, 0, 0],
+        );
+        *st = pc[0].wrapping_neg();
+        put(&mut rng, aid_sys::new_handle(pc), obj::PROCESS);
+    }
+    let mut d = [[0u8; 20]; 2];
+    let [d0, d1] = &mut d;
+    write_parts(log, &["@fuzz-seed process_create=", decimal(seeded[0], d0), ",", decimal(seeded[1], d1)]);
     // Диагностика (ADR 060) — если init её дал: снимок по своему и чужим процессам.
     if let Some(d) = info.find(obj::DIAG) {
         DIAG_RAW.store(u64::from(d), Ordering::Relaxed);
@@ -1185,6 +1232,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     if probed {
         exit_code_probe(self_proc, clock);
     }
+    // Бюджет — на сами вызовы, с этой точки: зонд (400 потоков) на медленном хосте съедал его
+    // целиком, и фаззер выходил, не сделав ни одного вызова (`calls=0` при зелёном прогоне, Э2).
+    // При зонде рабочих нет — их срок не сдвигается.
+    let t0 = if probed { now().unwrap_or(t0) } else { t0 };
+    DEADLINE.store(t0.saturating_add(budget), Ordering::Relaxed);
 
     let limit = max_calls();
     let mut iters = 0u64;
@@ -1271,7 +1323,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             ],
         );
     }
-    exit(if n(&N_ODD) == 0 && n(&N_BUG) == 0 {
+    // Ни одного вызова при ненулевом пределе — фаззер ничего не проверил: провал, а не успех.
+    let idle = limit > 0 && n(&N_CALLS) == 0;
+    exit(if n(&N_ODD) == 0 && n(&N_BUG) == 0 && !idle {
         0
     } else {
         1
