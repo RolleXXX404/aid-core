@@ -1249,10 +1249,10 @@ impl Terminal {
 
     /// Оборвать стек терминала; `reason` — что сказать init (0 — ничего, `u8::MAX` — `SAK`).
     fn hangup(&mut self, io: &mut impl Io, t: u8, reason: u8) {
-        for slot in 0..STACK_MAX {
-            if self.sess[slot].live {
+        for (slot, sess) in self.sess.iter_mut().enumerate() {
+            if sess.live {
                 io.close(Ep::Session(t, slot as u8));
-                self.sess[slot] = Sess::NONE;
+                *sess = Sess::NONE;
             }
         }
         self.depth = 0;
@@ -1866,8 +1866,7 @@ impl Server {
 
     /// Срок вышел.
     pub fn timeout(&mut self, io: &mut impl Io, now: u64) {
-        for t in 0..TERMINALS_MAX {
-            let x = &mut self.terms[t];
+        for (t, x) in self.terms.iter_mut().enumerate() {
             if x.esc_at != 0 && x.esc_at <= now {
                 x.late(io, t as u8);
                 x.reap(io, t as u8);
@@ -1878,8 +1877,7 @@ impl Server {
     /// Конец обработки событий: строки ввода — на экран, вывод — устройствам, отложенное —
     /// клиентам и init, срок — по ближайшему одиночному ESC. `false` — работа кончена.
     pub fn settle(&mut self, io: &mut impl Io) -> bool {
-        for t in 0..TERMINALS_MAX {
-            let x = &mut self.terms[t];
+        for (t, x) in self.terms.iter_mut().enumerate() {
             let id = t as u8;
             x.show();
             x.term.end_chunk(&mut x.out);
