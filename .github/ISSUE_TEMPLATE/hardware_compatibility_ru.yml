@@ -1,0 +1,53 @@
+name: "Отчёт о совместимости оборудования (русский)"
+description: "Сообщить о загрузке AID или поддержке устройств на физической ARM64-платформе."
+title: "[Hardware]: "
+body:
+  - type: input
+    id: board
+    attributes:
+      label: Плата и SoC
+      placeholder: "например Orange Pi 6 Plus / CIX P1"
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Загрузочная прошивка и версия
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Коммит AID и уровень образа
+      placeholder: "хеш коммита; a0/a1/a2/a3"
+    validations:
+      required: true
+  - type: textarea
+    id: boot_path
+    attributes:
+      label: Способ загрузки и точная процедура
+      description: UEFI/другая прошивка, носитель, командная строка, настройка UART/экрана.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: working
+    attributes:
+      label: Работающие компоненты
+      description: CPU/SMP, таймер, UART, накопитель, сеть, экран, PCIe, SMMU и т. п.
+    validations:
+      required: true
+  - type: textarea
+    id: unsupported
+    attributes:
+      label: Неподдерживаемые или непроверенные компоненты
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Очищенные журналы и подтверждения
+      description: Приложите релевантный вывод загрузки и фотографии, только если они не содержат личной информации.
+      render: text
+    validations:
+      required: false

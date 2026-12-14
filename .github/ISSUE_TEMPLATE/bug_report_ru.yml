@@ -1,0 +1,81 @@
+name: "Сообщение об ошибке (русский)"
+description: "Сообщить о воспроизводимой проблеме сборки, загрузки, ядра, userspace или инструментов."
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Перед отправкой поищите существующие задачи. Предполагаемые уязвимости нельзя сообщать через эту форму — следуйте SECURITY.md.
+  - type: input
+    id: commit
+    attributes:
+      label: Коммит
+      description: Хеш Git-коммита, ветка или тег.
+      placeholder: "например abc1234"
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Целевая среда
+      options:
+        - QEMU
+        - Orange Pi 6 Plus
+        - Другое физическое оборудование
+        - Только сборка/инструменты
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: ОС хоста и toolchain
+      description: ОС хоста, версия Rust, версия QEMU (если применимо).
+      placeholder: "например Ubuntu 24.04, Rust 1.99.1, QEMU 10.x"
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: Конфигурация цели и точная команда
+      description: Укажите модель CPU, число CPU, уровень загрузки, прошивку и точную команду, если применимо.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: "1. ...\n2. ...\n3. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Фактическое поведение
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Релевантные журналы и артефакты
+      description: Вставьте очищенный вывод. Удалите секреты, учётные данные, приватные ключи и персональную информацию.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Перед отправкой
+      options:
+        - label: Я поискал(а) существующие задачи.
+          required: true
+        - label: Это не предполагаемая уязвимость безопасности.
+          required: true
+        - label: Я удалил(а) секреты и персональные данные из сообщения.
+          required: true

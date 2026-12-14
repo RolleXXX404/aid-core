@@ -1,0 +1,43 @@
+name: "Предложение по дизайну или функции (русский)"
+description: "Предложить возможность, изменение подсистемы или направление исследования."
+title: "[Proposal]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Архитектура AID развивается. Изменения инвариантов ядра, ABI, capabilities, порядка памяти или границ доверия следует обсуждать до реализации.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Проблема или исследовательский вопрос
+      description: Какое конкретное ограничение или вопрос нужно рассмотреть?
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Мотивация и сценарии использования
+      description: Кому это поможет и в каких условиях?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Предлагаемый подход
+      description: Опишите идею, не предполагая, что это единственное решение.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы и компромиссы
+      description: При необходимости укажите цену сложности, производительности, безопасности и сопровождения.
+    validations:
+      required: false
+  - type: textarea
+    id: validation
+    attributes:
+      label: Как проверить результат?
+      description: Предлагаемые тесты, измерения, инварианты или критерии приёмки.
+    validations:
+      required: true

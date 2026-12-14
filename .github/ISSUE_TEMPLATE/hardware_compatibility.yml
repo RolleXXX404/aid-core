@@ -1,0 +1,53 @@
+name: "Hardware compatibility report (English)"
+description: "Report AID boot or device support on a physical ARM64 platform."
+title: "[Hardware]: "
+body:
+  - type: input
+    id: board
+    attributes:
+      label: Board and SoC
+      placeholder: "e.g. Orange Pi 6 Plus / CIX P1"
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Boot firmware and version
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: AID commit and image level
+      placeholder: "commit hash; a0/a1/a2/a3"
+    validations:
+      required: true
+  - type: textarea
+    id: boot_path
+    attributes:
+      label: Boot path and exact procedure
+      description: UEFI/other firmware, storage media, command line, and serial/display setup.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: working
+    attributes:
+      label: Working components
+      description: CPU/SMP, timer, UART, storage, network, display, PCIe, SMMU, etc.
+    validations:
+      required: true
+  - type: textarea
+    id: unsupported
+    attributes:
+      label: Unsupported or untested components
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs and evidence
+      description: Include relevant boot output and photos only if they contain no private information.
+      render: text
+    validations:
+      required: false

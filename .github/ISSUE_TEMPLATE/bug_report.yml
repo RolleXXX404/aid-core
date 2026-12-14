@@ -1,0 +1,81 @@
+name: "Bug report (English)"
+description: "Report a reproducible build, boot, kernel, userspace, or tooling problem."
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before submitting, search existing issues. For suspected security vulnerabilities, do not use this form; follow SECURITY.md.
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: Git commit hash or branch/tag.
+      placeholder: "e.g. abc1234"
+    validations:
+      required: true
+  - type: dropdown
+    id: target
+    attributes:
+      label: Target
+      options:
+        - QEMU
+        - Orange Pi 6 Plus
+        - Other physical hardware
+        - Build/tooling only
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Host and toolchain
+      description: Host OS, Rust version, QEMU version (if applicable).
+      placeholder: "e.g. Ubuntu 24.04, Rust 1.99.1, QEMU 10.x"
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: Target configuration and exact command
+      description: Include CPU model, SMP count, boot level, firmware, and exact command where relevant.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. ...\n2. ...\n3. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs and artifacts
+      description: Paste sanitized output. Remove secrets, credentials, private keys, and personal data.
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues.
+          required: true
+        - label: This is not a suspected security vulnerability.
+          required: true
+        - label: I removed secrets and personal data from the report.
+          required: true

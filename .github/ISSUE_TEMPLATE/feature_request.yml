@@ -1,0 +1,43 @@
+name: "Design or feature proposal (English)"
+description: "Propose a capability, subsystem change, or research direction."
+title: "[Proposal]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        AID is an evolving architecture. Discuss changes to kernel invariants, ABI, capabilities, memory ordering, or trust boundaries before implementation.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or research question
+      description: What concrete limitation or question should be addressed?
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation and use cases
+      description: Who benefits, and in which scenario?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: Explain the idea without assuming it is the only solution.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and trade-offs
+      description: Include complexity, performance, security, and maintenance costs where relevant.
+    validations:
+      required: false
+  - type: textarea
+    id: validation
+    attributes:
+      label: How should this be validated?
+      description: Suggested tests, measurements, invariants, or acceptance criteria.
+    validations:
+      required: true

@@ -2,254 +2,189 @@
 
 [![CI](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml/badge.svg)](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.99%2B-orange.svg)](https://www.rust-lang.org)
-[![Architecture](https://img.shields.io/badge/arch-AArch64%20(ARMv8%2B)-green.svg)](https://developer.arm.com/architectures/arm-architecture/a-profile)
-[![Языки: Rust / Assembly](https://img.shields.io/badge/language-Rust%2FAssembly-informational.svg)](#языки)
+[![Architecture: AArch64](https://img.shields.io/badge/architecture-AArch64%20%7C%20ARMv8%2B-green.svg)](https://developer.arm.com/architectures/arm-architecture/a-profile)
+[![Rust edition: 2024](https://img.shields.io/badge/Rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 
-> **Capability-based event-driven microkernel for ARMv8+, measured on real hardware.**
->
-> Асинхронное ядро с capability-моделью, кольцами как основным интерфейсом, драйверами в EL0 и измеряемой производительностью на железе (Orange Pi 6 Plus, 12 ядер CIX P1).
+**A capability-based, event-driven microkernel for AArch64, written in Rust.** AID explores asynchronous request/completion rings, userspace drivers, per-CPU execution, and hardware-aware resource management.
 
----
+[English](README.md) · [Русский](README.ru.md)
 
-## Ключевые метрики (на железе, release-сборка)
+> **Project status: experimental.** AID is an active systems-research and operating-system development project. It is not a production-ready desktop or mobile operating system.
 
-| Метрика | Значение | Условия |
-|---|---|---|
-| **Круг IPC «вызов + ответ»** | **437 нс** (≈ 656 тактов) | Cortex-A720 @ 1.5 GHz, Orange Pi 6 Plus |
-| **Системный вызов** | 240 нс | быстрый путь, без capability |
-| **Операция кольца (в пакете)** | 162 нс | SQ/CQ, batch submit |
-| **Вызов с capability** | 1.58 мкс | перенос до 4 capabilities |
-| **Прерывание / пинг 11 ЦП-ядер** | 2 мкс / 8 мкс | GICv3, ITS |
-| **Ранний MMU после входа в ядро** | **0.25 с** | identity map, вся RAM, DTB, UART |
-| **ЦП-ядра в работе** | 12 из 12 | классы измерены самим ядром (PMU) |
+## Why AID exists
 
-> ⚠️ Это **абсолютные** цифры. Сравнение с Linux/seL4 на той же плате — в планах (см. [дорожную карту](#дорожная-карта)). Способ замера описан в [программе исследований](AID%20Labs/AID_kernel_research_program.md).
+AID is being designed from the ground up for modern ARM systems. Its central ideas are:
 
----
+- **Capability-based authority:** access to kernel objects is mediated by explicit capabilities rather than ambient global authority.
+- **A small privileged core:** drivers and system services are intended to run in EL0 where practical.
+- **Asynchronous interfaces:** request/completion rings are a primary I/O interface; synchronous calls remain available for suitable fast paths.
+- **Per-CPU organisation:** scheduling and selected runtime structures are organised around individual processing elements.
+- **Hardware-aware design:** platform information, CPU topology, interrupts, memory translation, and DMA isolation are treated as first-class concerns.
+- **Built-in diagnostics:** snapshots, logs, and per-CPU tracing are part of the development workflow.
 
-## Архитектура в двух словах
+These are design goals and implementation choices, not a claim that every planned protection or subsystem is complete. See the [architecture design](AID-Kernel-Design.md) for details and status.
+
+## Current status
+
+The project README and research notes report the following development results. They are project-maintainer-reported measurements and test counts; this page does not claim an independent reproduction of them.
+
+### Reported measurements on Orange Pi 6 Plus
+
+| Measurement | Reported result | Context |
+|---|---:|---|
+| IPC call/reply round trip | 437 ns | Cortex-A720 at 1.5 GHz |
+| System call | 240 ns | Fast path without capability transfer |
+| Batched ring operation | 162 ns | SQ/CQ batch submission |
+| Call with capability transfer | 1.58 µs | Up to four capabilities |
+| Interrupt / ping to 11 other CPUs | 2 µs / 8 µs | GICv3 / ITS path |
+| Early MMU milestone | 0.25 s | After kernel entry, under the documented setup |
+| Online CPUs | 12 / 12 | Orange Pi 6 Plus, CIX P1 |
+
+These are **absolute measurements**, not a comparison with Linux or seL4. A same-device, same-method comparison is still required before making comparative performance claims. The measurement methodology is documented in [AID Labs — research programme](AID%20Labs/AID_kernel_research_program.md).
+
+### Reported QEMU and development checks
+
+- A QEMU integration matrix covers CPU models, GIC versions, EL1/EL2 paths, SMP configurations, page granules, UEFI/DT/ACPI, SMMU/PCIe/virtio, terminal paths, and selected failure cases. The matrix is run through the scheduled/manual CI job.
+- 532 userspace ABI checks are reported for the `init` test path, with syscall fuzzing in the run.
+- 520+ host unit tests are reported.
+- The workspace is reported to have no third-party Cargo dependencies.
+- The project tracks `unsafe` usage and documents safety invariants in source comments.
+
+The CI workflow runs the regular check/build job for relevant pushes and pull requests. The longer QEMU integration job is configured for scheduled and manual runs; do not assume the full QEMU matrix runs on every pull request. See [CI workflow](.github/workflows/ci.yml).
+
+### What is available to try
+
+- QEMU build and boot workflows through `cargo aidctl`.
+- UEFI boot path through `aid-boot`.
+- A service-mode userspace environment with `init`, `tty`, `shell`, and `mon` components.
+- Kernel diagnostics, logging, and tracing interfaces.
+- A real-hardware development path documented for Orange Pi 6 Plus.
+
+Support varies by device and configuration. The existence of a driver, protocol, or architecture design entry does not imply support on every physical device.
+
+## Architecture at a glance
 
 ```mermaid
 graph TB
-    subgraph EL0["EL0 — Пользовательское пространство"]
-        APP["Приложения"]
-        SVCS["Системные сервисы\n(init, tty, shell, mon, pcid…)"]
-        DRV["Драйверы\n(virtio, UART, PCIe, NVMe…)"]
+    subgraph EL0["EL0 — userspace"]
+        APP[Applications]
+        SVC[System services]
+        DRV[Userspace drivers]
     end
-
-    TRUST["────────────────── Граница доверия ──────────────────"]
-
-    subgraph KERNEL["EL2/EL1 — Ядро AID (Nucleus)"]
-        CAP["Capabilities\n(CSpace, отзыватели, бэджи)"]
-        IPC["IPC и кольца\n(быстрый путь, LINK/UNDO/DRAIN)"]
-        MEM["Память\n(пулы, квоты, W^X, возврат таблиц)"]
-        SCHED["Планировщик\n(EEVDF, гетерогенность, QoS)"]
-        HWG["HwGraph\n(топология, классы ЦП, эрраты)"]
-        IRQ["Прерывания\n(GICv2/v3, ITS, таймеры, IPI)"]
-        SMMU["SMMUv3 / DMA\n(домены, MSI, PCIe)"]
-        TRACE["Трассировка\n(perfetto-совместимая)"]
-        DIAG["Диагностика\n(снимок, клог, QR-журнал)"]
-        ARCH["Архитектурный слой AArch64\n(включение MMU, векторы, PSCI)"]
-        PLAT["Платформа\n(ACPI/DT → FDT, GIC, PSCI)"]
+    TRUST["Trust boundary"]
+    subgraph KERNEL["AID Nucleus — privileged core"]
+        CAP[Capabilities]
+        IPC[IPC and request/completion rings]
+        VM[Memory and address spaces]
+        SCH[Per-CPU scheduling]
+        IRQ[Interrupts and timers]
+        DMA[SMMU and DMA control]
+        OBS[Diagnostics and tracing]
     end
-
-    EL0 --> TRUST
+    APP --> SVC
+    SVC --> DRV
+    SVC --> TRUST
+    DRV --> TRUST
     TRUST --> KERNEL
-
-    style EL0 fill:#e8f5e9,stroke:#2e7d32
-    style KERNEL fill:#fff3e0,stroke:#ef6c00
-    style TRUST fill:#fce4ec,stroke:#c2185b
 ```
 
-Зависимости идут только вниз: `abi → core → platform → arch`. Логика (CSpace, EEVDF, buddy, таблицы страниц, очередь таймеров, MPSC) вынесена в крейты **без `unsafe`** и тестируется на хосте; в ядре остаются привязки к железу и `unsafe`-обёртки.
+The diagram is conceptual. The authoritative design, ABI, architectural decisions, and implementation status are maintained in [AID-Kernel-Design.md](AID-Kernel-Design.md).
 
-**[Полная архитектурная диаграмма с потоками данных →](ARCHITECTURE.md)**
+## Quick start
 
----
+The workspace is developed with a pinned Rust toolchain in CI. The current CI workflow uses Rust `1.99.1` with Clippy and the AArch64 kernel/UEFI targets.
 
-## Why not Linux / seL4?
-
-| Аспект | Linux | seL4 | **AID Core** |
-|---|---|---|---|
-| **Модель прав** | Ambient authority (UID/GID, capabilities — надстройка) | Capability-based (формально верифицировано) | **Capability-based из корня**, CSpace с поколениями слотов, бэджи, отзыватели с цепочками делегирования |
-| **Интерфейс** | Синхронные syscalls, `ioctl`, `fork/exec` | Синхронный IPC (endpoint/reply) | **Асинхронность по умолчанию**: кольца SQ/CQ + быстрый синхронный путь как частный случай |
-| **Планирование** | CFS/EEVDF, глобальные очереди | Приоритетный, нет гетерогенности | **EEVDF на ЦП-ядро**, вес = измеренная емкость (PMU), NUMA/кэш-аффинити из HwGraph |
-| **Драйверы** | В ядре (монолит) или модули | В пользовательском режиме (но минимально) | **Все драйверы в EL0**, SMMUv3 программирует ядро, DMA по умолчанию заблокирован |
-| **Железо** | Декларации (DT/ACPI), платформенно-зависимый код | Абстрагировано, ограниченная поддержка ARM | **HwGraph** — единый граф: топология, классы ЦП **по замеряемым данным**, эрраты по MIDR, FEAT_* |
-| **Безопасность памяти** | C, ~70% уязвимостей — memory safety | C + формальная верификация (изоляция) | **Rust edition 2024**, `unsafe` 1.6% строк (бюджет 5%), `#![forbid(unsafe_code)]` везде кроме 25 модулей |
-| **Наблюдаемость** | perf, tracepoints, eBPF (последующее) | Минимально | **Встроена с дня 0**: per-core трассировка, счётчики без RMW, снимок состояния, QR-журнал на плате |
-| **Энергия** | Не ресурс первого класса | Нет | **Энергия = ресурс первого класса** (P7): модель, учёт, планирование в джоулях |
-| **Виртуализация** | KVM (отдельный модуль) | Нет (наводится отдельно) | **EL2 нативно**: VM и Realm (Arm CCA) — часть архитектуры |
-| **Загрузка** | GRUB/UEFI, initramfs | Различные | **UEFI-приложение `aid-boot`**, ACPI→DT мост, BootInfo, QR-журнал без UART |
-| **Совместимость** | POSIX, Linux ABI | Минимальная | **Не-цель**: POSIX — библиотека над ядром, Linux — лёгкая VM (P1) |
-
-**Коротко:** AID не пытается быть «лучше Linux» или «как seL4, но проще». Это **новая архитектура** для железа 2020-х: гетерогенные многоядерники, NVMe/микросекунды, DMA-угрозы, энергозависимость, Spectre/MTE/PAC — где старые абстракции (`fork`, `ioctl`, ambient authority, синхронность по умолчанию) становятся **лиабилити** (обязательством, а не активом).
-
----
-
-## Состояние: что работает
-
-### На реальном железе (Orange Pi 6 Plus, CIX P1: 4×A520 + 8×A720)
-
-- Ядро загружается через UEFI (`aid-boot`), строит HwGraph из ACPI/DT
-- 12 ЦП-ядер в работе, классы измерены самим ядром (PMU + проверка правдоподобия)
-- Журнал с платы снимается **QR-кодами** с экрана (ОЗУ обнуляется при сбросе) — 8 запусков подряд, контрольные суммы сходятся
-- Оболочка на UART, монитор системы, терминальный стек (Э0–Э4)
-
-### В QEMU (CI)
-
-- **52 кейса** матрицы: CPU cortex-a53…max, GICv2/v3, EL1/EL2, до 64 ЦП-ядер, 4K/16K гранулы, UEFI DT/ACPI, SMMU/PCIe/virtio, QR-журнал, паника/стек/W^X
-- **532 проверки ABI** из EL0 в `init`; фаззер системных вызовов в каждом прогоне
-- **520+ модульных тестов** хоста; clippy ядра/хоста/загрузчика — без замечаний
-
-### Дисциплина
-
-- **0 внешних зависимостей** — весь workspace из своих крейтов
-- `unsafe` — только в 25 модулях ядра (**1.6%** строк, бюджет 5%), у каждого блока `// SAFETY:`; остальные модули — `#![forbid(unsafe_code)]`
-- **60+ ADR** — журнал решений с отвергнутыми альтернативами и разделами «не достигнуто»
-- Мутационное тестирование (тест обязан ловить сломанную строку), мутационный фаззер всех разборщиков недоверенного ввода (DT, ACPI, ELF, пакет, BootInfo, журнал, трассировка)
-- Воспроизводимый образ, `SECURITY.md`, CI на каждый push
-
----
-
-## Быстрый старт
+Install the targets and QEMU (Debian/Ubuntu example):
 
 ```sh
-# Один раз: цель ядра
-rustup target add aarch64-unknown-none-softfloat aarch64-unknown-uefi
-
-# QEMU (Debian/Ubuntu/WSL)
+rustup toolchain install 1.99.1 --profile minimal --component clippy \
+  --target aarch64-unknown-none-softfloat --target aarch64-unknown-uefi
+rustup default 1.99.1
 sudo apt install qemu-system-arm qemu-efi-aarch64
+```
 
-# В Termux / proot-Debian
-pkg install qemu-system-aarch64-headless
+Then use the repository's Cargo alias:
 
-# Проверка окружения
+```sh
+# Check the local development environment
 cargo aidctl doctor
 
-# Быстрая проверка: тесты, clippy, unsafe-audit
+# Host tests, Clippy, unsafe audit, and project checks
 cargo aidctl check
 
-# Сборка и запуск в QEMU (cortex-a53, 4 ЦП, EL2)
+# Build and boot the default QEMU configuration
 cargo aidctl run
 
-# С конкретным CPU и самопроверками
+# Select a CPU model and run selected self-tests
 cargo aidctl run --cpu cortex-a76 --selftest brk,panic
 
-# Полный прогон (только по команде — идёт долго)
+# Run the full build/test workflow (may take considerably longer)
 cargo aidctl run all
+```
 
-# Путь платы: UEFI + aid-boot
+For the UEFI/board image path:
+
+```sh
 cargo aidctl run --uefi --cpu max --level a2
-
-# Каталог ESP для настоящей платы (Orange Pi 6 Plus)
-cargo aidctl esp --level a2   # → target/aidctl/esp-board/
+cargo aidctl esp --level a2
 ```
 
-`cargo aidctl` — псевдоним из `.cargo/config.toml` для `cargo run -p aidctl --`.
+`cargo aidctl` is an alias configured in `.cargo/config.toml` for `cargo run -p aidctl --`. For the exact supported arguments and platform-specific setup, consult the tool's help and the [research programme](AID%20Labs/AID_kernel_research_program.md). The commands above have not been executed as part of this documentation update.
 
-Параметры ядра: `aid.kaslr=0`, `aid.granule=4k|16k`, `aid.selftest=…`, `aid.halt=1`, `aid.smmu=off`, `aid.init=service` (оболочка вместо проверок).
+## Architecture and contributor documentation
 
----
+Start with the [English architecture overview](ARCHITECTURE.en.md). The detailed [AID-Kernel-Design.md](AID-Kernel-Design.md) is currently maintained in Russian and remains the detailed design reference. The [contributor task list](CONTRIBUTOR_TASKS.md) contains candidate work items; they are not claims of confirmed bugs or already-open issues. The [repository visibility checklist](PROJECT_VISIBILITY.md) lists GitHub settings that must be applied manually.
 
-## Устройство репозитория
+- [Contributing guide](CONTRIBUTING.md)
+- [Community guide](COMMUNITY.md)
+- [Support](SUPPORT.md)
+- [Repository visibility checklist](PROJECT_VISIBILITY.md)
 
-```
-kernel/nucleus/     ядро (bin): вход и векторы на asm, PSCI, консоль, опрос ЦП-ядер, паника
-  src/arch/         boot.S, vectors.S, системные регистры, исключения, PSCI, включение MMU
-  src/mm/           физическая карта, таблицы страниц, KASLR, переход в верхнюю половину
-  src/irq/          GICv2/v3, диспетчер IRQ, таймеры, IPI, ITS (LPI/MSI)
-  src/              cap, thread, process, sched, schedctx, ipc, wait, notify, channel,
-                    ring, vm, dev, smmu, dma, pcie, port, pool, trace, diag, klog, …
-kernel/             вспомогательные крейты БЕЗ unsafe (тестируются на хосте):
-  mm/               гранулы, дескрипторы, таблицы страниц, buddy, пулы, PageTree
-  cap/              права, дескрипторы, CSpace, отзыватели, IndexGuard
-  sched/            полоса EEVDF, интрузивная очередь сущностей
-  hwgraph/          модель железа: ID-регистры, FEAT_*, кэши, уровни ISA, классы по замерам
-  fdt/ elf/         разбор DTB и ELF без выделения памяти, с проверками
-  time/ sync/       очередь таймеров с допуском; почтовый ящик ЦП-ядра (MPSC)
-  trace/ diag/      формат буферов трассировки; раскладка снимка и представления
-  fbcon/ qr/        журнал на экране (шрифт 8×16); QR-кодировщик (сверен с segno)
-  bootpkg/ bootinfo/ загрузочный пакет и блок передачи от загрузчика
-boot/aid-boot/      загрузчик UEFI: ядро, пакет и параметры с тома, BootInfo, переход в ядро
-boot/aid-acpidt/    мост ACPI → DT (статические таблицы → минимальный FDT)
-abi/                ABI ядра для ядра и программ: номера вызовов, ошибки, права, протоколы
-user/               программы EL0:
-  init/             первая программа: проверяет ядро из EL0, событийный супервизор службы
-  sys/ launch/      aid-sys (вызовы, IPC, сеанс, io); aid-launch (сборка процессов в EL0)
-  tty/ term/        сервер терминалов; дисциплина строки, редактор, ANSI, ключи, сеанс
-  shell/ mon/       оболочка (run, конвейер, история, Tab); монитор состояния
-  vcon/ vblk/ uart/ драйверы virtio-console, virtio-blk, PL011 в EL0
-  pcid/ virtq/      сервис шины PCI; теневой учёт дескрипторов virtqueue
-  echo/ probe/ shm/ chan/ ringcheck/ hog/ fuzz/  проверочные программы и фаззер
-tools/aidctl/       отладочная утилита (без внешних зависимостей)
-tools/mutfuzz/      мутационный фаззер разборщиков
-AID Labs/           программа исследований, аудит, журнал запусков на плате, концепты
+## Repository map
+
+```text
+abi/                  Kernel/userspace ABI definitions
+boot/                 UEFI loader and ACPI-to-DT bridge
+kernel/nucleus/       Privileged AID kernel
+kernel/               Reusable kernel-support crates
+user/                 EL0 programs, services, and drivers
+tools/aidctl/         Build, run, test, and diagnostic tool
+tools/mutfuzz/        Parser mutation fuzzing tool
+AID Labs/             Research programme, experiments, audits, and hardware notes
+AID-Kernel-Design.md  Main architecture and design document
+SECURITY.md           Vulnerability reporting policy
 ```
 
-Машинные строки ядра (разбирает `aidctl`): `@aid:boot`, `@aid:platform`, `@aid:cpu`, `@aid:hw`, `@aid:features`, `@aid:selftest`, `@aid:init`, `@aid:proc-spawn`, `@aid:proc-exit`, `@aid:proc-terminate`, `@aid:caps`, `@aid:sched`, `@aid:smmu`, `@aid:stack`, `@aid:calib`, `@aid:class`, `@aid:pools`, `@aid:ipc`, `@aid:trace`, `@aid:diag`, `@aid:qr`, `@aid:panic`, `@aid:bt`, `@aid:done`.
+The exact crate list and subsystem boundaries may evolve. Prefer the workspace manifests and source tree over this abbreviated map when navigating code.
+
+## Roadmap
+
+The public roadmap distinguishes completed milestones from current work and research directions. The README currently reports M0–M3 exit criteria as completed, terminal stages E0–E4 as implemented, and M4 as started. Near-term research topics include:
+
+1. Reducing the boot path to the documented time target and removing avoidable serial-console work from the critical path.
+2. Repeating hardware measurements with PMU-based distributions (including median and p99) and documenting a fair same-device comparison.
+3. Enabling and negatively testing hardware memory protections in stages: PAN, PAC/BTI, and MTE.
+4. Extending PCIe, SMMU, and userspace device support, then building persistent storage and the native filesystem.
+5. Developing energy/frequency management and the next terminal stage.
+
+These are roadmap items, not claims that the features are already complete. The [architecture design](AID-Kernel-Design.md) and [research programme](AID%20Labs/AID_kernel_research_program.md) are the detailed references.
+
+## Security
+
+AID is security-oriented, but it is still experimental. Do not treat the current design or feature list as a security certification. Hardware protections are enabled incrementally, and the threat model and implementation status are documented in the architecture document.
+
+Please report suspected vulnerabilities privately according to [SECURITY.md](SECURITY.md). Do not publish exploit details in a public issue before coordinated disclosure.
+
+## Contributing
+
+Contributions are welcome in documentation, QEMU verification, hardware compatibility reports, tests, architecture review, and code. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and read the [community guide](COMMUNITY.md) before opening a pull request.
+
+AID is an evolving architecture. Changes to kernel invariants, ABI, capability semantics, memory ordering, or subsystem boundaries should begin with a design discussion rather than an implementation-only pull request.
+
+## License
+
+The project code is licensed under [Apache-2.0](LICENSE); attribution information is in [NOTICE](NOTICE). The console font has a separate [SIL Open Font License 1.1](kernel/fbcon/FONT-LICENSE.txt) license. Check the relevant file-level license notice before redistributing individual assets.
 
 ---
 
-## Документы
-
-| Документ | Что в нём |
-|---|---|
-| [`AID-Kernel-Design.md`](AID-Kernel-Design.md) | источник истины: архитектура, ABI, журнал решений (ADR) |
-| [`CLAUDE.md`](CLAUDE.md) | правила для агента и инварианты кода по темам |
-| [`SECURITY.md`](SECURITY.md) | как сообщить об уязвимости, сроки ответа и раскрытия |
-| [`AID Labs/AID_kernel_research_program.md`](AID%20Labs/AID_kernel_research_program.md) | исследовательская программа: гипотезы, замеры, журнал H1–H24 |
-| [`AID Labs/Запуск-на-плате.md`](AID%20Labs/Запуск-на-плате.md) | журнал восьми запусков на Orange Pi 6 Plus |
-| [`AID Labs/Концепт-TTY-и-монитора.md`](AID%20Labs/Концепт-TTY-и-монитора.md) | терминал, монитор, оболочка (этапы Э0–Э6) |
-| [`AID Labs/AIDFS-концепт.md`](AID%20Labs/AIDFS-концепт.md) | концепт родной файловой системы (0.3) |
-| [`AID Labs/Аудит-ядра-2026-10-25.md`](AID%20Labs/Аудит-ядра-2026-10-25.md) | аудит ядра: находки и статус |
-| [`AID Labs/Уроки-OpenSSF-LFD121.md`](AID%20Labs/Уроки-OpenSSF-LFD121.md) | уроки LFD121: что есть, пробелы и путь |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | диаграммы архитектуры (Mermaid) |
-
----
-
-## Дорожная карта
-
-Вехи M0 «Искра» → M1 «Каркас» → M2 «Нерв» → M3 «Ткань» выполнены по критериям выхода; терминал Э0–Э4 (ADR 059–063) сделан; M4 «Разум» начат (калибровка классов ЦП-ядер).
-
-**Ближайшее (по порядку):**
-
-1. **Загрузка до init за 100 мс** — убрать UART из критического пути.
-2. **Замеры на плате в тактах PMU** (медиана/p99): IPC, переключение контекста, пробуждение, кольцо без входа; **сравнение с Linux производителя на той же плате**.
-3. **Аппаратная защита памяти (P8)**: PAN → PAC/BTI → MTE, каждая с заказанным нарушением.
-4. **PCIe, SMMU, NVMe в EL0 (M-d)** → журнал между сеансами → AIDFS.
-5. **Энергия и частоты (P7, SCMI)**: энергомодель, учёт, внешний замер.
-6. **Терминал Э5**: экран и клавиатура (`fbterm` в EL0), цвет и атрибуты.
-
-Для каждого пункта в [программе исследований](AID%20Labs/AID_kernel_research_program.md) записан конкретный способ проверки и критерий отказа.
-
----
-
-## Безопасность
-
-Нашли уязвимость — следуйте [`SECURITY.md`](SECURITY.md) (сроки ответа и раскрытия).  
-Модель угроз включает скомпрометированный драйвер и вредоносное устройство: драйверы в EL0, SMMU по умолчанию блокирует DMA, журнал защищён от подделки машинных строк.
-
----
-
-## Языки
-
-| Язык | Доля | Где используется |
-|---|---|---|
-| **Rust** | **99.8%** | Весь код: ядро, крейты, загрузчик, программы EL0, инструменты |
-| **Assembly (AArch64)** | **0.2%** | `boot.S`, `vectors.S`, `mem.S` — вход, векторы исключений, `memcpy`/`memset` |
-
-SPDX-идентификаторы в исходниках: `Apache-2.0` для кода, `OFL-1.1` для шрифта консоли.
-
----
-
-## Лицензия
-
-Код AID Core — под [Apache License 2.0](LICENSE): свобода использовать, улучшать и встраивать, явный патентный грант и защита от патентных исков, отказ от ответственности. Атрибуция — в [NOTICE](NOTICE).
-
-Шрифт консоли (`kernel/fbcon/src/font.rs`, подмножество GNU Unifont) — под [SIL Open Font License 1.1](kernel/fbcon/FONT-LICENSE.txt), отдельно от кода.
-
----
-
-*AID — исследовательский проект. Ядро уже не макет, но «системой, в которой работают» (накопитель, сеть, файловая система) ещё предстоит стать. Честный список того, что доказано и что ещё доказать — в [программе исследований](AID%20Labs/AID_kernel_research_program.md).*
+AID is an independent systems-research project. The goal is to explore a coherent computing system from the ground up—not to claim superiority over existing operating systems without reproducible evidence.
