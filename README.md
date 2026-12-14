@@ -4,7 +4,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.99%2B-orange.svg)](https://www.rust-lang.org)
 [![Architecture](https://img.shields.io/badge/arch-AArch64%20(ARMv8%2B)-green.svg)](https://developer.arm.com/architectures/arm-architecture/a-profile)
-[![Language](https://img.shields.io/badge/language-Rust%2099.8%25%20|%20Assembly%200.2%25-informational.svg)](#languages)
+[![Языки: Rust / Assembly](https://img.shields.io/badge/language-Rust%2FAssembly-informational.svg)](#языки)
 
 > **Capability-based event-driven microkernel for ARMv8+, measured on real hardware.**
 >
@@ -84,7 +84,7 @@ graph TB
 | **Загрузка** | GRUB/UEFI, initramfs | Различные | **UEFI-приложение `aid-boot`**, ACPI→DT мост, BootInfo, QR-журнал без UART |
 | **Совместимость** | POSIX, Linux ABI | Минимальная | **Не-цель**: POSIX — библиотека над ядром, Linux — лёгкая VM (P1) |
 
-**Коротко:** AID не пытается быть «лучше Linux» или «как seL4, но проще». Это **новая архитектура** для железа 2020-х: гетерогенные многоядерники, NVMe/микросекунды, DMA-угрозы, энергозависимость, Spectre/MTE/PAC — где старые абстракции (`fork`, `ioctl`, ambient authority, синхронность по умолчанию) становятся负债 (лиабилити), а не активами.
+**Коротко:** AID не пытается быть «лучше Linux» или «как seL4, но проще». Это **новая архитектура** для железа 2020-х: гетерогенные многоядерники, NVMe/микросекунды, DMA-угрозы, энергозависимость, Spectre/MTE/PAC — где старые абстракции (`fork`, `ioctl`, ambient authority, синхронность по умолчанию) становятся **лиабилити** (обязательством, а не активом).
 
 ---
 
