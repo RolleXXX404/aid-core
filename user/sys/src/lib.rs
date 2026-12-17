@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod io;
+pub mod message;
 pub mod session;
 
 use core::arch::asm;

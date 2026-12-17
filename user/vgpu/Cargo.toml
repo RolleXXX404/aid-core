@@ -1,0 +1,19 @@
+[package]
+name = "aid-vgpu"
+description = "AID: двумерный вывод virtio-gpu в EL0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aid-vgpu"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-virtio = { path = "../virtio" }
+aid-virtq = { path = "../virtq" }

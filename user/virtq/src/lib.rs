@@ -13,6 +13,10 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod gpu;
+pub mod net;
+pub mod transfer;
+
 /// Нарушение протокола очереди устройством.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corrupt {

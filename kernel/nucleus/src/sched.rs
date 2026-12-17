@@ -199,66 +199,135 @@ fn throttle(cs: &mut CoreSched, id: u32, at: u64, now: u64) {
         return;
     };
     cs.rq.dequeue(&mut Ents, id);
-    t.throttled.store(true, Ordering::Release);
     cs.need_resched = true;
     percore::bump(&cs.stats.throttles);
-    let after = timer::clock().ns(at.saturating_sub(now));
     let arg = (u64::from(t.incarnation.load(Ordering::Relaxed)) << 32) | u64::from(id);
-    if timer::add_with(after, after / 64, 0, on_replenish, arg).is_none() {
+    if !arm_replenish(t, at, now, arg) && runnable(id) {
         // Очередь таймеров полна: пополнить сразу — честность хуже, но поток не потерян.
-        t.throttled.store(false, Ordering::Release);
         cs.rq.enqueue(&mut Ents, id);
     }
 }
 
-/// Пополнение бюджета: поток (если это всё ещё он) возвращается в очередь.
-fn on_replenish(_: TimerId, arg: u64) {
+/// Взвод и снятие — на домашнем ЦП-ядре при замаскированных IRQ.
+fn arm_replenish(t: &thread::Tcb, at: u64, now: u64, arg: u64) -> bool {
+    // Поток мог исчерпать одолженный бюджет до пополнения своего. У исполняемого
+    // контекста один срок, оставшийся долг хранится в самом SchedCtx.
+    cancel_replenish(t);
+    let slack = at.saturating_sub(now) / 64;
+    let Some(timer) = timer::add_at(timer::Class::Kernel, at, slack, 0, on_replenish, arg) else {
+        return false;
+    };
+    t.replenish_timer.store(timer.0, Ordering::Release);
+    true
+}
+
+/// Срок старого бюджета больше не нужен (смена параметров, отвязка или выход).
+fn cancel_replenish(t: &thread::Tcb) -> bool {
+    let tm = t.replenish_timer.swap(0, Ordering::AcqRel);
+    if tm == 0 {
+        return false;
+    }
+    timer::cancel(TimerId(tm));
+    true
+}
+
+fn applied_tag(sc: u32, version: u32) -> u64 {
+    (u64::from(sc) << 32) | u64::from(version)
+}
+
+/// В `block_current` бюджет может закончиться уже после `wait::prepare`. Пополнение
+/// снимает ограничение и у ждущего, а вернуть его в очередь вправе только пробуждение.
+fn on_replenish(timer: TimerId, arg: u64) {
     let (id, incarnation) = (arg as u32, (arg >> 32) as u32);
     let Some(t) = thread::get(id) else {
         return;
     };
     if t.incarnation.load(Ordering::Relaxed) != incarnation
-        || t.state() != State::Runnable
-        || !t.throttled.swap(false, Ordering::AcqRel)
+        || !homed_here(id)
+        || t.replenish_timer
+            .compare_exchange(timer.0, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
     {
         return;
     }
-    let sc = t.sc.load(Ordering::Acquire);
+    let sc = effective_sc(id);
     let now = arch::counter_relaxed();
-    if sc != schedctx::NONE && !schedctx::replenish(sc, now) {
-        // Долг больше бюджета: ещё период вне очереди.
-        t.throttled.store(true, Ordering::Release);
-        let after = schedctx::get(sc).map_or(0, |c| c.params().0.period_ns);
-        if timer::add_with(after, after / 64, 0, on_replenish, arg).is_some() {
-            return;
-        }
-        t.throttled.store(false, Ordering::Release);
+    if let Some(ctx) = schedctx::get(sc)
+        && t.applied.load(Ordering::Relaxed) == applied_tag(sc, ctx.version())
+        && let Some(at) = schedctx::replenish(sc, now)
+        && arm_replenish(t, at, now, arg)
+    {
+        return;
     }
     enqueue_local(id);
 }
 
-/// Применить к сущности параметры контекста потока, если они сменились.
-fn sync_params(cs: &mut CoreSched, id: u32) {
+/// Самопроверка timers. Два независимых срока: пополнение бюджета наступило первым,
+/// затем пришла запоздалая просьба Wake. До завершения сна его таймаут должен остаться.
+pub fn check_blocked_replenish(id: u32, t: &thread::Tcb) -> Result<(), &'static str> {
+    let sleep = timer::add(1_000_000_000, 0, 0, |_, _| {}).ok_or("нет таймера сна")?;
+    let arg = (u64::from(t.incarnation.load(Ordering::Relaxed)) << 32) | u64::from(id);
+    let now = arch::counter();
+    if !arm_replenish(t, now + timer::clock().ticks(1_000_000), now, arg) {
+        timer::cancel(sleep);
+        return Err("нет таймера пополнения");
+    }
+    // У сервера мог остаться срок своего бюджета, когда закончился одолженный.
+    // Старая запись должна освободиться, а её обработчик не вправе снять новую.
+    let old = TimerId(t.replenish_timer.load(Ordering::Relaxed));
+    if !arm_replenish(t, now + timer::clock().ticks(2_000_000), now, arg) {
+        cancel_replenish(t);
+        timer::cancel(sleep);
+        return Err("не удалось заменить таймер пополнения");
+    }
+    t.wait_timer.store(sleep.0, Ordering::Relaxed);
+    let tm = TimerId(t.replenish_timer.load(Ordering::Relaxed));
+    let stale = timer::cancel(old);
+    on_replenish(old, arg);
+    let replaced = t.replenish_timer.load(Ordering::Relaxed) == tm.0;
+    // Как в прерывании: сперва запись вынута из очереди, затем вызван обработчик.
+    let removed = timer::cancel(tm);
+    on_replenish(tm, arg);
+    enqueue_local(id);
+    let stuck = t.replenish_timer.swap(0, Ordering::AcqRel) != 0;
+    let pending = t.wait_timer.swap(0, Ordering::Relaxed);
+    let armed = timer::cancel(sleep);
+    if stale {
+        Err("при перевзводе остался старый срок пополнения")
+    } else if !replaced {
+        Err("запоздалое пополнение сняло новый срок")
+    } else if !removed || stuck {
+        Err("пополнение оставило ждущий поток без бюджета")
+    } else if pending != sleep.0 || !armed {
+        Err("пополнение или запоздалое пробуждение сняло таймаут сна")
+    } else {
+        Ok(())
+    }
+}
+
+/// Применить к сущности параметры контекста потока. Ответ — сменилась ли их версия.
+fn sync_params(cs: &mut CoreSched, id: u32) -> bool {
     let Some(t) = thread::get(id) else {
-        return;
+        return false;
     };
     let sc = effective_sc(id);
     let (tag, p) = match schedctx::get(sc) {
         Some(ctx) => {
-            let tag = (u64::from(sc) << 32) | u64::from(ctx.version());
+            let tag = applied_tag(sc, ctx.version());
             if tag == t.applied.load(Ordering::Relaxed) {
-                return;
+                return false;
             }
             let (p, version) = ctx.params();
-            ((u64::from(sc) << 32) | u64::from(version), p)
+            (applied_tag(sc, version), p)
         }
         None => (APPLIED_DEFAULT, Params::DEFAULT),
     };
     if tag == t.applied.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
     cs.rq.reweight(&mut Ents, id, p.weight, p.slice_ns);
     t.applied.store(tag, Ordering::Relaxed);
+    true
 }
 
 /// Таймер конца среза текущего потока — только если есть кому уступить, — или конца
@@ -427,7 +496,7 @@ fn retire(cs: &mut CoreSched, id: u32, code: i64, now: u64) -> bool {
     }
     cs.rq.dequeue(&mut Ents, id);
     if let Some(t) = thread::get(id) {
-        t.throttled.store(false, Ordering::Release);
+        cancel_replenish(t);
     }
     schedctx::unbind_thread(id);
     if cs.fp_owner == Some(id) {
@@ -615,7 +684,8 @@ pub fn wake(id: u32) {
 
 /// Поставить поток этого ЦП-ядра в очередь.
 pub fn enqueue_local(id: u32) {
-    if !homed_here(id) {
+    // Запоздалый Wake (или пополнение бюджета во сне) не снимает таймаут нового ожидания.
+    if !homed_here(id) || !runnable(id) {
         return;
     }
     // Поток вернулся из ожидания: его таймаут больше не нужен.
@@ -623,8 +693,7 @@ pub fn enqueue_local(id: u32) {
     let now = arch::counter_relaxed();
     with(|cs| {
         account(cs, now);
-        let throttled = thread::get(id).is_none_or(|t| t.throttled.load(Ordering::Acquire));
-        if !runnable(id) || throttled {
+        if thread::get(id).is_none_or(|t| t.replenish_timer.load(Ordering::Acquire) != 0) {
             return;
         }
         sync_params(cs, id);
@@ -635,7 +704,9 @@ pub fn enqueue_local(id: u32) {
             Some(cur) => {
                 if cs.rq.preempts(&Ents, id, cur) {
                     cs.need_resched = true;
-                } else if cs.slice_timer.is_none() {
+                } else if cs.rq.len() == 2 || cs.slice_timer.is_none() {
+                    // Пока текущий был один, таймер мог стоять только на конец бюджета.
+                    // Первый сосед добавляет более ранний срок — конец среза.
                     arm_slice(cs, cur, now);
                 }
             }
@@ -657,7 +728,7 @@ pub fn update(id: u32) {
     }
 }
 
-/// Применить параметры потока этого ЦП-ядра и пересмотреть выбор.
+/// Применить параметры и у владельца, и у исполняющего его контекст сервера.
 pub fn update_local(id: u32) {
     if !homed_here(id) {
         return;
@@ -665,11 +736,37 @@ pub fn update_local(id: u32) {
     let now = arch::counter_relaxed();
     with(|cs| {
         account(cs, now);
-        if runnable(id) {
-            sync_params(cs, id);
-            cs.need_resched = true;
+        update_entity(cs, id);
+        // Место одалживают только на одном ЦП-ядре. Ищем сервер при редкой смене
+        // параметров во время вызова, чтобы не вести обратную связь на каждом IPC.
+        let link = wait::Link::new(id, wait::seq_of(id));
+        if wait::is_waiting(link, wait::REPLY)
+            && let Some(server) = (0..thread::MAX_THREADS as u32).find(|&peer| {
+                thread::get(peer).is_some_and(|s| s.donor.load(Ordering::Acquire) == link.0)
+                    && homed_here(peer)
+            })
+        {
+            update_entity(cs, server);
         }
     });
+}
+
+fn update_entity(cs: &mut CoreSched, id: u32) {
+    let Some(t) = thread::get(id) else {
+        return;
+    };
+    if !matches!(t.state(), State::Runnable | State::Blocked) {
+        return;
+    }
+    // Перенастройка начинает новый период. Повторный Update для тех же параметров
+    // не должен снимать ограничение, уже заработанное в новом периоде.
+    let resume = sync_params(cs, id) && cancel_replenish(t);
+    if runnable(id) {
+        if resume {
+            cs.rq.enqueue(&mut Ents, id);
+        }
+        cs.need_resched = true;
+    }
 }
 
 /// Текущий поток уступает остаток среза.

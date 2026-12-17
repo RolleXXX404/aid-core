@@ -16,4 +16,5 @@ bench = false
 [dependencies]
 aid-abi = { path = "../../abi" }
 aid-sys = { path = "../sys" }
+aid-virtio = { path = "../virtio" }
 aid-virtq = { path = "../virtq" }

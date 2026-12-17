@@ -15,7 +15,7 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
-pub const HOST_CRATES: [&str; 20] = [
+pub const HOST_CRATES: [&str; 21] = [
     "aid-abi",
     "aid-bootinfo",
     "aid-fbcon",
@@ -30,6 +30,7 @@ pub const HOST_CRATES: [&str; 20] = [
     "aid-time",
     "aid-sync",
     "aid-virtq",
+    "aid-storage",
     "aid-term",
     "aid-qr",
     "aid-trace",
@@ -179,6 +180,10 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             cpu: case.cpu.to_string(),
             smp: case.smp,
             clusters: case.clusters,
+            numa: case.numa,
+            rng: case.rng,
+            net_pair: case.net_pair,
+            gpu: case.gpu,
             gic: case.gic,
             el2: case.el2,
             append: if case.service.is_some() {
@@ -204,19 +209,6 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
                 Machine::default().mem_mib
             },
             initrd: Some(package.clone()),
-            // Режим службы — консоль на UART (ввод — сценарий в порт): virtio не нужны, кроме
-            // второго терминала (`Service::console`); кейсу сторожа (режим службы без сценария) —
-            // тоже.
-            console: match case.service.and_then(|s| s.console.as_ref()) {
-                Some(c) => run::console_files_with(root, c.input),
-                None if case.acpi || case.service.is_some() || case.watchdog => None,
-                None => run::console_files(root),
-            },
-            disk: if case.uefi || case.service.is_some() || case.watchdog {
-                None
-            } else {
-                run::disk_file(root)
-            },
             serial_steps: case.service.map_or(&[], |s| s.steps),
             smmu: case.smmu,
             edu_pair: case.edu_pair,
@@ -225,12 +217,14 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             icount: case.icount,
             ..Machine::default()
         };
-        // Файлы консоли и диска не созданы — кейс провален, а не тихо без проверок сервисов
-        // (S10; ACPI — без консоли и диска нарочно, UEFI — без диска).
-        let wants_virtio = case.service.is_none() && !case.watchdog;
-        if wants_virtio
-            && ((!case.acpi && machine.console.is_none()) || (!case.uefi && machine.disk.is_none()))
-        {
+        let expected = if let Some(spec) = case.service {
+            Expected::Service(spec)
+        } else if case.watchdog {
+            Expected::Watchdog
+        } else {
+            Expected::from_selftest(case.selftest)
+        };
+        if !expected.setup_virtio(root, &mut machine, case.uefi) {
             r.error(
                 "AID-ENV-0011",
                 format!("{}: не созданы файлы консоли или образ диска", case.name),
@@ -273,18 +267,12 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         let started = Instant::now();
         let outcome = qemu::run(&machine, &image, &[], echo);
         let mut sub = Report::new(case.name);
-        let expected = if let Some(spec) = case.service {
-            Expected::Service(spec)
-        } else if case.watchdog {
-            Expected::Watchdog
-        } else {
-            Expected::from_selftest(case.selftest)
-        };
         let data = run::analyze(root, &elf, &outcome, expected, &mut sub);
         if outcome.event("init").is_some() && case.service.is_none() && !case.watchdog {
             if run::dma_allowed(&machine) {
                 run::check_console(root, &machine.console, &mut sub);
                 run::check_disk(root, &machine, &mut sub);
+                run::check_gpu(root, &machine, &mut sub);
             } else {
                 run::check_no_dma(root, &machine, &mut sub);
             }

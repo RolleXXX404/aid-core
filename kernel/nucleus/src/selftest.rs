@@ -869,6 +869,8 @@ fn timers_check() -> Result<(u64, u64), &'static str> {
     if !wait_irq(2000, || PERIODIC.load(Ordering::Relaxed) >= 3) || timer::pending() != 0 {
         return Err("периодический таймер не отработал трижды и не отменился");
     }
+    crate::thread::selftest_blocked()?;
+    crate::schedctx::selftest()?;
     Ok((irqs, idle))
 }
 

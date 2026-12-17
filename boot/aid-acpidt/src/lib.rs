@@ -3,12 +3,18 @@
 //! Selection») DT не даёт; ядро же разбирает только DT. Загрузчик строит из таблиц ACPI
 //! минимальное дерево, которое ядру нужно для старта: ЦП-ядра и GIC (MADT), таймер (GTDT),
 //! консоль PL011 (SPCR, иначе DBG2; `aid.uart=` поверх), PSCI (FADT). Память ядро и так
-//! берёт из карты UEFI (BootInfo);
-//! устройств из DSDT (PCIe, virtio) в дереве нет. Таблицы — недоверенный ввод: границы и
+//! берёт из карты UEFI (BootInfo). Из статических описаний в DSDT берём virtio-mmio и
+//! прерывание выбранной консоли. Сегменты и окна PCIe сверяются с MCFG, маршруты
+//! DMA и MSI даёт IORT. Домены близости читаем из SRAT (ADR 064).
+//! Таблицы — недоверенный ввод: границы и
 //! арифметика проверяются, паник нет.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+
+mod aml;
+mod pci;
+mod srat;
 
 /// Окно в физическую память прошивки: `None` — адрес не годится. Тексты ошибок — для
 /// консоли UEFI, по-английски (кириллицу она не покажет).
@@ -23,6 +29,7 @@ const GIC_PHANDLE: u32 = 1;
 const CPU_PHANDLE: u32 = 0x100;
 /// Контроллеров ITS не больше (MADT, тип 0x0F).
 const MAX_ITS: usize = 8;
+const ITS_PHANDLE: u32 = 0x10;
 /// Глубина обхода родителей в PPTT: недоверенные смещения могут замкнуться в цикл.
 const PPTT_DEPTH: usize = 8;
 
@@ -49,6 +56,7 @@ pub struct Acpi {
     has_topo: bool,
     /// Контроллеры ITS (MADT): MSI для PCIe.
     its: [u64; MAX_ITS],
+    its_ids: [u32; MAX_ITS],
     nits: usize,
     gic_version: u8,
     gicd: u64,
@@ -62,6 +70,10 @@ pub struct Acpi {
     timers: [(u32, u32); 4],
     uart: Option<(u64, u32)>,
     uart_from: &'static str,
+    devices: aml::Devices,
+    mcfg: Option<&'static [u8]>,
+    iort: Option<&'static [u8]>,
+    srat: Option<&'static [u8]>,
     psci: Option<bool>,
     /// PMU из GICC (Performance Interrupt GSIV, смещение 20): `Some(Some(gsiv))` — у всех включённых ЦП-ядер
     /// одно и то же, `Some(None)` — у всех есть, но разные (SPI на ЦП-ядро), `None` — хоть у
@@ -111,6 +123,7 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
         topo: [Topo::default(); MAX_CPUS],
         has_topo: false,
         its: [0; MAX_ITS],
+        its_ids: [0; MAX_ITS],
         nits: 0,
         gic_version: 0,
         gicd: 0,
@@ -123,6 +136,10 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
         pmu_seen: false,
         uart: None,
         uart_from: "",
+        devices: aml::Devices::default(),
+        mcfg: None,
+        iort: None,
+        srat: None,
         psci: None,
     };
     a.oem[..6].copy_from_slice(&xsdt[10..16]);
@@ -159,10 +176,16 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
             b"DBG2" if dbg2.is_none() => dbg2 = dbg2_uart(t),
             // Топология — после MADT (ЦП-ядра по UID): XSDT может перечислять таблицы в любом порядке.
             b"PPTT" if pptt.is_none() => pptt = Some(t),
+            b"MCFG" if a.mcfg.is_none() => a.mcfg = Some(t),
+            b"IORT" if a.iort.is_none() => a.iort = Some(t),
+            b"SRAT" if a.srat.is_none() => a.srat = Some(t),
             // ARM_BOOT_ARCH: бит 0 — PSCI, бит 1 — вызов через HVC.
             b"FACP" if t.len() >= 131 => {
                 let arch = u16_at(t, 129);
                 a.psci = (arch & 1 != 0).then_some(arch & 2 != 0);
+                if let Some(t) = dsdt(phys, t) {
+                    a.devices.read(&t[HEADER..]);
+                }
             }
             _ => {}
         }
@@ -175,6 +198,9 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
     } else if let Some(base) = dbg2 {
         a.uart = Some((base, 0));
         a.uart_from = "DBG2";
+    }
+    if let Some((base, 0)) = a.uart {
+        a.uart = Some((base, a.devices.pl011_irq(base).unwrap_or(0)));
     }
     if a.gicd == 0 || a.ncpus == 0 {
         return Err("MADT has no GICD or CPUs");
@@ -224,6 +250,15 @@ fn tables<'a>(phys: Phys<'a>, xsdt: &'static [u8]) -> impl Iterator<Item = &'sta
     (0..(xsdt.len() - HEADER) / 8).filter_map(move |i| table(phys, u64_at(xsdt, HEADER + i * 8)))
 }
 
+fn dsdt(phys: Phys, fadt: &[u8]) -> Option<&'static [u8]> {
+    let x = if fadt.len() >= 148 { u64_at(fadt, 140) } else { 0 };
+    let addr = if x != 0 { x } else { u64::from(u32_at(fadt.get(..44)?, 40)) };
+    if addr == 0 {
+        return None;
+    }
+    table(phys, addr).filter(|d| d.starts_with(b"DSDT"))
+}
+
 /// Таблицы для сохранения на томе (разбор на хосте, если мост откажет): XSDT, всё, на что
 /// она ссылается, и DSDT — на неё ссылается FADT (`X_DSDT`, смещение 140; старое поле — 40),
 /// а не XSDT; в ней `_CRS` консоли и PCIe.
@@ -238,12 +273,7 @@ pub fn raw_tables<'a>(
     let xsdt = table(phys, u64_at(r, 24)).filter(|x| &x[..4] == b"XSDT" && x.len() >= HEADER)?;
     let dsdt = tables(phys, xsdt)
         .find(|t| &t[..4] == b"FACP")
-        .and_then(|f| {
-            let x = if f.len() >= 148 { u64_at(f, 140) } else { 0 };
-            let old = if f.len() >= 44 { u64::from(u32_at(f, 40)) } else { 0 };
-            table(phys, if x != 0 { x } else { old })
-        })
-        .filter(|d| &d[..4] == b"DSDT");
+        .and_then(|f| dsdt(phys, f));
     // DSDT — сразу за XSDT: при обрезке по числу частей она ценнее прочих.
     Some(core::iter::once(xsdt).chain(dsdt).chain(tables(phys, xsdt)))
 }
@@ -292,6 +322,7 @@ impl Acpi {
                     let base = u64_at(e, 8);
                     if self.nits < MAX_ITS && !self.its[..self.nits].contains(&base) {
                         self.its[self.nits] = base;
+                        self.its_ids[self.nits] = u32_at(e, 4);
                         self.nits += 1;
                     }
                 }
@@ -439,6 +470,9 @@ impl Acpi {
     /// Дерево для ядра в `out`; длина блоба.
     pub fn build_dt(&self, out: &mut [u8]) -> Result<usize, &'static str> {
         let mut w = Writer::new(out);
+        let numa = self.srat.and_then(|t| {
+            srat::Affinity::read(t, &self.uids[..self.ncpus], &self.its_ids[..self.nits])
+        });
         let mut name = Name::new();
         w.begin("");
         w.cells("#address-cells", &[2]);
@@ -474,6 +508,9 @@ impl Acpi {
                 w.strs("enable-method", &["psci"]);
             }
             w.cells("phandle", &[CPU_PHANDLE + i as u32]);
+            if let Some(id) = numa.as_ref().and_then(|a| a.cpus[i]) {
+                w.cells("numa-node-id", &[id]);
+            }
             w.end();
         }
         if self.has_topo {
@@ -498,11 +535,15 @@ impl Acpi {
             w.cells("#address-cells", &[2]);
             w.cells("#size-cells", &[2]);
             w.prop("ranges", &[]);
-            for &base in &self.its[..self.nits] {
+            for (i, &base) in self.its[..self.nits].iter().enumerate() {
                 w.begin(name.at("msi-controller@", base).as_str());
                 w.strs("compatible", &["arm,gic-v3-its"]);
                 w.prop("msi-controller", &[]);
                 w.cells("#msi-cells", &[1]);
+                w.cells("phandle", &[ITS_PHANDLE + i as u32]);
+                if let Some(id) = numa.as_ref().and_then(|a| a.its[i]) {
+                    w.cells("numa-node-id", &[id]);
+                }
                 w.reg(&[(base, 0x2_0000)]);
                 w.end();
             }
@@ -545,6 +586,13 @@ impl Acpi {
                 w.cells("interrupts", &[0, gsiv - 32, 4]);
             }
             w.end();
+        }
+        if let Some(a) = &numa {
+            a.write_memory(&mut w);
+        }
+        self.devices.write(&mut w);
+        if self.gic_version >= 3 && let (Some(mcfg), Some(iort)) = (self.mcfg, self.iort) {
+            pci::write(&mut w, &self.devices.roots, mcfg, iort, &self.its_ids[..self.nits]);
         }
         w.end();
         w.finish()
@@ -623,7 +671,7 @@ impl Acpi {
         self.uart.map(|(base, _)| (base, self.uart_from))
     }
 
-    /// GSIV прерывания консоли (SPCR или `aid.uart_irq`); `None` — без прерывания: тогда порт
+    /// GSIV прерывания консоли (SPCR, DSDT или `aid.uart_irq`); `None` — без прерывания: тогда порт
     /// — только журнал ядра, оболочке на нём (режим службы, ADR 047) ввода не получить.
     pub fn uart_irq(&self) -> Option<u32> {
         self.uart.map(|(_, irq)| irq).filter(|&irq| irq != 0)
@@ -632,7 +680,7 @@ impl Acpi {
     /// Консоль, заданная вручную (`aid.uart=` в параметрах): таблицы прошивки могут указывать
     /// на порт, не выведенный на разъём платы.
     pub fn set_uart(&mut self, base: u64) {
-        self.uart = Some((base, 0));
+        self.uart = Some((base, self.devices.pl011_irq(base).unwrap_or(0)));
         self.uart_from = "aid.uart";
     }
 

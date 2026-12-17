@@ -408,6 +408,43 @@ pub const SERVICE_MON: Service = Service {
 };
 
 impl Expected {
+    /// Ввод virtio-console и необходимость проверочного диска. В режиме службы команды
+    /// идут в UART. У второго терминала свой сценарий, иначе стандартный `uptime`
+    /// запустит лишний `mon` и исказит проверку исходов программ.
+    fn virtio(self, uefi: bool) -> (Option<&'static str>, bool) {
+        match self {
+            Expected::Service(s) => (s.console.as_ref().map(|c| c.input), false),
+            Expected::Watchdog => (None, false),
+            // На пути UEFI диск не подключается: прошивка искала бы на нём загрузчик.
+            // Консоль проверяем и через DT, и через DSDT.
+            _ => (Some(CONSOLE_SCRIPT), !uefi),
+        }
+    }
+
+    /// Одни и те же устройства для одиночного запуска и кейса матрицы. Если файл
+    /// создать не удалось, проверка не должна молча пропасть (S10).
+    pub fn setup_virtio(self, root: &Path, machine: &mut Machine, uefi: bool) -> bool {
+        let (input, disk) = self.virtio(uefi);
+        if machine.net_pair && dma_allowed(machine) {
+            machine.append.push_str(" aid.net_pair=1");
+        }
+        if machine.rng {
+            machine.append.push_str(" aid.rng_test=1");
+        }
+        if machine.gpu && self == Expected::Clean && dma_allowed(machine) && machine.screenshots.is_none() {
+            machine.append.push_str(" aid.gpu_test=1");
+            let mut screens = qr_screens(&root.join("target/aidctl/gpu"));
+            screens.trigger = GPU_TRIGGER;
+            screens.stop = &["@aid:init exit="];
+            screens.max = 6;
+            screens.every = std::time::Duration::from_millis(60);
+            machine.screenshots = Some(screens);
+        }
+        machine.console = input.and_then(|s| console_files_with(root, s));
+        machine.disk = if disk { disk_file(root) } else { None };
+        (input.is_none() || machine.console.is_some()) && (!disk || machine.disk.is_some())
+    }
+
     pub fn from_selftest(list: &str) -> Expected {
         let names: Vec<&str> = list.split(',').collect();
         if names
@@ -450,6 +487,7 @@ pub struct RunOptions {
 
 /// Строка ядра перед показом QR (`@aid:qr pages=…`) и строки после него — конец снимков.
 pub const QR_TRIGGER: &str = "@aid:qr ";
+const GPU_TRIGGER: &str = "virtio-gpu показывает контрольный кадр";
 pub const QR_STOP: &[&str] = &["@aid:reset", "aid.pause:", "Журнал — в ОЗУ", "PSCI SYSTEM_OFF"];
 
 /// Сокет монитора QEMU для каталога снимков `dir`: в нём самом, а если путь не влезает в
@@ -804,16 +842,14 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         machine.screenshots = Some(qr_screens(&qr_dir));
     }
     machine.initrd = Some(built.package.clone());
-    // Дерево из таблиц ACPI (ADR 044) устройств virtio-mmio не знает: они в DSDT.
-    if !machine.acpi {
-        machine.console = console_files(root);
-        machine.disk = disk_file(root);
-        // Не создались — проверки сервисов молча пропустились бы (S10). На пути UEFI диск не
-        // подключается (EDK2 искал бы на нём загрузчик).
-        if machine.console.is_none() || (machine.disk.is_none() && !opts.uefi) {
-            r.error("AID-ENV-0011", "не созданы файлы консоли или образ диска в target/aidctl");
-            return r;
-        }
+    let expected = if opts.service {
+        Expected::Service(&SERVICE)
+    } else {
+        Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""))
+    };
+    if !expected.setup_virtio(root, &mut machine, opts.uefi) {
+        r.error("AID-ENV-0011", "не созданы файлы консоли или образ диска в target/aidctl");
+        return r;
     }
     if opts.uefi {
         let esp = root.join("target").join("aidctl").join("esp");
@@ -823,11 +859,6 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         }
     }
     let outcome = qemu::run(&machine, &built.image, &[], opts.echo);
-    let expected = if opts.service {
-        Expected::Service(&SERVICE)
-    } else {
-        Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""))
-    };
     if opts.esp_log {
         check_esp_log(&root.join("target").join("aidctl").join("esp"), expected, &mut r);
     }
@@ -838,6 +869,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         if dma_allowed(&machine) {
             check_console(root, &machine.console, &mut r);
             check_disk(root, &machine, &mut r);
+            check_gpu(root, &machine, &mut r);
         } else {
             check_no_dma(root, &machine, &mut r);
         }
@@ -1499,6 +1531,40 @@ pub fn disk_file(root: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Кадр из user/init/src/gpu.rs в формате screendump QEMU. Полное сравнение
+/// проверяет размеры, порядок цветовых каналов, координаты и шаг строки.
+fn gpu_frame() -> Vec<u8> {
+    let mut ppm = b"P6\n320 240\n255\n".to_vec();
+    for y in 0..240 {
+        for x in 0..320 {
+            let rgb = if y == 121 {
+                [x as u8, (x >> 1) as u8, 0x33]
+            } else if x < 160 {
+                [0x13, 0x37, 0x68]
+            } else {
+                [0x18, 0xc2, 0x98]
+            };
+            ppm.extend_from_slice(&rgb);
+        }
+    }
+    ppm
+}
+
+pub fn check_gpu(root: &Path, machine: &Machine, r: &mut Report) {
+    let Some(s) = machine.screenshots.as_ref().filter(|s| s.trigger == GPU_TRIGGER) else {
+        return;
+    };
+    let frame = gpu_frame();
+    for n in 0..s.max {
+        let path = s.dir.join(format!("shot-{n:03}.ppm"));
+        if std::fs::read(&path).is_ok_and(|got| got == frame) {
+            r.ok("virtio-gpu", format!("проверены все пиксели кадра 320×240 в {}", crate::util::rel(root, &path)));
+            return;
+        }
+    }
+    r.error("AID-TST-0021", "virtio-gpu не вывел контрольный кадр 320×240");
+}
+
 /// Сверить образ диска после запуска: то, что init записал через драйвер и сбросил
 /// (`FLUSH`), должно лежать в образе — запись дошла до «накопителя».
 pub fn check_disk(root: &Path, machine: &Machine, r: &mut Report) {
@@ -1514,6 +1580,23 @@ pub fn check_disk(root: &Path, machine: &Machine, r: &mut Report) {
             .enumerate()
             .all(|(i, &b)| b == blk::pattern(blk::WRITE_SEED, i))
     });
+    let sector = (blk::TEST_PARTITION + blk::TEST_RELATIVE) as usize;
+    let width = blk::SECTOR as usize;
+    let translated = img.get((sector - 1) * width..(sector + 2) * width).is_some_and(|s| {
+        s.iter().enumerate().all(|(i, &v)| {
+            let expected = if (width..2 * width).contains(&i) {
+                blk::pattern(blk::SERVICE_SEED, i - width)
+            } else {
+                0
+            };
+            v == expected
+        })
+    });
+    if translated {
+        r.ok("block", format!("запись через раздел в секторе {sector}, соседние секторы целы"));
+    } else {
+        r.error("AID-TST-0005", format!("не совпала запись через раздел или соседние секторы около {sector}"));
+    }
     if written {
         r.ok(
             "virtio-blk",
@@ -1753,6 +1836,18 @@ mod tests {
         );
         assert_eq!(Expected::from_selftest("brk,undef"), Expected::Exception);
         assert_eq!(Expected::from_selftest("brk"), Expected::Clean);
+    }
+
+    #[test]
+    fn service_uses_only_the_requested_terminals() {
+        assert_eq!(Expected::Service(&SERVICE).virtio(false), (None, false));
+        assert_eq!(
+            Expected::Service(&SERVICE_TWO_TTY).virtio(false),
+            (Some("echo два\n"), false)
+        );
+        assert_eq!(Expected::Watchdog.virtio(false), (None, false));
+        assert_eq!(Expected::Clean.virtio(false), (Some(CONSOLE_SCRIPT), true));
+        assert_eq!(Expected::Clean.virtio(true), (Some(CONSOLE_SCRIPT), false));
     }
 
     /// Итог прогона по строкам порта: шаги сценария `spec` подаются, как в `qemu::run`.

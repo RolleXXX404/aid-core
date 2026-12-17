@@ -79,6 +79,8 @@ pub struct Cpu {
     pub psci: bool,
     pub socket: u16,
     pub cluster: u16,
+    /// Домен близости из DT или SRAT. Его номер не связан с номером кластера.
+    pub numa: Option<u32>,
     pub class: u8,
     pub state: ProbeState,
     pub regs: IdRegs,
@@ -90,6 +92,7 @@ impl Cpu {
         psci: false,
         socket: 0,
         cluster: 0,
+        numa: None,
         class: 0,
         state: ProbeState::Pending,
         regs: IdRegs::ZERO,
@@ -157,6 +160,7 @@ pub fn discover(fdt: &Fdt<'static>) {
         t.cpus[t.count] = Cpu {
             mpidr: Mpidr(mpidr),
             psci,
+            numa: node.property("numa-node-id").and_then(|p| p.as_u32()),
             ..Cpu::EMPTY
         };
         t.count += 1;

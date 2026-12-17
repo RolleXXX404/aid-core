@@ -97,8 +97,9 @@ pub struct Tcb {
     /// Какие параметры применены к сущности: `(контекст << 32) | версия`;
     /// `APPLIED_DEFAULT` — по умолчанию. Пишет домашнее ЦП-ядро.
     pub applied: AtomicU64,
-    /// Бюджет контекста исчерпан: поток снят с очереди до пополнения.
-    pub throttled: AtomicBool,
+    /// Номер таймера пополнения на домашнем ЦП-ядре. Пока он ненулевой, бюджет исчерпан.
+    /// Независим от `wait_timer`: поток мог исчерпать бюджет при уходе в ожидание.
+    pub replenish_timer: AtomicU32,
     /// Поколение слота: растёт при каждом занятии — отличает поток от прежнего
     /// владельца слота (например, в отложенном таймере).
     pub incarnation: AtomicU32,
@@ -165,7 +166,7 @@ impl Tcb {
             cpu_ns: AtomicU64::new(0),
             sc: AtomicU32::new(u32::MAX),
             applied: AtomicU64::new(APPLIED_DEFAULT),
-            throttled: AtomicBool::new(false),
+            replenish_timer: AtomicU32::new(0),
             incarnation: AtomicU32::new(0),
             block: AtomicU64::new(0),
             blocked_on: AtomicU32::new(0),
@@ -248,6 +249,23 @@ pub fn live() -> u32 {
     LIVE.load(Ordering::Relaxed)
 }
 
+/// До запуска init воспроизвести пополнение бюджета после ухода потока в ожидание.
+/// Слот нужен только обработчику таймера: кадра EL0 и постановки в очередь нет.
+pub fn selftest_blocked() -> Result<(), &'static str> {
+    let home = crate::percore::current_index().ok_or("нет домашнего ЦП-ядра")?;
+    let id = (MAX_THREADS - 1) as u32;
+    let t = tcb(id);
+    if live() != 0 || t.state() != State::Free {
+        return Err("таблица потоков не пуста");
+    }
+    t.home.store(home as u32, Ordering::Relaxed);
+    t.state.store(State::Blocked as u32, Ordering::Release);
+    let result = crate::sched::check_blocked_replenish(id, t);
+    t.home.store(u32::MAX, Ordering::Relaxed);
+    t.state.store(State::Free as u32, Ordering::Release);
+    result
+}
+
 /// Начальные регистры потока EL0: вход, стек (SP_EL0) и аргумент (x0).
 #[derive(Clone, Copy, Debug)]
 pub struct Start {
@@ -310,7 +328,7 @@ fn take_slot(process: u32, refs: u32, start: Start) -> Option<u32> {
             t.cpu_ns.store(0, Ordering::Relaxed);
             t.sc.store(u32::MAX, Ordering::Relaxed);
             t.applied.store(APPLIED_DEFAULT, Ordering::Relaxed);
-            t.throttled.store(false, Ordering::Relaxed);
+            t.replenish_timer.store(0, Ordering::Relaxed);
             t.incarnation.fetch_add(1, Ordering::Relaxed);
             // Вид ожидания — «нет», номер ожидания продолжается: старые ссылки на
             // ожидания прежнего владельца слота к новому не подходят.

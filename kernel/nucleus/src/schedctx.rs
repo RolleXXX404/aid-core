@@ -174,8 +174,6 @@ pub fn create() -> Option<u32> {
             c.refs.store(1, Ordering::Relaxed);
             set_params(c, Params::DEFAULT);
             c.bound.store(NONE, Ordering::Relaxed);
-            c.used_ns.store(0, Ordering::Relaxed);
-            c.period_start.store(0, Ordering::Relaxed);
             c.total_ns.store(0, Ordering::Relaxed);
             c.throttles.store(0, Ordering::Relaxed);
             return Some(id as u32);
@@ -220,9 +218,6 @@ pub fn configure(id: u32, p: Params) {
         return;
     };
     set_params(c, p);
-    c.used_ns.store(0, Ordering::Relaxed);
-    c.period_start
-        .store(crate::arch::counter(), Ordering::Relaxed);
     let tid = c.bound.load(Ordering::Acquire);
     if tid != NONE {
         sched::update(tid);
@@ -235,15 +230,9 @@ fn set_params(c: &SchedCtx, p: Params) {
     *params = p;
     c.budget_ns.store(p.budget_ns, Ordering::Relaxed);
     c.period_ns.store(p.period_ns, Ordering::Relaxed);
+    c.used_ns.store(0, Ordering::Relaxed);
+    c.period_start.store(crate::arch::counter(), Ordering::Relaxed);
     c.version.fetch_add(1, Ordering::Release);
-}
-
-/// Бюджет и период для учёта (без блокировки).
-fn budget(c: &SchedCtx) -> (u64, u64) {
-    (
-        c.budget_ns.load(Ordering::Relaxed),
-        c.period_ns.load(Ordering::Relaxed),
-    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,14 +321,39 @@ pub fn core_of(tid: u32) -> Option<usize> {
     (core != NONE).then_some(core as usize)
 }
 
-/// Начать новый период, если текущий истёк.
-fn roll(c: &SchedCtx, period_ns: u64, now: u64) {
-    let period = timer::clock().ticks(period_ns).max(1);
-    let start = c.period_start.load(Ordering::Relaxed);
-    if now.saturating_sub(start) >= period {
-        c.period_start.store(now, Ordering::Relaxed);
-        c.used_ns.store(0, Ordering::Relaxed);
+/// Учесть отрезок исполнения длиной `ns` до `now`. Возвращает остаток бюджета в нс и
+/// конец периода в тиках. При бюджете на весь период таймер ограничения не нужен.
+fn account_period(c: &SchedCtx, ns: u64, now: u64) -> Option<(u64, u64)> {
+    let budget = c.budget_ns.load(Ordering::Relaxed);
+    let period_ns = c.period_ns.load(Ordering::Relaxed);
+    if budget == 0 || budget >= period_ns {
+        return None;
     }
+    let clock = timer::clock();
+    let period = clock.ticks(period_ns).max(1);
+    let mut start = c.period_start.load(Ordering::Relaxed);
+    let elapsed = now.saturating_sub(start);
+    // Привязка или перенастройка могла прийти посреди исполнения. В общий счётчик
+    // время уже вошло целиком, на новый бюджет идёт только часть с его начала.
+    let ns = ns.min(clock.ns(elapsed));
+    let prior = c.used_ns.load(Ordering::Relaxed);
+    let used = if elapsed < period {
+        prior.saturating_add(ns)
+    } else {
+        // Сохраняем фазу даже при позднем прерывании. Списанное после последней
+        // границы старым бюджетом не оплачивается.
+        let passed = elapsed / period;
+        let phase = elapsed % period;
+        start = now - phase;
+        c.period_start.store(start, Ordering::Relaxed);
+        let current = ns.min(clock.ns(phase));
+        let debt = aid_sched::budget_debt(budget, period_ns, passed, prior, ns - current);
+        current.saturating_add(debt)
+    };
+    if used != prior {
+        c.used_ns.store(used, Ordering::Relaxed);
+    }
+    Some((budget.saturating_sub(used), start.saturating_add(period)))
 }
 
 /// Списать `ns` исполнения с контекста. `Some(t)` — бюджет исчерпан, пополнение в
@@ -347,45 +361,72 @@ fn roll(c: &SchedCtx, period_ns: u64, now: u64) {
 pub fn charge(id: u32, ns: u64, now: u64) -> Option<u64> {
     let c = get(id)?;
     c.total_ns.fetch_add(ns, Ordering::Relaxed);
-    let (budget_ns, period_ns) = budget(c);
-    if budget_ns == 0 {
-        return None;
-    }
-    roll(c, period_ns, now);
-    let used = c.used_ns.fetch_add(ns, Ordering::Relaxed) + ns;
-    if used < budget_ns {
+    let (left, at) = account_period(c, ns, now)?;
+    if left != 0 {
         return None;
     }
     c.throttles.fetch_add(1, Ordering::Relaxed);
-    let period = timer::clock().ticks(period_ns);
-    Some(
-        c.period_start
-            .load(Ordering::Relaxed)
-            .saturating_add(period),
-    )
+    Some(at)
 }
 
 /// Сколько бюджета осталось в текущем периоде; `None` — бюджет не ограничен.
 pub fn budget_left_ns(id: u32, now: u64) -> Option<u64> {
-    let c = get(id)?;
-    let (budget_ns, period_ns) = budget(c);
-    if budget_ns == 0 {
-        return None;
-    }
-    roll(c, period_ns, now);
-    Some(budget_ns.saturating_sub(c.used_ns.load(Ordering::Relaxed)))
+    account_period(get(id)?, 0, now).map(|(left, _)| left)
 }
 
-/// Пополнить бюджет: новый период с момента `now`. Перерасход (таймер сработал позже
-/// конца бюджета) переносится долгом в новый период, как в CBS: долгосрочная доля
-/// точна при любой задержке прерывания. `true` — бюджет снова есть.
-pub fn replenish(id: u32, now: u64) -> bool {
-    let Some(c) = get(id) else {
-        return true;
+/// Погасить долг за прошедшие периоды. Если бюджет всё ещё исчерпан, вернуть
+/// следующий срок пополнения в тиках.
+pub fn replenish(id: u32, now: u64) -> Option<u64> {
+    let (left, at) = account_period(get(id)?, 0, now)?;
+    (left == 0).then_some(at)
+}
+
+/// Самопроверка timers. Время задаём явно, чтобы задержки хоста не влияли на границы
+/// периодов. Контекст без привязки и без квоты процесса, до запуска init.
+pub fn selftest() -> Result<(), &'static str> {
+    const MS: u64 = 1_000_000;
+    let id = create().ok_or("нет контекста для проверки бюджета")?;
+    let c = &TABLE[id as usize];
+    let period = timer::clock().ticks(10 * MS);
+    let step = timer::clock().ticks(MS);
+    let reset = |budget_ns| {
+        configure(id, Params { budget_ns, period_ns: 10 * MS, ..Params::DEFAULT });
+        c.period_start.load(Ordering::Relaxed)
     };
-    let (budget_ns, _) = budget(c);
-    c.period_start.store(now, Ordering::Relaxed);
-    let debt = c.used_ns.load(Ordering::Relaxed).saturating_sub(budget_ns);
-    c.used_ns.store(debt, Ordering::Relaxed);
-    budget_ns == 0 || debt < budget_ns
+    let start = reset(10 * MS);
+    let full = charge(id, 10 * MS, start + period).is_none() && c.stats() == (10 * MS, 0);
+
+    // Поток исполнялся 5 мс, но новые параметры действуют только последнюю миллисекунду.
+    let now = reset(2 * MS) + step;
+    let remaining = (2 * MS).saturating_sub(timer::clock().ns(step));
+    let fresh = charge(id, 5 * MS, now).is_none() && budget_left_ns(id, now) == Some(remaining);
+
+    // Задержка до 11 мс: первые 9 мс покрывает старый бюджет, в новом списано 2 мс.
+    let now = reset(9 * MS) + period + step;
+    let late = charge(id, 11 * MS, now).is_none() && budget_left_ns(id, now) == Some(7 * MS);
+
+    // Исполнение только с 9-й до 11-й мс. Свободный остаток прошлого периода сгорает.
+    let now = reset(2 * MS) + period + step;
+    let split = charge(id, 2 * MS, now).is_none() && budget_left_ns(id, now) == Some(remaining);
+
+    // Из 7 мс три полных периода погасили 6 мс. Следующий срок всё ещё на исходной сетке.
+    let start = reset(2 * MS);
+    let due = charge(id, 7 * MS, start + 7 * step);
+    let now = start + 3 * period + step;
+    let debt = due == Some(start + period)
+        && replenish(id, now).is_none()
+        && budget_left_ns(id, now) == Some(MS)
+        && charge(id, MS, now + step) == Some(start + 4 * period);
+    release(id);
+    if !full {
+        Err("ограничен бюджет на весь период")
+    } else if !fresh {
+        Err("на новый бюджет списано время до перенастройки")
+    } else if !late || !split {
+        Err("время неверно разделено на границе периодов")
+    } else if !debt {
+        Err("опоздавшее пополнение не учло прошедшие периоды")
+    } else {
+        Ok(())
+    }
 }

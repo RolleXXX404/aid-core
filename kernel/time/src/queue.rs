@@ -6,6 +6,10 @@
 
 pub const CAPACITY: usize = 128;
 
+// Номера делятся на 128 диапазонов. При неполной очереди хотя бы один целиком свободен.
+const ID_RANGE: u32 = 1 << (u32::BITS - u128::BITS.ilog2());
+const _: () = assert!(CAPACITY <= u128::BITS as usize);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimerId(pub u32);
 
@@ -74,6 +78,19 @@ impl<T: Copy> TimerQueue<T> {
         self.count = n - 1;
     }
 
+    /// При обороте счётчика долгий таймер может ещё держать номер. Проверяем сразу целый
+    /// диапазон за один проход по очереди, остальные 2^25 − 1 вставок обходятся без поиска.
+    #[cold]
+    fn free_range(&self) -> u32 {
+        let mut used = 0u128;
+        for (_, t) in self.live() {
+            used |= 1 << (t.id.0 / ID_RANGE);
+        }
+        let start = self.next_id / ID_RANGE;
+        let skip = used.rotate_right(start).trailing_ones();
+        (start + skip).wrapping_mul(ID_RANGE).max(1) // 0 — нет таймера
+    }
+
     pub fn insert(
         &mut self,
         deadline: u64,
@@ -81,10 +98,15 @@ impl<T: Copy> TimerQueue<T> {
         period: u64,
         payload: T,
     ) -> Result<TimerId, Full> {
-        let slot = self.items.get_mut(self.count).ok_or(Full)?;
+        if self.count >= CAPACITY {
+            return Err(Full);
+        }
+        if self.next_id.is_multiple_of(ID_RANGE) {
+            self.next_id = self.free_range();
+        }
         let id = TimerId(self.next_id);
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        *slot = Some(Timer {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.items[self.count] = Some(Timer {
             id,
             deadline,
             slack,
@@ -136,6 +158,8 @@ impl<T: Copy> TimerQueue<T> {
     /// периодический тут же получает следующий срок на своём месте (без дрейфа: от дедлайна,
     /// не от now) — первый в будущем: пропущенные сроки (долгий участок с замаскированными
     /// прерываниями) не догоняются подряд в одном прерывании (AUD2-06), фаза сохраняется.
+    /// При `now == u64::MAX` будущего срока нет: последняя выдача однократная (период 0),
+    /// чтобы владелец снял запись с учёта и обработчик прерывания закончил обход.
     pub fn pop_expired(&mut self, now: u64) -> Option<Timer<T>> {
         let mut best: Option<(usize, u64)> = None;
         for (i, t) in self.live() {
@@ -144,8 +168,8 @@ impl<T: Copy> TimerQueue<T> {
             }
         }
         let (i, _) = best?;
-        let timer = self.items[i]?;
-        if timer.period > 0 {
+        let mut timer = self.items[i]?;
+        if timer.period > 0 && now < u64::MAX {
             let mut next = timer.deadline.saturating_add(timer.period);
             if next <= now {
                 // Отстал больше чем на период: следующий срок — первый после `now` (деление —
@@ -158,6 +182,7 @@ impl<T: Copy> TimerQueue<T> {
                 ..timer
             });
         } else {
+            timer.period = 0;
             self.remove_at(i);
         }
         Some(timer)
@@ -256,16 +281,17 @@ mod tests {
                 }
             }
             let i = best?;
-            let t = self.items[i];
-            if t.period > 0 {
+            let mut t = self.items[i];
+            if t.period > 0 && now < u64::MAX {
                 // Первый срок после `now` на прежней фазе (AUD2-06) — перебором, независимо от
                 // формулы очереди.
                 let mut next = t.deadline.saturating_add(t.period);
-                while next <= now && next != u64::MAX {
+                while next <= now {
                     next = next.saturating_add(t.period);
                 }
                 self.items[i].deadline = next;
             } else {
+                t.period = 0;
                 self.items.remove(i);
             }
             Some(t)
@@ -322,6 +348,69 @@ mod tests {
             assert_eq!(q.len(), m.items.len());
             assert_eq!(q.next_fire(), m.next_fire(), "шаг {step}");
         }
+        // На последнем тике каждый оставшийся таймер выдаётся ровно один раз.
+        while let Some(expected) = m.pop_expired(u64::MAX) {
+            let fired = q.pop_expired(u64::MAX).unwrap();
+            assert_eq!((fired.id, fired.period), (expected.id, expected.period));
+        }
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn wrap_skips_live_timer_ids() {
+        let mut q = TimerQueue::new();
+        let periodic = q.insert(10, 0, 10, 'p').unwrap();
+        let sleep = q.insert(100, 0, 0, 's').unwrap();
+        // Долгие таймеры пережили оборот счётчика коротких срезов.
+        q.next_id = u32::MAX;
+        let last = q.insert(20, 0, 0, 'a').unwrap();
+        let first = q.insert(30, 0, 0, 'b').unwrap();
+        assert_ne!(first.0, 0, "ноль означает отсутствие таймера");
+        assert_eq!(q.take(first).unwrap().payload, 'b');
+        assert_eq!(q.take(last).unwrap().payload, 'a');
+        assert_eq!(q.pop_expired(10).unwrap().id, periodic);
+        assert!(q.cancel(periodic));
+        assert_eq!(q.pop_expired(100).unwrap().id, sleep);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn last_free_id_range_is_found_across_wrap() {
+        let mut q = TimerQueue::new();
+        // По таймеру во всех диапазонах, кроме одного. Поиск начинается за ним
+        // и должен обойти конец счётчика, не задев ни одной старой записи.
+        let free = 5;
+        for i in 0..u128::BITS {
+            if i != free {
+                q.next_id = i * ID_RANGE;
+                let id = q.insert(1, 0, 0, i).unwrap();
+                assert_ne!(id.0, 0);
+                assert_eq!(id.0 / ID_RANGE, i);
+            }
+        }
+        q.next_id = (free + 1) * ID_RANGE;
+        let id = q.insert(2, 0, 0, free).unwrap();
+        assert_eq!(id.0 / ID_RANGE, free);
+        assert_eq!(q.take(id).unwrap().payload, free);
+        assert_eq!(q.len(), CAPACITY - 1);
+    }
+
+    #[test]
+    fn periodic_timer_stops_when_no_future_deadline_exists() {
+        let mut q = TimerQueue::new();
+        let last = q.insert(u64::MAX - 2, 0, 2, 'p').unwrap();
+        q.pop_expired(u64::MAX - 2).unwrap();
+        assert_eq!(q.next_fire(), Some(u64::MAX));
+        let fired = q.pop_expired(u64::MAX).unwrap();
+        assert_eq!((fired.id, fired.period), (last, 0));
+        assert!(q.pop_expired(u64::MAX).is_none());
+        assert!(q.is_empty());
+
+        let overdue = q.insert(0, 0, 1, 'p').unwrap();
+        let once = q.insert(u64::MAX, 0, 0, 's').unwrap();
+        assert_eq!(q.pop_expired(u64::MAX).unwrap().id, overdue);
+        assert_eq!(q.pop_expired(u64::MAX).unwrap().id, once);
+        assert!(q.is_empty());
     }
 
     #[test]
@@ -333,6 +422,7 @@ mod tests {
         assert_eq!(q.insert(0, 0, 0, ()), Err(Full));
         assert_eq!(q.len(), CAPACITY);
         let mut sorted = ids.clone();
+        sorted.sort_unstable_by_key(|id| id.0);
         sorted.dedup();
         assert_eq!(sorted.len(), ids.len(), "идентификаторы уникальны");
         assert!(q.cancel(ids[10]));

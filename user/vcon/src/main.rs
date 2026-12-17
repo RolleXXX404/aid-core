@@ -31,7 +31,6 @@
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_abi::term::device::{self, FromDriver, Info, ToDriver};
 use aid_abi::term::{HEADER, INPUT_MAX};
@@ -109,8 +108,6 @@ struct Dev {
 
 /// Устройство нарушило протокол очереди: остановлено, выход с этим кодом.
 const EXIT_CORRUPT: u64 = 95;
-/// Чтений STATUS в ожидании сброса (уступка ЦП-ядра через 64).
-const RESET_POLLS: u32 = 100_000;
 /// Уступок ЦП-ядра в ожидании свободного буфера передачи.
 const TX_WAITS: u32 = 1_000_000;
 
@@ -137,16 +134,7 @@ fn pa(d: &Dev, off: u64) -> Option<u64> {
 
 /// Сброс устройства: подтверждён — оно больше не трогает очереди и буферы (3.1.1).
 fn reset(d: &Dev) -> bool {
-    w32(d, STATUS, 0);
-    for i in 0..RESET_POLLS {
-        if r32(d, STATUS) == 0 {
-            return true;
-        }
-        if i % 64 == 63 {
-            call1(sys::THREAD_YIELD, 0);
-        }
-    }
-    false
+    aid_virtio::reset(d.mmio)
 }
 
 fn put16(d: &Dev, off: u64, v: u16) {
@@ -237,7 +225,7 @@ fn init_device(d: &mut Dev) -> bool {
         return false;
     }
     w32(d, STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
-    true
+    r32(d, STATUS) & (DRIVER_OK | aid_virtio::STATUS_ERROR) == DRIVER_OK
 }
 
 /// Все буферы приёма — устройству: с этого момента консоль принимает ввод. Повторная
@@ -500,8 +488,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     if !ok(r) || r[2] != 5 {
         exit(92);
     }
-    PANIC_MMIO.store(u64::from(caps[0]), Ordering::Relaxed);
-    PANIC_CTL.store(ctl, Ordering::Relaxed);
+    aid_virtio::register_reset(u64::from(caps[0]), ctl);
     let mut d = Dev {
         mmio: u64::from(caps[0]),
         irq: u64::from(caps[1]),
@@ -524,11 +511,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
     if !ok(syscall(sys::IRQ_BIND, [d.irq, n, IRQ_BIT, 0])) {
         write(log, "vcon: прерывание не привязано");
-        exit(94);
+        aid_virtio::abort();
     }
     if !init_device(&mut d) {
         write(log, "vcon: устройство не приняло инициализацию");
-        exit(93);
+        aid_virtio::abort();
     }
     syscall(sys::CHANNEL_BIND, [d.client, n, CLIENT_BIT, 0]);
     syscall(sys::CHANNEL_BIND, [ctl, n, CONTROL_BIT, 0]);
@@ -656,42 +643,8 @@ fn control(d: &mut Dev, ctl: u64, log: u64) {
     }
 }
 
-/// Регистры устройства и управляющий канал для обработчика паники (0 — ещё не получены).
-static PANIC_MMIO: AtomicU64 = AtomicU64::new(0);
-static PANIC_CTL: AtomicU64 = AtomicU64::new(0);
-
-/// Паника (S6): DMA устройства остановить и здесь — ограниченный сброс. Подтвердился — выход
-/// 95 (устройство сброшено, супервизор может отпустить память). Нет — как `park`: не выходить
-/// (клиент по `PEER_CLOSED` отдал бы окно, куда устройство ещё пишет), супервизору —
-/// `reset-failed`, и ждать вечно. До получения устройства сбрасывать нечего — выход 101.
+/// Ошибка старта и паника проходят через один ограниченный сброс (ADR 041).
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    let mmio = PANIC_MMIO.load(Ordering::Relaxed);
-    if mmio == 0 {
-        exit(101)
-    }
-    syscall(sys::MMIO_WRITE, [mmio, STATUS, 4, 0]);
-    for i in 0..RESET_POLLS {
-        if syscall(sys::MMIO_READ, [mmio, STATUS, 4, 0])[1] == 0 {
-            exit(95);
-        }
-        if i % 64 == 63 {
-            call1(sys::THREAD_YIELD, 0);
-        }
-    }
-    let ctl = PANIC_CTL.load(Ordering::Relaxed);
-    let msg = b"reset-failed";
-    syscall8(
-        sys::CHANNEL_WRITE,
-        [ctl, msg.as_ptr() as u64, msg.len() as u64, 0, 0, 0, 0, 0],
-    );
-    let [st, n, _, _] = call1(sys::NOTIFY_CREATE, 0);
-    loop {
-        if st == 0 {
-            call1(sys::NOTIFY_WAIT, n);
-        } else {
-            // Уведомления нет — ждать уступками ЦП-ядра (выходить нельзя).
-            call1(sys::THREAD_YIELD, 0);
-        }
-    }
+    aid_virtio::abort()
 }

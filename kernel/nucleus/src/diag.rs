@@ -387,7 +387,7 @@ fn thread_section(o: &mut Out) -> Result<(), Error> {
         r.set(&sthread::SC, u64::from(t.sc.load(Relaxed)));
         r.set(&sthread::CPU_NS, t.cpu_ns.load(Relaxed));
         let mut flags = 0;
-        if t.throttled.load(Relaxed) {
+        if t.replenish_timer.load(Relaxed) != 0 {
             flags |= sthread::THROTTLED;
         }
         if t.in_exception.load(Relaxed) {

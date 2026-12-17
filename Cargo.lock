@@ -18,6 +18,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-block"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-storage",
+ "aid-sys",
+]
+
+[[package]]
 name = "aid-boot"
 version = "0.1.0"
 dependencies = [
@@ -223,6 +232,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-storage"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-mutfuzz",
+]
+
+[[package]]
 name = "aid-sync"
 version = "0.1.0"
 
@@ -277,6 +294,7 @@ version = "0.1.0"
 dependencies = [
  "aid-abi",
  "aid-sys",
+ "aid-virtio",
  "aid-virtq",
 ]
 
@@ -286,11 +304,50 @@ version = "0.1.0"
 dependencies = [
  "aid-abi",
  "aid-sys",
+ "aid-virtio",
+]
+
+[[package]]
+name = "aid-vgpu"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-virtio",
+ "aid-virtq",
+]
+
+[[package]]
+name = "aid-virtio"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+ "aid-virtq",
 ]
 
 [[package]]
 name = "aid-virtq"
 version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
+
+[[package]]
+name = "aid-vnet"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-virtio",
+ "aid-virtq",
+]
+
+[[package]]
+name = "aid-vrng"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-virtio",
+]
 
 [[package]]
 name = "aidctl"

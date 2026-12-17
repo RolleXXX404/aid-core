@@ -354,6 +354,7 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
             bootargs::set_cmdline(platform.bootargs);
             kprintln!("@aid:cmdline text={}", console::Quoted(platform.bootargs));
             state.platform = platform;
+            summary::print_numa(&fdt);
             platform::discover_io(&fdt)
         }
         Err(e) => panic!("DTB по линейному адресу: {e}"),

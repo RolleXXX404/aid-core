@@ -1,0 +1,18 @@
+[package]
+name = "aid-vrng"
+description = "AID: драйвер virtio-rng в EL0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aid-vrng"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-virtio = { path = "../virtio" }

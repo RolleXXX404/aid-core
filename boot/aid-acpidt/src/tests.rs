@@ -2,6 +2,9 @@
 use super::*;
 use aid_fdt::Fdt;
 
+mod affinity;
+mod devices;
+
 const BASE: u64 = 0x1000_0000;
 const RSDP_AT: u64 = BASE;
 const XSDT_AT: u64 = BASE + 0x100;
@@ -118,14 +121,29 @@ fn fadt(arch: u16) -> Vec<u8> {
 /// RSDP, XSDT и таблицы — в одном буфере.
 fn firmware(tables: &[Vec<u8>]) -> Mem {
     let mut mem = vec![0u8; 0x100];
-    let mut at = XSDT_AT + (HEADER + 8 * tables.len()) as u64;
+    // В дампе физические адреса уже не действуют. DSDT лежит отдельно, по ссылке из FADT.
+    let dsdt = tables.iter().find(|t| t.starts_with(b"DSDT"));
+    let entries = tables.iter().filter(|t| !t.starts_with(b"DSDT"));
+    let mut at = XSDT_AT + (HEADER + 8 * entries.clone().count()) as u64;
     at = at.next_multiple_of(16);
     let mut addrs = Vec::new();
     let mut blob = Vec::new();
-    for t in tables {
-        addrs.extend_from_slice(&at.to_le_bytes());
+    let dsdt_at = at;
+    if let Some(t) = dsdt {
         blob.push((at, t.clone()));
         at = (at + t.len() as u64).next_multiple_of(16);
+    }
+    for mut t in entries.cloned() {
+        if dsdt.is_some() && t.starts_with(b"FACP") && t.len() >= 148
+            && t.iter().fold(0u8, |s, &b| s.wrapping_add(b)) == 0
+        {
+            t[140..148].copy_from_slice(&dsdt_at.to_le_bytes());
+            fix_sum(&mut t, 9);
+        }
+        addrs.extend_from_slice(&at.to_le_bytes());
+        let len = t.len();
+        blob.push((at, t));
+        at = (at + len as u64).next_multiple_of(16);
     }
     let xsdt = sdt(b"XSDT", &addrs);
     mem[..8].copy_from_slice(b"RSD PTR ");
@@ -604,8 +622,8 @@ fn real_board_tables() {
         if len < HEADER || off + len > blob.len() {
             break;
         }
-        // XSDT строит `firmware`; DSDT — по ссылке из FADT, мосту она не нужна.
-        if &blob[off..off + 4] != b"XSDT" && &blob[off..off + 4] != b"DSDT" {
+        // XSDT и ссылку на DSDT восстанавливает `firmware`.
+        if &blob[off..off + 4] != b"XSDT" {
             tables.push(blob[off..off + len].to_vec());
         }
         off += len;
@@ -617,6 +635,12 @@ fn real_board_tables() {
     let clusters = clusters_of(&fdt);
     let its = fdt.find_compatible("arm,gic-v3-its").and_then(|n| n.reg().next());
     println!("топология: {}; кластеры: {clusters:x?}; ITS: {its:x?}", a.has_topology());
+    for kind in ["virtio,mmio", "pci-host-ecam-generic", "arm,smmu-v3"] {
+        let count = fdt.nodes().filter(|e| e.node.is_compatible(kind)).count();
+        println!("{kind} — {count}");
+    }
+    let domains = fdt.nodes().filter(|e| e.node.property("numa-node-id").is_some()).count();
+    println!("узлов DT с привязкой к NUMA — {domains}");
     if a.oem.starts_with(b"CIXTEK") {
         assert_eq!(
             clusters,
@@ -650,7 +674,7 @@ fn pptt_matches_cpus_by_madt_uid_not_by_order() {
 }
 
 /// Таблицы подряд (как `ACPI.BIN`) — по длинам из заголовков (недоверенным); XSDT строит
-/// `firmware`, DSDT мосту не нужна.
+/// `firmware`, она же восстанавливает ссылку из FADT на DSDT.
 fn split(blob: &[u8]) -> Vec<Vec<u8>> {
     let mut tables = Vec::new();
     let mut off = 0;
@@ -659,7 +683,7 @@ fn split(blob: &[u8]) -> Vec<Vec<u8>> {
         if len < HEADER || off + len > blob.len() {
             break;
         }
-        if &blob[off..off + 4] != b"XSDT" && &blob[off..off + 4] != b"DSDT" {
+        if &blob[off..off + 4] != b"XSDT" {
             tables.push(blob[off..off + len].to_vec());
         }
         off += len;
@@ -689,7 +713,10 @@ fn fix_sums(rng: &mut aid_mutfuzz::Rng, blob: &mut [u8]) {
 /// `ACPI.BIN` платы (`AID_ACPI_BIN`).
 #[test]
 fn mutational_fuzz_bridge_without_panic() {
-    let mut seeds: Vec<Vec<u8>> = [qemu_like(), cix_like(cix_pptt())].iter().map(|ts| ts.concat()).collect();
+    let mut seeds: Vec<Vec<u8>> = [
+        qemu_like(), cix_like(cix_pptt()), devices::virtio_tables(), devices::pci_tables(),
+        affinity::tables(&[]),
+    ].iter().map(|ts| ts.concat()).collect();
     if let Ok(path) = std::env::var("AID_ACPI_BIN") {
         seeds.push(std::fs::read(path).expect("ACPI.BIN"));
     }

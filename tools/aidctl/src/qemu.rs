@@ -42,6 +42,8 @@ pub struct Machine {
     pub smp: u32,
     /// 0 — топологию не задавать.
     pub clusters: u32,
+    /// Явная разбивка ЦП-ядер и памяти на равные узлы NUMA (0 — по умолчанию QEMU).
+    pub numa: u32,
     pub gic: u8,
     /// `virtualization=on`: ядро стартует в EL2.
     pub el2: bool,
@@ -57,6 +59,12 @@ pub struct Machine {
     /// virtio-blk: образ проверочного диска (драйвер `vblk` в EL0); на пути UEFI не
     /// подключается — EDK2 искал бы на нём загрузчик.
     pub disk: Option<PathBuf>,
+    /// Источник случайных байтов с короткими ответами (virtio-rng).
+    pub rng: bool,
+    /// Два сетевых устройства, соединённые только друг с другом.
+    pub net_pair: bool,
+    /// Двумерный вывод virtio-gpu.
+    pub gpu: bool,
     /// Путь UEFI (раздел 5.1): прошивка EDK2 и каталог ESP с `aid-boot` — вместо `-kernel`.
     pub uefi: Option<Uefi>,
     /// SMMUv3 (`iommu=smmuv3`, переводит только PCIe) и устройство `edu` на PCIe — для
@@ -330,6 +338,7 @@ impl Default for Machine {
             cpu: "cortex-a53".to_string(),
             smp: 4,
             clusters: 0,
+            numa: 0,
             gic: 3,
             el2: true,
             mem_mib: 512,
@@ -341,6 +350,9 @@ impl Default for Machine {
             initrd: None,
             console: None,
             disk: None,
+            rng: false,
+            net_pair: false,
+            gpu: false,
             uefi: None,
             smmu: false,
             edu_pair: false,
@@ -416,6 +428,15 @@ impl Machine {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        if let Some(cpus) = self.smp.checked_div(self.numa).filter(|&n| n != 0) {
+            let mib = self.mem_mib / self.numa;
+            for i in 0..self.numa {
+                args.push("-object".into());
+                args.push(format!("memory-backend-ram,id=ram{i},size={mib}M"));
+                args.push("-numa".into());
+                args.push(format!("node,nodeid={i},memdev=ram{i},cpus={}-{}", i * cpus, (i + 1) * cpus - 1));
+            }
+        }
         if mux && self.serial.is_none() {
             // `signal=off`: Ctrl+C из сценария — байт гостю, а не сигнал QEMU.
             args.extend(["-chardev", "stdio,id=ser0,mux=on,signal=off"].map(String::from));
@@ -476,7 +497,26 @@ impl Machine {
             args.push("-device".into());
             args.push("virtio-blk-device,drive=vblk".into());
         }
-        if self.console.is_some() || self.disk.is_some() {
+        if self.rng {
+            args.extend([
+                "-object",
+                "rng-builtin,id=entropy",
+                "-device",
+                "virtio-rng-device,rng=entropy,max-bytes=32,period=5",
+            ].map(String::from));
+        }
+        if self.net_pair {
+            for i in [1, 2] {
+                args.push("-netdev".into());
+                args.push(format!("hubport,id=net{i},hubid=0"));
+                args.push("-device".into());
+                args.push(format!("virtio-net-device,netdev=net{i},mac=52:54:00:41:49:0{i}"));
+            }
+        }
+        if self.gpu {
+            args.extend(["-device", "virtio-gpu-device"].map(String::from));
+        }
+        if self.console.is_some() || self.disk.is_some() || self.rng || self.net_pair || self.gpu {
             // Устройства virtio-mmio — только virtio 1.x (драйверы не знают устаревший интерфейс).
             args.push("-global".into());
             args.push("virtio-mmio.force-legacy=false".into());
@@ -969,6 +1009,17 @@ mod tests {
         assert!(args.contains("-machine virt,gic-version=3,virtualization=on"));
         assert!(args.contains("-smp 8,sockets=1,clusters=2,cores=4,threads=1"));
         assert!(args.ends_with("-kernel /x/aid.img -append aid.selftest=brk"));
+        let numa = Machine { numa: 2, smp: 4, mem_mib: 512, ..Machine::default() }
+            .args(Path::new("/x/aid.img")).join(" ");
+        assert!(numa.contains("-object memory-backend-ram,id=ram0,size=256M"));
+        assert!(numa.contains("-numa node,nodeid=0,memdev=ram0,cpus=0-1"));
+        assert!(numa.contains("-numa node,nodeid=1,memdev=ram1,cpus=2-3"));
+        let rng = Machine { rng: true, ..Machine::default() }.args(Path::new("/x/aid.img")).join(" ");
+        assert!(rng.contains("-device virtio-rng-device,rng=entropy,max-bytes=32,period=5"));
+        assert!(rng.contains("virtio-mmio.force-legacy=false"));
+        let pair = Machine { net_pair: true, ..Machine::default() }.args(Path::new("/x/aid.img")).join(" ");
+        assert_eq!(pair.matches("-netdev hubport,").count(), 2);
+        assert_eq!(pair.matches("-device virtio-net-device,").count(), 2);
         let smmu = Machine {
             smmu: true,
             ..Machine::default()

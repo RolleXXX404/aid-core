@@ -31,9 +31,9 @@
 
 use core::arch::asm;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_abi::blk::{self, Reply, Request};
+use aid_abi::volume::{self, Route};
 use aid_abi::{Error, channel, obj, port, sys};
 use aid_sys::{call1, exit, new_handle, ok, start_info, syscall, syscall8, write};
 use aid_virtq::{Chains, Corrupt};
@@ -97,8 +97,6 @@ const HDRS: u64 = 0x3000;
 const KEY_IRQ: u64 = 1;
 const KEY_CLIENT: u64 = 2;
 const KEY_CONTROL: u64 = 3;
-/// Чтений STATUS в ожидании сброса (каждое — вызов ядра; уступка ЦП-ядра через 64).
-const RESET_POLLS: u32 = 100_000;
 /// Код выхода: устройство нарушило протокол очереди (остановлено).
 const EXIT_CORRUPT: u64 = 95;
 
@@ -121,10 +119,11 @@ struct Dev {
     capacity: u64,
     block: u64,
     flags: u64,
-    /// Окно клиента: объект памяти и его размер.
-    window: Option<(u64, u64)>,
-    /// `ATTACH`, ждущий завершения запросов в полёте: метка, объект, размер.
-    pending: Option<(u32, u64, u64)>,
+    /// Окна разделов и отдельное окно прямого канала v0.
+    windows: [Option<(u64, u64)>; volume::SESSIONS + 1],
+    /// ATTACH или DETACH до завершения запросов в полёте. Нулевой объект
+    /// означает снятие окна. Номер проверен при разборе Route.
+    pending: Option<(usize, u32, u64, u64)>,
     /// `FLUSH`, ждущий завершения запросов в полёте (S2): сброс кэша устройства делает
     /// долговечным только уже завершённое — поданную раньше, а ещё не завершённую запись
     /// ответ `FLUSH` обогнал бы.
@@ -265,25 +264,13 @@ fn init_device(d: &mut Dev) -> bool {
     }
     w32(d, QUEUE_READY, 1);
     w32(d, STATUS, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
-    true
+    r32(d, STATUS) & (DRIVER_OK | aid_virtio::STATUS_ERROR) == DRIVER_OK
 }
 
-/// Сброс устройства: подтверждён — оно больше не трогает очередь и буферы (3.1.1). Не
-/// подтвердился за `RESET_POLLS` чтений — `false`: DMA устройства не доказанно остановлен.
+/// Команда reset-stall от супервизора имитирует неподтверждённый сброс.
+/// Сам сброс всё равно выполняется, чтобы проверка не оставляла активный DMA.
 fn reset(d: &Dev) -> bool {
-    w32(d, STATUS, 0);
-    if d.stall_reset {
-        return false;
-    }
-    for i in 0..RESET_POLLS {
-        if r32(d, STATUS) == 0 {
-            return true;
-        }
-        if i % 64 == 63 {
-            call1(sys::THREAD_YIELD, 0);
-        }
-    }
-    false
+    aid_virtio::reset(d.mmio) && !d.stall_reset
 }
 
 fn reply(d: &Dev, tag: u32, status: i64, a: u64, b: u64) {
@@ -315,7 +302,7 @@ fn release_flush(d: &mut Dev) {
         return;
     }
     if let Some(q) = d.held_flush.take()
-        && let Err(e) = submit(d, &q)
+        && let Err(e) = submit(d, &q, Route::DIRECT)
     {
         reply(d, q.tag, e.status(), 0, 0);
     }
@@ -346,7 +333,7 @@ fn chunks(d: &Dev, mo: u64, mut off: u64, mut len: u64, out: &mut [(u64, u32)]) 
 
 /// Запрос к устройству: заголовок, данные (`write` — устройство пишет в окно), статус.
 /// Ответ клиенту придёт с завершением; отказ до отправки — сразу.
-fn submit(d: &mut Dev, q: &Request) -> Result<(), Error> {
+fn submit(d: &mut Dev, q: &Request, slot: usize) -> Result<(), Error> {
     let (kind, data_len) = match q.op {
         blk::READ | blk::WRITE => {
             if q.count == 0 {
@@ -377,7 +364,7 @@ fn submit(d: &mut Dev, q: &Request) -> Result<(), Error> {
     };
     let mut parts = [(0u64, 0u32); MAX_CHAIN - 2];
     let n = if data_len > 0 {
-        let (mo, size) = d.window.ok_or(Error::BadState)?;
+        let (mo, size) = d.windows[slot].ok_or(Error::BadState)?;
         if q.offset.checked_add(data_len).is_none_or(|e| e > size) {
             return Err(Error::OutOfRange);
         }
@@ -482,8 +469,10 @@ fn fail(d: &mut Dev, port: u64, ctl: u64, log: u64, why: Corrupt) -> ! {
     if let Some(q) = d.held_flush.take() {
         reply(d, q.tag, Error::Internal.status(), 0, 0);
     }
-    if let Some((tag, mo, _)) = d.pending.take() {
-        call1(sys::HANDLE_CLOSE, mo);
+    if let Some((_, tag, mo, _)) = d.pending.take() {
+        if mo != 0 {
+            call1(sys::HANDLE_CLOSE, mo);
+        }
         reply(d, tag, Error::Internal.status(), 0, 0);
     }
     if stopped {
@@ -532,7 +521,7 @@ fn park(d: &mut Dev, port: u64, ctl: u64, log: u64) -> ! {
                 for &h in &caps[..r[2] as usize] {
                     call1(sys::HANDLE_CLOSE, u64::from(h));
                 }
-                let tag = Request::from_bytes(&buf[..r[1] as usize]).map_or(0, |q| q.tag);
+                let tag = Route::parse(&buf[..r[1] as usize]).map_or(0, |q| q.request.tag);
                 reply(d, tag, Error::BadState.status(), 0, 0);
             },
         }
@@ -599,10 +588,10 @@ fn serve(d: &mut Dev) -> bool {
             return r[0] as i64 != Error::PeerClosed.status();
         }
         let got = &caps[..r[2] as usize];
-        let q = Request::from_bytes(&buf[..r[1] as usize]);
+        let route = Route::parse(&buf[..r[1] as usize]);
         // Capability несёт только ATTACH, и ровно одну; лишние — закрыть.
-        let window = match (q, got) {
-            (Some(q), &[mo]) if q.op == blk::ATTACH => Some(u64::from(mo)),
+        let window = match (route, got) {
+            (Some(r), &[mo]) if r.request.op == blk::ATTACH => Some(u64::from(mo)),
             _ => {
                 for &h in got {
                     call1(sys::HANDLE_CLOSE, u64::from(h));
@@ -610,19 +599,23 @@ fn serve(d: &mut Dev) -> bool {
                 None
             }
         };
-        let Some(q) = q else {
+        let Some(Route { slot, request: q }) = route else {
             reply(d, 0, Error::InvalidArgs.status(), 0, 0);
             continue;
         };
         match q.op {
-            blk::ATTACH => attach(d, &q, window),
+            blk::ATTACH => attach(d, &q, slot, window),
+            volume::DETACH if slot != Route::DIRECT && got.is_empty() => {
+                d.pending = Some((slot, q.tag, 0, 0));
+                switch_window(d);
+            }
             blk::INFO => reply(d, q.tag, 0, d.capacity, d.block | (d.flags << 32)),
             // Барьер, как `ATTACH`: подаётся устройству, когда прежние запросы завершены.
             blk::FLUSH if d.flags & blk::F_FLUSH != 0 && d.slots.iter().any(|s| s.used) => {
                 d.held_flush = Some(q);
             }
             _ => {
-                if let Err(e) = submit(d, &q) {
+                if let Err(e) = submit(d, &q, slot) {
                     reply(d, q.tag, e.status(), 0, 0);
                 }
             }
@@ -634,7 +627,7 @@ fn serve(d: &mut Dev) -> bool {
 /// Окно клиента: объект памяти не меньше заявленного размера, с адресами для устройства.
 /// Сменится оно, когда завершатся запросы в полёте (`switch_window`): они ещё пишут в
 /// прежнее.
-fn attach(d: &mut Dev, q: &Request, mo: Option<u64>) {
+fn attach(d: &mut Dev, q: &Request, slot: usize, mo: Option<u64>) {
     let Some(mo) = mo else {
         return reply(d, q.tag, Error::InvalidArgs.status(), 0, 0);
     };
@@ -653,7 +646,7 @@ fn attach(d: &mut Dev, q: &Request, mo: Option<u64>) {
         call1(sys::HANDLE_CLOSE, mo);
         return reply(d, q.tag, e.status(), 0, 0);
     }
-    d.pending = Some((q.tag, mo, q.offset));
+    d.pending = Some((slot, q.tag, mo, q.offset));
     switch_window(d);
 }
 
@@ -662,11 +655,14 @@ fn switch_window(d: &mut Dev) {
     if d.slots.iter().any(|s| s.used) {
         return;
     }
-    let Some((tag, mo, size)) = d.pending.take() else {
+    let Some((slot, tag, mo, size)) = d.pending.take() else {
         return;
     };
-    if let Some((old, _)) = d.window.replace((mo, size)) {
+    if let Some((old, _)) = d.windows[slot].take() {
         call1(sys::HANDLE_CLOSE, old);
+    }
+    if mo != 0 {
+        d.windows[slot] = Some((mo, size));
     }
     reply(d, tag, 0, 0, 0);
 }
@@ -704,8 +700,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     if !ok(r) || r[2] != 5 {
         exit(92);
     }
-    PANIC_MMIO.store(u64::from(caps[0]), Ordering::Relaxed);
-    PANIC_CTL.store(ctl, Ordering::Relaxed);
+    aid_virtio::register_reset(u64::from(caps[0]), ctl);
     let mut d = Dev {
         mmio: u64::from(caps[0]),
         irq: u64::from(caps[1]),
@@ -716,7 +711,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         capacity: 0,
         block: blk::SECTOR,
         flags: 0,
-        window: None,
+        windows: [None; volume::SESSIONS + 1],
         pending: None,
         held_flush: None,
         chains: Chains::new(),
@@ -734,11 +729,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let port = new_handle(call1(sys::PORT_CREATE, 0));
     if !ok(syscall(sys::PORT_BIND, [port, d.irq, KEY_IRQ, 0])) {
         write(log, "vblk: прерывание не привязано");
-        exit(94);
+        aid_virtio::abort();
     }
     if !init_device(&mut d) {
         write(log, "vblk: устройство не приняло инициализацию");
-        exit(93);
+        aid_virtio::abort();
     }
     syscall(sys::PORT_BIND, [port, d.client, KEY_CLIENT, 0]);
     syscall(sys::PORT_BIND, [port, ctl, KEY_CONTROL, 0]);
@@ -783,42 +778,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     exit(0)
 }
 
-/// Регистры устройства и управляющий канал для обработчика паники (0 — ещё не получены).
-static PANIC_MMIO: AtomicU64 = AtomicU64::new(0);
-static PANIC_CTL: AtomicU64 = AtomicU64::new(0);
-
-/// Паника (S6): DMA устройства остановить и здесь — ограниченный сброс. Подтвердился — выход
-/// 95 (устройство сброшено, супервизор может отпустить память). Нет — как `park`: не выходить
-/// (клиент по `PEER_CLOSED` отдал бы окно, куда устройство ещё пишет), супервизору —
-/// `reset-failed`, и ждать вечно. До получения устройства сбрасывать нечего — выход 101.
+/// Ошибка старта и паника проходят через один ограниченный сброс (ADR 041).
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
-    let mmio = PANIC_MMIO.load(Ordering::Relaxed);
-    if mmio == 0 {
-        exit(101)
-    }
-    syscall(sys::MMIO_WRITE, [mmio, STATUS, 4, 0]);
-    for i in 0..RESET_POLLS {
-        if syscall(sys::MMIO_READ, [mmio, STATUS, 4, 0])[1] == 0 {
-            exit(95);
-        }
-        if i % 64 == 63 {
-            call1(sys::THREAD_YIELD, 0);
-        }
-    }
-    let ctl = PANIC_CTL.load(Ordering::Relaxed);
-    let msg = b"reset-failed";
-    syscall8(
-        sys::CHANNEL_WRITE,
-        [ctl, msg.as_ptr() as u64, msg.len() as u64, 0, 0, 0, 0, 0],
-    );
-    let [st, n, _, _] = call1(sys::NOTIFY_CREATE, 0);
-    loop {
-        if st == 0 {
-            call1(sys::NOTIFY_WAIT, n);
-        } else {
-            // Уведомления нет — ждать уступками ЦП-ядра (выходить нельзя).
-            call1(sys::THREAD_YIELD, 0);
-        }
-    }
+    aid_virtio::abort()
 }

@@ -13,6 +13,38 @@ use crate::console::{Hz, Quoted, Size};
 use crate::smp::{self, ProbeState};
 use crate::{BootState, IMAGE_LEVEL, VERSION, arch, kprint, kprintln};
 
+/// Привязка ЦП-ядер и участков памяти к узлам NUMA. Размеры из DT описывают
+/// топологию. Сколько памяти ядро вправе использовать, определяет BootInfo.
+pub fn print_numa(fdt: &aid_fdt::Fdt<'_>) {
+    let cpus = smp::table().cpus();
+    let (mut count, mut domains, mut ranges) = (0, 0, 0);
+    for (n, c) in cpus.iter().enumerate() {
+        if let Some(id) = c.numa {
+            if !cpus[..n].iter().any(|other| other.numa == Some(id)) {
+                domains += 1;
+            }
+            count += 1;
+            kprintln!("@aid:numa_cpu cpu={n} domain={id}");
+        }
+    }
+    for node in fdt.root().children() {
+        if node.device_type() == Some("memory") && node.is_enabled()
+            && let Some(id) = node.property("numa-node-id").and_then(|p| p.as_u32())
+        {
+            for (base, size) in node.reg().filter(|(base, size)| *size > 0 && base.checked_add(*size).is_some()).take(64) {
+                if ranges == 64 {
+                    break;
+                }
+                kprintln!("@aid:numa_ram domain={id} base={base:#x} bytes={size}");
+                ranges += 1;
+            }
+        }
+    }
+    if count != 0 || ranges != 0 {
+        kprintln!("@aid:numa cpus={count} cpu_domains={domains} ram_ranges={ranges}");
+    }
+}
+
 /// Имена функций через пробел.
 pub struct FeatureList(pub FeatureSet);
 

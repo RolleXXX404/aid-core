@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Статические описания устройств из AML (ACPI 6.6, гл. 20 и §6.4).
+//! https://uefi.org/specs/ACPI/6.6/20_AML_Specification.html
+//! Идём от границы терма к границе. Не ищем сигнатуры в данных и не исполняем методы.
+//! Неизвестный терм завершает разбор своего пакета. Следующий пакет от него независим.
+
+use super::{Name, Writer, pci, u16_at, u32_at, u64_at};
+
+fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    let (data, rest) = input.split_at_checked(n)?;
+    *input = rest;
+    Some(data)
+}
+
+fn byte(input: &mut &[u8]) -> Option<u8> {
+    Some(take(input, 1)?[0])
+}
+
+/// Длина включает само поле PkgLength. Старшие два бита задают число следующих байтов.
+fn package<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let lead = byte(input)?;
+    let count = usize::from(lead >> 6);
+    let mut len = usize::from(lead & 63);
+    if count != 0 {
+        if lead & 0x30 != 0 {
+            return None;
+        }
+        for (i, &v) in take(input, count)?.iter().enumerate() {
+            len |= usize::from(v) << (4 + 8 * i);
+        }
+    }
+    take(input, len.checked_sub(1 + count)?)
+}
+
+/// Абсолютное имя или путь от текущего узла. Возврат к предку здесь не поддержан.
+fn path<'a>(input: &mut &'a [u8]) -> Option<(bool, &'a [u8])> {
+    let root = input.starts_with(b"\\");
+    if root {
+        byte(input)?;
+    }
+    let count = match input.first()? {
+        0x2e => {
+            byte(input)?;
+            2
+        }
+        0x2f => {
+            byte(input)?;
+            usize::from(byte(input)?)
+        }
+        _ => 1,
+    };
+    let names = take(input, 4 * count)?;
+    (count != 0
+        && names.iter().enumerate().all(|(i, b)| {
+            *b == b'_' || b.is_ascii_uppercase() || (i % 4 != 0 && b.is_ascii_digit())
+        }))
+    .then_some((root, names))
+}
+
+enum Value<'a> {
+    Integer(u64),
+    String(&'a [u8]),
+    Buffer(&'a [u8]),
+    Opaque,
+}
+
+fn integer(op: u8, input: &mut &[u8]) -> Option<u64> {
+    Some(match op {
+        0 | 1 => u64::from(op),
+        0xff => u64::MAX,
+        0x0a => u64::from(byte(input)?),
+        0x0b => u64::from(u16_at(take(input, 2)?, 0)),
+        0x0c => u64::from(u32_at(take(input, 4)?, 0)),
+        0x0e => u64_at(take(input, 8)?, 0),
+        _ => return None,
+    })
+}
+
+fn value<'a>(input: &mut &'a [u8]) -> Option<Value<'a>> {
+    let op = byte(input)?;
+    Some(match op {
+        0x0d => {
+            let len = input.iter().position(|&b| b == 0)?;
+            Value::String(&take(input, len + 1)?[..len])
+        }
+        0x11 => {
+            let mut buf = package(input)?;
+            let n = integer(byte(&mut buf)?, &mut buf)?;
+            if n != buf.len() as u64 {
+                return Some(Value::Opaque);
+            }
+            Value::Buffer(buf)
+        }
+        0x12 | 0x13 => {
+            package(input)?;
+            Value::Opaque
+        }
+        _ => Value::Integer(integer(op, input)?),
+    })
+}
+
+enum Term<'a> {
+    Scope(&'a [u8], &'a [u8]),
+    Device(bool, &'a [u8], &'a [u8]),
+    Binding(&'a [u8], Value<'a>),
+    Other,
+}
+
+fn term<'a>(input: &mut &'a [u8]) -> Option<Term<'a>> {
+    Some(match byte(input)? {
+        0x10 => {
+            let mut s = package(input)?;
+            Term::Scope(path(&mut s)?.1, s)
+        }
+        0x5b if byte(input)? == 0x82 => {
+            let mut d = package(input)?;
+            let (root, name) = path(&mut d)?;
+            Term::Device(root, name, d)
+        }
+        0x08 => {
+            let (false, name) = path(input)? else {
+                return None;
+            };
+            Term::Binding(name, value(input)?)
+        }
+        0x14 => {
+            let mut method = package(input)?;
+            let (false, name) = path(&mut method)? else {
+                return None;
+            };
+            // Распознаём только метод без аргументов с единственным Return(константа).
+            let result = if byte(&mut method)? & 7 == 0 && method.first() == Some(&0xa4) {
+                let mut expr = &method[1..];
+                value(&mut expr)
+                    .filter(|_| expr.is_empty())
+                    .unwrap_or(Value::Opaque)
+            } else {
+                Value::Opaque
+            };
+            Term::Binding(name, result)
+        }
+        0xa3 => Term::Other,
+        _ => return None,
+    })
+}
+
+struct Device<'a> {
+    hid: &'a [u8],
+    coherent: bool,
+    crs: &'a [u8],
+    segment: u16,
+    bbn: Option<u8>,
+    cba: Option<u64>,
+}
+
+fn device(mut body: &[u8]) -> Option<Device<'_>> {
+    let (mut hid, mut coherent, mut crs) = (None, None, None);
+    let (mut segment, mut bbn, mut cba) = (None, None, None);
+    while !body.is_empty() {
+        let Term::Binding(name, value) = term(&mut body)? else {
+            continue;
+        };
+        match (name, value) {
+            (b"_HID", Value::String(id)) if hid.is_none() => hid = Some(id),
+            // EISA ID PNP0A08 в целочисленной записи.
+            (b"_HID", Value::Integer(0x080a_d041)) if hid.is_none() => hid = Some(b"PNP0A08"),
+            (b"_CRS", Value::Buffer(buf)) if crs.is_none() => crs = Some(buf),
+            (b"_CCA", Value::Integer(v @ 0..=1)) if coherent.is_none() => coherent = Some(v == 1),
+            (b"_SEG", Value::Integer(v)) if segment.is_none() => {
+                segment = Some(u16::try_from(v).ok()?)
+            }
+            (b"_BBN", Value::Integer(v)) if bbn.is_none() => bbn = Some(u8::try_from(v).ok()?),
+            (b"_CBA", Value::Integer(v)) if cba.is_none() => cba = Some(v),
+            // При отсутствии _STA устройство считается присутствующим и включённым.
+            (b"_STA", Value::Integer(v)) if v & 3 == 3 => {}
+            (b"_STA" | b"_HID" | b"_CRS" | b"_CCA" | b"_SEG" | b"_BBN" | b"_CBA", _) => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(Device {
+        hid: hid?,
+        coherent: coherent.unwrap_or(false),
+        crs: crs?,
+        segment: segment.unwrap_or(0),
+        bbn,
+        cba,
+    })
+}
+
+/// Только непосредственные дети системной шины. Пакеты вложенных устройств пропускаются.
+fn visit(mut aml: &[u8], mut found: impl FnMut(Device<'_>)) {
+    while let Some(t) = term(&mut aml) {
+        match t {
+            Term::Scope(b"_SB_", mut body) => {
+                while let Some(child) = term(&mut body) {
+                    if let Term::Device(false, name, data) = child
+                        && name.len() == 4
+                        && let Some(d) = device(data)
+                    {
+                        found(d);
+                    }
+                }
+            }
+            Term::Device(_, name, data) if name.len() == 8 && name.starts_with(b"_SB_") => {
+                if let Some(d) = device(data) {
+                    found(d);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Шаблон ресурсов (ACPI §6.4). При ненулевой сумме в EndTag проверяется весь буфер.
+pub(super) fn resources(
+    mut buf: &[u8],
+    mut accept: impl FnMut(u8, &[u8]) -> Option<()>,
+) -> Option<()> {
+    let all = buf;
+    loop {
+        let tag = byte(&mut buf)?;
+        if tag == 0x79 {
+            let sum = byte(&mut buf)?;
+            return (buf.is_empty()
+                && (sum == 0 || all.iter().fold(0u8, |s, &b| s.wrapping_add(b)) == 0))
+                .then_some(());
+        }
+        if tag & 0x80 == 0 {
+            return None;
+        }
+        let len = usize::from(u16_at(take(&mut buf, 2)?, 0));
+        accept(tag, take(&mut buf, len)?)?;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mmio {
+    base: u32,
+    size: u32,
+    irq: u32,
+    edge: bool,
+    coherent: bool,
+}
+
+impl Device<'_> {
+    fn mmio(&self) -> Option<Mmio> {
+        let (mut reg, mut spi) = (None, None);
+        resources(self.crs, |tag, data| {
+            match tag {
+                // Memory32Fixed, доступ на чтение и запись.
+                0x86 if data.len() == 9 && data[0] == 1 && reg.is_none() => {
+                    let (base, size) = (u32_at(data, 1), u32_at(data, 5));
+                    if base == 0 || !base.is_multiple_of(4) || size < 0x100 {
+                        return None;
+                    }
+                    base.checked_add(size - 1)?;
+                    reg = Some((base, size));
+                }
+                // Extended Interrupt, ровно один выделенный SPI. GIC поддерживает
+                // высокий уровень или нарастающий фронт.
+                0x89 if data.len() == 6
+                    && matches!(data[0], 1 | 3)
+                    && data[1] == 1
+                    && spi.is_none() =>
+                {
+                    let irq = u32_at(data, 2);
+                    if !(32..1020).contains(&irq) {
+                        return None;
+                    }
+                    spi = Some((irq, data[0] == 3));
+                }
+                _ => return None,
+            }
+            Some(())
+        })?;
+        let (base, size) = reg?;
+        let (irq, edge) = spi?;
+        Some(Mmio {
+            base,
+            size,
+            irq,
+            edge,
+            coherent: self.coherent,
+        })
+    }
+}
+
+/// Столько транспортов принимает platform::find_devices. У PL011 выбирается только
+/// прерывание, сам порт определяют SPCR, DBG2 или параметры запуска.
+#[derive(Default)]
+pub(super) struct Devices {
+    virtio: [Option<Mmio>; 32],
+    ports: [Option<Mmio>; 8],
+    pub(super) roots: [Option<pci::Root>; pci::MAX_HOSTS],
+}
+
+impl Devices {
+    pub(super) fn read(&mut self, aml: &[u8]) {
+        visit(aml, |d| {
+            let slots: &mut [_] = match d.hid {
+                b"LNRO0005" => &mut self.virtio,
+                b"ARMH0011" => &mut self.ports,
+                b"PNP0A08" => {
+                    if let Some(slot) = self.roots.iter_mut().find(|s| s.is_none()) {
+                        *slot = pci::Root::read(d.crs, d.segment, d.bbn, d.cba, d.coherent);
+                    }
+                    return;
+                }
+                _ => return,
+            };
+            let Some(m) = d.mmio() else { return };
+            if slots
+                .iter()
+                .flatten()
+                .any(|s| s.base == m.base || s.irq == m.irq)
+            {
+                return;
+            }
+            if let Some(slot) = slots.iter_mut().find(|s| s.is_none()) {
+                *slot = Some(m);
+            }
+        });
+    }
+
+    pub(super) fn pl011_irq(&self, base: u64) -> Option<u32> {
+        self.ports
+            .iter()
+            .flatten()
+            .find(|p| u64::from(p.base) == base && !p.edge)
+            .map(|p| p.irq)
+    }
+
+    pub(super) fn write(&self, w: &mut Writer<'_>) {
+        let mut name = Name::new();
+        for m in self.virtio.iter().flatten() {
+            let base = u64::from(m.base);
+            w.begin(name.at("virtio_mmio@", base).as_str());
+            w.strs("compatible", &["virtio,mmio"]);
+            w.reg(&[(base, u64::from(m.size))]);
+            w.cells("interrupts", &[0, m.irq - 32, if m.edge { 1 } else { 4 }]);
+            if m.coherent {
+                w.prop("dma-coherent", &[]);
+            }
+            w.end();
+        }
+    }
+}

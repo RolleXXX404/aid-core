@@ -165,8 +165,8 @@ pub const CATALOG: &[Entry] = &[
     Entry {
         code: "AID-TST-0005",
         title: "запись virtio-blk не дошла до образа диска",
-        why: "init записал узор через драйвер vblk и сбросил кэш (FLUSH), но после запуска в target/aidctl/vblk.img его нет: драйвер, протокол или сброс не работают.",
-        fix: "Найти строки init «блочное устройство»/«ПРОВАЛ:» и журнал vblk; проверить block_service_test в user/init и драйвер user/vblk.",
+        why: "После FLUSH в target/aidctl/vblk.img ожидаются два узора от init. Один записан через vblk напрямую, второй через раздел сервиса block. Проверяются также соседи записи в разделе.",
+        fix: "Сверить журнал init, block и vblk. Проверить перенос сектора в user/storage/src/block.rs и запросы в user/init/src/block.rs.",
     },
     Entry {
         code: "AID-TST-0007",
@@ -233,6 +233,12 @@ pub const CATALOG: &[Entry] = &[
         title: "режим службы: строка ввода не перерисована после строк ядра",
         why: "Строка ядра в порту рвёт набранное (концепт TTY 6.9): драйвер uart узнаёт о ней пробой перед вводом и флагом QUIET у CONSOLE_WRITE, tty получает KLINES и рисует приглашение с набранным заново. Нет перерисованной строки (run::Service::redraw) — KLINES не дошёл или автомат tty его не отработал.",
         fix: "Проверить x2 и QUIET в CONSOLE_WRITE (проверки init console_lines_test, console_quiet_test), пробу перед вводом в user/uart (Dev::input) и Redraw::Kernel в aid_term::session.",
+    },
+    Entry {
+        code: "AID-TST-0021",
+        title: "virtio-gpu не вывел контрольный кадр",
+        why: "Снимок QEMU должен совпасть с кадром init попиксельно. Ошибка возможна и при успешных ответах устройства.",
+        fix: "Проверить сообщения vgpu, скриншоты target/aidctl/gpu, цветовые каналы B8G8R8X8 и завершения TRANSFER_TO_HOST_2D и RESOURCE_FLUSH.",
     },
     Entry {
         code: "AID-TST-0013",

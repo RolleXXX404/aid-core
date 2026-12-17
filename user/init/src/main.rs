@@ -14,6 +14,12 @@
 #![no_std]
 #![no_main]
 
+mod block;
+mod gpu;
+mod net;
+mod rng;
+mod sched_budget;
+
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
@@ -417,7 +423,6 @@ extern "C" fn spinner(_: u64) -> ! {
     exit(0)
 }
 
-/// Ждать `ns`, уступая ЦП-ядро (вызова «сон» пока нет — таймеры придут в M3).
 /// Подождать `ns`: сон по часам (`CLOCK_SLEEP`) оставляет ЦП-ядро другим потокам. Срок не
 /// взвёлся (квота таймеров ЦП-ядра) — уступать ЦП-ядро до срока.
 fn sleep_ns(clock: u64, ns: u64) {
@@ -470,7 +475,6 @@ fn wait_dead_bounded(clock: u64, handles: &[u64], bound_ns: u64) -> bool {
     }
 }
 
-/// Поток-крутилка со стеком `slot`, привязанный к контексту `sc`, запущенный.
 /// Дождаться, пока поток заснёт в ожидании (до 2 с). Синхронизация по состоянию, а не по
 /// времени: под TCG пауза хоста растягивает любой фиксированный сон, и поток мог ещё не
 /// дойти до ожидания.
@@ -487,16 +491,18 @@ fn wait_blocked(clock: u64, th: u64) -> bool {
     }
 }
 
-fn spawn_spinner(proc_h: u64, slot: usize, sc: u64) -> u64 {
+/// Запустить `entry(arg)` на стеке `slot`, привязав к подготовленному контексту `sc`.
+fn spawn_bound(proc_h: u64, slot: usize, sc: u64, entry: extern "C" fn(u64) -> !, arg: u64) -> u64 {
     let top = STACKS[slot].0.get() as u64 + WORKER_STACK as u64;
-    let th = new_handle(syscall(
-        sys::THREAD_CREATE,
-        [proc_h, spinner as *const () as u64, top, 0],
-    ));
+    let th = new_handle(syscall(sys::THREAD_CREATE, [proc_h, entry as *const () as u64, top, arg]));
     if th != 0 && ok(syscall(sys::SCHEDCTX_BIND, [sc, th, 0, 0])) {
         call1(sys::THREAD_START, th);
     }
     th
+}
+
+fn spawn_spinner(proc_h: u64, slot: usize, sc: u64) -> u64 {
+    spawn_bound(proc_h, slot, sc, spinner, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,16 +779,7 @@ extern "C" fn echo_server(ep: u64) -> ! {
 
 /// Эхо-сервер на ЦП-ядре `core` (контекст планирования с этим ЦП-ядром).
 fn spawn_echo(proc_h: u64, ctl_h: u64, slot: usize, ep: u64, core: u64) -> (u64, u64) {
-    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
-    configure(ctl_h, sc, 1024, 3_000_000, 0, 0, core);
-    let top = STACKS[slot].0.get() as u64 + WORKER_STACK as u64;
-    let th = new_handle(syscall(
-        sys::THREAD_CREATE,
-        [proc_h, echo_server as *const () as u64, top, ep],
-    ));
-    syscall(sys::SCHEDCTX_BIND, [sc, th, 0, 0]);
-    call1(sys::THREAD_START, th);
-    (th, sc)
+    spawn_on(proc_h, ctl_h, slot, echo_server, ep, core)
 }
 
 /// Время одного круга вызов–ответ, нс (`rounds` раз).
@@ -3431,11 +3428,7 @@ extern "C" fn percore_client(arg: u64) -> ! {
 fn spawn_on(proc_h: u64, ctl_h: u64, slot: usize, entry: extern "C" fn(u64) -> !, arg: u64, core: u64) -> (u64, u64) {
     let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
     configure(ctl_h, sc, 1024, 3_000_000, 0, 0, core);
-    let top = STACKS[slot].0.get() as u64 + WORKER_STACK as u64;
-    let th = new_handle(syscall(sys::THREAD_CREATE, [proc_h, entry as *const () as u64, top, arg]));
-    syscall(sys::SCHEDCTX_BIND, [sc, th, 0, 0]);
-    call1(sys::THREAD_START, th);
-    (th, sc)
+    (spawn_bound(proc_h, slot, sc, entry, arg), sc)
 }
 
 /// Сервер с обработчиком на каждом ЦП-ядре (11.1: синхронный IPC не пересекает ЦП-ядра на
@@ -10243,6 +10236,17 @@ fn reset_exit(code: Option<i64>) -> bool {
     matches!(code, Some(0 | 95))
 }
 
+/// Прекратить работу клиента и дождаться подтверждения сброса устройства драйвером.
+fn finish_driver(clock: u64, d: Driver) -> bool {
+    close(d.client);
+    let status = process_code(clock, d.process, d.thread);
+    free_queues(d.memory, reset_exit(status));
+    for h in [d.process, d.thread, d.control] {
+        close(h);
+    }
+    status == Some(0)
+}
+
 /// Взять устройство virtio-mmio с идентификатором `id`: регистры, прерывание и признак
 /// когерентного DMA.
 fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64, bool)> {
@@ -10305,8 +10309,13 @@ fn start_driver_with(
     quota: &[u32],
 ) -> Option<Driver> {
     let queues = needs_queues(name);
+    let size = if name == "vgpu" {
+        vm::ALIGN + (aid_abi::display::BYTES as u64).next_multiple_of(vm::ALIGN)
+    } else {
+        vm::ALIGN
+    };
     let memory = if queues {
-        new_handle(memobj(vm::ALIGN))
+        new_handle(memobj(size))
     } else {
         0
     };
@@ -10321,31 +10330,41 @@ fn start_driver_with(
         return None;
     }
     let (process, thread) = (r[1], r[2]);
-    if supervisor != 0 {
-        syscall(sys::EXCEPTION_SET, [process, supervisor, 0, 0]);
-    }
-    if queues {
-        let rw = vm::PROT_READ | vm::PROT_WRITE;
-        aspace_map(process, memory, vm::MAP_BASE, 0, vm::ALIGN, rw);
-        let dma_gift = new_handle(dup(dma, rights::MANAGE | rights::TRANSFER));
-        let mem_gift = new_handle(dup(
+    let mut gifts = [mmio as u32, irq as u32, cli_b as u32, 0, 0];
+    let n = if queues {
+        gifts[2] = new_handle(dup(dma, rights::MANAGE | rights::TRANSFER)) as u32;
+        gifts[3] = new_handle(dup(
             memory,
             rights::MAP | rights::READ | rights::WRITE | rights::TRANSFER,
-        ));
-        let gifts = [
-            mmio as u32,
-            irq as u32,
-            dma_gift as u32,
-            mem_gift as u32,
-            cli_b as u32,
-        ];
-        ch_write(control, &vm::MAP_BASE.to_le_bytes(), &gifts);
+        )) as u32;
+        gifts[4] = cli_b as u32;
+        5
     } else {
-        ch_write(
-            control,
-            &vm::MAP_BASE.to_le_bytes(),
-            &[mmio as u32, irq as u32, cli_b as u32],
-        );
+        3
+    };
+    let gifts = &gifts[..n];
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
+    if gifts.contains(&0)
+        || (supervisor != 0 && !ok(syscall(sys::EXCEPTION_SET, [process, supervisor, 0, 0])))
+        || (queues && !ok(aspace_map(process, memory, vm::MAP_BASE, 0, size, rw)))
+        || !ok(ch_write(control, &vm::MAP_BASE.to_le_bytes(), gifts))
+    {
+        // Перемещение прав атомарно. До успешной записи в канал у драйвера
+        // нет доступа к устройству. Сброс не требуется, все права ещё у init.
+        close(control);
+        for &h in gifts {
+            if h != 0 {
+                close(u64::from(h));
+            }
+        }
+        close(client);
+        if queues {
+            close(memory);
+        }
+        process_code(clock, process, thread);
+        close(process);
+        close(thread);
+        return None;
     }
     // `ready` — со сроком (S5): зависший драйвер не держит супервизора вечно; сдавшись,
     // супервизор держит память очередей (сброс не подтверждён — `free_queues`).
@@ -10360,9 +10379,11 @@ fn start_driver_with(
         sleep_ns(clock, 1_000_000);
     };
     if st != 0 || &buf[..len as usize] != b"ready" {
-        // Драйвер вышел, не сказав `ready`: мог успеть выставить очереди и DRIVER_OK, а сброс
-        // не подтвердил — память очередей держится, пока устройство не сбросит следующий
-        // драйвер (S1, доверенный DMA 12.5).
+        // Инициализация тоже может закончиться подтверждённым сбросом. До выхода
+        // процесса (или в случае reset-failed) право на память остаётся у супервизора.
+        if queues && st as i64 == Error::PeerClosed.status() {
+            free_queues(memory, reset_exit(process_code(clock, process, thread)));
+        }
         for h in [process, thread, control, client] {
             close(h);
         }
@@ -11243,6 +11264,7 @@ fn holds(va: u64, len: usize, f: impl Fn(usize) -> u8) -> bool {
 /// Окно клиента, чтение узора образа aidctl, запись со сбросом кэша (её aidctl потом найдёт в
 /// образе), запросы в полёте и обратное давление, барьер `ATTACH`, отказы; клиент ушёл —
 /// драйвер сбрасывает устройство и завершается. Нет устройства (UEFI, замеры) — пропуск.
+#[allow(clippy::too_many_arguments)]
 fn block_service_test(
     t: &mut Checks,
     log: u64,
@@ -11251,6 +11273,7 @@ fn block_service_test(
     dma: u64,
     pkg: u64,
     proc_h: u64,
+    online: u64,
 ) {
     let Some((m, irq, coherent)) = claim_virtio(devs, VIRTIO_BLOCK) else {
         write(log, "блочное устройство: virtio-blk нет — пропуск");
@@ -11466,8 +11489,10 @@ fn block_service_test(
             && holds(BLK_VA, 512, |i| blk::pattern(blk::PROBE_SEED, i))
             && holds(BLK_VA2, 512, |i| blk::pattern(blk::WRITE_SEED, i)),
     );
-    // Клиент ушёл — драйвер сбрасывает устройство и завершается сам; окна свободны.
-    close(c);
+    // После прямых проверок единственный канал переходит к сервису, который
+    // откроет два раздела. Драйвер завершится после закрытия этого канала.
+    syscall(sys::PORT_BIND, [0, c, 0, 0]);
+    block::test(t, (log, clock, pkg), c, [window, second], online);
     let code = process_code(clock, drv.process, drv.thread);
     t.check("драйвер завершился за клиентом", code == Some(0));
     free_queues(drv.memory, reset_exit(code));
@@ -11801,6 +11826,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     t.check("capability на главный поток", self_h != 0);
     // Домашнее ЦП-ядро — в x4 ответа THREAD_INFO.
     let main_core = ipc_raw(sys::THREAD_INFO, self_h, [0; 7]).w[3];
+    sched_budget::check(&mut t, clock, proc_h, ctl_h, main_core, online);
     ipc_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
     let trace_h = u64::from(info.find(obj::TRACE).unwrap_or(0));
     percore_server_test(&mut t, clock, trace_h, proc_h, ctl_h, online);
@@ -11859,7 +11885,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     shared_sid_test(&mut t, log, devs_h);
     tty_test(&mut t, log, clock, pkg_h, power);
     console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
-    block_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, proc_h);
+    block_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, proc_h, online);
+    rng::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
+    net::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
+    gpu::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     fuzz_test(&mut t, clock, log, pkg_h, diag_h);
     // Пакетный монитор (В10): после проверок, до выхода init.
     let mut mon_args = [0u8; 1024];

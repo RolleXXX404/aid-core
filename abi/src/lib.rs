@@ -7,7 +7,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod display;
+pub mod entropy;
+pub mod ethernet;
 pub mod term;
+pub mod volume;
 
 /// Мажорная версия ABI: номера вызовов никогда не переиспользуются (раздел 19.5).
 /// 2 (ADR 057): `MEMOBJ_CREATE`, `PROCESS_CREATE` и `PROCESS_SPAWN` первым аргументом берут
@@ -796,6 +800,10 @@ pub mod blk {
     pub const WRITE_SECTOR: u64 = 64;
     pub const WRITE_COUNT: u32 = 8;
     pub const WRITE_SEED: u8 = 0xc3;
+    /// Начало тестового раздела, место записи через сервис и узор для сверки на хосте.
+    pub const TEST_PARTITION: u64 = 1280;
+    pub const TEST_RELATIVE: u64 = 17;
+    pub const SERVICE_SEED: u8 = 0x7d;
 
     /// Байт `i` узора с зерном `seed` (не повторяется в пределах 256 байт и сектора).
     pub const fn pattern(seed: u8, i: usize) -> u8 {
@@ -1485,7 +1493,7 @@ impl Error {
     }
 
     pub const fn from_status(status: i64) -> Option<Error> {
-        Some(match -status {
+        Some(match status.wrapping_neg() {
             1 => Error::InvalidHandle,
             2 => Error::WrongType,
             3 => Error::AccessDenied,
@@ -1883,6 +1891,7 @@ mod tests {
         }
         assert_eq!(Error::from_status(0), None);
         assert_eq!(Error::from_status(-20), None);
+        assert_eq!(Error::from_status(i64::MIN), None);
     }
 
     #[test]

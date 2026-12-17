@@ -28,6 +28,26 @@ pub const SLICE_DEFAULT_NS: u64 = 3_000_000;
 pub const SLICE_MIN_NS: u64 = 100_000;
 pub const SLICE_MAX_NS: u64 = 100_000_000;
 
+/// Долг после `passed` полных периодов. К ранее списанным `prior` нс добавился один
+/// непрерывный отрезок исполнения длиной `past` нс до последней границы. Время в новом
+/// периоде списывается отдельно. Для контекста с ограничением 0 < бюджет < период.
+pub fn budget_debt(budget: u64, period: u64, passed: u64, prior: u64, past: u64) -> u64 {
+    debug_assert!(budget > 0 && budget < period);
+    // Насыщаем только итог. Сумма списаний и покрытие могут быть больше u64,
+    // даже если их разность мала.
+    let credit = u128::from(passed) * u128::from(budget);
+    let charged = u128::from(prior) + u128::from(past);
+    let debt = u64::try_from(charged.saturating_sub(credit)).unwrap_or(u64::MAX);
+    if passed <= 1 || past <= budget {
+        return debt;
+    }
+    // Время до начала отрезка может погасить старый долг. Неизрасходованная часть
+    // того бюджета сгорает. Сам отрезок покрывают полные периоды работы и часть
+    // первого периода (не больше бюджета и не больше отработанного в нём).
+    let covered = (past / period) * budget + (past % period).min(budget);
+    debt.max(past - covered)
+}
+
 /// Опорный вес: в его единицах считается виртуальное время.
 const W0: u64 = WEIGHT_DEFAULT as u64;
 /// Когда `V` перерастает этот порог, виртуальное время сдвигается к нулю.
@@ -142,6 +162,8 @@ pub struct RunQueue {
     /// Первая сущность: номер + 1, 0 — очередь пуста.
     head: u32,
     len: u32,
+    /// Уступившая до ближайшего выбора: номер + 1, 0 — никто.
+    yielded: u32,
     sum_w: u64,
     /// `Σ w · v`: из него `V` без потери точности (u128 вмещает 2^16 сущностей).
     sum_wv: u128,
@@ -154,6 +176,7 @@ impl RunQueue {
         RunQueue {
             head: 0,
             len: 0,
+            yielded: 0,
             sum_w: 0,
             sum_wv: 0,
             idle_v: 0,
@@ -237,6 +260,9 @@ impl RunQueue {
         let limit = i128::from(e.lag_limit());
         e.lag = lag.clamp(-limit, limit) as i64;
         e.queued = false;
+        if self.yielded == id + 1 {
+            self.yielded = 0;
+        }
         let (prev, next) = (e.prev, e.next);
         e.prev = 0;
         e.next = 0;
@@ -263,8 +289,10 @@ impl RunQueue {
         if !e.queued {
             return false;
         }
-        let dv = e.vdelta(ns);
-        e.vruntime = e.vruntime.saturating_add(dv);
+        // Даже при насыщении в сумму идёт ровно прибавка к v, иначе V перестанет
+        // быть средним, а после снятия последнего потока в сумме останется хвост.
+        let dv = e.vdelta(ns).min(u64::MAX - e.vruntime);
+        e.vruntime += dv;
         let done = e.vruntime >= e.deadline;
         if done {
             e.deadline = e.vruntime.saturating_add(e.vslice());
@@ -285,7 +313,12 @@ impl RunQueue {
         while let Some(id) = cur.checked_sub(1) {
             let e = store.entity_mut(id);
             e.vruntime -= min_v;
-            e.deadline -= min_v;
+            // Срез, для которого до сдвига не хватило разрядов, снова помещается.
+            if e.deadline == u64::MAX {
+                e.deadline = e.vruntime.saturating_add(e.vslice());
+            } else {
+                e.deadline -= min_v;
+            }
             cur = e.next;
         }
         self.sum_wv -= u128::from(self.sum_w) * u128::from(min_v);
@@ -293,7 +326,9 @@ impl RunQueue {
 
     /// Следующая к исполнению: из подходящих — с самым ранним дедлайном (при равенстве —
     /// с меньшим виртуальным временем, затем с меньшим номером).
-    pub fn pick(&self, store: &impl Store) -> Option<u32> {
+    /// Уступивший пропускает один выбор, если есть другой подходящий поток.
+    pub fn pick(&mut self, store: &impl Store) -> Option<u32> {
+        let yielded = core::mem::take(&mut self.yielded);
         let mut best: Option<(u64, u64, u32)> = None;
         let mut fallback: Option<(u64, u32)> = None;
         for id in self.ids(store) {
@@ -301,11 +336,14 @@ impl RunQueue {
             if fallback.is_none_or(|(v, i)| (e.vruntime, id) < (v, i)) {
                 fallback = Some((e.vruntime, id));
             }
-            if self.eligible(e) && best.is_none_or(|b| (e.deadline, e.vruntime, id) < b) {
+            if id + 1 != yielded
+                && self.eligible(e)
+                && best.is_none_or(|b| (e.deadline, e.vruntime, id) < b)
+            {
                 best = Some((e.deadline, e.vruntime, id));
             }
         }
-        // Хотя бы одна сущность всегда подходит (V — среднее); запас — на округление.
+        // Если подходит только уступивший, он же имеет минимальное v.
         best.map(|b| b.2).or(fallback.map(|f| f.1))
     }
 
@@ -334,6 +372,9 @@ impl RunQueue {
             return false;
         }
         *store.entity_mut(to) = Entity { lag: 0, ..f };
+        if self.yielded == from + 1 {
+            self.yielded = to + 1;
+        }
         let fe = store.entity_mut(from);
         fe.queued = false;
         fe.prev = 0;
@@ -349,12 +390,13 @@ impl RunQueue {
         true
     }
 
-    /// Сущность уступает остаток запроса: дедлайн отодвигается на один срез, и выбор
-    /// достаётся другим подходящим (как `yield` у EEVDF в Linux).
+    /// Уступить остаток запроса. Следующий начинается от фактического v: сдвиг старого
+    /// дедлайна на срез позволял накопить произвольно длинный срез повторными уступками.
     pub fn yield_entity(&mut self, store: &mut impl Store, id: u32) {
         let e = store.entity_mut(id);
         if e.queued {
-            e.deadline = e.deadline.saturating_add(e.vslice());
+            e.deadline = e.vruntime.saturating_add(e.vslice());
+            self.yielded = id + 1;
         }
     }
 
@@ -382,6 +424,36 @@ impl RunQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn budget_debt_matches_period_by_period_accounting() {
+        // Эталон списывает исполнение и гасит долг на каждой границе по очереди.
+        // Отрезок может начаться после простоя и захватить несколько полных периодов.
+        for period in 2u64..=15 {
+            for budget in 1..period {
+                for prior in 0..=2 * period {
+                    for passed in 1..=5 {
+                        for past in 0..=passed * period {
+                            let mut debt = prior;
+                            for i in (0..passed).rev() {
+                                let active = past.saturating_sub(i * period).min(period);
+                                debt = (debt + active).saturating_sub(budget);
+                            }
+                            assert_eq!(
+                                budget_debt(budget, period, passed, prior, past),
+                                debt,
+                                "{budget}/{period}, было {prior}, периодов {passed}, работа {past}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(budget_debt(1, 2, 1, u64::MAX, 1), u64::MAX);
+        assert_eq!(budget_debt(1, 2, 1, u64::MAX, 2), u64::MAX);
+        assert_eq!(budget_debt(2, 3, u64::MAX, u64::MAX, 0), 0);
+        assert_eq!(budget_debt(2, 3, u64::MAX, u64::MAX, 1), 0);
+    }
 
     struct Arr(Vec<Entity>);
 
@@ -576,6 +648,69 @@ mod tests {
         assert!(s.entity(1).vruntime() > before.vruntime());
         assert!(rq.dequeue(&mut s, 1) && rq.dequeue(&mut s, 0) && rq.dequeue(&mut s, 2));
         assert!(rq.is_empty() && rq.weight() == 0);
+    }
+
+    #[test]
+    fn yielding_does_not_bank_slices() {
+        let mut s = arr(&[1024, 1024]);
+        let mut rq = RunQueue::new();
+        rq.enqueue(&mut s, 0);
+        // Пока сосед спит, цикл ожидания уступает много раз.
+        for _ in 0..100 {
+            rq.charge(&mut s, 0, 1000);
+            rq.yield_entity(&mut s, 0);
+            assert_eq!(rq.pick(&s), Some(0));
+        }
+        rq.enqueue(&mut s, 1);
+        rq.yield_entity(&mut s, 0);
+        assert_eq!(rq.pick(&s), Some(1));
+        rq.charge(&mut s, 1, SLICE_DEFAULT_NS);
+        assert_eq!(rq.pick(&s), Some(0));
+        assert_eq!(rq.slice_left_ns(&s, 0), SLICE_DEFAULT_NS);
+        assert!(rq.charge(&mut s, 0, SLICE_DEFAULT_NS));
+    }
+
+    #[test]
+    fn yield_is_for_one_choice_even_with_different_weights() {
+        let mut s = arr(&[4096, 1024]);
+        let mut rq = RunQueue::new();
+        rq.enqueue(&mut s, 0);
+        rq.enqueue(&mut s, 1);
+        assert_eq!(rq.pick(&s), Some(0));
+        rq.yield_entity(&mut s, 0);
+        assert_eq!(rq.pick(&s), Some(1), "сосед подходит, хотя его дедлайн позже");
+        rq.yield_entity(&mut s, 1);
+        assert_eq!(rq.pick(&s), Some(0));
+        assert_eq!(rq.vtime(), 0, "уступка не списывает неиспользованное время");
+    }
+
+    #[test]
+    fn yield_preserves_eligibility_and_does_not_follow_reused_slot() {
+        let mut s = arr(&[1024, 1024]);
+        let mut rq = RunQueue::new();
+        rq.enqueue(&mut s, 0);
+        rq.enqueue(&mut s, 1);
+        rq.charge(&mut s, 1, SLICE_DEFAULT_NS);
+        rq.yield_entity(&mut s, 0);
+        assert_eq!(rq.pick(&s), Some(0), "других подходящих нет");
+        rq.charge(&mut s, 0, SLICE_DEFAULT_NS);
+        rq.yield_entity(&mut s, 0);
+        rq.dequeue(&mut s, 0);
+        rq.enqueue(&mut s, 0);
+        assert_eq!(rq.pick(&s), Some(0), "уступка снятой сущности забыта");
+    }
+
+    #[test]
+    fn saturated_charge_keeps_queue_sum_and_renews_slice() {
+        let mut s = arr(&[WEIGHT_MIN]);
+        let mut rq = RunQueue::new();
+        rq.enqueue(&mut s, 0);
+        rq.charge(&mut s, 0, 1);
+        assert!(rq.charge(&mut s, 0, u64::MAX));
+        assert_eq!(rq.vtime(), s.entity(0).vruntime());
+        assert_eq!(rq.slice_left_ns(&s, 0), SLICE_DEFAULT_NS);
+        rq.dequeue(&mut s, 0);
+        assert_eq!(rq.sum_wv, 0);
     }
 
     #[test]

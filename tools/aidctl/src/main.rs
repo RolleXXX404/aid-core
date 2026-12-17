@@ -71,12 +71,16 @@ const USAGE: &str = "\
 
 Параметры машины:
   --cpu МОДЕЛЬ (cortex-a53)   --smp N (4)   --clusters N   --gic 2|3 (3)
+  --numa N (N равных узлов NUMA, число ЦП-ядер и МиБ делится на N)
   --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
   --release   --selftest brk,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (150)
   --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
   --acpi (путь UEFI, прошивка в режиме ACPI: дерево строит aid-boot из таблиц, ADR 044)
   --service (aid.init=service: без проверок init, оболочка на UART; сценарий — в порт)
   --smmu (SMMUv3 и устройство edu на PCIe; с --selftest …,smmu — проверка DMA через домен)
+  --rng (virtio-rng с ограничением на число байтов за один период)
+  --net-pair (два virtio-net на изолированном концентраторе QEMU)
+  --gpu (virtio-gpu, проверка контрольного кадра на экране QEMU)
   --edu-pair (SMMUv3 и две функции edu с общим StreamID и DeviceID: aid.pci_rid_mask=0xfff8)
   --esp-log (путь UEFI с aid.log=esp: журнал ядра в ОЗУ, тёплая перезагрузка, aid-boot
             сохраняет его в AID/LOG.TXT на ESP — проверка записи журнала для настоящей платы)
@@ -159,6 +163,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         cpu: args.value("--cpu")?.unwrap_or(defaults.cpu),
         smp: args.number("--smp", defaults.smp)?,
         clusters: args.number("--clusters", 0)?,
+        numa: args.number("--numa", 0)?,
         gic,
         el2: !args.flag("--el1"),
         mem_mib: args.number("--mem", defaults.mem_mib)?,
@@ -168,6 +173,9 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         initrd: None,
         console: None,
         disk: None,
+        rng: args.flag("--rng"),
+        net_pair: args.flag("--net-pair"),
+        gpu: args.flag("--gpu"),
         uefi: None,
         smmu: args.flag("--smmu") || edu_pair,
         edu_pair,
@@ -183,6 +191,11 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
     }
     if machine.gic == 2 && machine.smp > 8 {
         return Err("GICv2 поддерживает не больше 8 ЦП-ядер".to_string());
+    }
+    if machine.numa != 0 && (machine.numa > 64 || !machine.smp.is_multiple_of(machine.numa)
+        || machine.mem_mib == 0 || !machine.mem_mib.is_multiple_of(machine.numa))
+    {
+        return Err("--numa требует 1..64 равных узлов по числу ЦП-ядер и МиБ".to_string());
     }
     Ok(RunOptions {
         level: args.level()?,
@@ -371,7 +384,7 @@ fn clippy(root: &Path) -> Report {
     // те же, что у модульных тестов), ядро и EL0 — ядро, библиотеки программ и все программы
     // пакета (`kbuild::PROGRAMS`). Ручной список пропускал новые крейты (`aid-mon`, `aid-uart`,
     // `aid-fbcon`…).
-    let mut el0 = vec!["-p", "aid-nucleus", "-p", "aid-sys", "-p", "aid-launch"];
+    let mut el0 = vec!["-p", "aid-nucleus", "-p", "aid-sys", "-p", "aid-launch", "-p", "aid-virtio"];
     for (package, _) in kbuild::PROGRAMS {
         el0.extend(["-p", package]);
     }
@@ -705,6 +718,9 @@ mod tests {
         assert!(run_options(&mut args(&["--gic", "4"]), false).is_err());
         assert!(run_options(&mut args(&["--gic", "2", "--smp", "16"]), false).is_err());
         assert!(run_options(&mut args(&["--smp", "abc"]), false).is_err());
+        assert!(run_options(&mut args(&["--numa", "3"]), false).is_err());
+        assert!(run_options(&mut args(&["--numa", "2", "--mem", "511"]), false).is_err());
+        assert_eq!(run_options(&mut args(&["--numa", "2"]), false).unwrap().machine.numa, 2);
         assert!(args(&["--bogus"]).finish().is_err());
         assert!(args(&["--level"]).level().is_err());
     }

@@ -10,6 +10,10 @@ pub struct Case {
     pub cpu: &'static str,
     pub smp: u32,
     pub clusters: u32,
+    pub numa: u32,
+    pub rng: bool,
+    pub net_pair: bool,
+    pub gpu: bool,
     pub gic: u8,
     pub el2: bool,
     /// `None` — уровень по модели ЦП (run::auto_level).
@@ -134,6 +138,10 @@ const BASE: Case = Case {
     cpu: "cortex-a53",
     smp: 4,
     clusters: 0,
+    numa: 0,
+    rng: false,
+    net_pair: false,
+    gpu: false,
     gic: 3,
     el2: true,
     level: None,
@@ -431,11 +439,18 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "max-granule-4k",
+        gpu: true,
+        net_pair: true,
+        rng: true,
         cpu: "max",
         smp: 2,
         level: Some(IsaLevel::A2),
         append: "aid.granule=4k",
         expect: &[
+            ("user", "text", "virtio-net передал 18 кадров в обе стороны через изолированный концентратор"),
+            ("user", "text", "block проверен на двух разделах с разными правами и повторной выдачей"),
+            ("user", "text", "virtio-gpu показывает контрольный кадр"),
+            ("user", "text", "virtio-rng проверен, устройство сброшено и повторно открыто"),
             ("boot", "mode", "H"),
             MMU_ON,
             EARLY_MMU,
@@ -684,6 +699,7 @@ pub const CASES: &[Case] = &[
     // DMA_ADDR отказывает, драйверы консоли и диска не запускаются, образ не тронут.
     Case {
         name: "dma-noncoherent",
+        rng: true,
         smp: 2,
         append: "aid.coherent=off",
         expect: &[
@@ -702,6 +718,7 @@ pub const CASES: &[Case] = &[
                 "text",
                 "блочное устройство: DMA некогерентного устройства запрещён — драйвер не запущен",
             ),
+            ("user", "text", "virtio-rng без когерентного DMA отклонён"),
             MMU_ON,
             EARLY_MMU,
             CALIBRATED,
@@ -831,9 +848,8 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
-    // Тот же путь платы с журналом на томе загрузки (`aid.log=esp`): ядро пишет вывод в ОЗУ и
-    // делает тёплую перезагрузку, aid-boot при следующем запуске сохраняет его в AID/LOG.TXT
-    // и выключает машину — так снимается журнал с платы без последовательного порта.
+    // Загрузка из таблиц ACPI без SMMU. Мост PCIe с прямыми маршрутами в ITS,
+    // UART и 32 транспорта virtio-mmio из DSDT.
     Case {
         name: "uefi-acpi",
         cpu: "max",
@@ -848,6 +864,9 @@ pub const CASES: &[Case] = &[
             // Топология — из PPTT, ITS — из MADT (ADR 051).
             ("hw", "topo", "cpu-map"),
             ("platform", "its", "0x8080000"),
+            ("devices", "count", "34"),
+            ("user", "text", "устройства: virtio-mmio 32, консолей 1"),
+            DEVICES_CLEAN,
             MMU_ON,
             EARLY_MMU,
             CALIBRATED,
@@ -863,6 +882,38 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Полный путь через DSDT, MCFG, IORT и SRAT. Пропущенный драйвер или самотест
+    // не должен давать успешный результат даже при выходе init с кодом 0.
+    Case {
+        name: "uefi-acpi-smmu-numa",
+        rng: true,
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        uefi: true,
+        acpi: true,
+        smmu: true,
+        numa: 2,
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            ("platform", "model", "ACPI: BOCHS BXPC"),
+            ("hw", "topo", "cpu-map"),
+            ("numa", "cpus", "4"),
+            ("numa", "cpu_domains", "2"),
+            ("numa", "ram_ranges", "2"),
+            ("user", "text", "virtio-rng проверен, устройство сброшено и повторно открыто"),
+            ("user", "text", "vrng получил короткий ответ устройства"),
+            ("devices", "count", "34"),
+            ("smmu", "two_level", "1"),
+            SMMU_TEST, DMA_TESTED, MMU_ON, SMP_TEST, INIT_OK,
+            CAPS_CLEAN, THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, MEMOBJS_CLEAN,
+            POOLS_LIVE, POOLS_MONEY, POOLS_OBJS, POOLS_FRAMES, TRACE_WIRED,
+            DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    // Журнал на томе загрузки (`aid.log=esp`), после тёплой перезагрузки ядра
+    // aid-boot сохраняет вывод в AID/LOG.TXT и выключает машину.
     Case {
         name: "uefi-log",
         cpu: "max",
