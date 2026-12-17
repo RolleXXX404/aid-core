@@ -6,6 +6,7 @@
 #![no_main]
 
 mod disk;
+mod pages;
 mod platform;
 mod server;
 

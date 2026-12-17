@@ -976,8 +976,9 @@ pub fn cancel_wait(id: u32) -> Option<wait::Claimed> {
         wait::ADDR => crate::waitaddr::remove(on, id),
         wait::CHANNEL => crate::channel::remove(on, id),
         wait::RING => crate::ring::remove(on, id),
-        // Сон — без очереди объекта: таймаут снимется, когда поток вернётся в очередь.
-        wait::SLEEP => {}
+        // Сон и пейджер без списка в объекте. Пробуждение проверяет
+        // номер ожидания. Таймаут сна снимется при возврате в очередь.
+        wait::SLEEP | wait::PAGER => {}
         _ => {}
     }
     Some(claimed)

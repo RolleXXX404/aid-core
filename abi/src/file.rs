@@ -117,6 +117,8 @@ pub enum Command<'a> {
     ReadWindow(u64, usize, usize),
     WriteWindow(u64, usize, usize),
     Sync,
+    /// Окно неизменяемого файла, подгружаемое по отказу страниц.
+    View(u64),
 }
 
 fn number(bytes: &[u8], start: usize) -> u64 {
@@ -173,6 +175,14 @@ impl<'a> Command<'a> {
                 }
             }
             (15, 0, 0) if empty && arg == 0 => Sync,
+            (16, at, 0)
+                if empty
+                    && arg == 0
+                    && at.is_multiple_of(WINDOW as u64)
+                    && at.checked_add(WINDOW as u64).is_some() =>
+            {
+                View(at)
+            }
             _ => return Err(Status::Invalid),
         })
     }
@@ -217,6 +227,7 @@ impl<'a> Command<'a> {
             ReadWindow(at, p, n) => (13, n32(n)?, at, p as u64),
             WriteWindow(at, p, n) => (14, n32(n)?, at, p as u64),
             Sync => (15, 0, 0, 0),
+            View(at) => (16, 0, at, 0),
         };
         let mut end = HEADER + data.len();
         b.get_mut(HEADER..end)
@@ -302,6 +313,7 @@ mod tests {
             ReadWindow(0, 1, WINDOW - 1),
             WriteWindow(7, 0, WINDOW),
             Sync,
+            View(WINDOW as u64),
         ] {
             let n = cmd.encode(&mut b).unwrap();
             assert_eq!(Command::parse(&b[..n]), Ok(cmd));
@@ -326,6 +338,8 @@ mod tests {
             Command::ReadWindow(0, WINDOW, 1),
             Command::WriteWindow(0, WINDOW - 1, 2),
             Command::Read(0, INLINE + 1),
+            Command::View(7),
+            Command::View(u64::MAX - WINDOW as u64 + 1),
             Command::Lookup("x", ALL + 1),
         ] {
             assert!(cmd.encode(&mut b).is_err());

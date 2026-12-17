@@ -9,9 +9,10 @@ use super::{
 use aid_abi::file::{self, Kind, Status};
 use aidfs_client::{Failure, Reference};
 
-// Два объекта кольца, 16 клиентских окон и ещё одно для block.
-// Один порт принимает события клиентов, второй ждёт ответ раздела.
-const FS_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 19, 1, 0, 16, 0, 1, 2, 0, 1, 0];
+// Два объекта кольца, 16 окон и 16 отображений клиентов, окно block
+// и временный донор страниц.
+// Порты событий клиентов, запросов страниц и ответов раздела.
+const FS_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 36, 1, 0, 16, 0, 1, 3, 0, 1, 0];
 const APP_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const VA: u64 = vm::MAP_BASE + (20 << 30);
 
@@ -250,8 +251,10 @@ pub(super) fn fat(t: &mut Checks, log: u64, clock: u64, pkg: u64, end: u64) -> b
         let Ok(mut dir) = root.resolve("efi", file::READ_ONLY).and_then(|r| r.open()) else {
             return false;
         };
-        let probe = root.resolve("EFI/probe.bin", file::READ_ONLY);
-        let Ok(mut f) = probe.and_then(|r| r.open()) else {
+        let Ok(probe) = root.resolve("EFI/probe.bin", file::READ_ONLY) else {
+            return false;
+        };
+        let Ok(mut f) = probe.open() else {
             return false;
         };
         let mut buf = [0xff; 1024];
@@ -295,7 +298,34 @@ pub(super) fn fat(t: &mut Checks, log: u64, clock: u64, pkg: u64, end: u64) -> b
             "FAT32 проверила длинное имя UTF-16 и короткий псевдоним",
             long,
         );
-        crossed && denied && long
+        drop(dir);
+        let mapped = f.view(0).is_ok_and(|view| {
+            view.bytes == 801 && super::pager::mapped_file(clock, pkg, view.handle())
+        });
+        t.check(
+            "страницы файла FAT32 по запросу, только чтение и нули за концом",
+            mapped,
+        );
+        // После закрытия дескриптора View окно живо у открытого файла.
+        // Удерживаем все аренды до отказа следующей и запроса из последней.
+        let mut others = [const { None }; 15];
+        let full = others.iter_mut().all(|slot| {
+            *slot = probe.open().ok();
+            slot.as_mut()
+                .is_some_and(|o| o.view(0).is_ok_and(|v| v.bytes == 801))
+        }) && matches!(probe.open(), Err(Failure::Service(Status::Limit)))
+            && others[14].as_mut().is_some_and(|o| {
+                o.view(0)
+                    .is_ok_and(|v| super::pager::mapped_file(clock, pkg, v.handle()))
+            });
+        t.check("FAT32 одновременно обслуживает 16 отображений", full);
+        if mapped && full {
+            write(
+                log,
+                "страницы файла FAT32 поставлены пейджером в другой процесс",
+            );
+        }
+        crossed && denied && long && mapped && full
     });
     let done = mount.stop(clock) == Some(0);
     if done && read {

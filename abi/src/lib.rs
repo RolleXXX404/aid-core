@@ -11,6 +11,7 @@ pub mod display;
 pub mod entropy;
 pub mod ethernet;
 pub mod file;
+pub mod pager;
 pub mod term;
 pub mod volume;
 
@@ -475,6 +476,25 @@ pub mod sys {
     /// последней записью — `NOT_FOUND`; буфер короче имени — `BUFFER_TOO_SMALL` (имя не длиннее
     /// `bootpkg::NAME_BYTES`).
     pub const BOOTPKG_LIST: u64 = 91;
+    /// Объект со страницами от пейджера (ADR 068). x0 — пул (ALLOC),
+    /// x1 — размер как у MEMOBJ_CREATE, x2 — порт (MANAGE), x3 — ключ.
+    /// x1 ← MemObj. Закрытие порта или выход создателя отключает пейджер.
+    pub const MEMOBJ_PAGED: u64 = 92;
+    /// x0 — объект пейджера (MANAGE). x1–x2 ← pager::Request. По сигналу
+    /// port::PAGER забирать до WOULD_BLOCK, один билет на объект в полёте.
+    pub const MEMOBJ_REQUEST: u64 = 93;
+    /// Передать кадры без копии. x0 — объект пейджера (MANAGE|WRITE),
+    /// x1 — смещение, x2 — анонимный донор (MANAGE|READ|WRITE), x3 —
+    /// смещение в нём, x4 — длина, x5 — билет. Кратно грануле.
+    pub const MEMOBJ_SUPPLY: u64 = 94;
+    /// Подтвердить запись. x0 — MemObj (MANAGE), x1–x2 — смещение и
+    /// длина, x3 — билет. Записанное повторно останется грязным.
+    pub const MEMOBJ_MARK_CLEAN: u64 = 95;
+    /// Ошибка пейджера. Аргументы как у MEMOBJ_MARK_CLEAN. Чтение
+    /// завершится исключением, грязные страницы выдаются повторно.
+    pub const MEMOBJ_FAIL: u64 = 96;
+    /// Отключить пейджер объекта x0 (MANAGE), разбудить ждущих.
+    pub const MEMOBJ_DETACH: u64 = 97;
 }
 
 /// Записи загрузочного пакета (`BOOTPKG_LIST`).
@@ -544,6 +564,8 @@ pub mod port {
     /// Конец канала: освободилось место в очереди к собеседнику, в которое этот конец упёрся
     /// (`WOULD_BLOCK`; ADR 062). Привязка после упора, когда место уже есть, — пакет сразу.
     pub const WRITABLE: u16 = 1 << 8;
+    /// Пейджер. В объекте есть запросы для MEMOBJ_REQUEST (ADR 068).
+    pub const PAGER: u16 = 1 << 9;
 
     /// Слово пакета: `[значение : 32 | счётчик : 16 | сигналы : 16]`. Пока пакет ждёт
     /// выдачи, события источника сливаются в него: сигналы — по OR, счётчик — до 0xffff,
@@ -1164,6 +1186,8 @@ pub mod features {
     pub const CONSOLE_QUIET: u64 = 1 << 39;
     /// Перечень записей загрузочного пакета (Э4, ADR 063): `BOOTPKG_LIST`.
     pub const BOOTPKG_LIST: u64 = 1 << 40;
+    /// Объекты памяти с поставкой кадров из EL0 (ADR 068).
+    pub const PAGER: u64 = 1 << 41;
 }
 
 /// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;

@@ -52,6 +52,19 @@ pub struct Reference(Cap);
 pub struct Open(Cap);
 pub struct Window(Cap);
 
+/// Удерживает открытую аренду, пока пейджер обслуживает отображение.
+pub struct ReadView<'a> {
+    _lease: &'a Open,
+    cap: Cap,
+    pub bytes: u64,
+}
+
+impl ReadView<'_> {
+    pub fn handle(&self) -> u64 {
+        self.cap.0
+    }
+}
+
 impl Reference {
     /// Принимает владение дескриптором ссылки.
     pub fn from_handle(h: u64) -> Self {
@@ -247,6 +260,22 @@ impl Open {
     }
     pub fn window(&mut self) -> Result<Window> {
         Ok(Window(self.cap(Command::Window)?))
+    }
+
+    /// Одна область по выровненному смещению на открытый объект. Права
+    /// только на чтение. Отобразить file::WINDOW байт, за концом — нули.
+    pub fn view(&mut self, at: u64) -> Result<ReadView<'_>> {
+        let (cap, bytes) = self.request(Command::View(at), true, |r, h| {
+            if !r.data.is_empty() || r.a == 0 || r.a > file::WINDOW as u64 {
+                return Err(Failure::BadReply);
+            }
+            Ok((h.ok_or(Failure::BadReply)?, r.a))
+        })?;
+        Ok(ReadView {
+            _lease: self,
+            cap,
+            bytes,
+        })
     }
     pub fn read_window(&mut self, at: u64, pos: usize, n: usize) -> Result<usize> {
         let got = self.simple(Command::ReadWindow(at, pos, n))?;

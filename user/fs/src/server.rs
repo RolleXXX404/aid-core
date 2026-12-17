@@ -19,11 +19,15 @@ use aid_sys::{
 
 const ADMIN: u64 = 0;
 pub(super) const LEASES: usize = 16;
+// С управляющим каналом и пейджером нужно 1 + 16 + 16 наблюдателей.
+// Отдельный порт позволяет занять одновременно все 16 мест.
+const _: () = assert!(LEASES < aid_abi::port::OBSERVERS);
 
 struct Lease {
     grant: Grant,
     channel: u64,
     window: Option<Window>,
+    view: Option<crate::pages::Mapping>,
 }
 
 struct Server<'a, V> {
@@ -33,6 +37,7 @@ struct Server<'a, V> {
     ep: u64,
     revoker: u64,
     port: u64,
+    pages: Option<u64>,
     aliases: Aliases<128>,
     leases: [Option<Lease>; LEASES],
 }
@@ -78,6 +83,7 @@ impl<V: Volume> Server<'_, V> {
             grant,
             channel: server,
             window: None,
+            view: None,
         });
         Ok(client)
     }
@@ -213,6 +219,30 @@ impl<V: Volume> Server<'_, V> {
                 g.require(file::WRITE)?;
                 self.volume.sync(g.node)?;
             }
+            View(at) => {
+                g.require(file::READ | file::META_READ)?;
+                let port = self.pages.ok_or(Status::Unsupported)?;
+                let info = self.volume.info(g.node)?;
+                if info.kind != Kind::File {
+                    return Err(Status::IsDirectory);
+                }
+                if at >= info.size {
+                    return Err(Status::Range);
+                }
+                let lease = self.leases[index].as_mut().ok_or(Status::Closed)?;
+                if lease.view.is_none() {
+                    lease.view = Some(crate::pages::Mapping::new(
+                        self.memory,
+                        port,
+                        index as u64,
+                        at,
+                        info.size,
+                    )?);
+                }
+                let mapping = lease.view.as_ref().ok_or(Status::Limit)?;
+                r.cap = mapping.grant(at)?;
+                r.a = info.size.saturating_sub(at).min(file::WINDOW as u64);
+            }
         }
         Ok(r)
     }
@@ -268,6 +298,9 @@ impl<V: Volume> Server<'_, V> {
         bind(self.port, admin, ADMIN)?;
         events.receive(self.ep)?;
         events.listen(self.port)?;
+        if let Some(port) = self.pages {
+            events.pages(port)?;
+        }
         let root = self.reference(Grant {
             node: file::ROOT,
             rights: root_rights,
@@ -303,6 +336,15 @@ impl<V: Volume> Server<'_, V> {
                     }
                     gift = 0;
                     events.receive(self.ep)?;
+                }
+                platform::PAGE if c.status == 0 => {
+                    let index = c.values[0] as usize;
+                    if let Some(lease) = self.leases.get(index).and_then(Option::as_ref)
+                        && let Some(view) = lease.view.as_ref()
+                    {
+                        view.serve(self.volume, lease.grant.node, self.scratch, self.memory)?;
+                    }
+                    events.pages(self.pages.ok_or(Status::Invalid)?)?;
                 }
                 platform::WAIT if c.status == 0 => {
                     if c.values[0] == ADMIN {
@@ -355,6 +397,11 @@ pub fn run<V: Volume>(
         ep: handle(call1(sys::ENDPOINT_CREATE, 0))?,
         revoker: handle(call1(sys::REVOKER_CREATE, 0))?,
         port: handle(call1(sys::PORT_CREATE, 0))?,
+        pages: if root_rights & !file::READ_ONLY == 0 {
+            Some(handle(call1(sys::PORT_CREATE, 0))?)
+        } else {
+            None
+        },
         aliases: Aliases::default(),
         leases: [const { None }; LEASES],
     };

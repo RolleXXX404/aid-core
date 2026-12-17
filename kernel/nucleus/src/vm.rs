@@ -43,6 +43,13 @@ use crate::pool::{self, Kind};
 use crate::process::{self, MAX_PROCESSES};
 use crate::{arch, frames};
 
+pub mod pager;
+
+struct Index {
+    tree: PageTree,
+    pager: Option<pager::Pager>,
+}
+
 /// Слотов объектов памяти; каждый объект программы — в квоте своего пула (`pool::Kind::MemObj`),
 /// так что один процесс не займёт всех.
 pub const MAX_MEMOBJS: usize = 256;
@@ -85,7 +92,9 @@ pub struct MemObj {
     /// Закреплён ядром навсегда (`wire`): не объект программ — сверка `live` его не считает.
     wired: AtomicU32,
     /// Индекс страниц; выделение страниц — под ней же: две нити не выделят одну страницу дважды.
-    tree: SpinLock<Option<PageTree>>,
+    tree: SpinLock<Option<Index>>,
+    /// Вид неизменен с публикации LIVE до уничтожения объекта.
+    paged: AtomicBool,
 }
 
 impl MemObj {
@@ -102,6 +111,7 @@ impl MemObj {
             busy: AtomicBool::new(false),
             wired: AtomicU32::new(0),
             tree: SpinLock::ranked(crate::lock::rank::MEMOBJ, None),
+            paged: AtomicBool::new(false),
         }
     }
 
@@ -197,7 +207,7 @@ impl NodeStore for Nodes {
 
 /// Кадр в записи листа (без битов).
 const fn frame_of(e: u64) -> u64 {
-    e & !(GONE | DYING_BIT)
+    e & !(GONE | DYING_BIT | aid_mm::pager::FLAGS)
 }
 
 /// Деньги объекта на `pages` страниц: страницы и узлы индекса, байт.
@@ -224,6 +234,10 @@ fn pages_of(size: u64) -> Result<u64, Error> {
 /// зафиксирован — списан с пула `owner` вместе с узлами индекса (`pool::NONE` — объект ядра).
 /// Отказ — до первого изменения: денег нет — `NO_MEMORY`, квоты — `NO_RESOURCES`.
 pub fn create(owner: u16, size: u64) -> Result<u32, Error> {
+    create_object(owner, size, None)
+}
+
+fn create_object(owner: u16, size: u64, pager: Option<pager::Pager>) -> Result<u32, Error> {
     let pages = pages_of(size)?;
     let bytes = price(pages).ok_or(Error::OutOfRange)?;
     pool::take_paid(owner, Kind::MemObj, bytes)?;
@@ -243,7 +257,9 @@ pub fn create(owner: u16, size: u64) -> Result<u32, Error> {
         pool::untake_paid(owner, Kind::MemObj, bytes);
         return Err(Error::NoMemory);
     };
-    *o.tree.lock() = Some(tree);
+    let paged = pager.is_some();
+    *o.tree.lock() = Some(Index { tree, pager });
+    o.paged.store(paged, Ordering::Release);
     o.pages.store(pages, Ordering::Relaxed);
     o.limit.store(pages, Ordering::Relaxed);
     o.present.store(0, Ordering::Relaxed);
@@ -280,6 +296,7 @@ pub fn release(id: u32) {
 /// Отложенный разбор объектов без ссылок: кадры страниц и узлы индекса — в пул (пачками), деньги
 /// — пулу, квота и ссылка на пул — ему же; слот свободен последним. Звать без блокировок.
 pub fn reap() {
+    pager::reap();
     REAPERS.fetch_add(1, Ordering::SeqCst);
     for (w, word) in DYING_SET.iter().enumerate() {
         let mut set = word.swap(0, Ordering::SeqCst);
@@ -360,7 +377,10 @@ fn destroy(id: u32, o: &MemObj) {
     // Деньги — по самому индексу: не оплачены ровно записи `GONE` (их не больше страниц
     // индекса — вычитание без переполнения по построению); счётчики объекта сверяются с ним.
     let (mut pages, mut unpaid, mut framed) = (0, 0, 0);
-    if let Some(t) = tree {
+    if let Some(Index { tree: t, mut pager }) = tree {
+        if let Some(p) = pager.as_mut() {
+            p.detach();
+        }
         pages = t.pages();
         t.destroy(&mut nodes, |e| {
             if e == GONE {
@@ -392,6 +412,7 @@ fn destroy(id: u32, o: &MemObj) {
     o.committed.store(0, Ordering::Relaxed);
     // Владелец — до того, как слот станет свободным, квота — после; деньги — после кадров.
     let quota = pool::unbind(Kind::MemObj, id);
+    o.paged.store(false, Ordering::Release);
     o.state.store(FREE, Ordering::Release);
     pool::refund(owner, bytes);
     quota.finish();
@@ -409,6 +430,11 @@ fn page_in(o: &MemObj, tree: &PageTree, index: u64) -> Result<u64, Error> {
     if e & (GONE | DYING_BIT) != 0 {
         return Err(Error::BadState);
     }
+    if o.paged.load(Ordering::Relaxed) {
+        // Ни копия ядра, ни POPULATE не ставят запрос от лица EL0.
+        let pa = frame_of(e);
+        return (pa != 0).then_some(pa).ok_or(Error::WouldFault);
+    }
     if e != 0 {
         return Ok(e);
     }
@@ -423,12 +449,7 @@ fn with_tree<R>(id: u32, f: impl FnOnce(&MemObj, &PageTree) -> Result<R, Error>)
     let o = obj(id)?;
     let g = o.tree.lock();
     let tree = g.as_ref().ok_or(Error::BadState)?;
-    f(o, tree)
-}
-
-/// Кадр страницы `index` (страницы ещё нет — нулевая).
-fn page(id: u32, index: u64) -> Result<u64, Error> {
-    with_tree(id, |o, t| page_in(o, t, index))
+    f(o, &tree.tree)
 }
 
 /// Размер, занятая кадрами и оплаченная память объекта, байт: снимок под блокировкой индекса
@@ -458,6 +479,9 @@ fn check_paid(o: &MemObj) {
 pub fn dma_addr(id: u32, offset: u64) -> Result<u64, Error> {
     let g = granule();
     with_tree(id, |o, t| {
+        if o.paged.load(Ordering::Relaxed) {
+            return Err(Error::BadState);
+        }
         // Закрепление — вместе с выдачей страницы и только на успехе (отказ — без изменений).
         let pa = page_in(o, t, offset / g)?;
         o.pinned.store(true, Ordering::Relaxed);
@@ -472,6 +496,9 @@ pub fn dma_addr(id: u32, offset: u64) -> Result<u64, Error> {
 pub fn pin_pages(id: u32, bytes: u64, out: &mut [usize]) -> Result<usize, Error> {
     let g = granule();
     with_tree(id, |o, t| {
+        if o.paged.load(Ordering::Relaxed) {
+            return Err(Error::BadState);
+        }
         if bytes > o.pages.load(Ordering::Relaxed) * g {
             return Err(Error::OutOfRange);
         }
@@ -630,6 +657,9 @@ fn exclusive<R>(o: &MemObj, f: impl FnOnce() -> Result<R, Error>) -> Result<R, E
 /// — пулу объекта, отображения сняты во всех процессах. Закреплённый объект — `BAD_STATE`.
 pub fn decommit(id: u32, off: u64, len: u64, pause: bool) -> Result<(), Error> {
     let o = obj(id)?;
+    if o.paged.load(Ordering::Relaxed) {
+        return Err(Error::BadState);
+    }
     exclusive(o, || {
         let (start, end, paid, framed) = with_tree(id, |o, t| {
             let (start, end) = page_range(off, len, o.pages.load(Ordering::Relaxed))?;
@@ -644,7 +674,7 @@ pub fn decommit(id: u32, off: u64, len: u64, pause: bool) -> Result<(), Error> {
         if framed != 0 {
             unmap_everywhere(id, off, len, pause);
             let g = o.tree.lock();
-            if let Some(t) = g.as_ref() {
+            if let Some(Index { tree: t, .. }) = g.as_ref() {
                 drop_dying(o, t, start, end);
             }
         }
@@ -661,6 +691,9 @@ pub fn decommit(id: u32, off: u64, len: u64, pause: bool) -> Result<(), Error> {
 /// снимает оплату при пометке, она возвращает её за `GONE`, `drop_dying` трогает только `DYING`.
 pub fn commit(id: u32, off: u64, len: u64) -> Result<(), Error> {
     with_tree(id, |o, t| {
+        if o.paged.load(Ordering::Relaxed) {
+            return Err(Error::BadState);
+        }
         let (start, end) = page_range(off, len, o.pages.load(Ordering::Relaxed))?;
         let mut nodes = Nodes::of(o);
         let (mut gone, mut busy) = (0u64, false);
@@ -709,6 +742,9 @@ fn tail_mapped(id: u32, off: u64) -> bool {
 pub fn resize(id: u32, size: u64) -> Result<u64, Error> {
     let pages = pages_of(size)?;
     let o = obj(id)?;
+    if o.paged.load(Ordering::Relaxed) {
+        return Err(Error::BadState);
+    }
     exclusive(o, || resize_exclusive(id, o, pages))
 }
 
@@ -719,7 +755,7 @@ fn resize_exclusive(id: u32, o: &MemObj, pages: u64) -> Result<u64, Error> {
     if pages > old {
         let delta = cost(pages)? - cost(old)?;
         let mut gl = o.tree.lock();
-        let t = gl.as_mut().ok_or(Error::BadState)?;
+        let t = &mut gl.as_mut().ok_or(Error::BadState)?.tree;
         pool::charge(o.pool(), delta)?;
         if !t.resize(&mut Nodes::of(o), pages, |_| {}) {
             pool::refund(o.pool(), delta);
@@ -763,7 +799,7 @@ fn resize_exclusive(id: u32, o: &MemObj, pages: u64) -> Result<u64, Error> {
         unmap_everywhere(id, pages * g, (old - pages) * g, false);
     }
     let mut gl = o.tree.lock();
-    if let Some(t) = gl.as_mut() {
+    if let Some(Index { tree: t, .. }) = gl.as_mut() {
         drop_dying(o, t, pages, old);
         // В хвосте после `drop_dying` — только `GONE`: кадр туда не ставит ни `page_in` (индекс
         // за размером), ни `commit` (`exclusive`), так что обрезка кадров не теряет.
@@ -972,15 +1008,34 @@ fn store(pid: u32) -> FrameStore {
 fn install(pid: u32, mapper: &Mapper, r: &Region, va: u64) -> Result<(), Error> {
     let g = granule();
     let index = (r.offset + (va - r.start)) / g;
-    let pa = page(r.obj, index)?;
+    let (pa, prot) = with_tree(r.obj, |o, t| {
+        let pa = page_in(o, t, index)?;
+        let prot = if o.paged.load(Ordering::Relaxed) {
+            r.prot & !abi::PROT_WRITE
+        } else {
+            r.prot
+        };
+        Ok((pa, prot))
+    })?;
+    map_frame(pid, mapper, va, pa, prot, false)
+}
+
+fn map_frame(pid: u32, mapper: &Mapper, va: u64, pa: u64, prot: u64, upgrade: bool) -> Result<(), Error> {
+    let g = granule();
     let mut s = store(pid);
-    let mapped = mapper.map(&mut s, va, pa, g, attrs(r.prot));
+    let mapped = mapper.map(&mut s, va, pa, g, attrs(prot));
     process::add_pages(pid, s.count as u64);
     match mapped {
+        Err(MapError::Overlap) if upgrade => {
+            // Первая запись в чистую страницу. Отображение остаётся
+            // на том же кадре, меняется только разрешение записи.
+            mapper.protect(&mut s, va, g, attrs(prot)).map_err(|_| Error::Internal)?;
+            arch::tlb_flush_asid(process::asid(pid));
+        }
         Ok(()) | Err(MapError::Overlap) => {}
         Err(_) => return Err(Error::NoMemory),
     }
-    if r.prot & abi::PROT_EXEC != 0 {
+    if prot & abi::PROT_EXEC != 0 {
         let p = mm::phys_to_virt(pa as usize);
         arch::sync_icache(p, p + g as usize);
     }
@@ -1080,6 +1135,8 @@ pub fn map(
                 rs[i].op = OP_UNMAP;
                 drop(rs);
                 if unmap_region(pid, i, version).is_ok() {
+                    // Другая нить могла встать в ожидание между порциями POPULATE.
+                    pager::changed(pid, obj_id, offset, len);
                     release(obj_id);
                 }
                 return Err(e);
@@ -1168,7 +1225,7 @@ pub fn unmap_exact(pid: u32, va: u64, len: u64, version: u32) -> Result<(), Erro
 /// страниц — с последней ссылкой на объект (`release`). Порциями (`unmap_region`, AUD-03);
 /// регион, над которым идёт другая операция, — `BUSY`.
 fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), Error> {
-    let (i, version) = {
+    let (i, version, off) = {
         let mut rs = regions(pid)?.lock();
         let (i, r) = rs
             .iter_mut()
@@ -1181,9 +1238,10 @@ fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), 
             return Err(Error::Busy);
         }
         r.op = OP_UNMAP;
-        (i, r.version)
+        (i, r.version, r.offset)
     };
     let obj_id = unmap_region(pid, i, version)?;
+    pager::changed(pid, obj_id, off, len);
     release(obj_id);
     Ok(())
 }
@@ -1196,7 +1254,7 @@ fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), 
 /// которым идёт другая операция, — `BUSY`.
 pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
     let lock = regions(pid)?;
-    let (i, version) = {
+    let (i, version, id, off) = {
         let mut rs = lock.lock();
         let (i, r) = rs
             .iter_mut()
@@ -1209,8 +1267,11 @@ pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
         check_prot(prot, r.max_prot)?;
         r.op = OP_PROTECT;
         r.prot = prot;
-        (i, r.version)
+        (i, r.version, r.obj, r.offset)
     };
+    // Изменение прав региона само по себе не делает файл грязным.
+    // Разрешение записи в PTE пейджера выдаёт только отказ записи.
+    let prot = if obj(id)?.paged.load(Ordering::Relaxed) { prot & !abi::PROT_WRITE } else { prot };
     let (mapper, g) = (process::mapper(pid), granule());
     let exec = prot & abi::PROT_EXEC != 0;
     let mut from = 0;
@@ -1239,6 +1300,7 @@ pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
             return Err(Error::Internal);
         }
         if next >= len {
+            pager::changed(pid, id, off, len);
             return Ok(());
         }
         from = next;
@@ -1263,6 +1325,10 @@ pub fn with_user_page<R>(
             && attrs.user
         {
             if write && !attrs.write {
+                if rs.iter().any(|r| r.contains(va) && r.prot & abi::PROT_WRITE != 0
+                    && obj(r.obj).is_ok_and(|o| o.paged.load(Ordering::Relaxed))) {
+                    return Err(Error::WouldFault);
+                }
                 return Err(Error::AccessDenied);
             }
             return Ok(f(mm::phys_to_virt(pa as usize) as *mut u8));
@@ -1279,9 +1345,9 @@ pub fn with_user_page<R>(
     Err(Error::WouldFault)
 }
 
-/// Отказ трансляции в EL0: подставить страницу региона. `false` — адрес не в регионе
-/// или права не те (решает обработчик исключений).
-pub fn fault(pid: u32, far: u64, write: bool, exec: bool) -> bool {
+/// Отказ в EL0. Успех означает повтор инструкции или ожидание поставки.
+/// Отказ разрешения записи обрабатывается только у Paged.
+pub fn fault(tid: u32, pid: u32, far: u64, write: bool, exec: bool, permission: bool) -> bool {
     let va = align_down(far, granule());
     let Ok(lock) = regions(pid) else {
         return false;
@@ -1293,7 +1359,19 @@ pub fn fault(pid: u32, far: u64, write: bool, exec: bool) -> bool {
     if (write && r.prot & abi::PROT_WRITE == 0) || (exec && r.prot & abi::PROT_EXEC == 0) {
         return false;
     }
-    install(pid, &process::mapper(pid), &r, va).is_ok()
+    let Ok(o) = obj(r.obj) else { return false };
+    if !o.paged.load(Ordering::Relaxed) {
+        return !permission && install(pid, &process::mapper(pid), &r, va).is_ok();
+    }
+    let index = (r.offset + va - r.start) / granule();
+    let Ok(access) = pager::access(r.obj, o, tid, index, write) else { return false };
+    let prot = if write { r.prot } else { r.prot & !abi::PROT_WRITE };
+    let handled = access.frame.is_none_or(|pa| {
+        map_frame(pid, &process::mapper(pid), va, pa, prot, write).is_ok()
+    });
+    drop(rs);
+    access.complete(tid);
+    handled
 }
 
 /// У процесса `pid` нет регионов (новый процесс в слоте: регионы прежнего снял разбор, а
@@ -1305,6 +1383,9 @@ pub fn regions_empty(pid: u32) -> bool {
 /// Процесс разбирается: снять все регионы (кадры остаются у объектов). Звать до
 /// разбора дерева таблиц — иначе оно освободило бы кадры объектов как свои.
 pub fn release_process(pid: u32) {
+    // Поколение создателя уже сменилось, в том числе если копию порта
+    // по-прежнему держит другой процесс.
+    pager::disconnect_orphans();
     let Ok(lock) = regions(pid) else {
         return;
     };

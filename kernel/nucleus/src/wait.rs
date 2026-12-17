@@ -39,6 +39,8 @@ pub const RING: u32 = 8;
 pub const SLEEP: u32 = 9;
 /// Пакет порта (`PORT_WAIT`).
 pub const PORT: u32 = 10;
+/// Отказ страницы EL0. В blocked_on объект, в wait_key номер страницы.
+pub const PAGER: u32 = 11;
 pub const CLAIMED: u32 = 0xff;
 
 const KIND: u64 = 0xffff_ffff;

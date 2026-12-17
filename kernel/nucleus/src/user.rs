@@ -411,6 +411,7 @@ pub fn features() -> u64 {
         | features::CHANNEL_WRITABLE
         | features::CONSOLE_QUIET
         | features::BOOTPKG_LIST
+        | features::PAGER
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -626,15 +627,17 @@ pub fn on_sync(frame: *mut TrapFrame) {
 /// появляется при первом обращении. `true` — обработан, поток повторит инструкцию.
 fn page_fault(esr: u64, ec: u64, far: u64) -> bool {
     let fsc = esr & 0x3f;
-    // Только отказы трансляции и только с достоверным FAR (ISS.FnV = 0).
-    if !(0x04..=0x07).contains(&fsc) || (ec == 0x24 && esr & (1 << 10) != 0) {
+    // У Paged также первая запись в страницу, установленную для чтения.
+    let write = ec == 0x24 && esr & (1 << 6) != 0;
+    // В регионах программ только страницы L3, без блоков.
+    let permission = write && fsc == 0x0f;
+    if !(permission || (0x04..=0x07).contains(&fsc)) || esr & (1 << 10) != 0 {
         return false;
     }
-    let Some((_, pid)) = current() else {
+    let Some((tid, pid)) = current() else {
         return false;
     };
-    let write = ec == 0x24 && esr & (1 << 6) != 0;
-    let handled = crate::vm::fault(pid, far, write, ec == 0x20);
+    let handled = crate::vm::fault(tid, pid, far, write, ec == 0x20, permission);
     crate::trace::trace!(vm::fault { pid, far, write, handled });
     handled
 }
@@ -973,6 +976,28 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::BOOTPKG_READ => bootpkg_read(pid, a),
         sys::BOOTPKG_LIST => bootpkg_list(pid, a),
         sys::MEMOBJ_CREATE => memobj_create(pid, a),
+        sys::MEMOBJ_PAGED => {
+            let pool = lookup(pid, a[0], ObjKind::Pool, Rights::WRITE)?;
+            let port = lookup(pid, a[2], ObjKind::Port, Rights::MANAGE)?;
+            let id = crate::vm::pager::create(pid, pool.obj.id as u16, a[1], port.obj.id, a[3])?;
+            grant_new(pid, ObjKind::MemObj, Some(id), MEMOBJ_RIGHTS)
+        }
+        sys::MEMOBJ_REQUEST => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
+            .and_then(|c| crate::vm::pager::request(c.obj.id)),
+        sys::MEMOBJ_SUPPLY => {
+            let dst = lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE.union(Rights::WRITE))?;
+            let src = lookup(pid, a[2], ObjKind::MemObj, PIN_RIGHTS)?;
+            crate::vm::pager::supply(dst.obj.id, a[1], src.obj.id, a[3], a[4], a[5])?;
+            Ok([0; 4])
+        }
+        sys::MEMOBJ_MARK_CLEAN | sys::MEMOBJ_FAIL => {
+            let mo = lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)?;
+            crate::vm::pager::complete(mo.obj.id, a[1], a[2], a[3], nr == sys::MEMOBJ_FAIL)?;
+            Ok([0; 4])
+        }
+        sys::MEMOBJ_DETACH => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
+            .and_then(|c| crate::vm::pager::detach(c.obj.id))
+            .map(|()| [0; 4]),
         sys::MEMOBJ_INFO => lookup(pid, a[0], ObjKind::MemObj, Rights::INSPECT)
             .and_then(|c| crate::vm::info(c.obj.id))
             .map(|(size, present, committed)| [size, present, committed, 0]),
@@ -1359,6 +1384,7 @@ fn call_undo(pid: u32, nr: u64, a: [u64; 8]) -> Result<([u64; 4], Undo), Error> 
         sys::ENDPOINT_CREATE
         | sys::NOTIFY_CREATE
         | sys::MEMOBJ_CREATE
+        | sys::MEMOBJ_PAGED
         | sys::CHANNEL_CREATE
         | sys::TIMER_CREATE
         | sys::REVOKER_CREATE

@@ -421,6 +421,7 @@ pub fn release(id: u32) {
     p.quota
         .store(crate::pool::unbind(crate::pool::Kind::Port, id).into_raw(), Ordering::Release);
     p.state.store(CLOSING, Ordering::Release);
+    crate::vm::pager::port_closed();
     loop {
         let waiter = p
             .inner
@@ -505,6 +506,15 @@ pub fn attach(id: u32, key: u64) -> Result<Watch, Error> {
 fn slot_of(g: &Inner, w: Watch) -> Option<usize> {
     let s = w.slot as usize;
     (s < OBSERVERS && g.obs[s].used && g.generations[s] == w.generation).then_some(s)
+}
+
+/// Слабая привязка. Чтение состояния и проверка поколения исключают
+/// принятие слота порта следующего владельца за прежний.
+pub fn observed(w: Watch) -> bool {
+    let Some(p) = get(w.port) else { return false };
+    let g = p.inner.lock();
+    p.state.load(Ordering::Acquire) == LIVE
+        && slot_of(&g, w).is_some_and(|s| !g.obs[s].detached)
 }
 
 /// Источник отпустил наблюдатель: пакета нет — слот свободен, есть — освободится с выдачей.

@@ -18,6 +18,7 @@ mod block;
 mod files;
 mod gpu;
 mod net;
+mod pager;
 mod rng;
 mod sched_budget;
 
@@ -11629,7 +11630,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::CONSOLE_REDRAW != 0
             && feats & features::CHANNEL_WRITABLE != 0
             && feats & features::CONSOLE_QUIET != 0
-            && feats & features::BOOTPKG_LIST != 0,
+            && feats & features::BOOTPKG_LIST != 0
+            && feats & features::PAGER != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);
@@ -11846,6 +11848,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     exception_test(&mut t, log, clock, pkg_h);
     exc_handler_leak_test(&mut t, proc_h);
     vm_test(&mut t, log, clock, proc_h, pkg_h);
+    pager::test(&mut t, log, clock, proc_h, pkg_h, granule);
     vm_tables_test(&mut t, log, proc_h);
     memobj_race_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
     retire_race_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);

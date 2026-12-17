@@ -22,6 +22,7 @@ const _: () =
 pub const WAIT: u64 = 1;
 pub const CALL: u64 = 2;
 pub const REPLY: u64 = 3;
+pub const PAGE: u64 = 4;
 
 pub fn close(h: u64) {
     if h != 0 {
@@ -80,6 +81,10 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn object(&self) -> u64 {
+        self.mo
+    }
+
     pub fn grant(&self) -> Result<u64> {
         let mask = rights::READ | rights::WRITE | rights::MAP | rights::INSPECT | rights::TRANSFER;
         handle(syscall(sys::HANDLE_DUP, [self.mo, u64::from(mask), 0, 0]))
@@ -162,6 +167,10 @@ impl Events {
 
     pub fn listen(&mut self, port: u64) -> Result<()> {
         self.post(sys::PORT_WAIT, WAIT, port, 0)
+    }
+
+    pub fn pages(&mut self, port: u64) -> Result<()> {
+        self.post(sys::PORT_WAIT, PAGE, port, 0)
     }
 
     pub fn next(&mut self) -> Result<ring::Cqe> {

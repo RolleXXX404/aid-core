@@ -12,6 +12,8 @@
 #![no_std]
 #![no_main]
 
+mod pagecheck;
+
 use core::panic::PanicInfo;
 
 use aid_abi::{Error, obj, sys, vm};
@@ -38,6 +40,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let Some(info) = (unsafe { start_info(start) }) else {
         exit(90)
     };
+    if let (Some(channel), Some(pool)) = (info.find(obj::CHANNEL), info.find(obj::POOL)) {
+        pagecheck::run(channel.into(), pool.into());
+    }
     let (Some(log), Some(ep)) = (info.find(obj::LOG), info.find(obj::ENDPOINT)) else {
         exit(91)
     };

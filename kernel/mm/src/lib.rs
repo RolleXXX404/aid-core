@@ -9,6 +9,7 @@ pub mod buddy;
 pub mod granule;
 pub mod layout;
 pub mod map;
+pub mod pager;
 pub mod pagetree;
 pub mod physmap;
 pub mod pool;

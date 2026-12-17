@@ -51,7 +51,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 66] = [
+const CALLS: [u64; 72] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -87,6 +87,12 @@ const CALLS: [u64; 66] = [
     sys::MEMOBJ_DECOMMIT,
     sys::MEMOBJ_COMMIT,
     sys::MEMOBJ_RESIZE,
+    sys::MEMOBJ_PAGED,
+    sys::MEMOBJ_REQUEST,
+    sys::MEMOBJ_SUPPLY,
+    sys::MEMOBJ_MARK_CLEAN,
+    sys::MEMOBJ_FAIL,
+    sys::MEMOBJ_DETACH,
     sys::POOL_CREATE,
     sys::POOL_INFO,
     sys::CHANNEL_CREATE,
@@ -188,7 +194,7 @@ static N_MADE: AtomicU64 = AtomicU64::new(0);
 static N_ODD: AtomicU64 = AtomicU64::new(0);
 static N_BUG: AtomicU64 = AtomicU64::new(0);
 /// Счёт по номерам вызовов (последняя ячейка — номера вне таблицы): всего и успешных.
-const PER_NR: usize = sys::PROCESS_TERMINATE as usize + 2;
+const PER_NR: usize = sys::MEMOBJ_DETACH as usize + 2;
 static PER_CALLS: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 static PER_OK: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 
@@ -368,12 +374,14 @@ fn primary(nr: u64) -> u16 {
         sys::REVOKE => obj::REVOKER,
         sys::THREAD_INFO => obj::THREAD,
         sys::THREAD_CREATE | sys::PROCESS_INFO | sys::HANDLE_GIVE | sys::PROCESS_TERMINATE => obj::PROCESS,
-        sys::MEMOBJ_CREATE | sys::PROCESS_CREATE | sys::POOL_CREATE | sys::POOL_INFO => obj::POOL,
+        sys::MEMOBJ_CREATE | sys::MEMOBJ_PAGED | sys::PROCESS_CREATE | sys::POOL_CREATE | sys::POOL_INFO => obj::POOL,
         sys::SCHEDCTX_CONFIGURE => obj::SCHED_CONTROL,
         sys::SCHEDCTX_BIND | sys::SCHEDCTX_INFO => obj::SCHED_CTX,
         sys::IPC_TRY_SEND | sys::IPC_REPLY => obj::ENDPOINT,
         sys::NOTIFY_SIGNAL => obj::NOTIFICATION,
-        sys::MEMOBJ_INFO | sys::MEMOBJ_DECOMMIT | sys::MEMOBJ_COMMIT | sys::MEMOBJ_RESIZE => {
+        sys::MEMOBJ_INFO | sys::MEMOBJ_DECOMMIT | sys::MEMOBJ_COMMIT | sys::MEMOBJ_RESIZE
+        | sys::MEMOBJ_REQUEST | sys::MEMOBJ_SUPPLY | sys::MEMOBJ_MARK_CLEAN | sys::MEMOBJ_FAIL
+        | sys::MEMOBJ_DETACH => {
             obj::MEMOBJ
         }
         sys::CHANNEL_WRITE | sys::CHANNEL_READ | sys::CHANNEL_BIND => obj::CHANNEL,
@@ -480,6 +488,22 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
             }
         }
         sys::MEMOBJ_RESIZE => a[1] = r.size(),
+        sys::MEMOBJ_PAGED => {
+            a[1] = r.size();
+            a[2] = pick_kind(r, obj::PORT);
+        }
+        sys::MEMOBJ_SUPPLY => {
+            a[1] = r.below(32) * 4096;
+            a[2] = pick_kind(r, obj::MEMOBJ);
+            a[3] = r.below(8) * 4096;
+            a[4] = r.below(19) * 4096;
+            a[5] = r.below(4);
+        }
+        sys::MEMOBJ_MARK_CLEAN | sys::MEMOBJ_FAIL => {
+            a[1] = r.below(32) * 4096;
+            a[2] = r.below(19) * 4096;
+            a[3] = r.below(4);
+        }
         // Снимок: длина через раз — вопрос о размере, мала или весь кусок буфера; маска — чаще
         // известные разделы, изредка с неизвестным битом.
         sys::SYSTEM_SNAPSHOT => {
@@ -643,7 +667,7 @@ fn keep(r: &mut Rng, nr: u64, a: &[u64; 8], ret: [u64; 4], buf: u64, strict: boo
     let kind = |nr| match nr {
         sys::ENDPOINT_CREATE => obj::ENDPOINT,
         sys::NOTIFY_CREATE => obj::NOTIFICATION,
-        sys::MEMOBJ_CREATE => obj::MEMOBJ,
+        sys::MEMOBJ_CREATE | sys::MEMOBJ_PAGED => obj::MEMOBJ,
         sys::POOL_CREATE => obj::POOL,
         sys::TIMER_CREATE => obj::TIMER,
         sys::RING_CREATE => obj::RING,
@@ -704,7 +728,7 @@ fn one_call(r: &mut Rng, buf: u64, strict: bool) {
     let nr = CALLS
         .get(i)
         .copied()
-        .unwrap_or(sys::CONSOLE_WRITE + 1 + r.below(64));
+        .unwrap_or(sys::MEMOBJ_DETACH + 1 + r.below(64));
     let (a, info) = build_args(r, buf, nr);
     let ret = syscall8(nr | info, a);
     bump(&N_CALLS);
