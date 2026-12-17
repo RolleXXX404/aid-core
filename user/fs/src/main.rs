@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Том в отдельном процессе. Супервизор запечатывает право отображения
+//! в собственный процесс и сообщает его номер по каналу конфигурации.
+
+#![no_std]
+#![no_main]
+
+mod disk;
+mod platform;
+mod server;
+
+use aid_abi::{file, obj, rights, sys};
+use aid_storage::{fs::Result, ram::Ram};
+use aid_sys::{call1, exit, message::Message, start_info, write};
+
+static mut RAM: Ram<64> = Ram::new();
+static mut SCRATCH: [u8; file::WINDOW] = [0; file::WINDOW];
+
+fn serve(admin: u64, pool: u64, scratch: &mut [u8; file::WINDOW], ram: &mut Ram<64>) -> Result<()> {
+    let bad = file::Status::Invalid;
+    let mut m = Message::new();
+    m.read(admin, true).map_err(|_| bad)?;
+    let (mode, number) = m.data().split_at_checked(4).ok_or(bad)?;
+    let owner = u64::from(u32::from_le_bytes(number.try_into().map_err(|_| bad)?));
+    let [st, kind, mask, _] = call1(sys::HANDLE_INSPECT, owner);
+    if st != 0 || kind != u64::from(obj::PROCESS) || mask & u64::from(rights::MANAGE) == 0 {
+        return Err(bad);
+    }
+    let memory = platform::Memory { owner, pool };
+    match mode {
+        b"ram1" if m.caps().is_empty() => server::run(ram, scratch, memory, admin, file::ALL),
+        b"fat1" => {
+            let end = m.take_one().ok_or(bad)?;
+            let disk = disk::Reader::new(end, memory)?;
+            let mut fat = aid_storage::fat::Fat::mount(disk)?;
+            server::run(&mut fat, scratch, memory, admin, file::READ_ONLY)
+        }
+        _ => Err(bad),
+    }
+}
+
+/// # Safety
+/// Сообщение передано ядром в x0. Вход единственный, других потоков нет.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _start(start: *const u8) -> ! {
+    // SAFETY: контракт точки входа совпадает с контрактом start_info.
+    let Some(info) = (unsafe { start_info(start) }) else {
+        exit(90)
+    };
+    let (Some(log), Some(admin), Some(pool)) = (
+        info.find(obj::LOG),
+        info.find(obj::CHANNEL),
+        info.find(obj::POOL),
+    ) else {
+        exit(91)
+    };
+    let ram = &raw mut RAM;
+    let scratch = &raw mut SCRATCH;
+    // SAFETY: единственный вход и один поток на весь срок жизни тома.
+    // Больше обращений к статическим буферам напрямую нет. Они не на стеке.
+    let (ram, scratch) = unsafe { (&mut *ram, &mut *scratch) };
+    if let Err(e) = serve(admin.into(), pool.into(), scratch, ram) {
+        write(log.into(), "файловый сервис остановлен по ошибке");
+        exit(100 + e as u64);
+    }
+    exit(0)
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    exit(101)
+}

@@ -441,7 +441,8 @@ impl Expected {
             machine.screenshots = Some(screens);
         }
         machine.console = input.and_then(|s| console_files_with(root, s));
-        machine.disk = if disk { disk_file(root) } else { None };
+        let fat = machine.append.split_whitespace().any(|a| a == "aid.fat_test=1");
+        machine.disk = if disk { disk_file(root, fat) } else { None };
         (input.is_none() || machine.console.is_some()) && (!disk || machine.disk.is_some())
     }
 
@@ -1517,7 +1518,7 @@ pub fn boot_summary(out: &Outcome) -> String {
 
 /// Образ проверочного диска virtio-blk (`aid_abi::blk`): нули и узор в секторе
 /// `PROBE_SECTOR`; пересоздаётся перед каждым запуском.
-pub fn disk_file(root: &Path) -> Option<PathBuf> {
+pub fn disk_file(root: &Path, fat: bool) -> Option<PathBuf> {
     use aid_abi::blk;
     let dir = root.join("target").join("aidctl");
     std::fs::create_dir_all(&dir).ok()?;
@@ -1528,6 +1529,9 @@ pub fn disk_file(root: &Path) -> Option<PathBuf> {
         *b = blk::pattern(blk::PROBE_SEED, i);
     }
     std::fs::write(&path, img).ok()?;
+    if fat {
+        crate::fat::append(&path).ok()?;
+    }
     Some(path)
 }
 
@@ -1572,7 +1576,19 @@ pub fn check_disk(root: &Path, machine: &Machine, r: &mut Report) {
     let Some(path) = machine.disk.as_ref().filter(|_| machine.uefi.is_none()) else {
         return;
     };
-    let img = std::fs::read(path).unwrap_or_default();
+    if machine.append.split_whitespace().any(|a| a == "aid.fat_test=1") {
+        if crate::fat::unchanged(path).unwrap_or(false) {
+            r.ok("FAT32", "проверены все секторы раздела, содержимое не изменилось");
+        } else {
+            r.error("AID-TST-0005", "раздел FAT32 не читается или изменился");
+        }
+    }
+    let mut img = vec![0; (blk::TEST_SECTORS * blk::SECTOR) as usize];
+    if std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut img)).is_err()
+    {
+        img.clear();
+    }
     let at = (blk::WRITE_SECTOR * blk::SECTOR) as usize;
     let len = blk::WRITE_COUNT as usize * blk::SECTOR as usize;
     let written = img.get(at..at + len).is_some_and(|w| {

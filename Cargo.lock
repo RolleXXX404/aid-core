@@ -102,6 +102,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-fs"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-storage",
+ "aid-sys",
+]
+
+[[package]]
+name = "aid-fscheck"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+ "aidfs-client",
+]
+
+[[package]]
 name = "aid-fuzz"
 version = "0.1.0"
 dependencies = [
@@ -131,6 +149,7 @@ dependencies = [
  "aid-launch",
  "aid-sys",
  "aid-trace",
+ "aidfs-client",
 ]
 
 [[package]]
@@ -357,4 +376,12 @@ dependencies = [
  "aid-bootpkg",
  "aid-diag",
  "aid-hwgraph",
+]
+
+[[package]]
+name = "aidfs-client"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
 ]

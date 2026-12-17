@@ -1,0 +1,19 @@
+[package]
+name = "aid-fs"
+description = "AID: сервис каталогов и файлов"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aid-fs"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }
+aid-storage = { path = "../storage" }

@@ -10,6 +10,7 @@
 pub mod display;
 pub mod entropy;
 pub mod ethernet;
+pub mod file;
 pub mod term;
 pub mod volume;
 
@@ -795,6 +796,8 @@ pub mod blk {
     /// размер, сектор с узором `PROBE_SEED` от aidctl и место записи init с узором
     /// `WRITE_SEED`.
     pub const TEST_SECTORS: u64 = 2048;
+    /// Секторы FAT32 после основной области проверочного диска aidctl.
+    pub const FAT_SECTORS: u64 = 67_064;
     pub const PROBE_SECTOR: u64 = 0;
     pub const PROBE_SEED: u8 = 0x5a;
     pub const WRITE_SECTOR: u64 = 64;

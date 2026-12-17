@@ -15,6 +15,7 @@
 #![no_main]
 
 mod block;
+mod files;
 mod gpu;
 mod net;
 mod rng;
@@ -11307,7 +11308,7 @@ fn block_service_test(
         "INFO: ёмкость образа, блок 512, запись и сброс кэша",
         info.is_some_and(|r| {
             r.status == 0
-                && r.a == blk::TEST_SECTORS
+                && r.a == block::test_sectors()
                 && r.b & 0xffff_ffff == blk::SECTOR
                 && (r.b >> 32) & (blk::F_RO | blk::F_FLUSH) == blk::F_FLUSH
         }),
@@ -11392,7 +11393,7 @@ fn block_service_test(
     t.check(
         "за концом устройства или окна — OUT_OF_RANGE",
         blk_failed(
-            call(blk_rq(blk::READ, 11, blk::TEST_SECTORS - 1, 2, 0)),
+            call(blk_rq(blk::READ, 11, block::test_sectors() - 1, 2, 0)),
             Error::OutOfRange,
         ) && blk_failed(
             call(blk_rq(blk::READ, 12, u64::MAX, 1, 0)),
@@ -11468,7 +11469,7 @@ fn block_service_test(
         blk_send(c, q, &[]) && acc
     });
     t.check(
-        "16 наибольших запросов (весь диск): обратное давление",
+        "16 наибольших запросов на всю тестовую область диска, обратное давление",
         sent && blk_collect(p, c, 200, n) == (1 << n) - 1,
     );
     // ATTACH — барьер: запрос до него пишет в прежнее окно, после — уже в новое.
@@ -11889,6 +11890,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     rng::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     net::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     gpu::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
+    files::test(&mut t, log, clock, pkg_h, proc_h);
     fuzz_test(&mut t, clock, log, pkg_h, diag_h);
     // Пакетный монитор (В10): после проверок, до выхода init.
     let mut mon_args = [0u8; 1024];

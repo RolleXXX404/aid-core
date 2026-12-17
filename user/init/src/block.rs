@@ -241,6 +241,14 @@ fn requests(t: &mut Checks, clock: u64, admin: &Channel, windows: [u64; 2], onli
     fenced
 }
 
+pub(super) fn test_sectors() -> u64 {
+    if super::arg_value("aid.fat_test", &mut [0; 1024]) == Some("1") {
+        blk::TEST_SECTORS + blk::FAT_SECTORS
+    } else {
+        blk::TEST_SECTORS
+    }
+}
+
 /// Поглощает клиентский канал запущенного vblk даже при отказе запуска сервиса.
 pub(super) fn test(
     t: &mut Checks,
@@ -278,10 +286,23 @@ pub(super) fn test(
     let ready = sent
         && admin
             .reply()
-            .is_some_and(|r| r.status == 0 && r.a == blk::TEST_SECTORS && r.tag == 0);
+            .is_some_and(|r| r.status == 0 && r.a == test_sectors() && r.tag == 0);
     t.check("block получил геометрию устройства через канал vblk", ready);
     let passed = ready && requests(t, clock, &admin, windows, online);
     t.check("сервис разделов выполнил запросы двух клиентов", passed);
+    if passed && test_sectors() > blk::TEST_SECTORS {
+        let boot = Open {
+            tag: 90,
+            cpu: 0,
+            start: blk::TEST_SECTORS,
+            sectors: blk::FAT_SECTORS,
+            read_only: true,
+        };
+        let read = admin
+            .open(boot)
+            .is_ok_and(|c| super::files::fat(t, log, clock, pkg, c.end));
+        t.check("файловый сервис прочитал раздел FAT32 через block", read);
+    }
     drop(admin);
     let ended = process_code(clock, r[1], r[2]) == Some(0);
     close(r[1]);

@@ -11,6 +11,7 @@ mod catalog;
 mod diag;
 mod doctor;
 mod elf;
+mod fat;
 mod gdb;
 mod json;
 mod kbuild;
@@ -384,7 +385,10 @@ fn clippy(root: &Path) -> Report {
     // те же, что у модульных тестов), ядро и EL0 — ядро, библиотеки программ и все программы
     // пакета (`kbuild::PROGRAMS`). Ручной список пропускал новые крейты (`aid-mon`, `aid-uart`,
     // `aid-fbcon`…).
-    let mut el0 = vec!["-p", "aid-nucleus", "-p", "aid-sys", "-p", "aid-launch", "-p", "aid-virtio"];
+    let mut el0 = vec![
+        "-p", "aid-nucleus", "-p", "aid-sys", "-p", "aid-launch",
+        "-p", "aid-virtio", "-p", "aidfs-client",
+    ];
     for (package, _) in kbuild::PROGRAMS {
         el0.extend(["-p", package]);
     }

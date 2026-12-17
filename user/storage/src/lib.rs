@@ -5,3 +5,6 @@
 #![forbid(unsafe_code)]
 
 pub mod block;
+pub mod fat;
+pub mod fs;
+pub mod ram;
