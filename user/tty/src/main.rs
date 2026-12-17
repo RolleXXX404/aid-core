@@ -138,7 +138,6 @@ impl Host {
         let mut caps = [0u32; CAPS_MAX];
         loop {
             let now = call1(sys::CLOCK_READ, clock)[1];
-            let mut more = false;
             for key in 0..KEYS {
                 let bit = 1u32 << key;
                 let Some(ep) = ep_of(key).filter(|_| self.ready & bit != 0) else { continue };
@@ -167,11 +166,14 @@ impl Host {
                     }
                     break;
                 }
-                more |= self.ready & bit != 0 && server.accepts(ep);
             }
             if !server.settle(self) {
                 self.finish();
             }
+            // settle мог освободить буфер, передав весь вывод драйверу
+            // без WOULD_BLOCK. Тогда нового WRITABLE от драйвера не будет.
+            let more = (0..KEYS).any(|key| self.ready & (1 << key) != 0
+                && ep_of(key).is_some_and(|ep| server.accepts(ep)));
             let now = call1(sys::CLOCK_READ, clock)[1];
             if self.deadline != 0 && now >= self.deadline {
                 server.timeout(self, now);

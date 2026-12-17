@@ -137,6 +137,16 @@ fn escape_sequences_are_dropped_whole() {
 }
 
 #[test]
+fn long_csi_parameter_does_not_wrap_or_select_a_different_key() {
+    let mut l = Line::new();
+    l.set_keys(true, true, false);
+    feed(&mut l, b"ab");
+    // В u16 это 1 и 3. Не превращать в Home или Delete.
+    assert_eq!(feed(&mut l, b"\x1b[65537~\x1b[65539~\x1b[9999999999999~"), []);
+    assert_eq!((l.text(), l.cursor()), ("ab", 2));
+}
+
+#[test]
 fn control_inside_escape_breaks_it_and_runs() {
     let mut l = Line::new();
     assert_eq!(feed(&mut l, b"ab\x1b\r").last(), Some(&Edit::Enter));
@@ -323,6 +333,9 @@ fn tab_goes_to_the_client_only_when_completion_is_on() {
 #[test]
 fn line_survives_mutated_input() {
     let seeds: Vec<Vec<u8>> = vec![
+        // Поиск, оборванный UTF-8 и Enter одним байтом дают три итога.
+        b"\x06draft\x12\xe4\x8c\r\xd9".to_vec(),
+        b"ab\x1b[65537~\x1b[999999999999~\r".to_vec(),
         b"\0ls -l\r".to_vec(),
         "\x01привет\x7f\x7fмир\r\n".as_bytes().to_vec(),
         b"\0a\x1b[A\x1bOP\x1b[3~\x1bxb\x08\x08c\n".to_vec(),
@@ -372,7 +385,8 @@ fn line_survives_mutated_input() {
                 match late[..] {
                     [] => assert_eq!(l.text(), before),
                     [Edit::Insert('?')] | [Edit::Change(_)] => {
-                        assert!(!was && late != [Edit::Change(at)] || late == [Edit::Change(at)]);
+                        assert!(!was);
+                        assert_eq!(late, [if at == before.len() { Edit::Insert('?') } else { Edit::Change(at) }]);
                         assert_eq!(l.text(), format!("{}?{}", &before[..at], &before[at..]));
                     }
                     [Edit::Find] => assert!(was && l.search().is_some()),
@@ -382,10 +396,13 @@ fn line_survives_mutated_input() {
                 searching(&l, &draft);
                 assert!(!l.pending());
             }
-            let before = if core::mem::take(&mut done) { String::new() } else { l.text().to_string() };
+            let before = if done { String::new() } else { l.text().to_string() };
             let at = if before.is_empty() { 0 } else { l.cursor() };
             let was = l.search().is_some();
             let edits: Vec<Edit> = l.feed(b, FUZZ_HIST).collect();
+            // Find перед FindEnd может изменить строку непредсказуемо для
+            // модели. Следующий Enter всё равно начинает новую строку.
+            done = edits.last() == Some(&Edit::Enter);
             assert!(edits.len() <= 3, "{edits:?}");
             let now = l.text().to_string();
             let cur = l.cursor();
@@ -449,10 +466,7 @@ fn line_survives_mutated_input() {
                     Edit::Move => assert!(nav && now == prev, "{e:?}"),
                     Edit::Older | Edit::Newer => assert!(history && now == prev, "{e:?}"),
                     Edit::Tab => assert!(tab && now == prev, "{e:?}"),
-                    Edit::Enter => {
-                        done = true;
-                        assert_eq!(now, prev);
-                    }
+                    Edit::Enter => assert_eq!(now, prev),
                     Edit::Intr => assert!(now.is_empty() && cur == 0),
                     Edit::Eof => assert!(prev.is_empty(), "Eof на непустой строке"),
                     Edit::Find | Edit::FindEnd => unreachable!(),

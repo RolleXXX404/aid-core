@@ -48,6 +48,8 @@
 //! во время работы программы, которая ввод не читает, достаётся оболочке после неё. Ctrl+C
 //! (`INTR` — верхнему всегда) и обрыв стека набранное сбрасывают. Клавиши (`KEY`) — только
 //! верхнему в режиме KEYS; его очередь полна — прочь со счётом.
+//! Скрытый ввод (ECHO_OFF) принадлежит читателю, при смене верхнего
+//! сбрасывается и в историю не попадает даже при отложенной доставке.
 
 use aid_abi::Error;
 use aid_abi::channel::DATA_MAX;
@@ -73,8 +75,10 @@ const HIST_MAX: usize = 64;
 const HIST_BYTES: usize = 4096;
 /// Набранное заранее, байт (строки с длинами): четыре строки предельной длины.
 pub const TYPED_CAP: usize = 4 * (2 + LINE_MAX);
-/// Длина записи `EOF` в набранном заранее.
-const TYPED_EOF: u16 = u16::MAX;
+/// Старший бит в длине записи. Для EOF зарезервированы все оставшиеся биты.
+const TYPED_HIDDEN: u16 = 1 << 15;
+const TYPED_EOF: u16 = TYPED_HIDDEN - 1;
+const _: () = assert!(LINE_MAX < TYPED_EOF as usize);
 /// Шагом назад курсор идёт не дальше столбцов (три байта на столбец); дальше — CHA.
 const STEP_MAX: u16 = 256;
 /// Приглашение поиска по истории: запрос и слова вокруг.
@@ -319,7 +323,7 @@ impl Sink for Out {
 }
 
 /// Строки и `EOF`, ждущие читателя строк: записи `[длина u16][текст]` подряд (`EOF` — длина
-/// `TYPED_EOF` без текста).
+/// `TYPED_EOF` без текста). Старший бит слова означает скрытый ввод.
 struct Typed {
     buf: [u8; TYPED_CAP],
     len: usize,
@@ -341,7 +345,7 @@ impl Typed {
     }
 
     /// Запись в конец; места нет — `false`.
-    fn push(&mut self, item: &Ahead<'_>) -> bool {
+    fn push(&mut self, item: &Ahead<'_>, hidden: bool) -> bool {
         let (mark, text) = match *item {
             Ahead::Line(t) => (t.len() as u16, t.as_bytes()),
             Ahead::Eof => (TYPED_EOF, &[][..]),
@@ -350,24 +354,46 @@ impl Typed {
         if end > TYPED_CAP {
             return false;
         }
+        let mark = if hidden { mark | TYPED_HIDDEN } else { mark };
         self.buf[self.len..self.len + 2].copy_from_slice(&mark.to_le_bytes());
         self.buf[self.len + 2..end].copy_from_slice(text);
         self.len = end;
         true
     }
 
-    /// Первая запись и её размер.
-    fn front(&self) -> Option<(Ahead<'_>, usize)> {
-        if self.len < 2 {
-            return None;
-        }
-        match u16::from_le_bytes([self.buf[0], self.buf[1]]) {
-            TYPED_EOF => Some((Ahead::Eof, 2)),
-            n => {
-                let end = (2 + usize::from(n)).min(self.len);
-                Some((Ahead::Line(core::str::from_utf8(&self.buf[2..end]).unwrap_or("")), end))
+    /// Пропустить скрытые строки при смене читателя. Обычный ввод,
+    /// включая EOF, остаётся в том же порядке и не требует второго буфера.
+    fn change_reader(&mut self) {
+        let (mut src, mut dst) = (0, 0);
+        while let Some((_, hidden, size)) = Self::record(&self.buf[src..self.len]) {
+            if !hidden {
+                if dst != src {
+                    self.buf.copy_within(src..src + size, dst);
+                }
+                dst += size;
             }
+            src += size;
         }
+        self.len = dst;
+    }
+
+    fn record(b: &[u8]) -> Option<(u16, bool, usize)> {
+        let [lo, hi, ..] = b else { return None };
+        let mark = u16::from_le_bytes([*lo, *hi]);
+        let n = mark & !TYPED_HIDDEN;
+        let size = if n == TYPED_EOF { 2 } else { 2 + usize::from(n) };
+        (size <= b.len()).then_some((n, mark & TYPED_HIDDEN != 0, size))
+    }
+
+    /// Первая запись, признак скрытого ввода и размер записи.
+    fn front(&self) -> Option<(Ahead<'_>, bool, usize)> {
+        let (n, hidden, size) = Self::record(&self.buf[..self.len])?;
+        let item = if n == TYPED_EOF {
+            Ahead::Eof
+        } else {
+            Ahead::Line(core::str::from_utf8(&self.buf[2..size]).ok()?)
+        };
+        Some((item, hidden, size))
     }
 
     fn pop(&mut self, size: usize) {
@@ -612,6 +638,10 @@ impl Terminal {
             && self.top().is_some_and(|s| !self.sess[s].keys && self.sess[s].flags & session::ECHO_OFF == 0)
     }
 
+    fn echo_off(&self) -> bool {
+        self.top().is_some_and(|s| !self.sess[s].keys && self.sess[s].flags & session::ECHO_OFF != 0)
+    }
+
     fn hello(&self, id: u32) -> Hello {
         Hello {
             kind: self.kind,
@@ -705,7 +735,7 @@ impl Terminal {
 
     /// Строка или `EOF` — в набранное заранее (места нет — прочь со счётом), оттуда — читателю.
     fn submit(&mut self, io: &mut impl Io, t: u8, item: &Ahead<'_>) {
-        if !self.typed.push(item) {
+        if !self.typed.push(item, self.echo_off()) {
             return self.drop_input(io, t);
         }
         self.pump(io, t);
@@ -715,7 +745,7 @@ impl Terminal {
     /// следующему.
     fn pump(&mut self, io: &mut impl Io, t: u8) {
         while let Some(top) = self.top().filter(|&s| self.sess[s].reads && !self.sess[s].keys) {
-            let Some((item, size)) = self.typed.front() else { return };
+            let Some((item, hidden, size)) = self.typed.front() else { return };
             // За ждущими управляющими сообщениями ввод не обгоняет.
             if self.sess[top].wait.any() {
                 return;
@@ -734,6 +764,7 @@ impl Terminal {
                     // В историю — отданная строка, если сеанс её ведёт и она была видна.
                     let flags = self.sess[top].flags;
                     if let Ahead::Line(text) = item
+                        && !hidden
                         && flags & session::HISTORY != 0
                         && flags & session::ECHO_OFF == 0
                     {
@@ -1181,17 +1212,30 @@ impl Terminal {
         self.close_line();
     }
 
-    /// Верхний сменился или сменил режим: разбор клавиш — заново, строка ввода закрыта.
-    /// Начатую строку получает новый читатель строк — она рисуется и ему (без приглашения, пока
-    /// он его не назвал); читателю клавиш она не нужна.
-    fn retop(&mut self, newline: bool) {
+    fn reset_input(&mut self, new_device: bool) {
         self.keys.reset();
+        self.line.reset_input(new_device);
         self.esc_at = 0;
+    }
+
+    /// До изменения стека видим режим прежнего читателя. У уже
+    /// отправленных строк свой признак, даже если эхо снова включено.
+    fn change_reader(&mut self) {
+        if self.echo_off() {
+            self.line.clear();
+        }
+        self.typed.change_reader();
+    }
+
+    /// Смена читателя или режима. Начатую видимую строку получает
+    /// следующий читатель строк. Скрытый ввод остаётся у прежнего.
+    fn retop(&mut self, new_reader: bool) {
+        self.reset_input(false);
         // Поиск шёл по истории прежнего: найденное остаётся строкой.
         self.line.stop_search();
         self.rev = self.rev.wrapping_add(1);
         if self.shown.open {
-            if newline && !self.shown.lifted && !self.term.at_line_start() && self.out.free() >= ECHO_ROOM {
+            if new_reader && !self.shown.lifted && !self.term.at_line_start() && self.out.free() >= ECHO_ROOM {
                 self.term.crlf(&mut self.out);
             }
             self.close_line();
@@ -1232,6 +1276,9 @@ impl Terminal {
         for s in self.sess.iter_mut().filter(|s| s.live && s.has_parent && usize::from(s.parent) == slot) {
             s.has_parent = gone.has_parent;
             s.parent = gone.parent;
+        }
+        if pos == depth - 1 {
+            self.change_reader();
         }
         self.order.copy_within(pos + 1..depth, pos);
         self.depth -= 1;
@@ -1278,6 +1325,7 @@ impl Terminal {
     /// Устройство ушло (канал закрыт или нарушен протокол): сеансы живы, вывод ждёт.
     fn undevice(&mut self, io: &mut impl Io, t: u8) {
         io.close(Ep::Device(t));
+        self.reset_input(true);
         self.dev = false;
         self.info = false;
         self.barrier_sent = false;
@@ -1338,6 +1386,7 @@ impl Terminal {
     /// заново; со сменой ширины — тоже; со сменой только числа строк — `RESIZE` клиентам; тот же
     /// размер — ничего.
     fn configure(&mut self, io: &mut impl Io, t: u8, i: device::Info, scratch: &mut [u8; OUT_CAP]) {
+        let replaced = !self.info && self.seen;
         let first = !self.info || (i.kind, i.flags, i.chunk) != (self.kind, self.dflags, self.out.chunk);
         let resized = (self.cols, self.rows) != (i.cols, i.rows);
         if !first && !resized {
@@ -1381,7 +1430,9 @@ impl Terminal {
         }
         for slot in 0..STACK_MAX {
             if self.sess[slot].live {
-                self.sess[slot].wait.resize |= !first && resized && !self.sess[slot].wait.hello;
+                let ready = !self.sess[slot].wait.hello;
+                self.sess[slot].wait.resize |= ready && resized;
+                self.sess[slot].wait.redraw |= ready && replaced && self.top() == Some(slot) && self.sess[slot].keys;
                 self.drain(io, t, slot);
             }
         }
@@ -1585,6 +1636,7 @@ impl Terminal {
                     _ if !top => Error::BadState.status(),
                     None => Error::NoResources.status(),
                     Some(new) if io.adopt(Source::Pushed, Ep::Session(t, new as u8)) => {
+                        self.change_reader();
                         self.sess[new] = Sess { live: true, id, has_parent: true, parent: slot as u8, ..Sess::NONE };
                         self.hist[new].clear();
                         self.sess[new].wait.hello = true;
@@ -1737,6 +1789,7 @@ impl Server {
                     io.close(Ep::Device(terminal));
                 }
                 (x.dev, x.info, x.barrier_sent) = (false, false, false);
+                x.reset_input(true);
                 if io.adopt(Source::Given(handle), Ep::Device(terminal)) {
                     x.dev = true;
                 } else {

@@ -254,6 +254,16 @@ impl Line {
         (self.nav, self.history, self.tab) = (nav, history, tab);
     }
 
+    /// Другой читатель не продолжает начатую ESC-последовательность
+    /// или знак. Только в том же потоке ввода LF после CR — часть CRLF.
+    pub(crate) fn reset_input(&mut self, new_device: bool) {
+        self.utf8.reset();
+        self.esc = Esc::None;
+        if new_device {
+            self.cr = false;
+        }
+    }
+
     /// Начат разбор (ESC-последовательность или знак UTF-8): `tty` ставит срок `ESC_NS` и по
     /// нему зовёт `timeout`.
     pub fn pending(&self) -> bool {
@@ -325,7 +335,7 @@ impl Line {
             Esc::Seq => {
                 if ('\x20'..='\x3f').contains(&c) {
                     match c.to_digit(10) {
-                        Some(d) if !self.more => self.param = (self.param * 10 + d as u16).min(9999),
+                        Some(d) if !self.more => self.param = (u32::from(self.param) * 10 + d).min(9999) as u16,
                         _ => self.more = true,
                     }
                     return;

@@ -403,6 +403,85 @@ fn history_recalls_lines_and_keeps_the_draft() {
 }
 
 #[test]
+fn hidden_line_waiting_for_channel_space_never_enters_history() {
+    let mut r = Rig::booted(ANSI, 80);
+    r.cli(ROOT, FromClient::Mode { mode: session::MODE_LINE, flags: session::HISTORY });
+    r.input(b"visible\r");
+    assert_eq!(r.client(ROOT), [line("visible")]);
+    r.io.cap = 0;
+    r.cli(ROOT, FromClient::Mode { mode: session::MODE_LINE, flags: session::HISTORY | session::ECHO_OFF });
+    r.input(b"hidden\r");
+    r.cli(ROOT, FromClient::Mode { mode: session::MODE_LINE, flags: session::HISTORY });
+    r.io.cap = 16;
+    r.s.writable(&mut r.io, ROOT);
+    assert_eq!(r.client(ROOT), [line("hidden")]);
+    r.input(b"\x1b[A");
+    assert_eq!(r.s.terms[0].line.text(), "visible");
+}
+
+#[test]
+fn hidden_input_is_discarded_when_reader_leaves() {
+    let mut r = Rig::booted(ANSI, 80);
+    let child = r.push(ROOT, 2);
+    r.io.cap = 0;
+    r.cli(child, FromClient::Mode { mode: session::MODE_LINE, flags: session::ECHO_OFF });
+    r.input(b"hidden\rpart");
+    r.io.cap = 16;
+    assert!(r.s.closed(&mut r.io, child));
+    r.settle();
+    assert_eq!(r.client(ROOT), [msg(FromServer::Popped(2))]);
+    assert!(!r.out(0).contains("part"));
+    r.input(b"ok\r");
+    assert_eq!(r.client(ROOT), [line("ok")]);
+}
+
+#[test]
+fn change_reader_preserves_only_visible_input_in_order() {
+    let mut r = Rig::booted(ANSI, 80);
+    let child = r.push(ROOT, 2);
+    r.io.cap = 0;
+    r.input(b"first\r");
+    r.cli(child, FromClient::Mode { mode: session::MODE_LINE, flags: session::ECHO_OFF });
+    r.input(b"hidden\r\x04");
+    r.reads(child);
+    r.input(b"second\r\x04");
+    r.io.cap = 16;
+    assert!(r.s.closed(&mut r.io, child));
+    r.settle();
+    assert_eq!(r.client(ROOT), [msg(FromServer::Popped(2)), line("first"), line("second"), msg(FromServer::Eof)]);
+    r.cli(ROOT, FromClient::Mode { mode: session::MODE_LINE, flags: session::ECHO_OFF });
+    r.input(b"part");
+    let next = r.push(ROOT, 3);
+    r.input(b"ok\r");
+    assert_eq!(r.client(next), [line("ok")]);
+}
+
+#[test]
+fn incomplete_vt_sequence_cannot_consume_input_of_next_reader() {
+    let mut r = Rig::booted(ANSI, 80);
+    r.input(b"start\x1b[");
+    let child = r.push(ROOT, 2);
+    r.input(b"end\r");
+    assert_eq!(r.client(child), [line("startend")]);
+}
+
+#[test]
+fn replacement_device_starts_a_new_input_stream_and_reports_size() {
+    let mut r = Rig::booted(ANSI, 80);
+    r.cli(ROOT, FromClient::Mode { mode: session::MODE_KEYS, flags: 0 });
+    r.input(b"\x1b[");
+    assert!(r.s.closed(&mut r.io, Ep::Device(0)));
+    assert!(r.ctl(ToTty::Device { terminal: 0, handle: 10 }));
+    r.info(0, ANSI, 120);
+    r.input(b"A");
+    assert_eq!(r.client(ROOT), [
+        msg(FromServer::Resize { cols: 120, rows: 24 }),
+        msg(FromServer::Redraw),
+        msg(FromServer::Key(Key { code: key::CHAR, mods: 0, ch: 'A' as u32 })),
+    ]);
+}
+
+#[test]
 fn history_never_takes_hidden_lines_or_crosses_sessions() {
     let mut r = Rig::booted(ANSI, 80);
     r.cli(ROOT, FromClient::Mode { mode: session::MODE_LINE, flags: session::HISTORY });
@@ -999,6 +1078,7 @@ fn sessions_survive_device_restart() {
     // ввода — заново; курсор показан снова — прежний драйвер мог оставить его спрятанным.
     assert!(r.ctl(ToTty::Device { terminal: 0, handle: 9 }));
     r.info(0, ANSI, 132);
+    assert_eq!(r.client(ROOT), [msg(FromServer::Resize { cols: 132, rows: 24 })]);
     assert_eq!(r.out(0), show(b"\r\nlate @\r\n\x1b[?25h\x1b[J> ls"));
     r.input(b"\r");
     assert_eq!(r.client(ROOT), [line("ls")]);
