@@ -111,6 +111,7 @@ pub enum ObjKind {
     Trace = obj::TRACE,
     Pool = obj::POOL,
     Diag = obj::DIAG,
+    Framebuffer = obj::FRAMEBUFFER,
 }
 
 impl ObjKind {

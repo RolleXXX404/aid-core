@@ -16,10 +16,12 @@
 
 pub mod ansi;
 pub mod cmdline;
+pub mod keyboard;
 pub mod keys;
 pub mod line;
 #[cfg(test)]
 pub(crate) mod oracle;
 pub mod port;
+pub mod screen;
 pub mod session;
 pub mod utf8;

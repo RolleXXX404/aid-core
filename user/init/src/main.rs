@@ -16,6 +16,7 @@
 
 mod block;
 mod files;
+mod framebuffer;
 mod gpu;
 mod net;
 mod pager;
@@ -116,7 +117,7 @@ const SHELL_LIMIT: u64 = 20 << 20;
 const SHELL_QUOTA: [u32; aid_abi::pool::KINDS] = [5, 9, 16, 4, 8, 16, 8, 4, 2, 4, 4, 4];
 /// Сервер терминалов: процесс, главный поток, порт; каналы ему отдаёт init (они — в пуле init).
 const TTY_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
-/// Драйвер консоли режима службы: процесс, главный поток, уведомление (`vcon`) или порт (`uart`);
+/// Драйвер консоли режима службы: процесс, главный поток, уведомление (`vcon`) или порт (`uart`, `kbd`);
 /// память очередей и каналы — от init.
 const DRIVER_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 
@@ -9375,13 +9376,17 @@ struct Liveness {
 
 /// Терминал режима службы: драйвер устройства и оболочка в корневом сеансе.
 struct Seat {
-    /// Драйвер устройства — `uart` или `vcon`.
+    /// Драйвер устройства — `uart`, `vcon` или пара `kbd` и `fbterm` (`screen`).
     name: &'static str,
     /// Терминал из списка по умолчанию: устройства нет с самого начала, а другой терминал есть —
     /// без этого (`off`), а не повторы. Названный в `aid.tty` ждётся всегда.
     optional: bool,
     off: bool,
     drv: Option<Driver>,
+    /// Для screen основной драйвер — kbd. Оба процесса наблюдаются
+    /// с одним ключом. Пара fbterm — процесс и поток.
+    frame: Option<(u64, u64)>,
+    keyboard: Option<u64>,
     /// Когда драйвер запущен: проживший `SERVICE_STABLE_NS` — не сбой подряд.
     since: u64,
     /// Память очередей драйвера, вышедшего без подтверждённого сброса устройства: держится,
@@ -9417,6 +9422,8 @@ impl Seat {
             optional,
             off: false,
             drv: None,
+            frame: None,
+            keyboard: None,
             since: 0,
             stale: 0,
             wired: false,
@@ -9465,6 +9472,22 @@ fn backoff(at: &mut u64, retry: &mut u64, now: u64) {
 }
 
 impl Service {
+    fn new(info: &aid_abi::StartInfo, log: u64, clock: u64, topo: u64) -> Self {
+        let h = |kind| u64::from(info.find(kind).unwrap_or(0));
+        Self {
+            log,
+            clock,
+            topo,
+            pkg: h(obj::BOOT_PACKAGE),
+            devs: h(obj::DEVICES),
+            dma: h(obj::DMA),
+            power: h(obj::POWER),
+            diag: h(obj::DIAG),
+            trace: h(obj::TRACE),
+            port: new_handle(call1(sys::PORT_CREATE, 0)),
+        }
+    }
+
     /// О сбое — один раз за серию, а не на каждом повторе.
     fn fail(&self, retry: u64, why: &str) {
         if retry == SERVICE_RETRY_NS.0 {
@@ -9537,26 +9560,28 @@ impl Service {
     fn bring_up(&self, tty: &Tty, t: usize, seat: &mut Seat, others: bool) {
         use aid_abi::term::control::ToTty;
         let name = seat.name;
-        let found = match name {
-            "uart" => claim_uart(self.devs),
-            _ => claim_virtio(self.devs, VIRTIO_CONSOLE).map(|(m, irq, _)| (m, irq)),
-        };
-        let Some((m, irq)) = found else {
-            if seat.optional && !seat.wired && others {
+        let mut drv = match self.terminal_driver(seat) {
+            Ok(d) => d,
+            Err(framebuffer::Failure::Missing(_)) if seat.optional && !seat.wired && others => {
                 seat.off = true;
                 write_parts(self.log, &["init: терминала ", name, " нет — работаем без него"]);
                 return;
             }
-            self.fail(seat.drv_retry, if name == "uart" { "UART консоли с прерыванием нет" } else { "virtio-console нет" });
-            return backoff(&mut seat.drv_at, &mut seat.drv_retry, now(self.clock));
-        };
-        let Some(mut drv) = start_driver_with(self.log, self.clock, self.dma, self.pkg, name, (m, irq), 0, &DRIVER_QUOTA) else {
-            self.fail(seat.drv_retry, "драйвер консоли не запустился");
-            return backoff(&mut seat.drv_at, &mut seat.drv_retry, now(self.clock));
+            Err(reason) => {
+                let why = match reason {
+                    framebuffer::Failure::Missing(why) => why,
+                    framebuffer::Failure::Start => "драйвер консоли не запустился",
+                };
+                self.fail(seat.drv_retry, why);
+                return backoff(&mut seat.drv_at, &mut seat.drv_retry, now(self.clock));
+            }
         };
         // Новый драйвер сказал `ready` — устройство сброшено: память очередей прежнего свободна.
         free_queues(core::mem::take(&mut seat.stale), true);
         syscall(sys::PORT_BIND, [self.port, drv.process, svc_driver(t), 0]);
+        if let Some((frame, _)) = seat.frame {
+            syscall(sys::PORT_BIND, [self.port, frame, svc_driver(t), 0]);
+        }
         // Конец Device — `tty`, запечатанным; в сообщении — его номер у `tty`. Не отдан —
         // закрыть: драйвер выйдет сам (собеседника нет), повтор — по его завершению.
         let handle = tt_hand(tty.process, drv.client);
@@ -9697,9 +9722,17 @@ impl Service {
 
     /// Драйвер терминала вышел: память очередей — по коду выхода, перезапуск — с паузой.
     fn driver_exit(&self, seat: &mut Seat) {
-        if !seat.drv.as_ref().is_some_and(|d| process_dead(d.process)) {
-            return;
+        let Some(driver) = &seat.drv else { return };
+        if !process_dead(driver.process) {
+            if !seat.frame.is_some_and(|(p, _)| process_dead(p)) {
+                return;
+            }
+            self.stop_partner(driver.process, driver.thread);
+            if !process_dead(driver.process) {
+                return;
+            }
         }
+        self.close_frame(seat);
         let Some(drv) = seat.drv.take() else { return };
         let code = process_code(self.clock, drv.process, drv.thread);
         if reset_exit(code) {
@@ -9765,6 +9798,7 @@ impl Service {
                 unbind_close(&[process, thread, pool]);
             }
             close(core::mem::take(&mut seat.root));
+            self.close_frame(seat);
             if let Some(drv) = seat.drv.take() {
                 let code = if wait_dead_bounded(self.clock, &[drv.thread], SERVICE_LEAVE_NS) {
                     process_code(self.clock, drv.process, drv.thread)
@@ -9853,9 +9887,9 @@ impl Service {
     }
 }
 
-/// Терминалы режима службы: `aid.tty=<список через запятую>` (`uart`, `vcon`; не больше
+/// Терминалы режима службы: `aid.tty=<список через запятую>` (`uart`, `vcon`, `screen`; не больше
 /// `TERMINALS_MAX`) — каждый ждётся, пока не появится; по умолчанию — UART платы и
-/// virtio-console, какие найдутся (С8, ADR 062).
+/// virtio-console и экран с клавиатурой, какие найдутся (ADR 062, 069).
 fn terminals(log: u64) -> ([Seat; aid_abi::term::TERMINALS_MAX], usize) {
     let mut seats = [const { Seat::new("", true) }; aid_abi::term::TERMINALS_MAX];
     let mut buf = [0u8; 1024];
@@ -9865,8 +9899,9 @@ fn terminals(log: u64) -> ([Seat; aid_abi::term::TERMINALS_MAX], usize) {
             let known = match name {
                 "uart" => "uart",
                 "vcon" => "vcon",
+                "screen" => "screen",
                 _ => {
-                    write_parts(log, &["init: aid.tty — неизвестный терминал «", name, "» (есть uart, vcon)"]);
+                    write_parts(log, &["init: aid.tty — неизвестный терминал «", name, "» (есть uart, vcon, screen)"]);
                     continue;
                 }
             };
@@ -9877,15 +9912,15 @@ fn terminals(log: u64) -> ([Seat; aid_abi::term::TERMINALS_MAX], usize) {
         }
     }
     if n == 0 {
-        (seats[0], seats[1]) = (Seat::new("uart", true), Seat::new("vcon", true));
-        n = 2;
+        seats = [Seat::new("uart", true), Seat::new("vcon", true), Seat::new("screen", true)];
+        n = seats.len();
     }
     (seats, n)
 }
 
 /// Режим службы (`aid.init=service`, веха M-b; Э3, ADR 062): без набора проверок и без выключения
 /// в конце. init — супервизор стека терминалов: сервер терминалов `tty`, драйвер консоли (UART
-/// платы, иначе virtio-console) — его устройство, оболочка с правом питания (`reboot`,
+/// платы, virtio-console или экран) — его устройство, оболочка с правом питания (`reboot`,
 /// `poweroff`) — в корневом сеансе. Всё ожидание — один порт: завершения процессов, сообщения
 /// `tty`, сроки пауз. Оболочка вышла — новый корневой сеанс и новая оболочка (драйвер и `tty`
 /// живут); драйвер вышел — перезапуск и то же устройство `tty` заново (сеансы живут); вышел
@@ -9893,19 +9928,7 @@ fn terminals(log: u64) -> ([Seat; aid_abi::term::TERMINALS_MAX], usize) {
 /// драйвера; что-то не запустилось) — повтор с растущей паузой: система не остаётся без консоли
 /// навсегда. init не выходит: система работает, пока её не выключат.
 fn service_mode(info: &aid_abi::StartInfo, log: u64, clock: u64, topo: u64) -> ! {
-    let h = |kind| u64::from(info.find(kind).unwrap_or(0));
-    let s = Service {
-        log,
-        clock,
-        topo,
-        pkg: h(obj::BOOT_PACKAGE),
-        devs: h(obj::DEVICES),
-        dma: h(obj::DMA),
-        power: h(obj::POWER),
-        diag: h(obj::DIAG),
-        trace: h(obj::TRACE),
-        port: new_handle(call1(sys::PORT_CREATE, 0)),
-    };
+    let s = Service::new(info, log, clock, topo);
     write(log, "init: режим службы — консоль и оболочка, без проверок");
     // Сторож среды (ADR 060): гладить во всех ожиданиях (`sleep_ns`, `port_wait_pet`).
     // `aid.init.stall=1` — не гладить вовсе: проверка сторожа (кейс матрицы `service-wdog`).
@@ -10252,9 +10275,13 @@ fn finish_driver(clock: u64, d: Driver) -> bool {
 /// Взять устройство virtio-mmio с идентификатором `id`: регистры, прерывание и признак
 /// когерентного DMA.
 fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64, bool)> {
+    claim_virtio_from(devs, id, &mut (0..64))
+}
+
+fn claim_virtio_from(devs: u64, id: u64, ids: &mut core::ops::Range<u64>) -> Option<(u64, u64, bool)> {
     // Только транспорты virtio-mmio (S8): функции PCI не берутся — их регистры читать вслепую
     // нельзя, а взятие отдало бы ещё и домен DMA, который здесь никому не нужен.
-    for i in 0..64 {
+    for i in ids {
         let [st, kind, _, _] = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
         if st != 0 {
             break;
@@ -10537,7 +10564,7 @@ fn tt_give(process: u64) -> (u64, u32) {
 /// драйвер консоли (`Device`), клиентов (`Session`) и управление (`Control`). Ожидания — по
 /// порядку сообщений в каналах, без пауз «на тишину»: лишнее сообщение встало бы перед
 /// следующим ожидаемым.
-fn tty_test(t: &mut Checks, log: u64, clock: u64, pkg: u64, power: u64) {
+fn tty_test(t: &mut Checks, log: u64, clock: u64, pkg: u64, power: u64, devs: u64) {
     use aid_abi::term::control::{FromTty, ToTty};
     use aid_abi::term::device::{self, FromDriver, Info};
     use aid_abi::term::session::{self, FromClient, FromServer, Hello, Key};
@@ -10762,6 +10789,42 @@ fn tty_test(t: &mut Checks, log: u64, clock: u64, pkg: u64, power: u64) {
     write_parts(log, &["@term in_us=", decimal(total / ROUNDS / 1000, &mut d)]);
     t.check("tty (У13): замер ввода — все строки дошли", timed);
 
+    // У15 (Э5): в третьем терминале устройство отдаёт готовые клавиши.
+    // Подтверждение режима — вывод того же сеанса уже у устройства.
+    let (screen, display_h) = tt_give(process);
+    let (client, client_h) = tt_give(process);
+    let info = Info { kind: device::SCREEN, flags: device::ANSI | device::HAS_BREAK, cols: 100, rows: 36, chunk: 0 };
+    let letter = Key { code: key::CHAR, mods: 0, ch: 'я' as u32 };
+    let enter = Key { code: key::ENTER, mods: 0, ch: 0 };
+    let up = Key { code: key::UP, mods: key::SHIFT, ch: 0 };
+    let keyboard = tt_ctl(ctl, ToTty::Device { terminal: 2, handle: display_h })
+        && tt_dev(screen, FromDriver::Info(info))
+        && tt_ctl(ctl, ToTty::Session { terminal: 2, handle: client_h })
+        // Нумерация сквозная для всего tty. В HELLO должен быть номер из OPENED.
+        && matches!(tt_ctl_next(clock, ctl), Some(FromTty::Opened { terminal: 2, id })
+            if id > 13 && tt_expect(clock, client, FromServer::Hello(Hello {
+                kind: device::SCREEN, caps: session::CAP_ANSI, cols: 100, rows: 36, id,
+            })))
+        && tt_cli(client, line_mode, &[])
+        && tt_dev(screen, FromDriver::Keys(letter))
+        && tt_dev(screen, FromDriver::Keys(enter))
+        && tt_expect(clock, client, FromServer::Line("я"))
+        && tt_out_is(clock, screen, "\x1b[?25h\r\n\x1b[Jя\r\n".as_bytes());
+    t.check("tty (У15): третий терминал — кириллица в режиме LINE и эхо", keyboard);
+    let routed = keyboard
+        && tt_cli(client, FromClient::Mode { mode: session::MODE_KEYS, flags: 0 }, &[])
+        && tt_cli(client, FromClient::Write(b"k"), &[])
+        && tt_out_is(clock, screen, b"k")
+        && tt_dev(screen, FromDriver::Keys(up))
+        && tt_expect(clock, client, FromServer::Key(up))
+        && tt_dev(screen, FromDriver::Keys(ctrl_c))
+        && tt_expect(clock, client, FromServer::Intr)
+        && tt_dev(screen, FromDriver::Break)
+        && tt_ctl_next(clock, ctl) == Some(FromTty::Sak(2));
+    t.check("tty (У15): клавиатура экрана — Shift+Up, Ctrl+C и SAK", routed);
+    close(screen);
+    close(client);
+
     // Конец: канал управления закрыт — `tty` выходит с кодом 0.
     close(ctl);
     t.check("tty: канал управления закрыт — выход с кодом 0", process_code(clock, process, thread) == Some(0));
@@ -10770,16 +10833,30 @@ fn tty_test(t: &mut Checks, log: u64, clock: u64, pkg: u64, power: u64) {
     }
 
     // У14: лишняя capability — `tty` не работает; `--stall` — не отвечает на PING.
-    let extra = new_handle(dup(power, rights::INSPECT | rights::TRANSFER));
-    let refused = tt_start(log, clock, pkg, extra, false).is_some_and(|(p, th, c)| {
+    let refused = |extra| {
+        if extra == 0 {
+            return false;
+        }
+        let Some((p, th, c)) = tt_start(log, clock, pkg, extra, false) else {
+            close(extra);
+            return false;
+        };
         let code = process_code(clock, p, th);
         let silent = matches!(tt_recv(clock, c, &mut [0u8; 64], &mut [], TT_WAIT_NS), Got::Closed);
         for h in [p, th, c] {
             close(h);
         }
         code == Some(96) && silent
-    });
-    t.check("tty (У14): с capability Power сервер не работает (код 96, READY нет)", extra != 0 && refused);
+    };
+    let extra = new_handle(dup(power, rights::INSPECT | rights::TRANSFER));
+    t.check("tty (У14): с capability Power сервер не работает (код 96, READY нет)", refused(extra));
+    let fb = call1(sys::FB_CLAIM, devs);
+    if !failed_with(fb, Error::NotFound) {
+        t.check("tty (У14): Framebuffer остаётся только у драйвера (код 96, READY нет)", refused(new_handle(fb)));
+        let again = new_handle(call1(sys::FB_CLAIM, devs));
+        t.check("экран вернулся при выходе процесса tty", again != 0);
+        close(again);
+    }
     let stalled = tt_start(log, clock, pkg, 0, true).is_some_and(|(p, th, c)| {
         let ready = tt_ctl_next(clock, c) == Some(FromTty::Ready { terminals: TERMINALS_MAX as u8 });
         // PING без ответа: канал закрываем — следующим пришло бы PONG.
@@ -11631,7 +11708,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::CHANNEL_WRITABLE != 0
             && feats & features::CONSOLE_QUIET != 0
             && feats & features::BOOTPKG_LIST != 0
-            && feats & features::PAGER != 0,
+            && feats & features::PAGER != 0
+            && feats & features::FRAMEBUFFER != 0,
     );
     let [st, online, total, _] = call1(sys::TOPOLOGY_INFO, topo);
     t.check("TOPOLOGY_INFO", st == 0 && online >= 1 && total >= online);
@@ -11661,6 +11739,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     log_read_test(&mut t, log, clock, proc_h, init_pid);
     watchdog_test(&mut t, power, log);
     handle_list_test(&mut t, log, clock);
+    framebuffer::test(&mut t, devs_h);
 
     // Дескриптор проверяется целиком: тип, номер, старшие биты регистра.
     t.check(
@@ -11887,7 +11966,12 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     pci_bus_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     dma_domain_test(&mut t, log, clock, proc_h, devs_h);
     shared_sid_test(&mut t, log, devs_h);
-    tty_test(&mut t, log, clock, pkg_h, power);
+    tty_test(&mut t, log, clock, pkg_h, power, devs_h);
+    if has_arg("aid.kbd_test=1") {
+        let s = Service::new(&info, log, clock, topo);
+        s.screen_test(&mut t);
+        close(s.port);
+    }
     console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
     block_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, proc_h, online);
     rng::test(&mut t, log, clock, devs_h, dma_h, pkg_h);

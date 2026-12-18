@@ -313,7 +313,7 @@ fn overprivileged() -> bool {
         for rec in records {
             let kind = u16::from_le_bytes([rec[4], rec[5]]);
             let have = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
-            let forbidden = matches!(kind, obj::PROCESS | obj::THREAD | obj::POWER | obj::DIAG | obj::DEVICES)
+            let forbidden = matches!(kind, obj::PROCESS | obj::THREAD | obj::POWER | obj::DIAG | obj::DEVICES | obj::FRAMEBUFFER)
                 || (kind == obj::POOL && have & rights::TERMINATE != 0);
             if forbidden {
                 return true;
@@ -348,7 +348,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     }
     if overprivileged() {
         if log != 0 {
-            write_parts(log, &["tty: лишняя capability (процесс, поток, питание, диагностика, устройства) — не работаю"]);
+            write_parts(log, &["tty: лишняя capability (процесс, поток, питание, диагностика, устройства, экран) — не работаю"]);
         }
         exit(96)
     }

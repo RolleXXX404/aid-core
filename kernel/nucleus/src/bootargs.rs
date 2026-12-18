@@ -50,6 +50,8 @@ pub const SELFTEST_MEM: u32 = 1 << 15;
 pub const SELFTEST_DIAGBUSY: u32 = 1 << 16;
 /// Паника посреди аварийной сводки: сводка брошена, отчёт доходит до итога (ADR 060).
 pub const SELFTEST_DIAGABORT: u32 = 1 << 17;
+/// Паника после первого вывода из EL0, Э5 (только отладочное ядро).
+pub const SELFTEST_FBPANIC: u32 = 1 << 18;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -67,7 +69,8 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_DEADLOCK
     | SELFTEST_MEM
     | SELFTEST_DIAGBUSY
-    | SELFTEST_DIAGABORT;
+    | SELFTEST_DIAGABORT
+    | SELFTEST_FBPANIC;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 = SELFTEST_BRK
     | SELFTEST_FRAMES
@@ -167,6 +170,7 @@ pub fn parse(args: &str) {
                         "mem" => SELFTEST_MEM,
                         "diagbusy" => SELFTEST_DIAGBUSY,
                         "diagabort" => SELFTEST_DIAGABORT,
+                        "fbpanic" if cfg!(debug_assertions) => SELFTEST_FBPANIC,
                         "none" | "" => 0,
                         other => {
                             kprintln!("Предупреждение: неизвестная самопроверка «{other}»");

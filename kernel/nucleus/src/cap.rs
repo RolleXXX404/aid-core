@@ -123,6 +123,7 @@ pub fn retain_object(obj: ObjRef) {
         ObjKind::DmaDomain => crate::dma::retain(obj.id),
         ObjKind::Port => crate::port::retain(obj.id),
         ObjKind::Pool => crate::pool::retain(obj.id),
+        ObjKind::Framebuffer => crate::console::frame::retain(),
         _ => {}
     }
 }
@@ -147,6 +148,7 @@ fn release_object(obj: ObjRef) {
         ObjKind::DmaDomain => crate::dma::release(obj.id),
         ObjKind::Port => crate::port::release(obj.id),
         ObjKind::Pool => crate::pool::release(obj.id),
+        ObjKind::Framebuffer => crate::console::frame::release(),
         _ => {}
     }
 }

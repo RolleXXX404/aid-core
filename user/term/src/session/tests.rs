@@ -1096,6 +1096,37 @@ fn sessions_survive_device_restart() {
 }
 
 #[test]
+fn keyboard_events_edit_and_route_without_escape_bytes() {
+    let mut r = Rig::booted(ANSI, 80);
+    let send = |r: &mut Rig, k| r.dev(0, FromDriver::Keys(k));
+    let ch = |c: char| Key { code: key::CHAR, mods: 0, ch: c as u32 };
+    let ctrl = |c| Key { mods: key::CTRL, ..ch(c) };
+    let special = |code| Key { code, mods: 0, ch: 0 };
+    r.dev(0, FromDriver::Info(device::Info { kind: device::SCREEN, flags: ANSI, cols: 80, rows: 24, chunk: 0 }));
+    r.cli(ROOT, FromClient::Mode { mode: session::MODE_LINE, flags: session::HISTORY });
+    for k in [ch('а'), ch('в'), special(key::LEFT), ch('б'), special(key::ENTER), special(key::UP),
+              special(key::HOME), special(key::DELETE), special(key::END), special(key::BACKSPACE),
+              special(key::ENTER), ctrl('d')] {
+        send(&mut r, k);
+    }
+    assert_eq!(r.client(ROOT), [line("абв"), line("б"), msg(FromServer::Eof)]);
+    let child = r.push(ROOT, 2);
+    r.cli(child, FromClient::Mode { mode: session::MODE_KEYS, flags: 0 });
+    let k = Key { mods: key::ALT | key::SHIFT, ..special(key::F12) };
+    send(&mut r, k);
+    send(&mut r, ctrl('c'));
+    assert_eq!(r.client(child), [msg(FromServer::Key(k)), msg(FromServer::Intr)]);
+    assert_eq!(r.client(ROOT), [msg(FromServer::ChildIntr(2))]);
+    r.cli(child, FromClient::Mode { mode: session::MODE_KEYS, flags: session::INTR_AS_KEY });
+    send(&mut r, ctrl('c'));
+    assert_eq!(r.client(child), [msg(FromServer::Key(ctrl('c')))]);
+    r.dev(0, FromDriver::Break);
+    r.settle();
+    assert_eq!(r.control(), [FromTty::Sak(0)]);
+    assert_eq!(r.io.timer, None);
+}
+
+#[test]
 fn keys_go_to_the_top_even_when_the_one_below_reads_keys() {
     // Оба читают клавиши (оболочка-редактор и полноэкранная программа над ней): клавиши — только
     // верхнему, после его снятия — снова нижнему.

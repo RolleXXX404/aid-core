@@ -184,6 +184,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             rng: case.rng,
             net_pair: case.net_pair,
             gpu: case.gpu,
+            keyboard: case.keyboard,
             gic: case.gic,
             el2: case.el2,
             append: if case.service.is_some() {

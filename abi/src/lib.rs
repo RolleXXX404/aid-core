@@ -11,6 +11,7 @@ pub mod display;
 pub mod entropy;
 pub mod ethernet;
 pub mod file;
+pub mod framebuffer;
 pub mod pager;
 pub mod term;
 pub mod volume;
@@ -495,6 +496,16 @@ pub mod sys {
     pub const MEMOBJ_FAIL: u64 = 96;
     /// Отключить пейджер объекта x0 (MANAGE), разбудить ждущих.
     pub const MEMOBJ_DETACH: u64 = 97;
+    /// Взять экран GOP. x0 — Devices (MANAGE), ответ x1 — Framebuffer.
+    /// Нет экрана — NOT_FOUND, уже занят — BUSY. Освобождение последней ссылкой.
+    pub const FB_CLAIM: u64 = 98;
+    /// x0 — Framebuffer (INSPECT). Ответ x1–x3 — ширина, высота, XRGB8888.
+    pub const FB_INFO: u64 = 99;
+    /// x0 — Framebuffer (WRITE), x1–x4 — x, y, ширина, высота, x5 — адрес пикселей.
+    /// До framebuffer::PRESENT_MAX пикселей за вызов.
+    pub const FB_PRESENT: u64 = 100;
+    /// Как FB_PRESENT, x5 — цвет заливки. До framebuffer::FILL_MAX пикселей.
+    pub const FB_FILL: u64 = 101;
 }
 
 /// Записи загрузочного пакета (`BOOTPKG_LIST`).
@@ -1020,6 +1031,8 @@ pub mod obj {
     /// системы, ЦП-ядер, памяти и таблиц; INSPECT — ещё процессы, потоки, пулы, прерывания по
     /// линиям, устройства и их владельцы. Один на систему, у init.
     pub const DIAG: u16 = 25;
+    /// Исключительный вывод на экран, Э5 (ADR 069).
+    pub const FRAMEBUFFER: u16 = 26;
 }
 
 /// Пулы памяти (раздел 7.2, ADR 057): права и виды объектов с квотой.
@@ -1188,6 +1201,8 @@ pub mod features {
     pub const BOOTPKG_LIST: u64 = 1 << 40;
     /// Объекты памяти с поставкой кадров из EL0 (ADR 068).
     pub const PAGER: u64 = 1 << 41;
+    /// FB_CLAIM, FB_INFO, FB_PRESENT и FB_FILL. Наличие экрана проверяет FB_CLAIM.
+    pub const FRAMEBUFFER: u64 = 1 << 42;
 }
 
 /// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;

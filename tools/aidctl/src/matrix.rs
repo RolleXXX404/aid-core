@@ -14,6 +14,7 @@ pub struct Case {
     pub rng: bool,
     pub net_pair: bool,
     pub gpu: bool,
+    pub keyboard: bool,
     pub gic: u8,
     pub el2: bool,
     /// `None` — уровень по модели ЦП (run::auto_level).
@@ -142,6 +143,7 @@ const BASE: Case = Case {
     rng: false,
     net_pair: false,
     gpu: false,
+    keyboard: false,
     gic: 3,
     el2: true,
     level: None,
@@ -820,7 +822,12 @@ pub const CASES: &[Case] = &[
         cpu: "max",
         level: Some(IsaLevel::A2),
         uefi: true,
+        // Из init принудительно завершаем по очереди оба драйвера Э5.
+        keyboard: true,
+        append: "aid.kbd_test=1",
         expect: &[
+            ("proc-spawn", "name", "kbd"),
+            ("proc-spawn", "name", "fbterm"),
             ("handoff", "kind", "uefi"),
             FB_ON,
             MMU_ON,
@@ -1274,6 +1281,38 @@ pub const CASES: &[Case] = &[
         smp: 2,
         service: Some(&run::SERVICE_TWO_TTY),
         expect: &[("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Э5. Ввод с клавиатуры и снимки GOP, в том числе возврат экрана от EL0 при панике.
+    Case {
+        name: "service-screen",
+        smp: 2,
+        uefi: true,
+        keyboard: true,
+        service: Some(&run::SERVICE_SCREEN),
+        expect: &[FB_ON, ("proc-spawn", "name", "kbd"), ("proc-spawn", "name", "fbterm"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    Case {
+        name: "service-three-tty",
+        smp: 2,
+        uefi: true,
+        keyboard: true,
+        service: Some(&run::SERVICE_THREE_TTY),
+        append: "aid.tty=uart,vcon,screen",
+        expect: &[FB_ON, ("proc-spawn", "name", "kbd"), ("proc-spawn", "name", "fbterm"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    Case {
+        name: "service-screen-panic",
+        smp: 2,
+        uefi: true,
+        keyboard: true,
+        debug_only: true,
+        selftest: "fbpanic",
+        append: "aid.init=service",
+        expect: &[FB_ON, ("proc-spawn", "name", "fbterm"), ("panic", "msg", "самопроверка: возврат экрана от fbterm"),
+            ("diag", "event", "end"), ("done", "status", "panic")],
         ..BASE
     },
     // Правка строки и история (Э4, ADR 063): ↑, курсор внутри строки, End. Вердикт —

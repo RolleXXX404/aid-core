@@ -39,6 +39,8 @@ members = [
     "user/vrng",
     "user/vnet",
     "user/vgpu",
+    "user/kbd",
+    "user/fbterm",
     "user/hog",
     "user/storage",
     "user/virtq",

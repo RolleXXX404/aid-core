@@ -186,10 +186,13 @@ pub mod device {
     pub const KLINES: u8 = 0x84;
     /// Ответ на `BARRIER`.
     pub const BARRIER_DONE: u8 = 0x85;
+    /// Одна клавиша экрана. Формат тела совпадает с `session::KEY`.
+    pub const KEYS: u8 = 0x86;
 
     /// Вид устройства.
     pub const UART: u8 = 1;
     pub const VIRTIO: u8 = 2;
+    pub const SCREEN: u8 = 3;
     /// Свойства (`INFO`): ANSI-терминал, эхо делает сам терминал, бывает BREAK.
     pub const ANSI: u8 = 1;
     pub const LOCAL_ECHO: u8 = 2;
@@ -227,6 +230,7 @@ pub mod device {
     pub enum FromDriver<'a> {
         Info(Info),
         Input(&'a [u8]),
+        Keys(super::session::Key),
         Break,
         Klines(u32),
         Barrier,
@@ -256,7 +260,7 @@ pub mod device {
                 exact(body, 12)?;
                 let (version, kind, flags, chunk) = (le16(body, 0), body[2], body[3], le16(body, 8));
                 let chunk_ok = chunk == 0 || (CHUNK_MIN..=super::OUTPUT_MAX as u16).contains(&chunk);
-                if version != super::VERSION || !matches!(kind, UART | VIRTIO) || flags & !FLAGS != 0 || !chunk_ok {
+                if version != super::VERSION || !matches!(kind, UART | VIRTIO | SCREEN) || flags & !FLAGS != 0 || !chunk_ok {
                     return Err(Violation::Value);
                 }
                 if body[10] != 0 || body[11] != 0 {
@@ -265,6 +269,7 @@ pub mod device {
                 Ok(FromDriver::Info(Info { kind, flags, cols: le16(body, 4), rows: le16(body, 6), chunk }))
             }
             INPUT => data(body, super::INPUT_MAX).map(FromDriver::Input),
+            KEYS => super::session::Key::parse(body).map(FromDriver::Keys),
             BREAK => exact(body, 0).map(|()| FromDriver::Break),
             KLINES => {
                 exact(body, 4)?;
@@ -301,6 +306,7 @@ pub mod device {
                     encode(out, INFO, &f, &[])
                 }
                 FromDriver::Input(d) => encode(out, INPUT, &[], d),
+                FromDriver::Keys(k) => k.encode(out, KEYS),
                 FromDriver::Break => encode(out, BREAK, &[], &[]),
                 FromDriver::Klines(n) => encode(out, KLINES, &n.to_le_bytes(), &[]),
                 FromDriver::Barrier => encode(out, BARRIER_DONE, &[], &[]),
@@ -390,6 +396,36 @@ pub mod session {
         pub mods: u8,
         /// Знак (`CHAR`): скалярное значение Unicode, не управляющее; у прочих кодов — 0.
         pub ch: u32,
+    }
+
+    impl Key {
+        pub(super) fn parse(body: &[u8]) -> Result<Self, Violation> {
+            exact(body, 8)?;
+            let (code, mods, ch) = (le16(body, 0), body[2], le32(body, 4));
+            if body[3] != 0 {
+                return Err(Violation::Reserved);
+            }
+            if !key::known(code) || mods & !key::MODS != 0 {
+                return Err(Violation::Value);
+            }
+            let valid = if code == key::CHAR {
+                char::from_u32(ch).is_some_and(|c| !super::is_control(c))
+            } else {
+                ch == 0
+            };
+            if !valid {
+                return Err(Violation::Value);
+            }
+            Ok(Self { code, mods, ch })
+        }
+
+        pub(super) fn encode(self, out: &mut [u8], op: u8) -> Option<usize> {
+            let mut f = [0u8; 8];
+            f[0..2].copy_from_slice(&self.code.to_le_bytes());
+            f[2] = self.mods;
+            f[4..8].copy_from_slice(&self.ch.to_le_bytes());
+            encode(out, op, &f, &[])
+        }
     }
 
     /// Клиент → `tty`.
@@ -485,7 +521,7 @@ pub mod session {
                 exact(body, 12)?;
                 let (version, kind, caps) = (le16(body, 0), body[2], body[3]);
                 if version != super::VERSION
-                    || !matches!(kind, super::device::UART | super::device::VIRTIO)
+                    || !matches!(kind, super::device::UART | super::device::VIRTIO | super::device::SCREEN)
                     || caps & !CAP_ANSI != 0
                 {
                     return Err(Violation::Value);
@@ -499,25 +535,7 @@ pub mod session {
                 }))
             }
             LINE => text(body, super::LINE_MAX).map(FromServer::Line),
-            KEY => {
-                exact(body, 8)?;
-                let (code, mods, ch) = (le16(body, 0), body[2], le32(body, 4));
-                if body[3] != 0 {
-                    return Err(Violation::Reserved);
-                }
-                if !key::known(code) || mods & !key::MODS != 0 {
-                    return Err(Violation::Value);
-                }
-                let good_ch = if code == key::CHAR {
-                    char::from_u32(ch).is_some_and(|c| !super::is_control(c))
-                } else {
-                    ch == 0
-                };
-                if !good_ch {
-                    return Err(Violation::Value);
-                }
-                Ok(FromServer::Key(Key { code, mods, ch }))
-            }
+            KEY => Key::parse(body).map(FromServer::Key),
             EOF => exact(body, 0).map(|()| FromServer::Eof),
             INTR => exact(body, 0).map(|()| FromServer::Intr),
             CHILD_INTR => exact(body, 4).map(|()| FromServer::ChildIntr(le32(body, 0))),
@@ -558,13 +576,7 @@ pub mod session {
                     encode(out, HELLO, &f, &[])
                 }
                 FromServer::Line(t) => encode(out, LINE, &[], t.as_bytes()),
-                FromServer::Key(k) => {
-                    let mut f = [0u8; 8];
-                    f[0..2].copy_from_slice(&k.code.to_le_bytes());
-                    f[2] = k.mods;
-                    f[4..8].copy_from_slice(&k.ch.to_le_bytes());
-                    encode(out, KEY, &f, &[])
-                }
+                FromServer::Key(k) => k.encode(out, KEY),
                 FromServer::Eof => encode(out, EOF, &[], &[]),
                 FromServer::Intr => encode(out, INTR, &[], &[]),
                 FromServer::ChildIntr(id) => encode(out, CHILD_INTR, &id.to_le_bytes(), &[]),

@@ -407,6 +407,33 @@ pub const SERVICE_MON: Service = Service {
     console: None,
 };
 
+/// Э5. Клавиши и проверка пикселей — в screen::exercise, питание
+/// и исходы процессов по тем же событиям ядра, что у терминала UART.
+pub const SERVICE_SCREEN: Service = Service {
+    steps: &[],
+    markers: &["init: SAK на терминале 0"],
+    absent: &["драйвер консоли вышел", "tty не ответил на PING"],
+    power: &["off"],
+    power_by: "shell",
+    children: &[("kbd", "—"), ("fbterm", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power")],
+    redraw: None,
+    console: None,
+};
+
+/// Ввод идёт на все три терминала. SAK с клавиатуры обрывает только
+/// третью оболочку. Первые две живут вплоть до выключения с экрана.
+pub const SERVICE_THREE_TTY: Service = Service {
+    steps: &[Step::shell("echo один\n")],
+    markers: &["init: SAK на терминале 2"],
+    absent: &["драйвер консоли вышел", "tty не ответил на PING", LOST_OUTPUT],
+    children: &[
+        ("uart", "—"), ("vcon", "—"), ("kbd", "—"), ("fbterm", "—"),
+        ("shell", "—"), ("shell", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
+    ],
+    console: Some(Console { input: "echo два\n", own: &["два"], other: &["один"] }),
+    ..SERVICE_SCREEN
+};
+
 impl Expected {
     /// Ввод virtio-console и необходимость проверочного диска. В режиме службы команды
     /// идут в UART. У второго терминала свой сценарий, иначе стандартный `uptime`
@@ -424,7 +451,26 @@ impl Expected {
     /// Одни и те же устройства для одиночного запуска и кейса матрицы. Если файл
     /// создать не удалось, проверка не должна молча пропасть (S10).
     pub fn setup_virtio(self, root: &Path, machine: &mut Machine, uefi: bool) -> bool {
-        let (input, disk) = self.virtio(uefi);
+        let (input, disk) = if machine.keyboard && self != Expected::Clean {
+            let panic = self == Expected::Panic;
+            let name = match self {
+                Expected::Panic => "screen-panic",
+                Expected::Service(s) if s == &SERVICE_THREE_TTY => "screen-three",
+                _ => "screen",
+            };
+            let mut shots = qr_screens(&root.join("target/aidctl").join(name));
+            shots.trigger = if panic { crate::screen::PANIC } else { crate::screen::SCREEN };
+            machine.screenshots = Some(shots);
+            if !machine.append.split_whitespace().any(|a| a.starts_with("aid.tty=")) {
+                machine.append.push_str(" aid.tty=screen");
+            }
+            if panic {
+                machine.append.push_str(" aid.pause=2");
+            }
+            if panic { (None, false) } else { self.virtio(uefi) }
+        } else {
+            self.virtio(uefi)
+        };
         if machine.net_pair && dma_allowed(machine) {
             machine.append.push_str(" aid.net_pair=1");
         }
@@ -456,7 +502,7 @@ impl Expected {
         } else if names.iter().any(|n| {
             matches!(
                 *n,
-                "panic" | "stackend" | "stackguard" | "lockrank" | "deadlock" | "diagbusy" | "diagabort"
+                "panic" | "stackend" | "stackguard" | "lockrank" | "deadlock" | "diagbusy" | "diagabort" | "fbpanic"
             )
         }) {
             Expected::Panic
@@ -835,7 +881,9 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     }
     if opts.service {
         machine.append = format!("{} aid.init=service", machine.append).trim().to_string();
-        machine.serial_steps = SERVICE.steps;
+        if !machine.keyboard {
+            machine.serial_steps = SERVICE.steps;
+        }
     }
     let qr_dir = root.join("target").join("aidctl").join("qr");
     if opts.qr {
@@ -843,7 +891,14 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         machine.screenshots = Some(qr_screens(&qr_dir));
     }
     machine.initrd = Some(built.package.clone());
-    let expected = if opts.service {
+    let expected = if machine.keyboard && opts.selftest.as_deref() == Some("fbpanic") {
+        Expected::Panic
+    } else if machine.keyboard && machine.append.split_whitespace().any(|s| s == "aid.tty=uart,vcon,screen") {
+        machine.serial_steps = SERVICE_THREE_TTY.steps;
+        Expected::Service(&SERVICE_THREE_TTY)
+    } else if machine.keyboard {
+        Expected::Service(&SERVICE_SCREEN)
+    } else if opts.service {
         Expected::Service(&SERVICE)
     } else {
         Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""))
@@ -1110,6 +1165,15 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
         r.error("AID-RUN-0001", err.clone());
         return data;
     }
+    if let Some(screen) = &out.keyboard {
+        if let Err(reason) = screen {
+            r.error("AID-TST-0022", reason.clone());
+        } else if expected == Expected::Panic {
+            r.ok("экран", "ядро вернуло экран, на снимке сообщение о панике");
+        } else {
+            r.ok("экран", "проверены пиксели оболочки, раскладка, журнал, KEYS, прерывание и SAK");
+        }
+    }
     if out.lines.iter().all(|l| l.trim().is_empty()) {
         r.error("AID-RUN-0003", "ядро ничего не вывело в консоль")
             .details = out.stderr.lines().take(5).map(str::to_string).collect();
@@ -1305,6 +1369,12 @@ fn check_service(spec: &Service, out: &Outcome, r: &mut Report) {
 
 /// Итог зелёного прогона службы — для отчёта.
 pub fn service_summary(spec: &Service) -> String {
+    if spec == &SERVICE_THREE_TTY {
+        return "UART, virtio-console и экран раздельны, SAK перезапустил только оболочку экрана".into();
+    }
+    if spec == &SERVICE_SCREEN {
+        return "экран, ввод EN и RU, журнал, KEYS и SAK проверены, выключение из второй оболочки".into();
+    }
     format!(
         "сценарий из {} шагов выполнен, запусков программ — {}, питание: {} (от {})",
         spec.steps.len(),
@@ -1409,6 +1479,13 @@ fn service_problems(spec: &Service, out: &Outcome) -> Vec<Problem> {
         for &m in c.other {
             if !on(&port, m) || on(&vcon, m) {
                 mixed.push(format!("«{m}» — не только в порту"));
+            }
+        }
+        if spec == &SERVICE_THREE_TTY {
+            for m in ["привет", "ab", "KEY UP mods=1"] {
+                if on(&port, m) || on(&vcon, m) {
+                    mixed.push(format!("ответ экрана «{m}» ушёл на другой терминал"));
+                }
             }
         }
         if !mixed.is_empty() {

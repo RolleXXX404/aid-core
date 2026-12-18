@@ -412,6 +412,7 @@ pub fn features() -> u64 {
         | features::CONSOLE_QUIET
         | features::BOOTPKG_LIST
         | features::PAGER
+        | features::FRAMEBUFFER
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -925,6 +926,19 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             ])
         }),
         sys::DEVICE_CLAIM => device_claim(pid, a[0], a[1], a[2]),
+        sys::FB_CLAIM => {
+            lookup(pid, a[0], ObjKind::Devices, Rights::MANAGE)?;
+            crate::console::frame::claim()?;
+            grant_new(pid, ObjKind::Framebuffer, Some(0), ROOT_RIGHTS.union(Rights::WRITE))
+        }
+        sys::FB_INFO => {
+            let _frame = lookup(pid, a[0], ObjKind::Framebuffer, Rights::INSPECT)?;
+            crate::console::frame::info()
+        }
+        sys::FB_PRESENT | sys::FB_FILL => {
+            let _frame = lookup(pid, a[0], ObjKind::Framebuffer, Rights::WRITE)?;
+            crate::console::frame::draw(pid, a, nr == sys::FB_FILL)
+        }
         sys::MMIO_READ => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
             .and_then(|c| crate::dev::mmio_read(c.obj.id, a[1], a[2]))
             .map(|v| [v, 0, 0, 0]),

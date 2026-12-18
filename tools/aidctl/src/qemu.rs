@@ -65,6 +65,8 @@ pub struct Machine {
     pub net_pair: bool,
     /// Двумерный вывод virtio-gpu.
     pub gpu: bool,
+    /// Сценарий Э5. Монитор проверяет экран и посылает нажатия клавиш.
+    pub keyboard: bool,
     /// Путь UEFI (раздел 5.1): прошивка EDK2 и каталог ESP с `aid-boot` — вместо `-kernel`.
     pub uefi: Option<Uefi>,
     /// SMMUv3 (`iommu=smmuv3`, переводит только PCIe) и устройство `edu` на PCIe — для
@@ -353,6 +355,7 @@ impl Default for Machine {
             rng: false,
             net_pair: false,
             gpu: false,
+            keyboard: false,
             uefi: None,
             smmu: false,
             edu_pair: false,
@@ -516,7 +519,10 @@ impl Machine {
         if self.gpu {
             args.extend(["-device", "virtio-gpu-device"].map(String::from));
         }
-        if self.console.is_some() || self.disk.is_some() || self.rng || self.net_pair || self.gpu {
+        if self.keyboard {
+            args.extend(["-device", "virtio-keyboard-device"].map(String::from));
+        }
+        if self.console.is_some() || self.disk.is_some() || self.rng || self.net_pair || self.gpu || self.keyboard {
             // Устройства virtio-mmio — только virtio 1.x (драйверы не знают устаревший интерфейс).
             args.push("-global".into());
             args.push("virtio-mmio.force-legacy=false".into());
@@ -666,6 +672,8 @@ pub struct Outcome {
     pub steps_done: usize,
     /// Вывод virtio-console после прогона (`Machine::console`; пусто — консоли нет).
     pub console: String,
+    /// Только для сценария экранного терминала.
+    pub keyboard: Option<Result<(), String>>,
 }
 
 impl Outcome {
@@ -678,16 +686,18 @@ impl Outcome {
     }
 }
 
-/// Запустить QEMU, вывести консоль (если `echo`) и дождаться выключения или таймаута.
 /// FIFO ввода консоли для пути UEFI.
 fn console_fifo(input: &Path) -> PathBuf {
     input.with_extension("fifo")
 }
 
-/// Ввод консоли для пути UEFI. EDK2 сам берёт virtio-console в свои консоли и съел бы
-/// сценарий до ядра, поэтому ввод — FIFO, а сценарий пишется в него, только когда в выводе
-/// консоли появится строка ядра (`AID:`). Открытие FIFO на запись ждёт, пока QEMU откроет
-/// его на чтение (и наоборот).
+/// После EDK2 в режиме проверок первым пишет init, а в режиме службы
+/// сразу оболочка. До этого ввод достался бы самой прошивке.
+fn console_ready(output: &str) -> bool {
+    output.contains("AID: консоль") || output.contains("оболочка AID")
+}
+
+/// Открытие FIFO на запись ждёт, пока QEMU откроет его на чтение (и наоборот).
 fn feed_console(input: &Path, output: &Path, deadline: Instant) -> std::io::Result<()> {
     let fifo = console_fifo(input);
     let _ = std::fs::remove_file(&fifo);
@@ -702,7 +712,7 @@ fn feed_console(input: &Path, output: &Path, deadline: Instant) -> std::io::Resu
             return;
         };
         while Instant::now() < deadline {
-            if std::fs::read_to_string(&output).is_ok_and(|s| s.contains("AID:")) {
+            if std::fs::read_to_string(&output).is_ok_and(|s| console_ready(&s)) {
                 let _ = fifo.write_all(&script);
                 return;
             }
@@ -712,6 +722,7 @@ fn feed_console(input: &Path, output: &Path, deadline: Instant) -> std::io::Resu
     Ok(())
 }
 
+/// Запустить QEMU, вывести консоль (если `echo`) и дождаться выключения или таймаута.
 pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outcome {
     let mut out = Outcome::default();
     if let (Some(_), Some((input, output))) = (&machine.uefi, &machine.console)
@@ -779,7 +790,26 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     let mut feeder = Feeder::new(machine.serial_steps);
     let shots_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut shots: Option<std::thread::JoinHandle<()>> = None;
+    let mut keyboard: Option<std::thread::JoinHandle<Result<(), String>>> = None;
+    let collect = |t: std::thread::JoinHandle<Result<(), String>>| {
+        t.join().unwrap_or_else(|_| Err("сценарий клавиатуры аварийно завершился".into()))
+    };
     loop {
+        if keyboard.as_ref().is_some_and(|t| t.is_finished()) {
+            out.keyboard = keyboard.take().map(collect);
+            if matches!(out.keyboard, Some(Err(_))) {
+                out.killed = true;
+                let _ = child.kill();
+                break;
+            }
+        }
+        // Даже непрерывная печать не должна обходить сторож прогона.
+        if Instant::now() > deadline {
+            out.timed_out = done_at.is_none();
+            out.killed = true;
+            let _ = child.kill();
+            break;
+        }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Err(partial)) => {
                 if let (Some(bytes), Some(pipe)) = (feeder.on_partial(&partial), serial.as_mut()) {
@@ -800,7 +830,15 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                 let input = feeder.on_line(&line, &events);
                 out.events.extend(events);
                 if let Some(s) = &machine.screenshots {
-                    if shots.is_none() && line.contains(s.trigger) {
+                    if machine.keyboard {
+                        if keyboard.is_none() && out.keyboard.is_none() && line.contains(s.trigger) {
+                            let size = out.events_named("fb").find_map(|e| {
+                                Some((e.get("width")?.parse().ok()?, e.get("height")?.parse().ok()?))
+                            });
+                            let spec = s.clone();
+                            keyboard = Some(std::thread::spawn(move || crate::screen::exercise(spec, size, deadline)));
+                        }
+                    } else if shots.is_none() && line.contains(s.trigger) {
                         let (s, stop) = (s.clone(), shots_stop.clone());
                         shots = Some(std::thread::spawn(move || take_screens(s, stop)));
                     } else if shots.is_some() && s.stop.iter().any(|m| line.contains(m)) {
@@ -839,7 +877,7 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                 // журнал и выключает машину сам.
                 let grace_over = !machine.reboot
                     && done_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
-                if Instant::now() > deadline || grace_over {
+                if grace_over {
                     out.timed_out = done_at.is_none();
                     out.killed = true;
                     let _ = child.kill();
@@ -852,6 +890,10 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     if let Some(t) = shots {
         let _ = t.join();
     }
+    if machine.keyboard && machine.screenshots.is_some() && out.keyboard.is_none() {
+        out.keyboard = Some(keyboard.map(collect)
+            .unwrap_or_else(|| Err("нет события запуска экранного сценария".into())));
+    }
     out.exit = child.wait().ok().and_then(|s| s.code());
     out.stderr = err_thread.join().unwrap_or_default();
     if let Some((_, output)) = &machine.console {
@@ -863,6 +905,13 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_input_waits_for_the_guest_in_both_uefi_modes() {
+        assert!(!console_ready("BdsDxe: loading Boot0001\r\naid-boot: AID UEFI loader\r\n"));
+        assert!(console_ready("AID: консоль virtio работает\r\n"));
+        assert!(console_ready("\x1b[?25h\r\nоболочка AID — help для списка команд\r\n"));
+    }
 
     #[test]
     fn typed_trigger_fires_on_an_unfinished_line() {

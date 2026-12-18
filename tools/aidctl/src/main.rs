@@ -20,6 +20,7 @@ mod matrix;
 mod qemu;
 mod report;
 mod run;
+mod screen;
 mod symbolize;
 mod test;
 mod trace;
@@ -82,6 +83,7 @@ const USAGE: &str = "\
   --rng (virtio-rng с ограничением на число байтов за один период)
   --net-pair (два virtio-net на изолированном концентраторе QEMU)
   --gpu (virtio-gpu, проверка контрольного кадра на экране QEMU)
+  --keyboard (служба через UEFI, клавиатура virtio-input, ввод и проверка экрана ramfb)
   --edu-pair (SMMUv3 и две функции edu с общим StreamID и DeviceID: aid.pci_rid_mask=0xfff8)
   --esp-log (путь UEFI с aid.log=esp: журнал ядра в ОЗУ, тёплая перезагрузка, aid-boot
             сохраняет его в AID/LOG.TXT на ESP — проверка записи журнала для настоящей платы)
@@ -177,6 +179,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         rng: args.flag("--rng"),
         net_pair: args.flag("--net-pair"),
         gpu: args.flag("--gpu"),
+        keyboard: args.flag("--keyboard"),
         uefi: None,
         smmu: args.flag("--smmu") || edu_pair,
         edu_pair,
@@ -187,6 +190,17 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         icount: args.flag("--icount"),
     };
     let qr = args.flag("--qr");
+    if machine.keyboard && (machine.gpu || qr) {
+        return Err("--keyboard использует ramfb и монитор QEMU, несовместим с --gpu и --qr".into());
+    }
+    let release = args.flag("--release");
+    let selftest = args.value("--selftest")?;
+    if let Some(list) = &selftest
+        && list.split(',').any(|s| s == "fbpanic")
+        && (!machine.keyboard || release || list != "fbpanic")
+    {
+        return Err("fbpanic требует --keyboard, отладочного ядра и запуска без других самопроверок".into());
+    }
     if machine.smp == 0 || machine.smp > 512 {
         return Err(format!("--smp: {} (1..512)", machine.smp));
     }
@@ -200,14 +214,14 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
     }
     Ok(RunOptions {
         level: args.level()?,
-        release: args.flag("--release"),
-        selftest: args.value("--selftest")?,
+        release,
+        selftest,
         halt: args.flag("--halt"),
         echo,
-        uefi: args.flag("--uefi") || esp_log || machine.acpi || qr,
+        uefi: args.flag("--uefi") || esp_log || machine.acpi || qr || machine.keyboard,
         esp_log: esp_log || qr,
         qr,
-        service: args.flag("--service"),
+        service: args.flag("--service") || machine.keyboard,
         machine,
     })
 }
@@ -719,6 +733,13 @@ mod tests {
 
     #[test]
     fn usage_errors() {
+        let k = run_options(&mut args(&["--keyboard"]), true).unwrap();
+        assert!(k.machine.keyboard && k.service && k.uefi);
+        assert!(run_options(&mut args(&["--keyboard", "--qr"]), false).is_err());
+        assert!(run_options(&mut args(&["--selftest", "fbpanic"]), false).is_err());
+        assert!(run_options(&mut args(&["--keyboard", "--selftest", "fbpanic"]), false).is_ok());
+        assert!(run_options(&mut args(&["--keyboard", "--selftest", "fbpanic", "--release"]), false).is_err());
+        assert!(run_options(&mut args(&["--keyboard", "--selftest", "brk,fbpanic"]), false).is_err());
         assert!(run_options(&mut args(&["--gic", "4"]), false).is_err());
         assert!(run_options(&mut args(&["--gic", "2", "--smp", "16"]), false).is_err());
         assert!(run_options(&mut args(&["--smp", "abc"]), false).is_err());

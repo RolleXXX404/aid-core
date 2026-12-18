@@ -17,6 +17,8 @@ use aid_hwgraph::Mpidr;
 
 use crate::arch;
 
+pub mod frame;
+
 const UARTDR: usize = 0x000;
 const UARTFR: usize = 0x018;
 const FR_TXFF: u32 = 1 << 5;
@@ -84,6 +86,7 @@ pub fn init_fb(fb: &aid_bootinfo::Framebuffer) {
     let base = fb.base as usize;
     let stride = fb.stride as usize;
     FB_STRIDE.store(fb.stride, Ordering::Relaxed);
+    frame::RED_FIRST.store(fb.format == aid_bootinfo::FB_RGBX, Ordering::Relaxed);
     FB_WIDTH.store(fb.width, Ordering::Relaxed);
     FB_HEIGHT.store(fb.height, Ordering::Relaxed);
     FB_COLS.store(screen.cols, Ordering::Relaxed);
@@ -134,6 +137,9 @@ fn fb_write(base: usize, s: &str, program: bool) {
         cols: FB_COLS.load(Ordering::Relaxed),
         rows: FB_ROWS.load(Ordering::Relaxed),
     };
+    if !frame::kernel_text(base, stride, screen) {
+        return;
+    }
     let mut term = aid_fbcon::Term::from_bits(FB_TERM.load(Ordering::Relaxed));
     let put = &mut |x, y, on| fb_put(base, stride, x, y, on);
     if program {
@@ -369,7 +375,7 @@ pub fn lock_enabled() -> bool {
 /// Отдать консоль текущему ЦП-ядру до конца работы (конец работы, паника, сторож): вывод
 /// остальных отбрасывается. Без RMW — годится и до MMU.
 pub fn freeze() {
-    OWNER.store((arch::mpidr() & Mpidr::AFF_MASK) + 1, Ordering::Relaxed);
+    OWNER.store((arch::mpidr() & Mpidr::AFF_MASK) + 1, Ordering::Release);
 }
 
 /// Строка ядра — с начала строки порта: драйвер консоли мог оставить свою незаконченной
@@ -513,12 +519,22 @@ fn mirror_program(s: &str) {
 /// Выполнить `f` под блокировкой консоли (если она включена); консоль отдана другому ЦП-ядру
 /// (`freeze`) — не выполнять.
 fn locked(f: impl FnOnce()) {
-    let owner = OWNER.load(Ordering::Relaxed);
-    if owner != 0 && owner != (arch::mpidr() & Mpidr::AFF_MASK) + 1 {
+    with_lock(|_| f());
+}
+
+fn can_write() -> bool {
+    let owner = OWNER.load(Ordering::Acquire);
+    owner == 0 || owner == (arch::mpidr() & Mpidr::AFF_MASK) + 1
+}
+
+/// false — печать в обход застрявшей блокировки. Вызов службы экрана
+/// в этом случае получит BUSY.
+fn with_lock(f: impl FnOnce(bool)) {
+    if !can_write() {
         return;
     }
     if !LOCK_ENABLED.load(Ordering::Acquire) {
-        f();
+        f(true);
         return;
     }
     let saved = arch::irq_save();
@@ -535,7 +551,11 @@ fn locked(f: impl FnOnce()) {
         }
         core::hint::spin_loop();
     }
-    f();
+    // Пока мы ждали LOCK (вплоть до аварийного обхода), другое ЦП-ядро
+    // могло забрать консоль для отчёта о панике.
+    if can_write() {
+        f(locked);
+    }
     if locked {
         LOCK.store(false, Ordering::Release);
     }

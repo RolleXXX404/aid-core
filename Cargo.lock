@@ -95,6 +95,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-fbterm"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-diag",
+ "aid-sys",
+ "aid-term",
+]
+
+[[package]]
 name = "aid-fdt"
 version = "0.1.0"
 dependencies = [
@@ -150,6 +160,16 @@ dependencies = [
  "aid-sys",
  "aid-trace",
  "aidfs-client",
+]
+
+[[package]]
+name = "aid-kbd"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-term",
+ "aid-virtio",
+ "aid-virtq",
 ]
 
 [[package]]
@@ -375,7 +395,9 @@ dependencies = [
  "aid-abi",
  "aid-bootpkg",
  "aid-diag",
+ "aid-fbcon",
  "aid-hwgraph",
+ "aid-mutfuzz",
 ]
 
 [[package]]

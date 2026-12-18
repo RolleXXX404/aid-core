@@ -109,7 +109,7 @@ pub fn artifact_stem(level: IsaLevel, release: bool) -> String {
 }
 
 /// Программы загрузочного пакета: пакет cargo и имя записи в пакете.
-pub const PROGRAMS: [(&str, &str); 21] = [
+pub const PROGRAMS: [(&str, &str); 23] = [
     ("aid-init", "init"),
     ("aid-echo", "echo"),
     ("aid-probe", "probe"),
@@ -128,6 +128,8 @@ pub const PROGRAMS: [(&str, &str); 21] = [
     ("aid-vrng", "vrng"),
     ("aid-vnet", "vnet"),
     ("aid-vgpu", "vgpu"),
+    ("aid-kbd", "kbd"),
+    ("aid-fbterm", "fbterm"),
     ("aid-hog", "hog"),
     ("aid-mon", "mon"),
     ("aid-tty", "tty"),

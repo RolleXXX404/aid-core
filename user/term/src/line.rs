@@ -28,7 +28,7 @@
 //!
 //! Устройство недоверенное (Н5): без кучи, строка ограничена (фаззер `term-line`).
 
-use aid_abi::term::{LINE_MAX, is_control};
+use aid_abi::term::{LINE_MAX, is_control, key, session::Key};
 
 use crate::utf8::{Step, Utf8, width};
 
@@ -298,6 +298,50 @@ impl Line {
         let mut u = self.utf8;
         u.feed(b, |s| self.step(s, hist, &mut edits));
         self.utf8 = u;
+        edits
+    }
+
+    /// Дискретная клавиша. В ней нет префикса ESC или половины знака,
+    /// поэтому курсор и история работают без таймера байтового потока.
+    pub(crate) fn feed_key<H: Recall + ?Sized>(&mut self, k: Key, hist: &H) -> Edits {
+        let mut edits = Edits::default();
+        if self.done {
+            self.take();
+        }
+        let ch = match k.code {
+            key::CHAR => char::from_u32(k.ch).and_then(|c| {
+                if k.mods & key::CTRL != 0 {
+                    match c.to_ascii_lowercase() {
+                        'a'..='z' => char::from_u32(c.to_ascii_lowercase() as u32 - 0x60),
+                        _ => None,
+                    }
+                } else {
+                    (k.mods & key::ALT == 0 && !is_control(c)).then_some(c)
+                }
+            }),
+            key::ENTER => Some('\r'),
+            key::TAB => Some('\t'),
+            key::BACKSPACE => Some('\x7f'),
+            _ => None,
+        };
+        if let Some(ch) = ch {
+            self.step(Step::Char(ch), hist, &mut edits);
+        } else {
+            self.end_search(&mut edits);
+            if k.mods == 0 {
+                let nav = match k.code {
+                    key::UP if self.history => Nav::Up,
+                    key::DOWN if self.history => Nav::Down,
+                    key::LEFT if self.nav => Nav::Left,
+                    key::RIGHT if self.nav => Nav::Right,
+                    key::HOME if self.nav => Nav::Home,
+                    key::END if self.nav => Nav::End,
+                    key::DELETE if self.nav => Nav::Delete,
+                    _ => return edits,
+                };
+                self.navigate(nav, &mut edits);
+            }
+        }
         edits
     }
 

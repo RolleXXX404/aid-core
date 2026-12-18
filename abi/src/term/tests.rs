@@ -25,7 +25,16 @@ fn samples() -> Vec<Vec<u8>> {
     for m in [ToDriver::Output(b"ab\r\n"), ToDriver::Barrier] {
         v.push(enc(|o| m.encode(o)));
     }
-    for m in [FromDriver::Info(info), FromDriver::Input(b"x\x03"), FromDriver::Break, FromDriver::Klines(3), FromDriver::Barrier] {
+    for m in [
+        FromDriver::Info(info),
+        FromDriver::Info(Info { kind: device::SCREEN, flags: device::ANSI, ..info }),
+        FromDriver::Input(b"x\x03"),
+        FromDriver::Keys(k),
+        FromDriver::Keys(f1),
+        FromDriver::Break,
+        FromDriver::Klines(3),
+        FromDriver::Barrier,
+    ] {
         v.push(enc(|o| m.encode(o)));
     }
     let modes = [
@@ -87,6 +96,15 @@ fn known_key(code: u16) -> bool {
     matches!(code, 0..=14 | 0x101..=0x10c)
 }
 
+fn check_key(k: session::Key) {
+    assert!(known_key(k.code) && k.mods <= 7, "{k:?}");
+    if k.code == 0 {
+        assert!(char::from_u32(k.ch).is_some_and(|c| sane_text(c.encode_utf8(&mut [0; 4]), 4)), "{k:?}");
+    } else {
+        assert_eq!(k.ch, 0, "{k:?}");
+    }
+}
+
 /// Разобрать всеми разборщиками; каждое удачное — собирается в те же байты и проходит оракул.
 fn check_all(msg: &[u8]) {
     let same = |n: Option<usize>, b: &[u8; DATA_MAX]| n.is_some_and(|n| &b[..n] == msg);
@@ -101,11 +119,12 @@ fn check_all(msg: &[u8]) {
         assert!(same(m.encode(&mut b), &b), "FromDriver не собирается обратно: {m:?}");
         match m {
             device::FromDriver::Info(i) => {
-                assert!(matches!(i.kind, 1 | 2) && i.flags <= 15, "{i:?}");
+                assert!(matches!(i.kind, 1..=3) && i.flags <= 15, "{i:?}");
                 assert!(i.chunk == 0 || (256..=OUTPUT_MAX).contains(&usize::from(i.chunk)), "{i:?}");
             }
             device::FromDriver::Input(d) => assert!(!d.is_empty() && d.len() <= INPUT_MAX),
             device::FromDriver::Klines(n) => assert!(n > 0),
+            device::FromDriver::Keys(k) => check_key(k),
             _ => {}
         }
     }
@@ -137,15 +156,8 @@ fn check_all(msg: &[u8]) {
         assert!(same(m.encode(&mut b), &b), "FromServer не собирается обратно: {m:?}");
         match m {
             session::FromServer::Line(t) => assert!(sane_text(t, LINE_MAX), "{t:?}"),
-            session::FromServer::Key(k) => {
-                assert!(known_key(k.code) && k.mods <= 7, "{k:?}");
-                if k.code == 0 {
-                    assert!(char::from_u32(k.ch).is_some_and(|c| sane_text(c.encode_utf8(&mut [0; 4]), 4)), "{k:?}");
-                } else {
-                    assert_eq!(k.ch, 0, "{k:?}");
-                }
-            }
-            session::FromServer::Hello(h) => assert!(matches!(h.kind, 1 | 2) && h.caps <= 1, "{h:?}"),
+            session::FromServer::Key(k) => check_key(k),
+            session::FromServer::Hello(h) => assert!(matches!(h.kind, 1..=3) && h.caps <= 1, "{h:?}"),
             session::FromServer::Tab { cursor, text, .. } => {
                 assert!(sane_text(text, LINE_MAX) && text.is_char_boundary(usize::from(cursor)), "{cursor} {text:?}")
             }
@@ -376,7 +388,12 @@ fn parsing_is_strict() {
     assert!(device::parse_from_driver(&info(0, device::UART, 15, 256, 0), 0).is_ok());
     assert!(device::parse_from_driver(&info(0, device::VIRTIO, 0, 0, 0), 0).is_ok());
     assert_eq!(device::parse_from_driver(&info(1, device::UART, 0, 0, 0), 0), Err(Violation::Value));
-    assert_eq!(device::parse_from_driver(&info(0, 3, 0, 0, 0), 0), Err(Violation::Value));
+    assert_eq!(device::parse_from_driver(&info(0, 4, 0, 0, 0), 0), Err(Violation::Value));
+    for (code, mods, ch) in [(0, 0, 3), (0, 0, 0xd800), (1, 0, 65), (16, 0, 0), (1, 8, 0)] {
+        let mut b = keyb(code, mods, ch);
+        b[0] = device::KEYS;
+        assert_eq!(device::parse_from_driver(&b, 0), Err(Violation::Value));
+    }
     assert_eq!(device::parse_from_driver(&info(0, device::UART, 16, 0, 0), 0), Err(Violation::Value));
     // Кусок: 0 — без своего предела, иначе от `CHUNK_MIN` до `OUTPUT_MAX`.
     assert_eq!(device::parse_from_driver(&info(0, device::UART, 0, 255, 0), 0), Err(Violation::Value));

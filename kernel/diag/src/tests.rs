@@ -778,8 +778,8 @@ mod view_tests {
     #[test]
     fn kind_and_right_names_follow_the_abi() {
         use aid_abi::{obj, rights as r};
-        assert_eq!(view::KIND_NAMES.len(), usize::from(obj::DIAG) + 1);
-        for (kind, name) in [(obj::LOG, "Log"), (obj::PROCESS, "Process"), (obj::BOOT_PACKAGE, "BootPackage"), (obj::POOL, "Pool"), (obj::DIAG, "Diag")] {
+        assert_eq!(view::KIND_NAMES.len(), usize::from(obj::FRAMEBUFFER) + 1);
+        for (kind, name) in [(obj::LOG, "Log"), (obj::PROCESS, "Process"), (obj::BOOT_PACKAGE, "BootPackage"), (obj::POOL, "Pool"), (obj::DIAG, "Diag"), (obj::FRAMEBUFFER, "Framebuffer")] {
             assert_eq!(view::KIND_NAMES[usize::from(kind)], name);
         }
         assert_eq!(r::ALL, (1 << view::RIGHT_NAMES.len()) - 1);

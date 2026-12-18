@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Транспорт virtio 1.x MMIO для драйверов с одной активной командой на очередь.
+//! Транспорт virtio 1.x MMIO для одиночных команд и потока событий ввода.
 //! Раздельные кольца и буферы в отображении драйвера (64 КиБ). Каждая область
 //! лежит в пределах одной страницы при любой грануле. Физические адреса получаем
 //! по отдельности. См. VIRTIO 1.3, §§ 2.7, 3.1, 4.2 и ADR 041.
@@ -11,9 +11,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_abi::{Error, channel, obj, port, sys, vm};
 use aid_sys::{call1, exit, failed_with, new_handle, ok, start_info, syscall, syscall8, write};
+use aid_virtq::input;
 use aid_virtq::transfer::{N, PAGE, Transfer};
 
 const QUEUES: usize = 2;
+const _: () = assert!(input::N * 16 <= PAGE && input::N * input::BYTES <= PAGE);
 const QUEUE_BYTES: usize = 5 * PAGE;
 const _: () = assert!(QUEUES * QUEUE_BYTES <= vm::ALIGN as usize);
 const DESC: usize = 0;
@@ -171,6 +173,7 @@ pub struct Device {
     queues: [Queue; QUEUES],
     count: usize,
     features: u64,
+    input: bool,
 }
 
 impl Device {
@@ -245,10 +248,11 @@ impl Device {
         }
         for q in 0..self.count {
             self.w32(0x30, q as u64);
-            if self.r32(0x44) != 0 || self.r32(0x34) < N as u64 {
+            let size = if self.input && q == 0 { input::N } else { N };
+            if self.r32(0x44) != 0 || self.r32(0x34) < size as u64 {
                 self.fail("virtio — очередь недоступна");
             }
-            self.w32(0x38, N as u64);
+            self.w32(0x38, size as u64);
             let addr = |off| self.dma_address(q * QUEUE_BYTES + off);
             for (reg, off) in [(0x80, DESC), (0x90, AVAIL), (0xa0, USED)] {
                 let a = addr(off);
@@ -289,6 +293,84 @@ impl Device {
             }
         }
         self.fail("virtio — конфигурация непрерывно меняется")
+    }
+
+    /// Выбор записи virtio-input. Оба селектора пишутся даже для нулевого
+    /// значения. Чтение всей записи защищено ConfigGeneration.
+    pub fn input_config(&self, select: u8, subsel: u8, dst: &mut [u8]) {
+        for (off, v) in [(0x100, select), (0x101, subsel)] {
+            if !ok(syscall(sys::MMIO_WRITE, [self.mmio, off, 1, u64::from(v)])) {
+                self.fail("virtio-input — ошибка выбора конфигурации");
+            }
+        }
+        self.config(dst);
+    }
+
+    fn replenish(&self, events: &mut input::Events) {
+        let mut tail = None;
+        while let Some((id, slot, index)) = events.offer() {
+            let at = u64::from(id) * input::BYTES as u64;
+            self.descriptor(0, id, self.queues[0].output + at, input::BYTES, 2, 0);
+            self.mem.put16(AVAIL + 4 + 2 * slot, id);
+            tail = Some(index);
+        }
+        if let Some(index) = tail {
+            barrier();
+            self.mem.put16(AVAIL + 2, index);
+            barrier();
+            self.w32(0x50, 0);
+        }
+    }
+
+    /// Прерывания, закрытие каналов и снятие обратного давления ждём
+    /// на одном порту. События остаются в порядке used. Все номера группы
+    /// проверены до её передачи клиенту и повторной выдачи дескрипторов.
+    pub fn input_loop(
+        &mut self,
+        mut encode: impl FnMut(&[u8; input::BYTES], &mut [u8]) -> Option<usize>,
+    ) -> ! {
+        assert!(self.input);
+        let mut events = input::Events::default();
+        self.replenish(&mut events);
+        self.ready();
+        let mut batch = [[0; input::BYTES]; input::N];
+        loop {
+            let Ok(n) = events.count(self.mem.read16(USED + 2)) else {
+                self.fail("virtio-input — неверный индекс used")
+            };
+            if n == 0 {
+                self.wait(0);
+                continue;
+            }
+            barrier();
+            for buf in &mut batch[..n] {
+                let pos = USED + 4 + 8 * events.slot();
+                let Some(slot) = events.take(self.mem.read32(pos), self.mem.read32(pos + 4)) else {
+                    self.fail("virtio-input — неверный дескриптор события")
+                };
+                self.mem.copy_out(OUTPUT + slot * input::BYTES, buf);
+            }
+            self.replenish(&mut events);
+            for packet in &batch[..n] {
+                let mut out = [0; 32];
+                if let Some(len) = encode(packet, &mut out) {
+                    assert!(len <= out.len());
+                    loop {
+                        let r = syscall8(
+                            sys::CHANNEL_WRITE,
+                            [self.client, out.as_ptr() as u64, len as u64, 0, 0, 0, 0, 0],
+                        );
+                        if ok(r) {
+                            break;
+                        }
+                        if !failed_with(r, Error::WouldBlock) {
+                            stop(0);
+                        }
+                        self.wait(0);
+                    }
+                }
+            }
+        }
     }
 
     /// Объявить готовность после настройки специфических для устройства функций.
@@ -491,6 +573,7 @@ pub unsafe fn run(
         log: log.into(),
         count,
         features: 0,
+        input: id == input::ID,
         mem: Memory {
             base: vm::MAP_BASE as usize,
             len: vm::ALIGN as usize,

@@ -235,6 +235,12 @@ pub const CATALOG: &[Entry] = &[
         fix: "Проверить x2 и QUIET в CONSOLE_WRITE (проверки init console_lines_test, console_quiet_test), пробу перед вводом в user/uart (Dev::input) и Redraw::Kernel в aid_term::session.",
     },
     Entry {
+        code: "AID-TST-0022",
+        title: "не пройдена проверка экранного терминала",
+        why: "Сценарий Э5 сравнивает глифы на снимках QEMU с GNU Unifont после ввода с клавиатуры virtio-input и при панике ядра. Приглашение, вывод и строка состояния проверяются в кадре ramfb.",
+        fix: "Сверить target/aidctl/screen и target/aidctl/screen-panic с событиями запуска kbd, fbterm и shell. Проверить ширину экрана, раскладку и передачу экрана ядру при панике.",
+    },
+    Entry {
         code: "AID-TST-0021",
         title: "virtio-gpu не вывел контрольный кадр",
         why: "Снимок QEMU должен совпасть с кадром init попиксельно. Ошибка возможна и при успешных ответах устройства.",

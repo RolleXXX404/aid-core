@@ -124,11 +124,11 @@ pub enum Color {
 /// Состояние SGR.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sgr {
-    bold: bool,
-    underline: bool,
-    reverse: bool,
-    fg: Color,
-    bg: Color,
+    pub(crate) bold: bool,
+    pub(crate) underline: bool,
+    pub(crate) reverse: bool,
+    pub(crate) fg: Color,
+    pub(crate) bg: Color,
 }
 
 impl Sgr {
@@ -178,6 +178,18 @@ impl Sgr {
             _ => return None,
         }
         Some(1)
+    }
+
+    /// Все параметры разом: при ошибке старое состояние сохраняется.
+    pub(crate) fn updated(mut self, p: &[u16]) -> Option<Self> {
+        if p.is_empty() {
+            return Some(Self::NONE);
+        }
+        let mut i = 0;
+        while i < p.len() {
+            i += self.apply(p, i)?;
+        }
+        Some(self)
     }
 
     /// SGR, который ставит это состояние от умолчания.
@@ -699,14 +711,9 @@ impl Term {
     fn sgr(&mut self, p: &[u16], out: &mut impl Sink) -> bool {
         let zero = [0];
         let p = if p.is_empty() { &zero[..] } else { p };
-        let mut style = self.style;
-        let mut i = 0;
-        while i < p.len() {
-            match style.apply(p, i) {
-                Some(used) => i += used,
-                None => return false,
-            }
-        }
+        let Some(style) = self.style.updated(p) else {
+            return false;
+        };
         // Параметры меняют стиль, который уже должен стоять.
         self.paint(out);
         self.style = style;
@@ -729,22 +736,24 @@ impl Term {
         }
     }
 
-    /// CSI из списка — каноническая к устройству; `false` — не из списка (ничего не сделано).
-    fn csi(&mut self, private: bool, p: &[u16], fin: u8, out: &mut impl Sink) -> bool {
-        if !self.ansi {
-            return false;
-        }
-        let arg = |i: usize| p.get(i).copied().unwrap_or(0).max(1);
-        let mode = p.first().copied().unwrap_or(0);
-        match fin {
-            b'h' | b'l' if private && p == [25] => self.show(fin == b'h', out),
-            _ if private => return false,
-            b'm' => return self.sgr(p, out),
-            b'A' | b'B' | b'C' | b'D' if p.len() <= 1 => self.step(fin, arg(0), out),
-            b'G' if p.len() <= 1 => self.cha(arg(0) - 1, out),
-            b'H' | b'f' if p.len() <= 2 => self.cup(arg(0), arg(1), out),
-            b'K' | b'J' if p.len() <= 1 && mode <= 2 => self.erase(fin, mode, out),
-            _ => return false,
+    /// Выдать распознанную единицу. Драйвер экрана получает те же единицы,
+    /// но применяет их к клеткам без обратного кодирования.
+    fn apply(&mut self, unit: Unit<'_>, out: &mut impl Sink) -> bool {
+        match unit {
+            Unit::Text(c) => self.put(c, out),
+            Unit::CrLf => self.crlf(out),
+            Unit::Cr => self.cr(out),
+            Unit::Tab => self.tab(out),
+            Unit::Back => {
+                self.back(1, out);
+            }
+            _ if !self.ansi => return false,
+            Unit::Show(visible) => self.show(visible, out),
+            Unit::Sgr(p) => return self.sgr(p, out),
+            Unit::Move(dir, n) => self.step(dir, n, out),
+            Unit::Column(col) => self.cha(col, out),
+            Unit::Position(row, col) => self.cup(row, col, out),
+            Unit::Erase(fin, mode) => self.erase(fin, mode, out),
         }
         true
     }
@@ -761,70 +770,96 @@ impl Term {
         bad
     }
 
-    /// Первая единица готового вывода (`bytes` не пуст) — через модель: её длина и была ли она
-    /// канонической (не была — отброшена). Так драйвер порта собирает кусок по единице
-    /// (`port::Shield`).
+    /// Первая единица готового вывода — через модель: её длина и была ли она
+    /// канонической (не была — отброшена). Так драйвер порта собирает кусок по единице.
     pub fn replay_one(&mut self, bytes: &[u8], out: &mut impl Sink) -> (usize, bool) {
         if bytes.is_empty() {
             return (0, true);
         }
-        let n = unit_len(bytes);
-        (n, self.replay_unit(&bytes[..n], out))
+        let mut params = [0; PARAMS_MAX];
+        let (n, unit) = decode(bytes, &mut params);
+        (n, unit.is_some_and(|u| self.apply(u, out)))
+    }
+}
+
+/// Общий список разрешённых команд для фильтра, щита порта и экрана.
+pub(crate) enum Unit<'a> {
+    Text(char),
+    CrLf,
+    Cr,
+    Tab,
+    Back,
+    Show(bool),
+    Sgr(&'a [u16]),
+    Move(u8, u16),
+    Column(u16), // c 0
+    Position(u16, u16), // с 1
+    Erase(u8, u16),
+}
+
+impl<'a> Unit<'a> {
+    fn csi(private: bool, p: &'a [u16], fin: u8) -> Option<Self> {
+        let arg = |i: usize| p.get(i).copied().unwrap_or(0).max(1);
+        let mode = p.first().copied().unwrap_or(0);
+        Some(match fin {
+            b'h' | b'l' if private && p == [25] => Self::Show(fin == b'h'),
+            _ if private => return None,
+            b'm' => Self::Sgr(p),
+            b'A' | b'B' | b'C' | b'D' if p.len() <= 1 => Self::Move(fin, arg(0)),
+            b'G' if p.len() <= 1 => Self::Column(arg(0) - 1),
+            b'H' | b'f' if p.len() <= 2 => Self::Position(arg(0), arg(1)),
+            b'K' | b'J' if p.len() <= 1 && mode <= 2 => Self::Erase(fin, mode),
+            _ => return None,
+        })
     }
 
-    fn replay_unit(&mut self, unit: &[u8], out: &mut impl Sink) -> bool {
-        match unit {
-            b"\r\n" => self.crlf(out),
-            b"\r" => self.cr(out),
-            b"\t" => self.tab(out),
-            // Шаг назад, которому некуда (строка ядра уже вернула курсор в начало), — не мусор.
-            b"\x08" => {
-                self.back(1, out);
-            }
-            [0x1b, b'[', rest @ ..] => return self.replay_csi(rest, out),
+    fn parse(unit: &[u8], params: &'a mut [u16; PARAMS_MAX]) -> Option<Self> {
+        let rest = match unit {
+            b"\r\n" => return Some(Self::CrLf),
+            b"\r" => return Some(Self::Cr),
+            b"\t" => return Some(Self::Tab),
+            b"\x08" => return Some(Self::Back),
+            [0x1b, b'[', rest @ ..] => rest,
             _ => {
-                let mut chars = core::str::from_utf8(unit).unwrap_or("").chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c), None) if !is_control(c) && !dropped(c) => self.put(c, out),
-                    _ => return false,
-                }
+                let mut chars = core::str::from_utf8(unit).ok()?.chars();
+                let c = chars.next()?;
+                return (chars.next().is_none() && !is_control(c) && !dropped(c)).then_some(Self::Text(c));
             }
-        }
-        true
-    }
-
-    /// `[?] параметры завершающий` после `ESC [`.
-    fn replay_csi(&mut self, rest: &[u8], out: &mut impl Sink) -> bool {
-        let Some((&fin, body)) = rest.split_last() else {
-            return false;
         };
+        let (&fin, body) = rest.split_last()?;
         let (private, body) = match body.split_first() {
             Some((b'?', tail)) => (true, tail),
             _ => (false, body),
         };
-        let mut params = [0u16; PARAMS_MAX];
         let mut n = 0;
         if !body.is_empty() {
             for part in body.split(|&b| b == b';') {
                 let mut v = 0u32;
                 for &d in part {
                     if !d.is_ascii_digit() {
-                        return false;
+                        return None;
                     }
                     v = v * 10 + u32::from(d - b'0');
                     if v > u32::from(VALUE_MAX) {
-                        return false;
+                        return None;
                     }
                 }
-                let Some(slot) = params.get_mut(n) else {
-                    return false;
-                };
-                *slot = v as u16;
+                *params.get_mut(n)? = v as u16;
                 n += 1;
             }
         }
-        (0x40..=0x7e).contains(&fin) && self.csi(private, &params[..n], fin, out)
+        Self::csi(private, &params[..n], fin)
     }
+}
+
+/// Первая единица одного OUTPUT. Между сообщениями нет состояния разбора.
+/// Длина ненулевая на любом непустом входе, в том числе повреждённом.
+pub(crate) fn decode<'a>(bytes: &[u8], params: &'a mut [u16; PARAMS_MAX]) -> (usize, Option<Unit<'a>>) {
+    if bytes.is_empty() {
+        return (0, None);
+    }
+    let n = unit_len(bytes);
+    (n, Unit::parse(&bytes[..n], params))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1060,7 +1095,7 @@ impl Stream {
     /// Завершённая CSI: из списка — к устройству.
     fn dispatch(&mut self, t: &mut Term, fin: u8, out: &mut impl Sink) {
         let p = &self.params[..usize::from(self.n)];
-        if t.csi(self.private, p, fin, out) && self.private {
+        if Unit::csi(self.private, p, fin).is_some_and(|u| t.apply(u, out)) && self.private {
             // `?25h` или `?25l` — желание сеанса.
             self.hidden = fin == b'l';
         }

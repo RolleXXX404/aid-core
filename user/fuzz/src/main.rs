@@ -51,7 +51,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 72] = [
+const CALLS: [u64; 76] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -93,6 +93,10 @@ const CALLS: [u64; 72] = [
     sys::MEMOBJ_MARK_CLEAN,
     sys::MEMOBJ_FAIL,
     sys::MEMOBJ_DETACH,
+    sys::FB_CLAIM,
+    sys::FB_INFO,
+    sys::FB_PRESENT,
+    sys::FB_FILL,
     sys::POOL_CREATE,
     sys::POOL_INFO,
     sys::CHANNEL_CREATE,
@@ -194,7 +198,7 @@ static N_MADE: AtomicU64 = AtomicU64::new(0);
 static N_ODD: AtomicU64 = AtomicU64::new(0);
 static N_BUG: AtomicU64 = AtomicU64::new(0);
 /// Счёт по номерам вызовов (последняя ячейка — номера вне таблицы): всего и успешных.
-const PER_NR: usize = sys::MEMOBJ_DETACH as usize + 2;
+const PER_NR: usize = sys::FB_FILL as usize + 2;
 static PER_CALLS: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 static PER_OK: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 
@@ -398,6 +402,8 @@ fn primary(nr: u64) -> u16 {
         sys::MMIO_REGION | sys::PCI_HOST_INFO | sys::PCI_ATTACH => obj::MMIO,
         sys::TOPOLOGY_INFO => obj::TOPOLOGY,
         sys::SYSTEM_SNAPSHOT => obj::DIAG,
+        sys::FB_CLAIM => obj::DEVICES,
+        sys::FB_INFO | sys::FB_PRESENT | sys::FB_FILL => obj::FRAMEBUFFER,
         sys::LOG_READ => obj::LOG,
         sys::WATCHDOG_PET => obj::POWER,
         _ => 0,
@@ -668,6 +674,7 @@ fn keep(r: &mut Rng, nr: u64, a: &[u64; 8], ret: [u64; 4], buf: u64, strict: boo
         sys::ENDPOINT_CREATE => obj::ENDPOINT,
         sys::NOTIFY_CREATE => obj::NOTIFICATION,
         sys::MEMOBJ_CREATE | sys::MEMOBJ_PAGED => obj::MEMOBJ,
+        sys::FB_CLAIM => obj::FRAMEBUFFER,
         sys::POOL_CREATE => obj::POOL,
         sys::TIMER_CREATE => obj::TIMER,
         sys::RING_CREATE => obj::RING,
@@ -728,7 +735,7 @@ fn one_call(r: &mut Rng, buf: u64, strict: bool) {
     let nr = CALLS
         .get(i)
         .copied()
-        .unwrap_or(sys::MEMOBJ_DETACH + 1 + r.below(64));
+        .unwrap_or(sys::FB_FILL + 1 + r.below(64));
     let (a, info) = build_args(r, buf, nr);
     let ret = syscall8(nr | info, a);
     bump(&N_CALLS);

@@ -582,7 +582,7 @@ pub fn pools(w: &mut dyn Write, s: &Snapshot<'_>) -> fmt::Result {
 }
 
 /// Виды объектов по номерам `aid_abi::obj` — имена ABI.
-pub const KIND_NAMES: [&str; 26] = [
+pub const KIND_NAMES: [&str; 27] = [
     "?",
     "Log",
     "Clock",
@@ -609,6 +609,7 @@ pub const KIND_NAMES: [&str; 26] = [
     "Trace",
     "Pool",
     "Diag",
+    "Framebuffer",
 ];
 
 /// Права по битам `aid_abi::rights` — имена ABI.

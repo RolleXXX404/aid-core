@@ -1553,6 +1553,24 @@ impl Terminal {
         }
     }
 
+    /// Событие клавиатуры принадлежит только верхнему сеансу.
+    fn keyboard(&mut self, io: &mut impl Io, t: u8, k: session::Key) {
+        use aid_abi::term::key;
+        let Some(top) = self.top() else { return };
+        self.show();
+        if self.sess[top].keys {
+            let intr = k.code == key::CHAR && k.mods & key::CTRL != 0
+                && char::from_u32(k.ch).is_some_and(|c| c.eq_ignore_ascii_case(&'c'))
+                && self.sess[top].flags & session::INTR_AS_KEY == 0;
+            self.key(io, t, if intr { Event::Intr } else { Event::Key(k) });
+        } else {
+            self.rekey();
+            for e in self.line.feed_key(k, &self.hist[top]) {
+                self.edit(io, t, e);
+            }
+        }
+    }
+
     /// Ввод устройства (`INPUT`).
     fn input(&mut self, io: &mut impl Io, t: u8, bytes: &[u8], now: u64) {
         if self.depth == 0 {
@@ -1842,8 +1860,15 @@ impl Server {
             Err(v) => return Self::device_violation(io, x, t, v),
         };
         match parsed {
-            FromDriver::Info(i) => x.configure(io, t, i, &mut self.scratch),
-            FromDriver::Input(bytes) => x.input(io, t, bytes, now),
+            FromDriver::Info(i) => {
+                if x.info && x.kind != i.kind {
+                    x.reset_input(true);
+                }
+                x.configure(io, t, i, &mut self.scratch);
+            }
+            FromDriver::Keys(k) if x.kind == device::SCREEN => x.keyboard(io, t, k),
+            FromDriver::Input(bytes) if x.kind != device::SCREEN => x.input(io, t, bytes, now),
+            FromDriver::Input(_) | FromDriver::Keys(_) => return Self::device_violation(io, x, t, Violation::Op),
             FromDriver::Break => {
                 // SAK: при любом режиме читателя. Без сеанса обрывать нечего — повторы молчат.
                 if x.depth != 0 {
