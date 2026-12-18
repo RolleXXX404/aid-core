@@ -97,19 +97,26 @@ fn loan(t: &mut Checks, clock: u64, proc_h: u64, ctl: u64, core: u64) {
     STARTED.store(0, Ordering::Release);
     let (srv, own) = spawn_on(proc_h, ctl, 5, server, ep, core);
     let ready = wait_blocked(clock, srv);
-    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
-    let set = ok(configure(ctl, sc, 1024, 3 * MS, 50 * MS, PERIOD, core));
+    // Сначала сервер должен принять вызов. Под TCG пауза хоста может
+    // израсходовать 50 мс ещё у клиента, до первого шага сервера.
+    // Начинаем период после передачи контекста: сам клиент уже ждёт
+    // ответа, так что исчерпать установленный бюджет может только сервер.
+    let (caller, sc) = spawn_on(proc_h, ctl, 6, client, ep, core);
+    let borrowed = wait_until(clock, || STARTED.load(Ordering::Acquire) == 1)
+        && wait_blocked(clock, caller);
     let start = now(clock);
-    let caller = spawn_bound(proc_h, 6, sc, client, ep);
-    let exhausted = wait_until(clock, || {
-        STARTED.load(Ordering::Acquire) == 1 && throttles(sc).is_some_and(|n| n > 0)
-    });
+    let set = ok(configure(ctl, sc, 1024, 3 * MS, 50 * MS, PERIOD, core));
+    let exhausted = wait_until(clock, || throttles(sc).is_some_and(|n| n > 0));
     STOP.store(1, Ordering::Release);
     let unlimited = ok(configure(ctl, sc, 1024, 3 * MS, 0, 0, core));
     let done = finished_before_refill(clock, start, [caller, srv]);
     t.check(
+        "SchedCtx: сервер принял вызов и исчерпал бюджет ждущего клиента",
+        ready && borrowed && set && exhausted,
+    );
+    t.check(
         "SchedCtx: снятие лимита клиента возобновляет сервер до старого пополнения",
-        ready && set && exhausted && unlimited && done,
+        unlimited && done,
     );
     for h in [caller, srv, sc, own, ep] {
         close(h);
