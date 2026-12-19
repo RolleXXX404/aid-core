@@ -422,11 +422,14 @@ pub const SERVICE_SCREEN: Service = Service {
     console: None,
 };
 
-/// Та же проверка экрана. Шину обходит pcid, у клавиатуры свой домен DMA.
+/// Смена USB-клавиатуры в середине команды. Терминал и вторая оболочка
+/// живы до выключения, пару драйверов init запускает повторно без pcid.
 pub const SERVICE_USB_SCREEN: Service = Service {
+    absent: &["tty не ответил на PING", LOST_OUTPUT, SHELL_FAILURE],
     children: &[
-        ("pcid", "0"), ("usbkbd", "—"), ("fbterm", "—"),
+        ("tty", "—"), ("pcid", "0"), ("usbkbd", "95"), ("fbterm", "0"),
         ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
+        ("usbkbd", "—"), ("fbterm", "—"),
     ],
     ..SERVICE_SCREEN
 };
@@ -446,9 +449,11 @@ pub const SERVICE_THREE_TTY: Service = Service {
 };
 
 const SERVICE_USB_THREE_TTY: Service = Service {
+    absent: SERVICE_USB_SCREEN.absent,
     children: &[
-        ("pcid", "0"), ("uart", "—"), ("vcon", "—"), ("usbkbd", "—"), ("fbterm", "—"),
+        ("tty", "—"), ("pcid", "0"), ("uart", "—"), ("vcon", "—"), ("usbkbd", "95"), ("fbterm", "0"),
         ("shell", "—"), ("shell", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
+        ("usbkbd", "—"), ("fbterm", "—"),
     ],
     ..SERVICE_THREE_TTY
 };
@@ -1395,10 +1400,16 @@ fn check_service(spec: &Service, out: &Outcome, r: &mut Report) {
 
 /// Итог зелёного прогона службы — для отчёта.
 pub fn service_summary(spec: &Service) -> String {
-    if spec == &SERVICE_THREE_TTY || spec == &SERVICE_USB_THREE_TTY {
+    if spec == &SERVICE_USB_THREE_TTY {
+        return "UART, virtio-console и экран раздельны, после SAK и замены USB-клавиатуры команда дописана".into();
+    }
+    if spec == &SERVICE_THREE_TTY {
         return "UART, virtio-console и экран раздельны, SAK перезапустил только оболочку экрана".into();
     }
-    if spec == &SERVICE_SCREEN || spec == &SERVICE_USB_SCREEN {
+    if spec == &SERVICE_USB_SCREEN {
+        return "раскладки, журнал, KEYS и SAK проверены, команда дописана после замены USB-клавиатуры".into();
+    }
+    if spec == &SERVICE_SCREEN {
         return "экран, ввод EN и RU, журнал, KEYS и SAK проверены, выключение из второй оболочки".into();
     }
     format!(

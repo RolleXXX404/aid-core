@@ -241,6 +241,30 @@ pub fn exercise(
     m.expect("interrupt", |f| f.lines("hog: код 130") == 1)?;
     m.keys("z ctrl-alt-esc")?;
     m.expect("sak", |f| f.lines("оболочка AID") == 2 && f.panel(false))?;
+    if keyboard == crate::qemu::Keyboard::Usb {
+        // Второй порт уже занят к моменту отключения первого. Перезапуск
+        // пары не зависит от того, успел ли хост за паузу супервизора.
+        m.keys("e c h o spc u s b")?;
+        m.expect("before-unplug", |f| {
+            f.lines("aid> echo usb") == 1 && f.lines("оболочка AID") == 2
+        })?;
+        m.send("device_add usb-kbd,bus=xhci.0,port=2,id=nextkbd")?;
+        m.prompt()?;
+        m.send("device_del bootkbd")?;
+        m.prompt()?;
+        // На новом экране нет прежнего вывода. Незаконченная строка
+        // принадлежит tty и должна вернуться без повторного набора.
+        m.expect("replug", |f| {
+            f.panel(false)
+                && f.lines("оболочка AID") == 0
+                && f.lines("aid>") == 1
+                && f.lines("aid> echo usb") == 1
+        })?;
+        m.keys("p l u g ret")?;
+        m.expect("continued", |f| {
+            f.lines("usbplug") == 1 && f.lines("aid>") == 2
+        })?;
+    }
     m.keys("p o w e r o f f")?;
     m.send("sendkey ret 25")
 }

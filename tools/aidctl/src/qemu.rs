@@ -560,7 +560,7 @@ impl Machine {
         if self.keyboard == Some(Keyboard::Usb) {
             args.extend([
                 "-device", "nec-usb-xhci,id=xhci,msi=on,msix=off,intrs=1",
-                "-device", "usb-kbd,bus=xhci.0",
+                "-device", "usb-kbd,bus=xhci.0,port=1,id=bootkbd",
             ].map(String::from));
         }
         let append = if self.smmu && self.edu_pair {
@@ -1107,7 +1107,7 @@ mod tests {
         }.args(Path::new("/x/aid.img")).join(" ");
         assert!(usb.contains("iommu=smmuv3"));
         assert!(usb.contains("-device nec-usb-xhci,id=xhci,msi=on,msix=off,intrs=1"));
-        assert!(usb.contains("-device usb-kbd,bus=xhci.0"));
+        assert!(usb.contains("-device usb-kbd,bus=xhci.0,port=1,id=bootkbd"));
         assert!(!usb.contains("virtio-keyboard"));
     }
 }
