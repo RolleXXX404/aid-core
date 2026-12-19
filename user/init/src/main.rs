@@ -8628,19 +8628,77 @@ fn bridge_filter_test(t: &mut Checks, keep: u64) {
     );
 }
 
-/// Сервис шины PCI (12.6, ADR 035): init берёт мост PCIe и отдаёт его pcid. Тот назначает
-/// функциям BAR и регистрирует их (`PCI_ATTACH`) — они появляются в списке устройств. Дальше
-/// конфигурацию зарегистрированной функции сервис не пишет, а биты «память» и «DMA» не
-/// ставит никому. Нет моста — пропуск.
-fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: u64) {
-    let host = (0..64)
+fn pci_host(devs: u64) -> Option<u64> {
+    (0..64)
         .map_while(|i| {
             let r = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
             ok(r).then_some((i, r[1]))
         })
         .find(|&(_, kind)| kind == aid_abi::device::PCI_HOST)
-        .map(|(i, _)| i);
-    let Some(hi) = host else {
+        .map(|(i, _)| i)
+}
+
+/// Передаёт мост pcid. Ровно один обход до запуска драйверов PCI.
+/// Запрос отказа при первой регистрации посылается только в проверке ADR 041.
+fn scan_pci(
+    log: u64,
+    clock: u64,
+    pkg: u64,
+    mmio: u64,
+    fault: bool,
+    funcs: &mut [(u32, u32, u32); 16],
+) -> Option<usize> {
+    let [0, a, b, _] = call1(sys::CHANNEL_CREATE, 0) else {
+        close(mmio);
+        return None;
+    };
+    if fault && !ok(ch_write(a, b"attach-fault", &[])) {
+        for h in [mmio, a, b] {
+            close(h);
+        }
+        return None;
+    }
+    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
+    let [0, process, thread, _] = spawn(pkg, "pcid", &[child_log as u32, mmio as u32, b as u32], 0) else {
+        for h in [child_log, mmio, a, b] {
+            close(h);
+        }
+        return None;
+    };
+    let mut n = 0;
+    let deadline = now(clock).saturating_add(DRIVER_READY_NS);
+    let ended = loop {
+        let mut buf = [0u8; 12];
+        let left = deadline.saturating_sub(now(clock));
+        if left == 0 || !matches!(tt_recv(clock, a, &mut buf, &mut [], left), Got::Msg(12)) {
+            break false;
+        }
+        let word = |i: usize| u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+        if word(0) == u32::MAX {
+            break word(4) as usize == n;
+        }
+        let Some(slot) = funcs.get_mut(n) else {
+            break false;
+        };
+        *slot = (word(0), word(4), word(8));
+        n += 1;
+    };
+    close(a);
+    if !ended {
+        syscall(sys::PROCESS_TERMINATE, [process, aid_abi::exit::UNRESPONSIVE as u64, 0, 0]);
+    }
+    let code = process_code(clock, process, thread);
+    close(thread);
+    close(process);
+    (ended && code == Some(0)).then_some(n)
+}
+
+/// Сервис шины PCI (12.6, ADR 035): init берёт мост PCIe и отдаёт его pcid. Тот назначает
+/// функциям BAR и регистрирует их (`PCI_ATTACH`) — они появляются в списке устройств. Дальше
+/// конфигурацию зарегистрированной функции сервис не пишет, а биты «память» и «DMA» не
+/// ставит никому. Нет моста — пропуск.
+fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: u64) {
+    let Some(hi) = pci_host(devs) else {
         write(log, "шина PCI: моста нет — пропуск");
         return;
     };
@@ -8653,40 +8711,13 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
     // прав); сервису уходит сама capability.
     let keep = new_handle(dup(mmio, rights::READ | rights::WRITE | rights::MANAGE));
     close(irq);
-    let [_, a, b, _] = call1(sys::CHANNEL_CREATE, 0);
-    // Проверка отката (ADR 041): первая регистрация отказывает по заказу — сервис шины
-    // возвращает BAR и окно и регистрирует функцию заново.
-    ch_write(a, b"attach-fault", &[]);
-    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
-    let r = spawn(pkg, "pcid", &[child_log as u32, mmio as u32, b as u32], 0);
-    if !ok(r) {
-        for h in [child_log, mmio, b] {
-            close(h);
-        }
-    }
     let mut funcs = [(0u32, 0u32, 0u32); 16];
-    let (mut n, mut ended) = (0, false);
-    while ok(r) {
-        let mut buf = [0u8; 12];
-        let [st, len, _, _] = ch_read(a, &mut buf, &mut [], channel::WAIT);
-        if st != 0 || len != 12 {
-            break;
-        }
-        let word = |i: usize| u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
-        if word(0) == u32::MAX {
-            ended = word(4) as usize == n;
-            break;
-        }
-        if n < funcs.len() {
-            funcs[n] = (word(0), word(4), word(8));
-            n += 1;
-        }
-    }
-    let exited = ok(r) && process_code(clock, r[1], r[2]) == Some(0);
-    t.check(
-        "pcid обошёл шину, отчитался и вышел (код 0)",
-        ended && exited,
-    );
+    let count = scan_pci(log, clock, pkg, mmio, true, &mut funcs);
+    t.check("pcid обошёл шину, отчитался и вышел (код 0)", count.is_some());
+    let Some(n) = count else {
+        close(keep);
+        return;
+    };
     let listed = funcs[..n].iter().all(|&(i, _, ids)| {
         let w = ipc_raw(sys::DEVICE_INFO, devs, [u64::from(i), 0, 0, 0, 0, 0, 0]);
         w.status == 0 && w.w[0] == aid_abi::device::PCI && w.w[3] >> 32 == u64::from(ids)
@@ -8773,7 +8804,6 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
         );
     }
     close(keep);
-    close(a);
     let mut buf = [0u8; 20];
     write_parts(
         log,
@@ -9295,6 +9325,9 @@ const SAK_MIN_NS: u64 = 1_000_000_000;
 const SVC_TTY: u64 = 0;
 const SVC_CONTROL: u64 = 1;
 const SVC_SEATS: u64 = 2;
+// Отказ DMA может остаться в очереди порта после выхода драйвера.
+// Младшие биты ключа несут дескриптор домена с его поколением.
+const SVC_DMA: u64 = 1 << 63;
 
 const fn svc_driver(t: usize) -> u64 {
     SVC_SEATS + 2 * t as u64
@@ -9387,6 +9420,7 @@ struct Seat {
     /// с одним ключом. Пара fbterm — процесс и поток.
     frame: Option<(u64, u64)>,
     keyboard: Option<u64>,
+    dma_key: Option<u64>,
     /// Когда драйвер запущен: проживший `SERVICE_STABLE_NS` — не сбой подряд.
     since: u64,
     /// Память очередей драйвера, вышедшего без подтверждённого сброса устройства: держится,
@@ -9404,6 +9438,9 @@ struct Seat {
     shell: Option<(u64, u64, u64)>,
     /// Оболочка вышла, а `tty` о закрытом корне ещё не сообщил: ждать не дольше этого срока.
     drained_by: u64,
+    /// Оболочка потеряла канал раньше, чем tty сообщил причину обрыва.
+    /// До SAK, HUNG_UP или drained_by отложена только оценка выхода.
+    disconnect_at: Option<u64>,
     /// Дерево оболочки завершает init (SAK, закрытый корень): её выход — не сбой.
     hung: bool,
     /// Когда был последний SAK (частота — `SAK_MIN_NS`).
@@ -9424,6 +9461,7 @@ impl Seat {
             drv: None,
             frame: None,
             keyboard: None,
+            dma_key: None,
             since: 0,
             stale: 0,
             wired: false,
@@ -9431,6 +9469,7 @@ impl Seat {
             opened: false,
             shell: None,
             drained_by: 0,
+            disconnect_at: None,
             hung: false,
             sak_at: 0,
             drv_at: 0,
@@ -9707,6 +9746,7 @@ impl Service {
         let mut d = [0u8; 20];
         write_parts(self.log, &["init: SAK на терминале ", decimal(t as u64, &mut d), " — дерево сеанса завершается, новая оболочка"]);
         seat.opened = false;
+        seat.disconnect_at = None;
         if let Some((_, _, pool)) = seat.shell {
             hang_up(pool);
             seat.hung = true;
@@ -9734,6 +9774,7 @@ impl Service {
         }
         self.close_frame(seat);
         let Some(drv) = seat.drv.take() else { return };
+        seat.dma_key = None;
         let code = process_code(self.clock, drv.process, drv.thread);
         if reset_exit(code) {
             free_queues(drv.memory, true);
@@ -9749,6 +9790,11 @@ impl Service {
         }
         self.fail(seat.drv_retry, "драйвер консоли вышел");
         backoff(&mut seat.drv_at, &mut seat.drv_retry, t);
+    }
+
+    fn failed_shell(&self, seat: &mut Seat, at: u64) {
+        self.fail(seat.sh_retry, "оболочка завершилась сбоем");
+        backoff(&mut seat.sh_at, &mut seat.sh_retry, at);
     }
 
     /// Оболочка вышла: корневой сеанс — заново; после её сбоя — с паузой.
@@ -9771,9 +9817,12 @@ impl Service {
             // Её завершил init (SAK, закрытый корень): срок следующей уже назначен.
         } else if code == Some(0) {
             (seat.sh_at, seat.sh_retry) = (t, SERVICE_RETRY_NS.0);
+        } else if code == Some(2) && seat.opened {
+            // При SAK tty сначала закрывает каналы. Если оболочка уже
+            // вышла на этом закрытии, сообщение SAK ещё может быть в пути.
+            seat.disconnect_at = Some(t);
         } else {
-            self.fail(seat.sh_retry, "оболочка завершилась сбоем");
-            backoff(&mut seat.sh_at, &mut seat.sh_retry, t);
+            self.failed_shell(seat, t);
         }
     }
 
@@ -9841,6 +9890,13 @@ impl Service {
                 if seat.wants_driver() && t0 >= seat.drv_at {
                     self.bring_up(tty, t, seat, others);
                 }
+                if let Some(at) = seat.disconnect_at
+                    && (!seat.opened || t0 >= seat.drained_by)
+                {
+                    // Обрыв без SAK. Паузу отсчитываем от выхода оболочки.
+                    seat.disconnect_at = None;
+                    self.failed_shell(seat, at);
+                }
                 if seat.wants_session() && t0 >= seat.session_at() {
                     self.open_session(tty, t, seat);
                 }
@@ -9862,7 +9918,7 @@ impl Service {
                 }
             }
             let wait = if wake == u64::MAX { 0 } else { wake.saturating_sub(now(self.clock)).max(1) };
-            let (st, key, ..) = port_wait_pet(self.port, self.clock, wait);
+            let (st, key, signals, ..) = port_wait_pet(self.port, self.clock, wait);
             if st != 0 {
                 continue;
             }
@@ -9871,6 +9927,11 @@ impl Service {
                 SVC_CONTROL => {
                     if !self.control(tty, seats, &mut live) {
                         return;
+                    }
+                }
+                k if k & SVC_DMA != 0 => {
+                    if signals & port::DMA_FAULT != 0 {
+                        self.dma_fault(seats, k);
                     }
                 }
                 k if k >= SVC_SEATS => {
@@ -9964,12 +10025,19 @@ fn service_mode(info: &aid_abi::StartInfo, log: u64, clock: u64, topo: u64) -> !
     let mut retry = SERVICE_RETRY_NS.0;
     // `aid.tty.stall=1` — первый `tty` не отвечает на `PING` (кейс `service-tty-stall`).
     let mut stall = has_arg("aid.tty.stall=1");
+    let mut scan_usb = has_arg("aid.kbd=usb");
     loop {
         pet();
         let started = now(clock);
         match s.start_tty(core::mem::take(&mut stall)) {
             Some(tty) => {
                 let (mut seats, n) = terminals(log);
+                if core::mem::take(&mut scan_usb)
+                    && seats[..n].iter().any(|seat| seat.name == "screen")
+                    && !s.scan_usb_bus()
+                {
+                    write(log, "init: не удалось обойти PCI для USB-клавиатуры");
+                }
                 s.serve(&tty, &mut seats[..n], tick_ns);
                 s.leave(tty, &mut seats[..n]);
                 if now(clock).saturating_sub(started) >= SERVICE_STABLE_NS {
@@ -10305,7 +10373,7 @@ fn claim_virtio_from(devs: u64, id: u64, ids: &mut core::ops::Range<u64>) -> Opt
     None
 }
 
-/// Драйверу нужны память очередей и DMA (virtio); `uart` обходится регистрами и прерыванием.
+/// Драйверу нужны память очередей и DMA (virtio или xHCI); `uart` обходится регистрами и прерыванием.
 fn needs_queues(name: &str) -> bool {
     name != "uart"
 }
@@ -10322,7 +10390,15 @@ fn start_driver(
     dev: (u64, u64),
     supervisor: u64,
 ) -> Option<Driver> {
-    start_driver_with(log, clock, dma, pkg, name, dev, supervisor, &CHILD_QUOTA)
+    start_driver_with(
+        log, clock, DriverDma::Trusted(dma), pkg, name, dev, supervisor, &CHILD_QUOTA,
+    )
+}
+
+enum DriverDma {
+    Trusted(u64),
+    /// За SMMU очередь закреплена доменом. Право MAP остаётся у init.
+    Domain(u64),
 }
 
 /// `start_driver` с квотами пула драйвера `quota`.
@@ -10330,7 +10406,7 @@ fn start_driver(
 fn start_driver_with(
     log: u64,
     clock: u64,
-    dma: u64,
+    dma: DriverDma,
     pkg: u64,
     name: &str,
     (mmio, irq): (u64, u64),
@@ -10360,19 +10436,31 @@ fn start_driver_with(
     }
     let (process, thread) = (r[1], r[2]);
     let mut gifts = [mmio as u32, irq as u32, cli_b as u32, 0, 0];
+    let rw = vm::PROT_READ | vm::PROT_WRITE;
     let n = if queues {
-        gifts[2] = new_handle(dup(dma, rights::MANAGE | rights::TRANSFER)) as u32;
-        gifts[3] = new_handle(dup(
-            memory,
-            rights::MAP | rights::READ | rights::WRITE | rights::TRANSFER,
-        )) as u32;
+        match dma {
+            DriverDma::Trusted(h) => {
+                gifts[2] = new_handle(dup(h, rights::MANAGE | rights::TRANSFER)) as u32;
+                gifts[3] = new_handle(dup(
+                    memory,
+                    rights::MAP | rights::READ | rights::WRITE | rights::TRANSFER,
+                )) as u32;
+            }
+            DriverDma::Domain(h) => {
+                if ok(syscall8(sys::DMA_MAP, [h, memory, aid_usb::xhci::IOVA, 0, size, rw, 0, 0])) {
+                    gifts[2] = new_handle(dup(h, rights::INSPECT | rights::TRANSFER)) as u32;
+                    gifts[3] = new_handle(dup(clock, rights::READ | rights::TRANSFER)) as u32;
+                } else {
+                    gifts[2] = 0;
+                }
+            }
+        }
         gifts[4] = cli_b as u32;
         5
     } else {
         3
     };
     let gifts = &gifts[..n];
-    let rw = vm::PROT_READ | vm::PROT_WRITE;
     if gifts.contains(&0)
         || (supervisor != 0 && !ok(syscall(sys::EXCEPTION_SET, [process, supervisor, 0, 0])))
         || (queues && !ok(aspace_map(process, memory, vm::MAP_BASE, 0, size, rw)))
@@ -10395,6 +10483,14 @@ fn start_driver_with(
         close(thread);
         return None;
     }
+    // С доменом объект удерживают адресное пространство и отображение
+    // DMA. Ядро освобождает его после подтверждения от SMMU.
+    let memory = if matches!(dma, DriverDma::Domain(_)) {
+        close(memory);
+        0
+    } else {
+        memory
+    };
     // `ready` — со сроком (S5): зависший драйвер не держит супервизора вечно; сдавшись,
     // супервизор держит память очередей (сброс не подтверждён — `free_queues`).
     let mut buf = [0u8; 16];
@@ -10408,6 +10504,10 @@ fn start_driver_with(
         sleep_ns(clock, 1_000_000);
     };
     if st != 0 || &buf[..len as usize] != b"ready" {
+        if matches!(dma, DriverDma::Domain(_)) && st as i64 != Error::PeerClosed.status() {
+            syscall(sys::PROCESS_TERMINATE, [process, aid_abi::exit::UNRESPONSIVE as u64, 0, 0]);
+            process_code(clock, process, thread);
+        }
         // Инициализация тоже может закончиться подтверждённым сбросом. До выхода
         // процесса (или в случае reset-failed) право на память остаётся у супервизора.
         if queues && st as i64 == Error::PeerClosed.status() {
@@ -11967,7 +12067,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     dma_domain_test(&mut t, log, clock, proc_h, devs_h);
     shared_sid_test(&mut t, log, devs_h);
     tty_test(&mut t, log, clock, pkg_h, power, devs_h);
-    if has_arg("aid.kbd_test=1") {
+    if has_arg("aid.kbd_test=1") || has_arg("aid.kbd_test=no-smmu") {
         let s = Service::new(&info, log, clock, topo);
         s.screen_test(&mut t);
         close(s.port);

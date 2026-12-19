@@ -159,6 +159,7 @@ dependencies = [
  "aid-launch",
  "aid-sys",
  "aid-trace",
+ "aid-usb",
  "aidfs-client",
 ]
 
@@ -325,6 +326,23 @@ dependencies = [
  "aid-abi",
  "aid-sys",
  "aid-term",
+]
+
+[[package]]
+name = "aid-usb"
+version = "0.1.0"
+dependencies = [
+ "aid-mutfuzz",
+]
+
+[[package]]
+name = "aid-usbkbd"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+ "aid-term",
+ "aid-usb",
 ]
 
 [[package]]

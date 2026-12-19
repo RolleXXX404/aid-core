@@ -7,7 +7,7 @@ use aid_hwgraph::IsaLevel;
 
 use crate::json::Json;
 use crate::kbuild;
-use crate::qemu::{self, Event, Machine, Outcome, Step};
+use crate::qemu::{self, Event, Keyboard, Machine, Outcome, Step};
 use crate::report::Report;
 use crate::symbolize::{self, parse_hex};
 
@@ -147,6 +147,8 @@ pub const SERVICE_INTR: Service = Service {
     console: None,
 };
 
+const SHELL_FAILURE: &str = "оболочка завершилась сбоем";
+
 /// SAK (концепт TTY 3.6; Э3, ADR 062): BREAK линии (мультиплексор QEMU, `C-a b`) при программе,
 /// которая Ctrl+C не слушает, — `tty` обрывает стек терминала, init завершает дерево сеанса
 /// (оболочку и `hog`, код 129) и запускает новую оболочку; она выключает систему. Оболочка на
@@ -158,7 +160,7 @@ pub const SERVICE_SAK: Service = Service {
         Step::shell("poweroff\n"),
     ],
     markers: &["init: SAK на терминале 0", "система: poweroff"],
-    absent: &[LOST_OUTPUT],
+    absent: &[LOST_OUTPUT, SHELL_FAILURE],
     power: &["off"],
     power_by: "shell",
     children: &[("shell", "2|129 by init"), ("hog", "129 by init"), ("shell", "power")],
@@ -412,7 +414,7 @@ pub const SERVICE_MON: Service = Service {
 pub const SERVICE_SCREEN: Service = Service {
     steps: &[],
     markers: &["init: SAK на терминале 0"],
-    absent: &["драйвер консоли вышел", "tty не ответил на PING"],
+    absent: &["драйвер консоли вышел", "tty не ответил на PING", SHELL_FAILURE],
     power: &["off"],
     power_by: "shell",
     children: &[("kbd", "—"), ("fbterm", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power")],
@@ -420,18 +422,35 @@ pub const SERVICE_SCREEN: Service = Service {
     console: None,
 };
 
+/// Та же проверка экрана. Шину обходит pcid, у клавиатуры свой домен DMA.
+pub const SERVICE_USB_SCREEN: Service = Service {
+    children: &[
+        ("pcid", "0"), ("usbkbd", "—"), ("fbterm", "—"),
+        ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
+    ],
+    ..SERVICE_SCREEN
+};
+
 /// Ввод идёт на все три терминала. SAK с клавиатуры обрывает только
 /// третью оболочку. Первые две живут вплоть до выключения с экрана.
 pub const SERVICE_THREE_TTY: Service = Service {
     steps: &[Step::shell("echo один\n")],
     markers: &["init: SAK на терминале 2"],
-    absent: &["драйвер консоли вышел", "tty не ответил на PING", LOST_OUTPUT],
+    absent: &["драйвер консоли вышел", "tty не ответил на PING", LOST_OUTPUT, SHELL_FAILURE],
     children: &[
         ("uart", "—"), ("vcon", "—"), ("kbd", "—"), ("fbterm", "—"),
         ("shell", "—"), ("shell", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
     ],
     console: Some(Console { input: "echo два\n", own: &["два"], other: &["один"] }),
     ..SERVICE_SCREEN
+};
+
+const SERVICE_USB_THREE_TTY: Service = Service {
+    children: &[
+        ("pcid", "0"), ("uart", "—"), ("vcon", "—"), ("usbkbd", "—"), ("fbterm", "—"),
+        ("shell", "—"), ("shell", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
+    ],
+    ..SERVICE_THREE_TTY
 };
 
 impl Expected {
@@ -451,10 +470,16 @@ impl Expected {
     /// Одни и те же устройства для одиночного запуска и кейса матрицы. Если файл
     /// создать не удалось, проверка не должна молча пропасть (S10).
     pub fn setup_virtio(self, root: &Path, machine: &mut Machine, uefi: bool) -> bool {
-        let (input, disk) = if machine.keyboard && self != Expected::Clean {
+        if machine.keyboard == Some(Keyboard::Usb) {
+            machine.append.push_str(" aid.kbd=usb");
+        }
+        let (input, disk) = if machine.keyboard.is_some() && self != Expected::Clean {
             let panic = self == Expected::Panic;
             let name = match self {
+                Expected::Panic if machine.keyboard == Some(Keyboard::Usb) => "screen-usb-panic",
                 Expected::Panic => "screen-panic",
+                Expected::Service(s) if s == &SERVICE_USB_THREE_TTY => "screen-usb-three",
+                Expected::Service(s) if s == &SERVICE_USB_SCREEN => "screen-usb",
                 Expected::Service(s) if s == &SERVICE_THREE_TTY => "screen-three",
                 _ => "screen",
             };
@@ -881,7 +906,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     }
     if opts.service {
         machine.append = format!("{} aid.init=service", machine.append).trim().to_string();
-        if !machine.keyboard {
+        if machine.keyboard.is_none() {
             machine.serial_steps = SERVICE.steps;
         }
     }
@@ -891,13 +916,14 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         machine.screenshots = Some(qr_screens(&qr_dir));
     }
     machine.initrd = Some(built.package.clone());
-    let expected = if machine.keyboard && opts.selftest.as_deref() == Some("fbpanic") {
+    let usb = machine.keyboard == Some(Keyboard::Usb);
+    let expected = if machine.keyboard.is_some() && opts.selftest.as_deref() == Some("fbpanic") {
         Expected::Panic
-    } else if machine.keyboard && machine.append.split_whitespace().any(|s| s == "aid.tty=uart,vcon,screen") {
+    } else if machine.keyboard.is_some() && machine.append.split_whitespace().any(|s| s == "aid.tty=uart,vcon,screen") {
         machine.serial_steps = SERVICE_THREE_TTY.steps;
-        Expected::Service(&SERVICE_THREE_TTY)
-    } else if machine.keyboard {
-        Expected::Service(&SERVICE_SCREEN)
+        Expected::Service(if usb { &SERVICE_USB_THREE_TTY } else { &SERVICE_THREE_TTY })
+    } else if machine.keyboard.is_some() {
+        Expected::Service(if usb { &SERVICE_USB_SCREEN } else { &SERVICE_SCREEN })
     } else if opts.service {
         Expected::Service(&SERVICE)
     } else {
@@ -1369,10 +1395,10 @@ fn check_service(spec: &Service, out: &Outcome, r: &mut Report) {
 
 /// Итог зелёного прогона службы — для отчёта.
 pub fn service_summary(spec: &Service) -> String {
-    if spec == &SERVICE_THREE_TTY {
+    if spec == &SERVICE_THREE_TTY || spec == &SERVICE_USB_THREE_TTY {
         return "UART, virtio-console и экран раздельны, SAK перезапустил только оболочку экрана".into();
     }
-    if spec == &SERVICE_SCREEN {
+    if spec == &SERVICE_SCREEN || spec == &SERVICE_USB_SCREEN {
         return "экран, ввод EN и RU, журнал, KEYS и SAK проверены, выключение из второй оболочки".into();
     }
     format!(
@@ -2142,6 +2168,13 @@ mod tests {
         };
         // Оболочка вышла сама на обрыве сеанса (2) или её завершил init (129) — оба верны.
         assert_eq!(check(&lines("@aid:proc-exit pid=3 code=2 closed=9 leaked_pages=0")), Vec::<Problem>::new());
+        // PROCESS_INFO может сообщить о выходе раньше сообщения SAK от tty.
+        let mut early = lines("@aid:proc-exit pid=3 code=2 closed=9 leaked_pages=0");
+        let exit = early.remove(8);
+        early.insert(6, exit);
+        assert!(check(&early).is_empty());
+        early.insert(7, "[init] init: оболочка завершилась сбоем — повтор с паузой".into());
+        assert_eq!(check(&early).len(), 1);
         let mut killed = lines("@aid:proc-terminate pid=3 by=0 code=129 pool=4");
         killed.insert(9, "@aid:proc-exit pid=3 code=129 closed=9 leaked_pages=0".to_string());
         assert_eq!(check(&killed), Vec::<Problem>::new());

@@ -60,7 +60,16 @@ impl Keyboard {
         if ty == EV_SYN && code == SYN_DROPPED {
             self.held = 0;
         }
-        if ty != EV_KEY || code >= 128 {
+        if ty != EV_KEY {
+            return None;
+        }
+        self.press(code, action)
+    }
+
+    /// Общее состояние модификаторов и раскладки для virtio-input и USB HID.
+    /// Код физической клавиши по EV_KEY, 0 — отпускание, 1 — нажатие, 2 — повтор.
+    pub fn press(&mut self, code: u16, action: u32) -> Option<Press> {
+        if code >= 128 {
             return None;
         }
         let bit = 1u128 << code;

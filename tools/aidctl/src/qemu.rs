@@ -35,6 +35,13 @@ pub fn cpu_models() -> Option<Vec<String>> {
     (!models.is_empty()).then_some(models)
 }
 
+/// Устройство ввода экранного терминала.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keyboard {
+    Virtio,
+    Usb,
+}
+
 /// Параметры машины.
 #[derive(Clone, Debug)]
 pub struct Machine {
@@ -66,7 +73,7 @@ pub struct Machine {
     /// Двумерный вывод virtio-gpu.
     pub gpu: bool,
     /// Сценарий Э5. Монитор проверяет экран и посылает нажатия клавиш.
-    pub keyboard: bool,
+    pub keyboard: Option<Keyboard>,
     /// Путь UEFI (раздел 5.1): прошивка EDK2 и каталог ESP с `aid-boot` — вместо `-kernel`.
     pub uefi: Option<Uefi>,
     /// SMMUv3 (`iommu=smmuv3`, переводит только PCIe) и устройство `edu` на PCIe — для
@@ -355,7 +362,7 @@ impl Default for Machine {
             rng: false,
             net_pair: false,
             gpu: false,
-            keyboard: false,
+            keyboard: None,
             uefi: None,
             smmu: false,
             edu_pair: false,
@@ -519,10 +526,10 @@ impl Machine {
         if self.gpu {
             args.extend(["-device", "virtio-gpu-device"].map(String::from));
         }
-        if self.keyboard {
+        if self.keyboard == Some(Keyboard::Virtio) {
             args.extend(["-device", "virtio-keyboard-device"].map(String::from));
         }
-        if self.console.is_some() || self.disk.is_some() || self.rng || self.net_pair || self.gpu || self.keyboard {
+        if self.console.is_some() || self.disk.is_some() || self.rng || self.net_pair || self.gpu || self.keyboard == Some(Keyboard::Virtio) {
             // Устройства virtio-mmio — только virtio 1.x (драйверы не знают устаревший интерфейс).
             args.push("-global".into());
             args.push("virtio-mmio.force-legacy=false".into());
@@ -548,6 +555,13 @@ impl Machine {
             // фильтр конфигурации не даёт переписать его шины и окна (ADR 042, MDI-04).
             args.push("-device".into());
             args.push("pcie-root-port,id=rp0,chassis=1,addr=6.0".into());
+        }
+        // После edu, чтобы проверка возврата первого BAR сравнивала его с началом окна.
+        if self.keyboard == Some(Keyboard::Usb) {
+            args.extend([
+                "-device", "nec-usb-xhci,id=xhci,msi=on,msix=off,intrs=1",
+                "-device", "usb-kbd,bus=xhci.0",
+            ].map(String::from));
         }
         let append = if self.smmu && self.edu_pair {
             format!("{} aid.pci_rid_mask=0xfff8", self.append)
@@ -830,13 +844,15 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
                 let input = feeder.on_line(&line, &events);
                 out.events.extend(events);
                 if let Some(s) = &machine.screenshots {
-                    if machine.keyboard {
+                    if let Some(keyboard_kind) = machine.keyboard {
                         if keyboard.is_none() && out.keyboard.is_none() && line.contains(s.trigger) {
                             let size = out.events_named("fb").find_map(|e| {
                                 Some((e.get("width")?.parse().ok()?, e.get("height")?.parse().ok()?))
                             });
                             let spec = s.clone();
-                            keyboard = Some(std::thread::spawn(move || crate::screen::exercise(spec, size, deadline)));
+                            keyboard = Some(std::thread::spawn(move || {
+                                crate::screen::exercise(spec, size, deadline, keyboard_kind)
+                            }));
                         }
                     } else if shots.is_none() && line.contains(s.trigger) {
                         let (s, stop) = (s.clone(), shots_stop.clone());
@@ -890,7 +906,7 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
     if let Some(t) = shots {
         let _ = t.join();
     }
-    if machine.keyboard && machine.screenshots.is_some() && out.keyboard.is_none() {
+    if machine.keyboard.is_some() && machine.screenshots.is_some() && out.keyboard.is_none() {
         out.keyboard = Some(keyboard.map(collect)
             .unwrap_or_else(|| Err("нет события запуска экранного сценария".into())));
     }
@@ -1086,5 +1102,12 @@ mod tests {
         .join(" ");
         assert!(pair.contains("-device edu,addr=5.0,multifunction=on -device edu,addr=5.1"));
         assert!(pair.ends_with("aid.pci_rid_mask=0xfff8"));
+        let usb = Machine {
+            smmu: true, keyboard: Some(Keyboard::Usb), ..Machine::default()
+        }.args(Path::new("/x/aid.img")).join(" ");
+        assert!(usb.contains("iommu=smmuv3"));
+        assert!(usb.contains("-device nec-usb-xhci,id=xhci,msi=on,msix=off,intrs=1"));
+        assert!(usb.contains("-device usb-kbd,bus=xhci.0"));
+        assert!(!usb.contains("virtio-keyboard"));
     }
 }

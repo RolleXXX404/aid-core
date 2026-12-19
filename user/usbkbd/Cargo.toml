@@ -1,0 +1,20 @@
+[package]
+name = "aid-usbkbd"
+description = "AID: клавиатура USB HID Boot через xHCI в EL0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aid-usbkbd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }
+aid-term = { path = "../term" }
+aid-usb = { path = "../usb" }

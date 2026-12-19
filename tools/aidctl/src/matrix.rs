@@ -2,6 +2,7 @@
 //! Интеграционная матрица QEMU: модели ЦП × EL входа × GIC × топология × память.
 
 use aid_hwgraph::IsaLevel;
+use crate::qemu::Keyboard;
 use crate::run;
 
 /// Кейс: машина, параметры ядра и ожидания `(событие, ключ, значение)` по строкам `@aid:`.
@@ -14,7 +15,7 @@ pub struct Case {
     pub rng: bool,
     pub net_pair: bool,
     pub gpu: bool,
-    pub keyboard: bool,
+    pub keyboard: Option<Keyboard>,
     pub gic: u8,
     pub el2: bool,
     /// `None` — уровень по модели ЦП (run::auto_level).
@@ -143,7 +144,7 @@ const BASE: Case = Case {
     rng: false,
     net_pair: false,
     gpu: false,
-    keyboard: false,
+    keyboard: None,
     gic: 3,
     el2: true,
     level: None,
@@ -823,7 +824,7 @@ pub const CASES: &[Case] = &[
         level: Some(IsaLevel::A2),
         uefi: true,
         // Из init принудительно завершаем по очереди оба драйвера Э5.
-        keyboard: true,
+        keyboard: Some(Keyboard::Virtio),
         append: "aid.kbd_test=1",
         expect: &[
             ("proc-spawn", "name", "kbd"),
@@ -857,6 +858,39 @@ pub const CASES: &[Case] = &[
             DEVICES_CLEAN,
             BRK_OK,
             OK,
+        ],
+        ..BASE
+    },
+    // Э5. После принудительного завершения usbkbd домен и MSI должны
+    // освободиться до повторного взятия того же контроллера.
+    Case {
+        name: "uefi-usb-restart",
+        cpu: "max",
+        smp: 2,
+        uefi: true,
+        smmu: true,
+        keyboard: Some(Keyboard::Usb),
+        append: "aid.kbd_test=1 aid.granule=4k",
+        expect: &[
+            FB_ON, ("proc-spawn", "name", "usbkbd"), ("proc-spawn", "name", "fbterm"),
+            ("smmu", "two_level", "1"), DMA_TESTED, INIT_OK,
+            CAPS_CLEAN, THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, MEMOBJS_CLEAN,
+            POOLS_LIVE, POOLS_MONEY, POOLS_OBJS, POOLS_FRAMES, CHANNELS_CLEAN,
+            DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, PORTS_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    // Тот же xHCI без домена. init обязан отказаться до выдачи устройства драйверу.
+    Case {
+        name: "uefi-usb-no-smmu",
+        smp: 2,
+        uefi: true,
+        keyboard: Some(Keyboard::Usb),
+        append: "aid.kbd_test=no-smmu",
+        expect: &[
+            FB_ON, ("user", "text", "USB: отказ без домена SMMU проверен"), INIT_OK,
+            CAPS_CLEAN, THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, MEMOBJS_CLEAN,
+            DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, PORTS_CLEAN, OK,
         ],
         ..BASE
     },
@@ -1288,16 +1322,29 @@ pub const CASES: &[Case] = &[
         name: "service-screen",
         smp: 2,
         uefi: true,
-        keyboard: true,
+        keyboard: Some(Keyboard::Virtio),
         service: Some(&run::SERVICE_SCREEN),
         expect: &[FB_ON, ("proc-spawn", "name", "kbd"), ("proc-spawn", "name", "fbterm"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    Case {
+        name: "service-usb-keyboard",
+        smp: 2,
+        uefi: true,
+        smmu: true,
+        keyboard: Some(Keyboard::Usb),
+        service: Some(&run::SERVICE_USB_SCREEN),
+        expect: &[
+            FB_ON, ("smmu", "two_level", "1"), ("proc-spawn", "name", "usbkbd"),
+            ("proc-spawn", "name", "fbterm"), ("power", "op", "off"), OK,
+        ],
         ..BASE
     },
     Case {
         name: "service-three-tty",
         smp: 2,
         uefi: true,
-        keyboard: true,
+        keyboard: Some(Keyboard::Virtio),
         service: Some(&run::SERVICE_THREE_TTY),
         append: "aid.tty=uart,vcon,screen",
         expect: &[FB_ON, ("proc-spawn", "name", "kbd"), ("proc-spawn", "name", "fbterm"), ("power", "op", "off"), OK],
@@ -1307,7 +1354,7 @@ pub const CASES: &[Case] = &[
         name: "service-screen-panic",
         smp: 2,
         uefi: true,
-        keyboard: true,
+        keyboard: Some(Keyboard::Virtio),
         debug_only: true,
         selftest: "fbpanic",
         append: "aid.init=service",
@@ -1517,6 +1564,10 @@ mod tests {
                 "GICv2 — не больше 8 ЦП-ядер: {}",
                 a.name
             );
+            if a.keyboard == Some(Keyboard::Usb) {
+                assert!(a.uefi && a.gic == 3, "USB без UEFI или ITS: {}", a.name);
+                assert_eq!(!a.smmu, a.append.contains("aid.kbd_test=no-smmu"), "{}", a.name);
+            }
             assert!(!a.expect.is_empty(), "{}: нет ожиданий", a.name);
         }
     }

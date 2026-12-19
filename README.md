@@ -57,6 +57,7 @@ The CI workflow runs the regular check/build job for relevant pushes and pull re
 - QEMU build and boot workflows through `cargo aidctl`.
 - UEFI boot path through `aid-boot`.
 - A service-mode userspace environment with `init`, `tty`, `shell`, and `mon` components.
+- A [screen terminal](docs/adr/069-screen-terminal.md) in QEMU with English and Russian layouts, a shell and a kernel log. It accepts input from virtio-input or a [USB HID keyboard](docs/adr/070-usb-keyboard.md).
 - Kernel diagnostics, logging, and tracing interfaces.
 - A real-hardware development path documented for Orange Pi 6 Plus.
 
@@ -131,6 +132,15 @@ cargo aidctl esp --level a2
 
 `cargo aidctl` is an alias configured in `.cargo/config.toml` for `cargo run -p aidctl --`. For the exact supported arguments and platform-specific setup, consult the tool's help and the [research programme](AID%20Labs/AID_kernel_research_program.md). The commands above have not been executed as part of this documentation update.
 
+To test the screen terminal in QEMU with EDK2, choose a keyboard.
+
+| Device | Command | Screenshot directory |
+|---|---|---|
+| virtio-input | `cargo aidctl run --keyboard --cpu max --smp 2` | `target/aidctl/screen/` |
+| USB HID via NEC xHCI and SMMUv3 | `cargo aidctl run --usb-keyboard --smp 2` | `target/aidctl/screen-usb/` |
+
+The test sends keystrokes and checks the rendered pixels. Add `--append aid.tty=uart,vcon,screen` to exercise the screen, UART and virtio-console together. USB input on the Orange Pi 6 Plus still requires support for its controller and testing on the board.
+
 ## Architecture and contributor documentation
 
 Start with the [English architecture overview](ARCHITECTURE.en.md). The detailed [AID-Kernel-Design.md](AID-Kernel-Design.md) is currently maintained in Russian and remains the detailed design reference. The [contributor task list](CONTRIBUTOR_TASKS.md) contains candidate work items; they are not claims of confirmed bugs or already-open issues. The [repository visibility checklist](PROJECT_VISIBILITY.md) lists GitHub settings that must be applied manually.
@@ -159,13 +169,13 @@ The exact crate list and subsystem boundaries may evolve. Prefer the workspace m
 
 ## Roadmap
 
-The public roadmap distinguishes completed milestones from current work and research directions. The README currently reports M0–M3 exit criteria as completed, terminal stages E0–E4 as implemented, and M4 as started. Near-term research topics include:
+The [roadmap](AID-Kernel-Design.md) records that M0–M3 met their exit criteria. M3 still has open work, including PCIe support, the device manager and writable FAT32. Initial M4 work covers CPU calibration. Terminal stages E0–E4 are implemented and E5 runs in QEMU. Current research topics include the following.
 
 1. Reducing the boot path to the documented time target and removing avoidable serial-console work from the critical path.
 2. Repeating hardware measurements with PMU-based distributions (including median and p99) and documenting a fair same-device comparison.
 3. Enabling and negatively testing hardware memory protections in stages: PAN, PAC/BTI, and MTE.
 4. Extending PCIe, SMMU, and userspace device support, then building persistent storage and the native filesystem.
-5. Developing energy/frequency management and the next terminal stage.
+5. Developing energy and frequency management and bringing USB keyboard input to the Orange Pi 6 Plus.
 
 These are roadmap items, not claims that the features are already complete. The [architecture design](AID-Kernel-Design.md) and [research programme](AID%20Labs/AID_kernel_research_program.md) are the detailed references.
 

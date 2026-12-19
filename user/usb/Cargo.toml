@@ -1,0 +1,14 @@
+[package]
+name = "aid-usb"
+description = "AID: контроллер xHCI и клавиатура USB HID Boot в EL0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+bench = false
+
+[dev-dependencies]
+aid-mutfuzz = { path = "../../tools/mutfuzz" }

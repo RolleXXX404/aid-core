@@ -157,7 +157,12 @@ impl Monitor<'_> {
 pub const SCREEN: &str = " name=fbterm caps=";
 pub const PANIC: &str = "@aid:panic ";
 
-pub fn exercise(s: Screens, size: Option<(usize, usize)>, deadline: Instant) -> Result<(), String> {
+pub fn exercise(
+    s: Screens,
+    size: Option<(usize, usize)>,
+    deadline: Instant,
+    keyboard: crate::qemu::Keyboard,
+) -> Result<(), String> {
     let socket = UnixStream::connect(&s.socket).map_err(|e| e.to_string())?;
     let timeout = Some(Duration::from_secs(3));
     socket
@@ -212,6 +217,22 @@ pub fn exercise(s: Screens, size: Option<(usize, usize)>, deadline: Instant) -> 
             && f.lines("один") == 0
             && f.lines("два") == 0
     })?;
+    if keyboard == crate::qemu::Keyboard::Usb {
+        // Более 256 отчётов (нажать и отпустить). И кольцо Interrupt IN
+        // с Link TRB, и кольцо событий должны успеть сменить фазу.
+        for (pair, end, name) in [("ab", 'x', "ring1"), ("cd", 'y', "ring2")] {
+            let line = format!("{}{end}", pair.repeat(32));
+            m.keys("e c h o spc")?;
+            let keys = line
+                .chars()
+                .map(|ch| ch.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            m.keys(&keys)?;
+            m.keys("ret")?;
+            m.expect(name, |f| f.lines(&line) == 1)?;
+        }
+    }
     m.keys("r u n spc h o g spc k e y s ret")?;
     m.expect("keys", |f| f.lines("hog: клавиши") == 1)?;
     m.keys("shift-up")?;

@@ -84,6 +84,7 @@ const USAGE: &str = "\
   --net-pair (два virtio-net на изолированном концентраторе QEMU)
   --gpu (virtio-gpu, проверка контрольного кадра на экране QEMU)
   --keyboard (служба через UEFI, клавиатура virtio-input, ввод и проверка экрана ramfb)
+  --usb-keyboard (тот же сценарий с USB HID через PCI xHCI и SMMUv3, нужен GICv3)
   --edu-pair (SMMUv3 и две функции edu с общим StreamID и DeviceID: aid.pci_rid_mask=0xfff8)
   --esp-log (путь UEFI с aid.log=esp: журнал ядра в ОЗУ, тёплая перезагрузка, aid-boot
             сохраняет его в AID/LOG.TXT на ESP — проверка записи журнала для настоящей платы)
@@ -161,6 +162,13 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
     };
     // Флаги читаются один раз: разбор забирает аргументы.
     let edu_pair = args.flag("--edu-pair");
+    let keyboard = match (args.flag("--keyboard"), args.flag("--usb-keyboard")) {
+        (true, true) => return Err("выберите одну клавиатуру: --keyboard или --usb-keyboard".into()),
+        (_, true) if gic != 3 => return Err("--usb-keyboard требует GICv3 с ITS".into()),
+        (_, true) => Some(qemu::Keyboard::Usb),
+        (true, _) => Some(qemu::Keyboard::Virtio),
+        _ => None,
+    };
     let esp_log = args.flag("--esp-log");
     let machine = qemu::Machine {
         cpu: args.value("--cpu")?.unwrap_or(defaults.cpu),
@@ -179,9 +187,9 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         rng: args.flag("--rng"),
         net_pair: args.flag("--net-pair"),
         gpu: args.flag("--gpu"),
-        keyboard: args.flag("--keyboard"),
+        keyboard,
         uefi: None,
-        smmu: args.flag("--smmu") || edu_pair,
+        smmu: args.flag("--smmu") || edu_pair || keyboard == Some(qemu::Keyboard::Usb),
         edu_pair,
         reboot: false,
         acpi: args.flag("--acpi"),
@@ -190,16 +198,16 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         icount: args.flag("--icount"),
     };
     let qr = args.flag("--qr");
-    if machine.keyboard && (machine.gpu || qr) {
-        return Err("--keyboard использует ramfb и монитор QEMU, несовместим с --gpu и --qr".into());
+    if keyboard.is_some() && (machine.gpu || qr) {
+        return Err("проверка экрана использует ramfb и монитор QEMU, несовместима с --gpu и --qr".into());
     }
     let release = args.flag("--release");
     let selftest = args.value("--selftest")?;
     if let Some(list) = &selftest
         && list.split(',').any(|s| s == "fbpanic")
-        && (!machine.keyboard || release || list != "fbpanic")
+        && (keyboard.is_none() || release || list != "fbpanic")
     {
-        return Err("fbpanic требует --keyboard, отладочного ядра и запуска без других самопроверок".into());
+        return Err("fbpanic требует клавиатуры, отладочного ядра и запуска без других самопроверок".into());
     }
     if machine.smp == 0 || machine.smp > 512 {
         return Err(format!("--smp: {} (1..512)", machine.smp));
@@ -218,10 +226,10 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         selftest,
         halt: args.flag("--halt"),
         echo,
-        uefi: args.flag("--uefi") || esp_log || machine.acpi || qr || machine.keyboard,
+        uefi: args.flag("--uefi") || esp_log || machine.acpi || qr || keyboard.is_some(),
         esp_log: esp_log || qr,
         qr,
-        service: args.flag("--service") || machine.keyboard,
+        service: args.flag("--service") || keyboard.is_some(),
         machine,
     })
 }
@@ -734,7 +742,13 @@ mod tests {
     #[test]
     fn usage_errors() {
         let k = run_options(&mut args(&["--keyboard"]), true).unwrap();
-        assert!(k.machine.keyboard && k.service && k.uefi);
+        assert!(k.machine.keyboard == Some(qemu::Keyboard::Virtio) && k.service && k.uefi);
+        let usb = run_options(&mut args(&["--usb-keyboard"]), true).unwrap();
+        assert_eq!(usb.machine.keyboard, Some(qemu::Keyboard::Usb));
+        assert!(usb.machine.smmu && usb.service && usb.uefi);
+        assert!(run_options(&mut args(&["--usb-keyboard", "--keyboard"]), false).is_err());
+        assert!(run_options(&mut args(&["--usb-keyboard", "--gic", "2"]), false).is_err());
+        assert!(run_options(&mut args(&["--usb-keyboard", "--gpu"]), false).is_err());
         assert!(run_options(&mut args(&["--keyboard", "--qr"]), false).is_err());
         assert!(run_options(&mut args(&["--selftest", "fbpanic"]), false).is_err());
         assert!(run_options(&mut args(&["--keyboard", "--selftest", "fbpanic"]), false).is_ok());

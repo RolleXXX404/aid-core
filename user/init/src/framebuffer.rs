@@ -88,6 +88,7 @@ pub(super) enum Failure {
 }
 
 const VIRTIO_INPUT: u64 = 18;
+const NO_DOMAIN: &str = "у xHCI нет домена SMMU";
 
 impl Service {
     /// В проверочном режиме init сам читатель клавиш. На том же канале
@@ -96,6 +97,22 @@ impl Service {
         use aid_abi::term::control::FromTty;
         use aid_abi::term::device;
         use aid_abi::term::session::{self, FromClient, FromServer};
+        if has_arg("aid.kbd_test=no-smmu") {
+            let mut seat = Seat::new("screen", false);
+            let refused = match self.keyboard(&mut seat) {
+                Err(Failure::Missing(NO_DOMAIN)) => true,
+                Ok(d) => {
+                    finish_driver(self.clock, d);
+                    false
+                }
+                _ => false,
+            };
+            t.check("экран: без домена DMA драйвер xHCI не запущен", refused);
+            if refused {
+                write(self.log, "USB: отказ без домена SMMU проверен");
+            }
+            return;
+        }
         let Some(tty) = self.start_tty(false) else {
             t.check("экран: запуск tty", false);
             return;
@@ -131,7 +148,11 @@ impl Service {
                 (false, "экран: сеанс пережил завершение fbterm"),
                 (
                     true,
-                    "экран: сеанс пережил завершение kbd, память удержана до сброса",
+                    if has_arg("aid.kbd=usb") {
+                        "экран: сеанс пережил завершение usbkbd и смену домена DMA"
+                    } else {
+                        "экран: сеанс пережил завершение kbd, память удержана до сброса"
+                    },
                 ),
             ] {
                 match self.replace_driver(&tty, &mut seat, keyboard) {
@@ -167,10 +188,20 @@ impl Service {
         };
         let mem = kbd.memory;
         let index = seat.keyboard;
-        if !ok(syscall(sys::PROCESS_TERMINATE, [p, 77, 0, 0]))
-            || process_code(self.clock, p, th) != Some(77)
-        {
-            return Err("экран: не подтверждено завершение с кодом 77");
+        let old_key = seat.dma_key;
+        // Реальное прерывание DMA_FAULT проверяет edu. Здесь подаём его ключ
+        // прямо обработчику супервизора, не меняя таблицу работающего xHCI.
+        let (stopped, code) = if keyboard && has_arg("aid.kbd=usb") {
+            let key = old_key.ok_or("экран: домен не привязан к порту")?;
+            (
+                self.dma_fault(core::slice::from_ref(seat), key),
+                i64::from(aid_abi::exit::KILLED),
+            )
+        } else {
+            (ok(syscall(sys::PROCESS_TERMINATE, [p, 77, 0, 0])), 77)
+        };
+        if !stopped || process_code(self.clock, p, th) != Some(code) {
+            return Err("экран: не подтверждено завершение с ожидаемым кодом");
         }
         // Как в serve: поток kbd уже мог выйти, а разбор процесса ещё
         // продолжается. Тогда driver_exit закончит работу по второму событию.
@@ -186,7 +217,12 @@ impl Service {
                 _ => return Err("экран: порт не сообщил о завершении драйвера"),
             }
         }
-        if seat.frame.is_some() || (keyboard && (mem == 0 || seat.stale != mem)) {
+        let queues_ok = if has_arg("aid.kbd=usb") {
+            mem == 0 && seat.stale == 0
+        } else {
+            !keyboard || (mem != 0 && seat.stale == mem)
+        };
+        if seat.frame.is_some() || !queues_ok {
             return Err("экран: остался fbterm или утрачена память очередей kbd");
         }
         if tt_ctl_next(self.clock, tty.control)
@@ -203,6 +239,11 @@ impl Service {
         if !queued || seat.drv.is_none() || seat.keyboard != index || seat.stale != 0 {
             return Err("экран: не подключена та же клавиатура или потерян вывод");
         }
+        if let Some(key) = old_key
+            && (seat.dma_key.is_none() || self.dma_fault(core::slice::from_ref(seat), key))
+        {
+            return Err("экран: прежнее событие DMA принято за отказ нового драйвера");
+        }
         if !tt_expect(self.clock, root, FromServer::Redraw) {
             return Err("экран: после перезапуска нет REDRAW");
         }
@@ -214,10 +255,97 @@ impl Service {
         Ok(())
     }
 
+    /// Обход PCI изменяет назначения BAR. Повторный запуск драйвера
+    /// берёт уже зарегистрированную функцию без повторного обхода.
+    pub(super) fn scan_usb_bus(&self) -> bool {
+        let Some(i) = pci_host(self.devs) else {
+            return false;
+        };
+        let [0, mmio, irq, _] = syscall(sys::DEVICE_CLAIM, [self.devs, i, 0, 0]) else {
+            return false;
+        };
+        close(irq);
+        scan_pci(
+            self.log,
+            self.clock,
+            self.pkg,
+            mmio,
+            false,
+            &mut [(0, 0, 0); 16],
+        )
+        .is_some()
+    }
+
+    /// Не ждать ответа устройства после отказа DMA. Обычная обработка
+    /// смерти процесса снимет пару драйверов и восстановит сеанс.
+    pub(super) fn dma_fault(&self, seats: &[Seat], key: u64) -> bool {
+        let Some(driver) = seats
+            .iter()
+            .find(|s| s.dma_key == Some(key))
+            .and_then(|s| s.drv.as_ref())
+        else {
+            return false;
+        };
+        write(self.log, "init: отказ DMA клавиатуры — завершение драйвера");
+        ok(syscall(
+            sys::PROCESS_TERMINATE,
+            [driver.process, aid_abi::exit::KILLED as u64, 0, 0],
+        ))
+    }
+
+    fn usb_keyboard(&self, seat: &mut Seat) -> Result<Driver, Failure> {
+        // NEC uPD720200, модель nec-usb-xhci. К чужим BAR не обращаемся.
+        const NEC_XHCI: u64 = 0x0194_1033;
+        for i in 0..64 {
+            let r = ipc_raw(sys::DEVICE_INFO, self.devs, [i, 0, 0, 0, 0, 0, 0]);
+            if r.status != 0 {
+                break;
+            }
+            if r.w[0] != aid_abi::device::PCI || r.w[3] >> 32 != NEC_XHCI {
+                continue;
+            }
+            // Без права доверенного DMA. Запуск возможен только за SMMU.
+            let [0, m, irq, domain] = syscall(sys::DEVICE_CLAIM, [self.devs, i, 0, 0]) else {
+                return Err(Failure::Start);
+            };
+            if domain == 0 {
+                close(m);
+                close(irq);
+                return Err(Failure::Missing(NO_DOMAIN));
+            }
+            let key = SVC_DMA | domain;
+            if !ok(syscall(sys::PORT_BIND, [self.port, domain, key, 0])) {
+                close(m);
+                close(irq);
+                close(domain);
+                return Err(Failure::Start);
+            }
+            let driver = start_driver_with(
+                self.log,
+                self.clock,
+                DriverDma::Domain(domain),
+                self.pkg,
+                "usbkbd",
+                (m, irq),
+                0,
+                &DRIVER_QUOTA,
+            );
+            close(domain);
+            let driver = driver.ok_or(Failure::Start)?;
+            seat.keyboard = Some(i);
+            seat.dma_key = Some(key);
+            return Ok(driver);
+        }
+        Err(Failure::Missing("нет контроллера NEC xHCI на PCI"))
+    }
+
     /// Тип 18 есть и у мыши. Перебираем транспорты, пока kbd не проверит
     /// карту поддержанных клавиш. Память после неподтверждённого сброса
     /// можно отпустить только по готовности того же устройства.
     fn keyboard(&self, seat: &mut Seat) -> Result<Driver, Failure> {
+        if has_arg("aid.kbd=usb") {
+            return self.usb_keyboard(seat);
+        }
         let mut ids = match seat.keyboard {
             Some(i) if seat.stale != 0 => i..i + 1,
             _ => 0..64,
@@ -228,7 +356,7 @@ impl Service {
             if let Some(drv) = start_driver_with(
                 self.log,
                 self.clock,
-                self.dma,
+                DriverDma::Trusted(self.dma),
                 self.pkg,
                 "kbd",
                 (mmio, irq),
@@ -322,7 +450,7 @@ impl Service {
         start_driver_with(
             self.log,
             self.clock,
-            self.dma,
+            DriverDma::Trusted(self.dma),
             self.pkg,
             seat.name,
             pair,
