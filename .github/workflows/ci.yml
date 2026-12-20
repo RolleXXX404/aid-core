@@ -2,7 +2,7 @@
 # check — на push в main и PR: модульные тесты хоста, clippy, unsafe-audit и структурные
 # проверки aidctl, сборка образа (отладочная и release — ловит asm, компоновку и ветки
 # cfg(not(debug_assertions)), которых clippy не видит). qemu — интеграционная матрица QEMU
-# (TCG, 23 кейса): долгая, поэтому по расписанию и вручную (Actions → CI → Run workflow),
+# на TCG запускается по расписанию и вручную (Actions → CI → Run workflow),
 # в Debian trixie — QEMU 10 и пути EDK2, как в среде разработки.
 # Внешних крейтов нет (Cargo.lock без registry) — проверка зависимостей не нужна; сторонних
 # действий тоже нет, `actions/*` закреплены по SHA; тулчейн закреплён версией.

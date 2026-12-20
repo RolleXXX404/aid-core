@@ -1,0 +1,78 @@
+# AID Core documentation · Документация
+
+[English quick start](../README.md) · [Запуск на русском](../README.ru.md) · [CI](../.github/workflows/ci.yml)
+
+## Reading guide · С чего начать
+
+| Topic | English | Русский |
+| --- | --- | --- |
+| System design | [Architecture overview](../ARCHITECTURE.en.md) | [Схемы](../ARCHITECTURE.md) · [Проект ядра](../AID-Kernel-Design.md) |
+| First change | [Contributing](../CONTRIBUTING.md) · [Starter tasks](../CONTRIBUTOR_TASKS.md) | [Участие](../CONTRIBUTING.ru.md) · [Первые задачи](../CONTRIBUTOR_TASKS.ru.md) |
+| Help | [Support](../SUPPORT.md) · [Community](../COMMUNITY.md) | [Помощь](../SUPPORT.ru.md) · [Сообщество](../COMMUNITY.ru.md) |
+| Reporting a vulnerability | [Private reporting](../SECURITY.md) | [Закрытое сообщение](../SECURITY.ru.md) |
+
+The [design reference](../AID-Kernel-Design.md) is maintained in Russian. It covers the ABI, invariants and [roadmap](../AID-Kernel-Design.md#22-дорожная-карта). The [board log](../AID%20Labs/Запуск-на-плате.md) records physical hardware tests separately from QEMU runs.
+
+[Программа исследований](../AID%20Labs/AID_kernel_research_program.md) описывает методику измерений. [Журнал запуска на плате](../AID%20Labs/Запуск-на-плате.md) содержит результаты на Orange Pi 6 Plus. [Концепция терминала](../AID%20Labs/Концепт-TTY-и-монитора.md) описывает протоколы устройств и сеансов.
+
+## Testing
+
+Run commands from the repository root. `console` gives you a live UART. `run --service` supplies a script and checks its output. Use `test integ` for TCG and `test kvm` for a separate set of AArch64 host tests.
+
+Запускайте команды из корня репозитория. Команда `console` открывает оболочку, а `run --service` автоматически вводит команды и проверяет ответы. Для проверки отдельного случая задайте `AIDCTL_CASES` только для одной команды.
+
+```sh
+cargo aidctl help
+cargo aidctl doctor
+cargo aidctl check
+cargo aidctl run --service --smp 2
+AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
+```
+
+| Goal · Задача | Command · Команда |
+| --- | --- |
+| Live UART · Оболочка | `cargo aidctl console` |
+| UEFI and ACPI · Загрузка по ACPI | `cargo aidctl run --acpi --cpu max --smp 2` |
+| DMA and MSI · Доставка прерываний | `AIDCTL_CASES=smmu-edu cargo aidctl test integ` |
+| Screen and USB · Экран и USB | `cargo aidctl run --usb-keyboard --smp 2` |
+| KVM on AArch64 · KVM на AArch64 | `cargo aidctl test kvm` |
+| Full TCG matrix · Полная матрица TCG | `cargo aidctl test integ` |
+
+The KVM tests require read and write access to `/dev/kvm` in the current session, GICv3 with ITS and AArch64 EDK2. QEMU runs at EL1 with `-cpu host`. For CPU models and instruction counting use TCG.
+
+Для KVM нужны права чтения и записи `/dev/kvm` в текущем сеансе, GICv3 с ITS и EDK2 для AArch64. После смены групп откройте новый сеанс SSH. Для выбора модели ЦП и подсчёта инструкций используйте TCG.
+
+### QR tests · Журнал с экрана
+
+The [CI setup](../.github/workflows/ci.yml) uses Pillow and zxing-cpp for the QR tests. These commands install the decoder in a dedicated environment on Debian.
+
+Для декодирования журнала из снимков в Debian установите зависимости в отдельное окружение.
+
+```sh
+sudo apt install python3-pil python3-venv
+python3 -m venv --system-site-packages target/qr-env
+target/qr-env/bin/python -m pip install zxing-cpp==3.1.1
+export AIDCTL_PYTHON="$PWD/target/qr-env/bin/python"
+cargo aidctl doctor
+```
+
+Each test run replaces `target/aidctl/last-report.json`. Save a copy before the next command. Check for skipped cases and warnings before reporting a result.
+
+Каждый прогон перезаписывает `target/aidctl/last-report.json`. Сохраните отчёт перед следующей командой. При публикации результата укажите пропущенные сценарии и предупреждения.
+
+## Architecture decisions · Архитектурные решения
+
+[The decision log in section 23](../AID-Kernel-Design.md#23-журнал-архитектурных-решений-adr) includes the earlier decisions. Полный журнал решений ведётся в разделе 23.
+
+| ADR | English | Русский |
+| --- | --- | --- |
+| [064](adr/064-acpi-devices.md) | Devices and NUMA from ACPI | Устройства и NUMA из ACPI |
+| [065](adr/065-virtio-el0.md) | Virtio drivers in user space | Драйверы virtio в EL0 |
+| [066](adr/066-block-service.md) | Block service and partitions | Блочный сервис и разделы |
+| [067](adr/067-files.md) | Files, directories and FAT32 | Файлы, каталоги и FAT32 |
+| [068](adr/068-pager.md) | User-space pager | Пейджер в EL0 |
+| [069](adr/069-screen-terminal.md) | Screen terminal | Экранный терминал |
+| [070](adr/070-usb-keyboard.md) | USB keyboard over xHCI | USB-клавиатура через xHCI |
+| [071](adr/071-pci-windows.md) | PCIe memory windows | Окна памяти PCIe |
+| [072](adr/072-kvm-its.md) | ITS command queue on KVM | Очередь команд ITS на KVM |
+| [073](adr/073-uart-backpressure.md) | UART input when the channel fills | Ввод UART при заполнении канала |

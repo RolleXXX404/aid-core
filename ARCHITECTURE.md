@@ -1,13 +1,15 @@
 # Архитектура AID Core — диаграммы
 
+[English](ARCHITECTURE.en.md) · [На главную](README.ru.md) · [Документация](docs/README.md) · [Проект ядра и ABI](AID-Kernel-Design.md)
+
 ## Общая схема слоёв
 
 ```mermaid
 graph TB
     subgraph EL0["EL0 — Пользовательское пространство"]
         APP["Приложения"]
-        SVCS["Системные сервисы\n(init, tty, shell, mon, pcid…)"]
-        DRV["Драйверы\n(virtio, UART, PCIe, NVMe…)"]
+        SVCS["Системные сервисы\n(init, tty, shell, mon, pcid, block, fs)"]
+        DRV["Драйверы\n(virtio, PL011, xHCI)"]
     end
 
     TRUST["────────────────── Граница доверия ──────────────────"]
@@ -39,7 +41,7 @@ graph TB
 ```mermaid
 sequenceDiagram
     participant Client as Клиент (EL0)
-    participant Kernel as Ядро (EL2)
+    participant Kernel as Ядро (EL1 или EL2)
     participant Server as Сервер (EL0)
     
     Client->>Kernel: SVC IPC_CALL (cap endpoint)
@@ -134,7 +136,7 @@ graph LR
     DTB -->|Платформа| KERNEL
     
     KERNEL --> INIT["init (EL0)\nпервая программа"]
-    INIT --> SELFT["Самопроверки\n(532 проверки ABI)"]
+    INIT --> SELFT["Самопроверки и проверка ABI"]
     INIT --> SERVICE["Режим службы\n(tty, shell, mon)"]
     
     style UEFI fill:#f3e5f5,stroke:#7b1fa2

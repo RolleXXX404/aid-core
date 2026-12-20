@@ -20,8 +20,8 @@ AID — экспериментальный проект, архитектура 
 ```sh
 rustup toolchain install 1.99.1 --profile minimal --component clippy \
   --target aarch64-unknown-none-softfloat --target aarch64-unknown-uefi
-rustup default 1.99.1
-sudo apt install qemu-system-arm qemu-efi-aarch64
+export RUSTUP_TOOLCHAIN=1.99.1
+sudo apt install build-essential qemu-system-arm qemu-efi-aarch64 binutils-multiarch
 ```
 
 В репозитории настроен Cargo alias `cargo aidctl` в `.cargo/config.toml`.
@@ -47,7 +47,7 @@ cargo aidctl run
 cargo aidctl run --cpu cortex-a76 --selftest brk,panic
 ```
 
-Длительный интеграционный путь, используемый CI:
+Для ручного сеанса используйте `cargo aidctl console`. Полная матрица TCG запускается следующей командой. [Руководство по проверкам](docs/README.md#testing) объясняет выбор сценариев, настройку декодирования QR и отдельный запуск KVM.
 
 ```sh
 cargo aidctl test integ

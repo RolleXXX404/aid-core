@@ -2,7 +2,7 @@
 
 [English](ARCHITECTURE.en.md) · [Русский](ARCHITECTURE.md)
 
-This page is an English-language orientation to the current AID architecture. It is a summary, not a normative specification. The detailed design, ABI requirements, ADR history, and implementation status remain in the Russian-language [AID-Kernel-Design.md](AID-Kernel-Design.md), which is the project's current design reference.
+Use this overview to find the code behind an AID boot or IPC request. The [design reference in Russian](AID-Kernel-Design.md) defines the ABI and tracks implementation status. The [documentation index](docs/README.md) links to individual decisions and test commands.
 
 ## System layers
 
@@ -10,8 +10,8 @@ This page is an English-language orientation to the current AID architecture. It
 graph TB
     subgraph EL0["EL0 — Userspace"]
         APP[Applications]
-        SVCS[System services\n(init, tty, shell, mon, pcid…)]
-        DRV[Userspace drivers\n(virtio, UART, PCIe, NVMe…)]
+        SVCS["Services<br/>init, tty, shell, mon, pcid, block, fs"]
+        DRV["Drivers<br/>virtio, PL011, xHCI"]
     end
     TRUST["Trust boundary"]
     subgraph KERNEL["AID Nucleus — privileged core"]
@@ -83,9 +83,9 @@ AID targets AArch64 (ARMv8-A and later). The platform model collects CPU topolog
 
 ## Current implementation and limits
 
-The repository currently documents a working QEMU path and development on Orange Pi 6 Plus. The README reports 12 online CPU cores on that board, a service-mode userspace environment, a diagnostic monitor, and QEMU/ABI test counts. These are project-reported results; check the current README, CI, and hardware log for the exact test context.
+Start an interactive UART session with `cargo aidctl console`. The [screen terminal](docs/adr/069-screen-terminal.md) and [USB keyboard](docs/adr/070-usb-keyboard.md) have their own QEMU tests. [KVM](docs/adr/072-kvm-its.md) runs the host CPU at EL1 and exercises interrupt delivery from PCIe devices.
 
-The architecture document is still a draft and the operating system is experimental. Some security features, platform drivers, persistent storage, user-facing services, and power-management work remain staged or planned. Do not treat this overview as a production-readiness or security-certification statement.
+The [file service](docs/adr/067-files.md) supports writable RAM storage and read-only FAT32. A [user-space pager](docs/adr/068-pager.md) can bring file pages into a process on demand. Device supervision and persistent writes remain part of M3. See the [board log](AID%20Labs/Запуск-на-плате.md) for the configurations tested on physical hardware.
 
 ## Further reading
 

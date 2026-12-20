@@ -20,8 +20,8 @@ The CI workflow currently pins Rust `1.99.1`, installs Clippy, and adds the AArc
 ```sh
 rustup toolchain install 1.99.1 --profile minimal --component clippy \
   --target aarch64-unknown-none-softfloat --target aarch64-unknown-uefi
-rustup default 1.99.1
-sudo apt install qemu-system-arm qemu-efi-aarch64
+export RUSTUP_TOOLCHAIN=1.99.1
+sudo apt install build-essential qemu-system-arm qemu-efi-aarch64 binutils-multiarch
 ```
 
 The repository defines the `cargo aidctl` alias in `.cargo/config.toml`.
@@ -47,7 +47,7 @@ To run a selected CPU model and self-tests:
 cargo aidctl run --cpu cortex-a76 --selftest brk,panic
 ```
 
-The longer integration test path used by CI can be run with:
+Use `cargo aidctl console` for a live shell. Run the full TCG matrix with the command below. The [testing guide](docs/README.md#testing) covers selecting cases, decoding QR logs and running the separate KVM suite.
 
 ```sh
 cargo aidctl test integ

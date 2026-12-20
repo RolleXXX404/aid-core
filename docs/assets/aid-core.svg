@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1200" height="264" viewBox="0 0 1200 264" role="img" aria-labelledby="name description">
+  <title id="name">AID Core</title>
+  <desc id="description">An AArch64 microkernel in Rust. Four processing cores sit above two layers of circuitry.</desc>
+  <defs>
+    <linearGradient id="back" x2="1" y2=".3">
+      <stop stop-color="#0b121e"/>
+      <stop offset="1" stop-color="#102938"/>
+    </linearGradient>
+    <linearGradient id="surface" x2=".7" y2="1">
+      <stop stop-color="#1b4755"/>
+      <stop offset="1" stop-color="#11303e"/>
+    </linearGradient>
+    <linearGradient id="mint" x2=".15" y2="1">
+      <stop stop-color="#b5fff1"/>
+      <stop offset="1" stop-color="#53d6c6"/>
+    </linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.3" fill="#79dad9" opacity=".23"/>
+    </pattern>
+    <g id="layer" stroke-linejoin="round" stroke-width="1.8">
+      <path d="M-174 0v15L0 101l174-86V0" fill="#09202c"/>
+      <path d="M0 86v15" fill="none"/>
+      <path d="M0-86 174 0 0 86-174 0Z" fill="url(#surface)"/>
+    </g>
+    <g id="core" stroke-linejoin="round">
+      <path d="M-70 0v8L0 43 70 8V0" stroke="#4db9bb" fill="#1e7279"/>
+      <path d="M0-35 70 0 0 35-70 0Z" fill="url(#mint)"/>
+      <path d="M-44 0 0-22 44 0 0 22Z" fill="none" stroke="#1f978f" stroke-width="1.5"/>
+      <path d="M-20 0 0-10 20 0 0 10Z" fill="#209e97"/>
+    </g>
+    <g id="pins" stroke-width="3">
+      <path d="M0 0v8m10-3v8m10-3v8m10-3v8m10-3v8m10-3v8m10-3v8m10-3v8m10-3v8m10-3v8m10-3v8m10-3v8m10-3v8"/>
+    </g>
+  </defs>
+
+  <rect width="1200" height="264" rx="18" fill="url(#back)"/>
+  <rect x="573" width="617" height="264" fill="url(#grid)"/>
+  <g fill="none" stroke-width="2" stroke="#285465">
+    <path d="M586 24h105l51 51h86M644 57h56l46 46h95M596 126h208M650 192h48l41-41h80M596 230h116l54-54h62"/>
+    <path d="M994 79h84l49-49h63M1043 101h57l34-34h32M1020 131h160M1020 156h76l34 34h42M986 181h95l56 56h55"/>
+    <path stroke="#52cfc2" d="M647 57h53l46 46h63M652 192h46l41-41h46M1049 156h47l34 34h39"/>
+    <path stroke="#ffb059" d="M1043 101h57l34-34h32M601 126h98"/>
+  </g>
+  <g fill="#72e6d6">
+    <circle cx="647" cy="57" r="4"/><circle cx="652" cy="192" r="4"/><circle cx="1169" cy="190" r="4"/>
+  </g>
+  <g fill="#ffb059">
+    <circle cx="1166" cy="67" r="4"/><circle cx="601" cy="126" r="4"/>
+  </g>
+
+  <g transform="translate(902 96)">
+    <use xlink:href="#layer" y="52" stroke="#438895"/>
+    <use xlink:href="#layer" y="26" stroke="#5dabb4"/>
+    <use xlink:href="#layer" stroke="#88ede2"/>
+    <g stroke="#86d8d1">
+      <use xlink:href="#pins" x="-148" y="16"/>
+      <use xlink:href="#pins" x="-148" y="16" transform="scale(-1 1)"/>
+    </g>
+    <use xlink:href="#core" y="-46"/>
+    <use xlink:href="#core" x="-78" y="-7"/>
+    <use xlink:href="#core" x="78" y="-7"/>
+    <use xlink:href="#core" y="32"/>
+    <path d="M-167 33l54 27m-54-1 26 13m260-15 48-24" stroke="#ffb059" stroke-width="3"/>
+  </g>
+
+  <g transform="translate(63 61)">
+    <g fill="url(#mint)" fill-rule="evenodd">
+      <path d="M0 94 37 0h25l37 94H74l-7-19H31l-7 19Zm38-39h22L49 24Z"/>
+      <path d="M110 0h23v94h-23Z"/>
+      <path d="M153 0h37c31 0 49 17 49 47s-18 47-49 47h-37Zm23 20v54h13c17 0 26-9 26-27s-9-27-26-27Z"/>
+    </g>
+    <text x="258" y="94" fill="#eef6fa" font-size="118" letter-spacing="-6"
+          font-family="DejaVu Sans, Arial, sans-serif">Core</text>
+    <g font-family="DejaVu Sans Mono, monospace" font-size="21" letter-spacing="2.4">
+      <text x="4" y="148" fill="#afc7d4">AARCH64</text>
+      <text x="159" y="148" fill="#afc7d4">RUST</text>
+      <text x="268" y="148" fill="#afc7d4">MICROKERNEL</text>
+      <path stroke="#ffb059" stroke-width="3" d="M131 131l-7 20m116-20-7 20"/>
+    </g>
+  </g>
+</svg>
