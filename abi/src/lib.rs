@@ -1737,9 +1737,15 @@ pub mod args {
             &self.raw
         }
 
-        /// Адрес для x7.
+        /// Адрес для x7. Блок должен оставаться на месте до возврата PROCESS_SPAWN.
         pub fn addr(&self) -> u64 {
             self.raw.as_ptr() as u64
+        }
+
+        /// Аргументы необязательны. Берём адрес из заимствованного блока:
+        /// при map_or по значению адрес принадлежал бы временной копии.
+        pub fn addr_or_zero(block: Option<&Self>) -> u64 {
+            block.map_or(0, Self::addr)
         }
     }
 }
@@ -1964,6 +1970,19 @@ mod tests {
         assert_eq!(role::with(roles, 1, role::OUT), role::with(role::with(0, 1, role::OUT), 15, role::ERR));
         assert_eq!(&raw[8..8 + b.as_bytes().len()], b.as_bytes());
         assert!(args::SpawnBlock::new(&[0; ARGS_MAX + 1]).is_none());
+    }
+
+    #[test]
+    fn spawn_block_x7_points_into_the_callers_block() {
+        assert_eq!(args::SpawnBlock::addr_or_zero(None), 0);
+        for block in [
+            args::SpawnBlock::new(b"mon\0log\0"),
+            args::SpawnBlock::with_roles(&[], role::with(0, 3, role::IN)),
+        ] {
+            let x7 = args::SpawnBlock::addr_or_zero(block.as_ref());
+            let bytes = block.as_ref().unwrap().as_bytes();
+            assert_eq!(x7, bytes.as_ptr() as u64);
+        }
     }
 
     #[test]

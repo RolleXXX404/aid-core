@@ -1266,7 +1266,7 @@ fn spawn_args_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
     let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
     let p = pool_create(pool(), CHILD_LIMIT, 0, &CHILD_QUOTA);
     let caps = [p[1] as u32, srv as u32, child_log as u32];
-    let r = spawn_raw_args(pkg, "echo", &caps, 0, 0, block.map_or(0, |b| b.addr()));
+    let r = spawn_raw_args(pkg, "echo", &caps, 0, 0, SpawnBlock::addr_or_zero(block.as_ref()));
     let mut same = false;
     if ok(r) {
         let reply = ipc(sys::IPC_CALL, ep, LABEL_ARGS, 0, [0; 7]);
@@ -1348,7 +1348,7 @@ fn spawn_args_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
     }
     let roles = role::with(role::with(role::with(0, 3, role::IN), 4, role::OUT), 5, role::ERR);
     let block = SpawnBlock::with_roles(&[], roles);
-    let r = spawn_raw_args(pkg, "echo", &caps, 0, 0, block.map_or(0, |b| b.addr()));
+    let r = spawn_raw_args(pkg, "echo", &caps, 0, 0, SpawnBlock::addr_or_zero(block.as_ref()));
     let mut delivered = false;
     if ok(r) {
         let reply = ipc(sys::IPC_CALL, ep, LABEL_ROLES, 0, [0; 7]);
@@ -10640,7 +10640,7 @@ fn tt_start_with(log: u64, clock: u64, pkg: u64, extra: u64, stall: bool, quota:
     let n = if extra != 0 { 4 } else { 3 };
     let mut b = aid_abi::args::Builder::new();
     let args = if stall && b.push("--stall") { aid_abi::args::SpawnBlock::new(b.as_bytes()) } else { None };
-    let r = spawn_with_args(pkg, "tty", &caps[..n], 0, 0, CHILD_LIMIT, quota, args.as_ref().map_or(0, |a| a.addr()), SEAL_ALL);
+    let r = spawn_with_args(pkg, "tty", &caps[..n], 0, 0, CHILD_LIMIT, quota, aid_abi::args::SpawnBlock::addr_or_zero(args.as_ref()), SEAL_ALL);
     if !ok(r) {
         for h in [lg, ck, theirs, ours] {
             close(h);
