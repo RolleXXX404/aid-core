@@ -33,8 +33,9 @@ impl Section {
 /// Система.
 pub mod sys {
     use super::*;
+    /// Показание физического счётчика в нс. Для времени в ядре вычесть ENTRY_NS.
     pub const UPTIME_NS: Field = Field::new("uptime_ns", 0, Kind::Ns);
-    /// Счётчик при входе в ядро: время прошивки и загрузчика.
+    /// Счётчик при входе в ядро. Начало отсчёта у ВМ может предшествовать запуску прошивки.
     pub const ENTRY_NS: Field = Field::new("entry_ns", 8, Kind::Ns);
     /// От входа в ядро до запуска init (0 — init ещё не запущен).
     pub const INIT_NS: Field = Field::new("init_ns", 16, Kind::Ns);

@@ -450,6 +450,10 @@ impl Machine {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        // Для host явно требуем KVM. Недоступный ускоритель должен прервать запуск.
+        if self.cpu == "host" {
+            args.extend(["-accel".into(), "kvm".into()]);
+        }
         if let Some(cpus) = self.smp.checked_div(self.numa).filter(|&n| n != 0) {
             let mib = self.mem_mib / self.numa;
             for i in 0..self.numa {

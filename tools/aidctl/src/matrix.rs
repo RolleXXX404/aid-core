@@ -170,6 +170,48 @@ const BASE: Case = Case {
     watchdog: false,
 };
 
+/// Отдельно от TCG. На KVM проверяем настоящую доставку MSI от устройства
+/// через виртуальный ITS. Одного продвижения GITS_CREADR для этого мало.
+const HOST: Case = Case { cpu: "host", el2: false, ..BASE };
+
+pub const KVM_CASES: &[Case] = &[
+    Case {
+        name: "kvm-smmu-edu",
+        smp: 4,
+        smmu: true,
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        expect: &[
+            ("boot", "el", "1"), MMU_ON, SMMU_TEST, DMA_TESTED, INIT_OK,
+            DMA_CLEAN, DEVICES_CLEAN, PAGES_CLEAN, OK,
+        ],
+        ..HOST
+    },
+    Case {
+        name: "kvm-screen",
+        smp: 2,
+        uefi: true,
+        keyboard: Some(Keyboard::Virtio),
+        service: Some(&run::SERVICE_SCREEN),
+        expect: &[FB_ON, ("proc-spawn", "name", "kbd"), ("power", "op", "off"), OK],
+        ..HOST
+    },
+    Case {
+        name: "kvm-acpi-usb",
+        smp: 2,
+        uefi: true,
+        acpi: true,
+        smmu: true,
+        keyboard: Some(Keyboard::Usb),
+        service: Some(&run::SERVICE_USB_SCREEN),
+        expect: &[
+            ("platform", "model", "ACPI: BOCHS BXPC"), FB_ON,
+            ("proc-spawn", "name", "usbkbd"), ("proc-spawn", "name", "fbterm"),
+            ("power", "op", "off"), OK,
+        ],
+        ..HOST
+    },
+];
+
 pub const CASES: &[Case] = &[
     Case {
         name: "a53-el2-classic",

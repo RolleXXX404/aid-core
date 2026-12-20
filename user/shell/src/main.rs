@@ -448,7 +448,8 @@ impl Shell {
             "uptime" if !self.monitor() => {
                 let mut b = [0u8; 20];
                 let ms = self.now() / 1_000_000;
-                self.say(&["время работы: ", decimal(ms, &mut b), " мс\n"]);
+                // Без Diag оболочка видит только показание счётчика.
+                self.say(&["время работы: ", decimal(ms, &mut b), " мс по системному счётчику\n"]);
             }
             "cores" => {
                 let [_, online, total, _] = call1(sys::TOPOLOGY_INFO, self.topo);

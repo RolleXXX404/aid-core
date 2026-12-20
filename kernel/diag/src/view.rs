@@ -19,6 +19,12 @@ use crate::text::Human;
 /// Ширина вывода для UART.
 pub const WIDTH: usize = 80;
 
+/// Физический счётчик может идти задолго до запуска гостя (например, под KVM).
+/// В снимке сохраняем обе абсолютные отметки, в мониторе считаем время AID.
+fn kernel_ns(r: &impl Record) -> u64 {
+    r.get(&sys::UPTIME_NS).saturating_sub(r.get(&sys::ENTRY_NS))
+}
+
 /// Сведения со всего снимка для ячеек.
 pub struct Ctx<'a> {
     /// Время работы, нс (раздел SYS; 0 — нет).
@@ -31,7 +37,7 @@ impl<'a> Ctx<'a> {
         let uptime_ns = snap
             .section(diag::SYS)
             .and_then(|s| s.records().next())
-            .map_or(snap.header.uptime_ns, |r| r.get(&sys::UPTIME_NS));
+            .map_or(0, |r| kernel_ns(&r));
         Ctx { uptime_ns, snap }
     }
 
@@ -191,7 +197,7 @@ pub fn uptime(w: &mut dyn Write, s: &Snapshot<'_>) -> fmt::Result {
     let Some(r) = s.section(diag::SYS).and_then(|x| x.records().next()) else {
         return missing(w, "Система");
     };
-    writeln!(w, "время работы: {} мс", r.get(&sys::UPTIME_NS) / 1_000_000)?;
+    writeln!(w, "время работы: {} мс", kernel_ns(&r) / 1_000_000)?;
     let version = core::str::from_utf8(r.text(&sys::VERSION)).unwrap_or("?");
     let mode = if r.get(&sys::MODE) == sys::SERVICE { "служба" } else { "проверки" };
     writeln!(w, "ядро {version}, ABI {}, режим: {mode}", r.get(&sys::ABI))?;
@@ -204,9 +210,9 @@ pub fn uptime(w: &mut dyn Write, s: &Snapshot<'_>) -> fmt::Result {
         r.get(&sys::THREADS)
     )?;
     let init = r.get(&sys::INIT_NS);
-    write!(w, "вход в ядро — через {} после включения", Ns(r.get(&sys::ENTRY_NS)))?;
+    write!(w, "счётчик при входе в ядро — {}", Ns(r.get(&sys::ENTRY_NS)))?;
     if init != 0 {
-        write!(w, "; init — через {} после входа", Ns(init))?;
+        write!(w, "\ninit — через {} после входа", Ns(init))?;
     }
     w.write_char('\n')?;
     const STAGES: &str = "этапы загрузки, мс от входа в ядро:";
@@ -263,7 +269,9 @@ pub fn cpus(w: &mut dyn Write, s: &Snapshot<'_>) -> fmt::Result {
         Col { title: "МГц", cell: |w, r, _| opt(w, r.get(&cpu::MHZ), 0), right: true },
         Col {
             title: "простой",
-            cell: |w, r, ctx| match (r.get(&cpu::IDLE_NS) * 100).checked_div(ctx.uptime_ns) {
+            cell: |w, r, ctx| match (u128::from(r.get(&cpu::IDLE_NS)) * 100)
+                .checked_div(u128::from(ctx.uptime_ns))
+            {
                 Some(p) => write!(w, "{}%", p.min(100)),
                 None => w.write_char('-'),
             },
@@ -274,7 +282,7 @@ pub fn cpus(w: &mut dyn Write, s: &Snapshot<'_>) -> fmt::Result {
         Col { title: "звонки", cell: |w, r, _| write!(w, "{}", r.get(&cpu::IPIS)), right: true },
         Col {
             title: "IPC",
-            cell: |w, r, _| write!(w, "{}", r.get(&cpu::IPC_FAST) + r.get(&cpu::IPC_SLOW)),
+            cell: |w, r, _| write!(w, "{}", r.get(&cpu::IPC_FAST).saturating_add(r.get(&cpu::IPC_SLOW))),
             right: true,
         },
         Col { title: "поток", cell: |w, r, _| opt(w, r.get(&cpu::CURRENT), NONE32), right: true },

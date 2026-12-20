@@ -505,8 +505,9 @@ mod view_tests {
 
     fn system() -> Rec {
         let mut r = Rec::new();
-        r.set(&sys::UPTIME_NS, 4_000_000_000);
-        r.set(&sys::ENTRY_NS, 512_000_000);
+        // Ненулевое начало счётчика у гостя KVM. Время в ядре — ровно 4 с.
+        r.set(&sys::UPTIME_NS, 2_706_512_000_000);
+        r.set(&sys::ENTRY_NS, 2_702_512_000_000);
         r.set(&sys::INIT_NS, 1_234_000_000);
         r.set(&sys::ABI, 2);
         r.set(&sys::CORES, 12);
@@ -682,6 +683,23 @@ mod view_tests {
         assert!(lines[4].contains(" 50%"), "ЦП-ядро 2: 2 с простоя из 4 с — {}", lines[4]);
         assert!(lines[11].contains("1/0"), "класс по замеру отличается: {}", lines[11]);
         assert!(lines[13].contains("висит"), "{}", lines[13]);
+    }
+
+    #[test]
+    fn cpu_idle_does_not_wrap_or_divide_by_zero() {
+        let mut r = system();
+        r.set(&sys::UPTIME_NS, 1);
+        let buf = snapshot(&[(&section::SYS, vec![r]), (&section::CPU, cores())], 0);
+        assert!(render(view::uptime, &buf).starts_with("время работы: 0 мс\n"));
+        assert!(!render(view::cpus, &buf).contains('%'));
+
+        let mut r = system();
+        r.set(&sys::ENTRY_NS, 0);
+        r.set(&sys::UPTIME_NS, u64::MAX);
+        let mut list = cores();
+        list[0].set(&cpu::IDLE_NS, u64::MAX);
+        let buf = snapshot(&[(&section::SYS, vec![r]), (&section::CPU, list)], 0);
+        assert!(render(view::cpus, &buf).contains("100%"));
     }
 
     #[test]

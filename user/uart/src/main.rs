@@ -18,8 +18,8 @@
 //!
 //! Приём — регистры устройства напрямую; устройство недоверенное: разбор приёма за проход
 //! ограничен (`RX_BURST`). Сообщение вывода — одно за проход: между ними драйвер смотрит приём,
-//! Ctrl+C и BREAK не ждут конца потока вывода. Очередь к `tty` полна — ввод отбрасывается со
-//! счётом, а `BREAK`, `KLINES` и ответ на барьер ждут места (`WRITABLE`). Пока `BREAK` не ушёл,
+//! Ctrl+C и BREAK не ждут конца потока вывода. При полной очереди канала малые чтения
+//! собираются в одном сообщении до WRITABLE. BREAK стирает отложенное. Пока он не ушёл,
 //! ввод не идёт вовсе: набранное после SAK прежнему сеансу не достаётся.
 //!
 //! `aid.uart.pace=<бод>` (проверка, ADR 061) — отдавать вывод темпом настоящего порта (10 бит на
@@ -40,7 +40,7 @@ use aid_abi::term::INPUT_MAX;
 use aid_abi::term::device::{self, FromDriver, Info, ToDriver};
 use aid_abi::{Error, channel, console, obj, sys};
 use aid_sys::{call1, decimal, exit, new_handle, ok, start_info, syscall, syscall8, write, write_parts};
-use aid_term::port::{Port, Shield, Wrote};
+use aid_term::port::{Port, Shield, UartInput, Wrote};
 
 const DR: u64 = 0x000;
 /// `DR`: ошибка кадра, чётности, BREAK линии, переполнение FIFO (PL011 TRM, 3.3.1).
@@ -145,11 +145,8 @@ struct Dev {
     tty: u64,
     log: u64,
     shield: Shield,
-    /// Не отправленное `tty` (его очередь была полна): BREAK, строки ядра, ответы на барьер.
-    breaks: bool,
-    klines: u32,
-    barriers: u32,
-    /// Ввода отброшено (сообщений): очередь `tty` полна или `BREAK` ещё не ушёл.
+    rx: UartInput,
+    /// Отброшено байт ввода из-за переполнения или смены сеанса.
     dropped: u32,
     /// Байт с ошибкой кадра или чётности отброшено; переполнений FIFO приёма.
     errors: u32,
@@ -167,9 +164,9 @@ const TOLD_REJECTED: u8 = 8;
 impl Dev {
     /// Сообщение `tty`; `false` — не ушло (очередь полна или канал закрыт: закрытие увидит
     /// чтение).
-    fn tell(&self, m: FromDriver<'_>) -> bool {
+    fn tell(tty: u64, m: FromDriver<'_>) -> bool {
         let mut b = [0u8; aid_abi::term::HEADER + INPUT_MAX];
-        m.encode(&mut b).is_some_and(|n| ok(ch_write(self.tty, &b[..n])))
+        m.encode(&mut b).is_some_and(|n| ok(ch_write(tty, &b[..n])))
     }
 
     /// В журнал — один раз на вид события.
@@ -182,15 +179,8 @@ impl Dev {
 
     /// Отложенное `tty` — пока его очередь берёт.
     fn flush(&mut self) {
-        if self.breaks && self.tell(FromDriver::Break) {
-            self.breaks = false;
-        }
-        if !self.breaks && self.klines != 0 && self.tell(FromDriver::Klines(self.klines)) {
-            self.klines = 0;
-        }
-        while !self.breaks && self.klines == 0 && self.barriers != 0 && self.tell(FromDriver::Barrier) {
-            self.barriers -= 1;
-        }
+        let tty = self.tty;
+        self.rx.flush(|m| Self::tell(tty, m));
     }
 
     /// Принятые байты — `tty`.
@@ -202,13 +192,14 @@ impl Dev {
         let w = self.wire.write(&[], false);
         if w.lines != 0 {
             self.shield.kernel_lines();
-            self.klines = self.klines.saturating_add(w.lines);
+            self.rx.lines(w.lines);
         }
         self.flush();
-        // `BREAK` ещё не ушёл: набранное после SAK прежний сеанс не получит.
-        if self.breaks || !self.tell(FromDriver::Input(bytes)) {
-            self.dropped = self.dropped.saturating_add(1);
-            self.tell_once(TOLD_DROPPED, "uart: ввод отброшен — очередь tty полна (дальше — счётом)");
+        if self.rx.push(bytes) {
+            self.flush();
+        } else {
+            self.dropped = self.dropped.saturating_add(bytes.len() as u32);
+            self.tell_once(TOLD_DROPPED, "uart: ввод отброшен — буфер полон или идёт BREAK (дальше — счётом)");
         }
     }
 
@@ -225,7 +216,7 @@ impl Dev {
                 // BREAK линии (байт данных при нём — ноль, не ввод): принятое до него — раньше.
                 self.input(&bytes[..n]);
                 n = 0;
-                self.breaks = true;
+                self.dropped = self.dropped.saturating_add(self.rx.break_line() as u32);
                 self.flush();
                 continue;
             }
@@ -249,7 +240,7 @@ impl Dev {
     /// Вывод `tty` — в порт через щит.
     fn output(&mut self, data: &[u8]) {
         let lines = self.shield.output(data, &mut self.wire);
-        self.klines = self.klines.saturating_add(lines);
+        self.rx.lines(lines);
         if self.shield.mismatched() != 0 {
             self.tell_once(TOLD_MISMATCH, "uart: вставки ядра разошлись с моделью экрана — порт выровнен переводом строки");
         }
@@ -263,7 +254,7 @@ impl Dev {
         w32(self.wire.mmio, IMSC, 0);
         write(self.log, why);
         let counts = [
-            ("uart: ввода отброшено сообщений — ", self.dropped),
+            ("uart: ввода отброшено байт — ", self.dropped),
             ("uart: байт с ошибкой приёма — ", self.errors),
             ("uart: переполнений FIFO приёма — ", self.overruns),
             ("uart: расхождений с защитой ядра — ", self.shield.mismatched()),
@@ -322,9 +313,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         log,
         // Размера терминал за портом не сообщает: и щит, и `tty` считают по умолчанию.
         shield: Shield::new(true, 0),
-        breaks: false,
-        klines: 0,
-        barriers: 0,
+        rx: UartInput::new(),
         dropped: 0,
         errors: 0,
         overruns: 0,
@@ -346,7 +335,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     syscall(sys::PORT_BIND, [port, d.tty, KEY_TTY, 0]);
     syscall(sys::PORT_BIND, [port, ctl, KEY_CTL, 0]);
     // Первым драйвер называет себя: ANSI-терминал за портом, BREAK бывает, порт делится с ядром.
-    d.tell(FromDriver::Info(Info {
+    Dev::tell(d.tty, FromDriver::Info(Info {
         kind: device::UART,
         flags: device::ANSI | device::HAS_BREAK | device::GUARDED,
         cols: 0,
@@ -403,7 +392,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 match device::parse_to_driver(&buf[..len], n) {
                     Ok(ToDriver::Output(data)) => d.output(data),
                     // Всё прежнее уже отдано порту (запись в него — до конца): ответить.
-                    Ok(ToDriver::Barrier) => d.barriers = d.barriers.saturating_add(1),
+                    Ok(ToDriver::Barrier) => d.rx.barrier(),
                     Err(_) => d.leave("uart: tty нарушил протокол — драйвер завершается", 95),
                 }
             } else {

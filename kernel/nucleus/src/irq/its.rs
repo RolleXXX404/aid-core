@@ -13,7 +13,7 @@
 
 use aid_abi::Error;
 
-use super::{LPI_BASE, enable_lpis, lpi_idbits};
+use super::{LPI_BASE, gicv3::LpiTarget, lpi_idbits, prepare_lpis};
 use crate::frames::Block;
 use crate::lock::SpinLock;
 use crate::mmio::Window;
@@ -35,7 +35,9 @@ const CTLR_QUIESCENT: u32 = 1 << 31;
 const CREADR_STALLED: u64 = 1 << 0;
 /// Смещение в очереди команд (`GITS_CWRITER`/`CREADR`), биты [19:5].
 const QUEUE_OFFSET: u64 = 0xf_ffe0;
-const CMDQ_BYTES: usize = 4096;
+/// Очередь в отдельном блоке 64 КиБ. Виртуальный ITS может обнулить биты
+/// [15:12] CBASER и начать читать команды из соседнего блока.
+const CMDQ_BYTES: usize = 64 << 10;
 
 const BASER_VALID: u64 = 1 << 63;
 const BASER_TYPE: u32 = 56;
@@ -192,8 +194,6 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
 
     let prop = Block::for_bytes(PROP_BYTES).ok_or("нет памяти под таблицы LPI")?;
     let pend = Block::for_bytes(PEND_BYTES).ok_or("нет памяти под таблицы LPI")?;
-    let (procnum, rd_pa) = enable_lpis(prop.pa(), pend.pa(), IDBITS)?;
-    let rdbase = if pta { rd_pa & !0xffff } else { procnum << 16 };
 
     let mut tables = [None, None];
     for n in 0..8 {
@@ -209,6 +209,9 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
         let bytes = (entries * esize).next_multiple_of(TABLE_PAGE);
         let t = Block::for_bytes(bytes).ok_or("нет памяти под таблицы ITS")?;
         let pages = (bytes / TABLE_PAGE) as u64;
+        if t.pa() & !BASER_ADDR != 0 || tables[slot].is_some() {
+            return Err("недопустимый адрес или повторная таблица ITS");
+        }
         regs.write64(
             off,
             BASER_VALID
@@ -223,20 +226,32 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
         if back & BASER_PAGE_SIZE != BASER_PAGE_64K {
             return Err("ITS не принял страницы таблиц по 64 КиБ");
         }
+        // BASER[51:48] относится к размеру записи. При страницах 64 КиБ
+        // старшие биты адреса хранятся в [15:12], у нас они равны нулю.
+        let mask = BASER_VALID | BASER_ADDR | 0xf000 | 0xff;
+        if back & mask != (BASER_VALID | t.pa() | (pages - 1)) {
+            return Err("ITS не принял адрес или размер таблицы");
+        }
         if back & SHAREABILITY == 0 {
             return Err("ITS читает таблицы некогерентно — пока не поддерживается");
         }
         tables[slot] = Some(t);
     }
     let cmdq = Block::for_bytes(CMDQ_BYTES).ok_or("нет памяти под очередь ITS")?;
-    // Размер — в страницах по 4 КиБ минус 1.
-    regs.write64(
-        GITS_CBASER,
-        BASER_VALID | WB_IS | (cmdq.pa() & CBASER_ADDR) | (CMDQ_BYTES / 4096 - 1) as u64,
-    );
+    // Размер — в страницах по 4 КиБ минус 1. CREADR продвигается и при
+    // чтении чужих нулей, поэтому сверяем CBASER до включения ITS.
+    if cmdq.pa() & !CBASER_ADDR != 0 || !cmdq.pa().is_multiple_of(64 << 10) {
+        return Err("недопустимый адрес очереди ITS");
+    }
+    let queue = BASER_VALID | cmdq.pa() | (CMDQ_BYTES / 4096 - 1) as u64;
+    regs.write64(GITS_CBASER, queue | WB_IS);
+    let back = regs.read64(GITS_CBASER);
+    if back & (BASER_VALID | CBASER_ADDR | 0xff) != queue || back & SHAREABILITY == 0 {
+        return Err("ITS не принял адрес, размер или разделяемость очереди");
+    }
     regs.write64(GITS_CWRITER, 0);
-    arch::dma_wmb();
-    regs.write32(GITS_CTLR, CTLR_ENABLED);
+    let rd = prepare_lpis(prop.pa(), pend.pa(), IDBITS)?;
+    let rdbase = if pta { rd.pa & !0xffff } else { rd.processor << 16 };
     let mut s = State {
         regs,
         base,
@@ -251,9 +266,12 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
         lpis: 0,
         stalled: false,
     };
-    s.submit([CMD_MAPC, 0, CMD_VALID | rdbase, 0])?;
-    s.submit([CMD_SYNC, 0, rdbase, 0])?;
-    s.wait_idle()?;
+    if let Err(e) = s.start(rd) {
+        // Редистрибьютор или ITS уже могут использовать эти кадры.
+        // Удержать их, не публикуя неисправный контроллер.
+        core::mem::forget(s);
+        return Err(e);
+    }
     *ITS.lock() = Some(s);
     Ok(Some(Info {
         base,
@@ -263,6 +281,18 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
 }
 
 impl State {
+    fn start(&mut self, rd: LpiTarget) -> Result<(), &'static str> {
+        rd.enable()?;
+        arch::dma_wmb();
+        self.regs.write32(GITS_CTLR, CTLR_ENABLED);
+        if self.regs.read32(GITS_CTLR) & CTLR_ENABLED == 0 {
+            return Err("ITS не включился");
+        }
+        self.submit([CMD_MAPC, 0, CMD_VALID | self.rdbase, 0])?;
+        self.submit([CMD_SYNC, 0, self.rdbase, 0])?;
+        self.wait_idle()
+    }
+
     /// Подать команду (32 байта).
     fn submit(&mut self, cmd: [u64; 4]) -> Result<(), &'static str> {
         let next = (self.cwriter + 32) % CMDQ_BYTES;

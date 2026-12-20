@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use aid_hwgraph::IsaLevel;
 
 use crate::json::Json;
-use crate::matrix::CASES;
+use crate::matrix::{CASES, Case, KVM_CASES};
 use crate::qemu::{self, Machine};
 use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
@@ -102,11 +102,11 @@ pub fn unit(root: &Path) -> Report {
 
 /// Кейсы из `AIDCTL_CASES` (имена через запятую): только они — для мутантов и разбора одного
 /// кейса. Неизвестное имя — отказ: опечатка не должна давать зелёную матрицу без кейсов.
-pub fn case_filter(spec: &str) -> Result<Vec<&'static str>, Vec<String>> {
+fn case_filter(cases: &[Case], spec: &str) -> Result<Vec<&'static str>, Vec<String>> {
     let mut names = Vec::new();
     let mut unknown = Vec::new();
     for name in spec.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-        match CASES.iter().find(|c| c.name == name) {
+        match cases.iter().find(|c| c.name == name) {
             Some(c) => names.push(c.name),
             None => unknown.push(name.to_string()),
         }
@@ -115,7 +115,15 @@ pub fn case_filter(spec: &str) -> Result<Vec<&'static str>, Vec<String>> {
 }
 
 pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
-    let mut r = Report::new("test integ");
+    matrix(root, release, echo, "test integ", CASES)
+}
+
+pub fn kvm(root: &Path, release: bool, echo: bool) -> Report {
+    matrix(root, release, echo, "test kvm", KVM_CASES)
+}
+
+fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) -> Report {
+    let mut r = Report::new(name);
     let Some((ver, _)) = qemu::version() else {
         r.error(
             "AID-ENV-0003",
@@ -129,7 +137,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
     let models = qemu::cpu_models().unwrap_or_default();
     let mut images: HashMap<IsaLevel, (PathBuf, PathBuf, PathBuf)> = HashMap::new();
     let mut results = Vec::new();
-    let only = match std::env::var("AIDCTL_CASES").map(|spec| case_filter(&spec)) {
+    let only = match std::env::var("AIDCTL_CASES").map(|spec| case_filter(cases, &spec)) {
         Ok(Ok(names)) if !names.is_empty() => {
             r.warn(
                 "AID-TST-0015",
@@ -143,11 +151,13 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
         }
         _ => None,
     };
-    for case in CASES {
+    for case in cases {
         if only.as_ref().is_some_and(|names| !names.contains(&case.name)) {
             continue;
         }
-        if !models.iter().any(|m| m == case.cpu) {
+        // Доступность KVM проверяет запуск с -accel kvm. Пропускать все
+        // кейсы с успешным выходом при отсутствии host нельзя.
+        if case.cpu != "host" && !models.iter().any(|m| m == case.cpu) {
             r.warn(
                 "AID-TST-0004",
                 format!(
@@ -246,7 +256,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
                 (&image, &package),
                 release,
                 &esp,
-                true,
+                case.cpu != "host",
                 &mut r,
             )
         {
@@ -387,10 +397,22 @@ mod tests {
     }
 
     #[test]
+    fn kvm_cases_are_explicit_and_separate_from_tcg() {
+        assert!(!KVM_CASES.is_empty());
+        assert!(KVM_CASES.iter().all(|c| c.cpu == "host" && !c.icount && !c.el2 && !c.debug_only));
+        assert!(CASES.iter().all(|c| c.cpu != "host"));
+        for c in KVM_CASES {
+            assert_eq!(case_filter(KVM_CASES, c.name), Ok(vec![c.name]));
+            assert!(case_filter(CASES, c.name).is_err());
+        }
+        assert!(case_filter(KVM_CASES, CASES[0].name).is_err());
+    }
+
+    #[test]
     fn case_filter_takes_known_names_and_refuses_typos() {
         let (a, b) = (CASES[0].name, CASES[CASES.len() - 1].name);
-        assert_eq!(case_filter(&format!("{a}, {b},")), Ok(vec![a, b]));
-        assert_eq!(case_filter(""), Ok(vec![]));
-        assert_eq!(case_filter(&format!("{a},нет-такого")), Err(vec!["нет-такого".to_string()]));
+        assert_eq!(case_filter(CASES, &format!("{a}, {b},")), Ok(vec![a, b]));
+        assert_eq!(case_filter(CASES, ""), Ok(vec![]));
+        assert_eq!(case_filter(CASES, &format!("{a},нет-такого")), Err(vec!["нет-такого".to_string()]));
     }
 }

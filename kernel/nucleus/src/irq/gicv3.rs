@@ -52,6 +52,27 @@ const GICR_IPRIORITYR: usize = 0x0400;
 pub const DEFAULT_PRIORITY: u8 = 0xa0;
 const SPIN: u32 = 1_000_000;
 
+/// До включения LPI таблицы принадлежат только ядру.
+pub(super) struct LpiTarget {
+    rd: Mmio,
+    pub processor: u64,
+    pub pa: u64,
+}
+
+impl LpiTarget {
+    /// После записи CTLR кадры остаются за редистрибьютором даже при таймауте.
+    pub fn enable(self) -> Result<(), &'static str> {
+        let rd = self.rd;
+        arch::store_barrier();
+        rd.write32(GICR_CTLR, rd.read32(GICR_CTLR) | GICR_CTLR_ENABLE_LPIS);
+        wait_clear(rd, GICR_CTLR, GICR_CTLR_RWP, "GICR: RWP не сбросился")?;
+        if rd.read32(GICR_CTLR) & GICR_CTLR_ENABLE_LPIS == 0 {
+            return Err("GICR не включил LPI");
+        }
+        Ok(())
+    }
+}
+
 pub struct GicV3 {
     dist: Mmio,
     redist: Mmio,
@@ -173,16 +194,15 @@ impl GicV3 {
         (typer & TYPER_LPIS != 0).then_some((typer >> 19) & 0x1f)
     }
 
-    /// Включить LPI на редистрибьюторе текущего ЦП-ядра: таблица настроек LPI `prop` (общая,
+    /// Подготовить LPI на редистрибьюторе текущего ЦП-ядра: таблица настроек LPI `prop` (общая,
     /// `idbits` — бит номера минус 1) и своя таблица ожидающих `pend` (обнулена, выровнена на
-    /// 64 КиБ). Ответ — адрес редистрибьютора для команд ITS: номер процессора
-    /// (GICR_TYPER.Processor_Number) и физический адрес кадра.
-    pub fn enable_lpis(
+    /// 64 КиБ). До LpiTarget::enable редистрибьютор не трогает эти кадры.
+    pub(super) fn prepare_lpis(
         &self,
         prop: u64,
         pend: u64,
         idbits: u32,
-    ) -> Result<(u64, u64), &'static str> {
+    ) -> Result<LpiTarget, &'static str> {
         let index = percore::current_index().ok_or("GICv3: номер ЦП-ядра не задан")?;
         let off = self
             .rds
@@ -199,15 +219,22 @@ impl GicV3 {
             return Err("LPI уже включены (прошивкой): таблицы не сменить");
         }
         rd.write64(GICR_PROPBASER, prop | LPI_TABLE_WB_IS | u64::from(idbits));
-        // Таблицы — когерентные (разделяемость принята): обслуживание кэша не нужно.
-        if rd.read64(GICR_PROPBASER) & LPI_SHAREABILITY == 0 {
+        rd.write64(GICR_PENDBASER, pend | LPI_TABLE_WB_IS | PENDBASER_PTZ);
+        let p = rd.read64(GICR_PROPBASER);
+        let q = rd.read64(GICR_PENDBASER);
+        if p & 0x000f_ffff_ffff_f01f != (prop | u64::from(idbits))
+            || q & 0x000f_ffff_ffff_0000 != pend
+        {
+            return Err("GIC не принял адрес или размер таблиц LPI");
+        }
+        if p & LPI_SHAREABILITY == 0 || q & LPI_SHAREABILITY == 0 {
             return Err("GIC читает таблицы LPI некогерентно — пока не поддерживается");
         }
-        rd.write64(GICR_PENDBASER, pend | LPI_TABLE_WB_IS | PENDBASER_PTZ);
-        arch::store_barrier();
-        rd.write32(GICR_CTLR, rd.read32(GICR_CTLR) | GICR_CTLR_ENABLE_LPIS);
-        wait_clear(rd, GICR_CTLR, GICR_CTLR_RWP, "GICR: RWP не сбросился")?;
-        Ok(((typer >> 8) & 0xffff, self.redist_pa + off as u64))
+        Ok(LpiTarget {
+            rd,
+            processor: (typer >> 8) & 0xffff,
+            pa: self.redist_pa + off as u64,
+        })
     }
 
     /// Завершить LPI: у них нет активного состояния — только сброс приоритета (EOIR).

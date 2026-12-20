@@ -374,10 +374,10 @@ pub fn lpi_idbits() -> Option<u32> {
     }
 }
 
-/// Включить LPI на текущем ЦП-ядре (`gicv3::GicV3::enable_lpis`).
-pub fn enable_lpis(prop: u64, pend: u64, idbits: u32) -> Result<(u64, u64), &'static str> {
+/// Подготовить LPI на текущем ЦП-ядре.
+fn prepare_lpis(prop: u64, pend: u64, idbits: u32) -> Result<gicv3::LpiTarget, &'static str> {
     match &irq().ok_or("GIC не настроен")?.driver {
-        Driver::V3(g) => g.enable_lpis(prop, pend, idbits),
+        Driver::V3(g) => g.prepare_lpis(prop, pend, idbits),
         Driver::V2(_) => Err("LPI — только у GICv3"),
     }
 }

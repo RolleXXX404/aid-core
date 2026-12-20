@@ -52,7 +52,8 @@ const USAGE: &str = "\
   fuzz [--seed N] [--time СЕК] [--iters M] [--threads T] [параметры машины]
                             прогнать фаззер системных вызовов (user/fuzz) дольше и по
                             зерну из строки @fuzz: пересобирает его с AID_FUZZ_* и запускает
-  test [unit|integ]         модульные тесты хоста и/или интеграционная матрица
+  test [unit|integ]         модульные тесты хоста и/или интеграционная матрица TCG
+  test kvm                  отдельный прогон KVM на Linux arm64 (требуется EDK2)
   gdb [параметры машины]    QEMU на паузе и gdb с символами ядра
   symbolize <адрес>… [--level L] [--release] [--exact]
                             адреса из @aid:bt → функция и строка (вычитает 4)
@@ -73,6 +74,7 @@ const USAGE: &str = "\
 
 Параметры машины:
   --cpu МОДЕЛЬ (cortex-a53)   --smp N (4)   --clusters N   --gic 2|3 (3)
+  --kvm (Linux arm64 с /dev/kvm, ЦП host, вход в EL1, несовместим с --icount)
   --numa N (N равных узлов NUMA, число ЦП-ядер и МиБ делится на N)
   --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
   --release   --selftest brk,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (150)
@@ -170,13 +172,25 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         _ => None,
     };
     let esp_log = args.flag("--esp-log");
+    let kvm = args.flag("--kvm");
+    let cpu = match args.value("--cpu")? {
+        Some(cpu) if kvm && cpu != "host" => return Err("--kvm требует --cpu host".into()),
+        Some(cpu) => cpu,
+        None if kvm => "host".into(),
+        None => defaults.cpu,
+    };
+    let el2 = !args.flag("--el1") && cpu != "host";
+    let icount = args.flag("--icount");
+    if cpu == "host" && icount {
+        return Err("--icount требует TCG и несовместим с KVM".into());
+    }
     let machine = qemu::Machine {
-        cpu: args.value("--cpu")?.unwrap_or(defaults.cpu),
+        cpu,
         smp: args.number("--smp", defaults.smp)?,
         clusters: args.number("--clusters", 0)?,
         numa: args.number("--numa", 0)?,
         gic,
-        el2: !args.flag("--el1"),
+        el2,
         mem_mib: args.number("--mem", defaults.mem_mib)?,
         append: args.value("--append")?.unwrap_or_default(),
         timeout: Duration::from_secs(u64::from(args.number("--timeout", 150)?)),
@@ -196,7 +210,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         acpi: args.flag("--acpi"),
         serial_steps: &[],
         screenshots: None,
-        icount: args.flag("--icount"),
+        icount,
     };
     let qr = args.flag("--qr");
     if keyboard.is_some() && (machine.gpu || qr) {
@@ -321,6 +335,9 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
         "test" => {
             let release = args.flag("--release");
             let which = args.finish()?;
+            if which.len() > 1 {
+                return Err("test: выберите один набор (unit|integ|kvm)".into());
+            }
             match which.first().map(String::as_str) {
                 None => {
                     let mut r = Report::new("test");
@@ -330,8 +347,9 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
                 }
                 Some("unit") => test::unit(root),
                 Some("integ") => test::integ(root, release, !json),
+                Some("kvm") => test::kvm(root, release, !json),
                 Some(other) => {
-                    return Err(format!("test: неизвестный набор «{other}» (unit|integ)"));
+                    return Err(format!("test: неизвестный набор «{other}» (unit|integ|kvm)"));
                 }
             }
         }
@@ -738,6 +756,28 @@ mod tests {
         );
         assert_eq!(o.selftest.as_deref(), Some("brk,panic"));
         assert_eq!(a.finish().unwrap(), ["x"]);
+    }
+
+    #[test]
+    fn kvm_uses_host_cpu_and_el1() {
+        for opts in [&["--kvm"][..], &["--cpu=host"], &["--kvm", "--cpu", "host", "--el1"]] {
+            let mut a = args(opts);
+            let m = run_options(&mut a, false).unwrap().machine;
+            assert!(a.finish().unwrap().is_empty());
+            assert!(!m.el2);
+            let command = m.args(Path::new("Image")).join(" ");
+            assert!(command.contains("-accel kvm"));
+            assert!(command.contains("-cpu host"));
+            assert!(!command.contains("virtualization=on"));
+        }
+        let m = run_options(&mut args(&[]), false).unwrap().machine;
+        let command = m.args(Path::new("Image")).join(" ");
+        assert!(command.contains("-cpu cortex-a53"));
+        assert!(command.contains("virtualization=on"));
+        assert!(!command.contains("kvm"));
+        assert!(run_options(&mut args(&["--kvm", "--icount"]), false).is_err());
+        assert!(run_options(&mut args(&["--cpu=host", "--icount"]), false).is_err());
+        assert!(run_options(&mut args(&["--kvm", "--cpu=max"]), false).is_err());
     }
 
     #[test]

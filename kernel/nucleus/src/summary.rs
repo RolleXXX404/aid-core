@@ -461,6 +461,7 @@ pub fn print_irq() {
 /// Время и таймеры к концу загрузки.
 pub fn print_time() {
     let uptime = crate::timer::now_ns();
+    let kernel_ns = uptime.saturating_sub(crate::timer::clock().ns(entry()));
     kprintln!(
         "Время: {} мс с включения счётчика; прерываний таймера {}, обработчиков {}, ждёт {}",
         uptime / 1_000_000,
@@ -469,7 +470,7 @@ pub fn print_time() {
         crate::timer::pending()
     );
     kprintln!(
-        "@aid:time freq_hz={} uptime_ns={uptime} timer_irqs={} callbacks={} pending={}",
+        "@aid:time freq_hz={} uptime_ns={uptime} timer_irqs={} callbacks={} pending={} kernel_ns={kernel_ns}",
         crate::timer::clock().freq(),
         crate::timer::irqs(),
         crate::timer::callbacks(),
@@ -583,11 +584,11 @@ pub fn stage(name: &str) {
 
 pub fn stage_at(name: &str, at: u64) {
     note_stage(name, at);
-    let freq = arch::counter_freq().max(1);
+    let clock = aid_time::Clock::new(arch::counter_freq().max(1));
     let since_entry = at.saturating_sub(ENTRY.load(Ordering::Relaxed));
     kprintln!(
         "@aid:stage name={name} ms={} kernel_ms={}",
-        at * 1000 / freq,
-        since_entry * 1000 / freq
+        clock.ns(at) / 1_000_000,
+        clock.ns(since_entry) / 1_000_000
     );
 }

@@ -115,7 +115,7 @@ pub const SERVICE: Service = Service {
         "до свидания",
         "система: poweroff",
     ],
-    absent: &[LOST_OUTPUT],
+    absent: &[LOST_OUTPUT, "uart: ввод отброшен"],
     power: &["off"],
     power_by: "shell",
     children: &[("tty", "—"), MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, MON_OK, ("mon", "1"), ("hog", "130")],
@@ -863,7 +863,9 @@ pub fn setup_uefi(
         esp: esp.to_path_buf(),
     });
     // EDK2 под TCG загружается медленно.
-    machine.timeout = machine.timeout.max(std::time::Duration::from_secs(240));
+    if machine.cpu != "host" {
+        machine.timeout = machine.timeout.max(std::time::Duration::from_secs(240));
+    }
     true
 }
 
