@@ -16,7 +16,31 @@ pub const STACKS_BASE: u64 = 0xffff_e000_0000_0000;
 pub const STACKS_SIZE: u64 = 1 << 32;
 /// Окно отображений MMIO (ioremap).
 pub const MMIO_BASE: u64 = 0xffff_f000_0000_0000;
-pub const MMIO_SIZE: u64 = 1 << 36;
+pub const MMIO_SIZE: u64 = 1 << 42;
+
+/// Зарезервировать VA в окне ioremap. PA и VA совпадают по модулю наибольшего
+/// допустимого блока, который помещается в область. У окна PCIe на сотни ГиБ
+/// это блок 1 ГиБ (4K) или 32 МиБ (16K). Малые области занимают только страницы.
+pub fn mmio_range(
+    granule: crate::Granule,
+    next: u64,
+    pa: u64,
+    size: u64,
+    pa_limit: u64,
+) -> Option<(u64, crate::Range)> {
+    let g = granule.size();
+    let start = crate::physmap::align_down(pa, g);
+    let end = crate::physmap::checked_align_up(pa.checked_add(size)?, g)?;
+    if size == 0 || end > pa_limit || next < MMIO_BASE || !next.is_multiple_of(g) {
+        return None;
+    }
+    let phys = crate::Range { start, end };
+    let block = (1..=2)
+        .find(|&l| granule.block_allowed(l) && granule.level_size(l) <= phys.size())
+        .map_or(g, |l| granule.level_size(l));
+    let va = next.checked_add(start.wrapping_sub(next) & (block - 1))?;
+    (va.checked_add(phys.size())? <= MMIO_BASE + MMIO_SIZE).then_some((va, phys))
+}
 
 /// Стек ЦП-ядра: 2^`STACK_SHIFT` байт в верхней половине блока, выровненного на удвоенный
 /// размер; нижняя половина — защитная, не отображена. У указателя стека внутри стека бит
@@ -63,6 +87,29 @@ mod tests {
             for (b2, _) in &regions[i + 1..] {
                 assert!(base + size <= *b2);
             }
+        }
+    }
+
+    #[test]
+    fn pci_high_window_uses_the_largest_supported_blocks() {
+        let pa = 1u64 << 39;
+        for g in [crate::Granule::K4, crate::Granule::K16] {
+            let next = MMIO_BASE + (1 << 30) + g.size();
+            let block = if g == crate::Granule::K4 { 1 << 30 } else { 32 << 20 };
+            let (va, r) = mmio_range(g, next, pa, pa, 1 << 40).unwrap();
+            assert_eq!(va, next.next_multiple_of(block));
+            assert_eq!((r.start, r.end), (pa, 1 << 40));
+            let (va, r) = mmio_range(g, next, pa + 3 * g.size() + 1, block, 1 << 40).unwrap();
+            assert!(va >= next && va - next < block);
+            assert_eq!(va % block, r.start % block);
+            assert_eq!(r.size(), block + g.size());
+            assert!(mmio_range(g, next, pa, pa + 1, 1 << 40).is_none());
+            assert!(mmio_range(g, next, u64::MAX - 1, 1, u64::MAX).is_none());
+            assert!(mmio_range(g, next, u64::MAX - 1, 4, u64::MAX).is_none());
+            assert!(mmio_range(g, next, 0, 0, 1 << 48).is_none());
+            let last = MMIO_BASE + MMIO_SIZE - g.size();
+            assert_eq!(mmio_range(g, last, 3, 5, 1 << 40).unwrap().0, last);
+            assert!(mmio_range(g, last, 3, g.size(), 1 << 40).is_none());
         }
     }
 

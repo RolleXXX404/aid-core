@@ -19,8 +19,8 @@
 //! Мост PCIe (ADR 035): запись конфигурации через его `Mmio` идёт под блокировкой моста
 //! через фильтр — функцию, зарегистрированную как устройство, сервис шины не пишет, а биты
 //! «память» и «DMA» команды не ставит никому: их включает ядро, когда функцию берёт драйвер.
-//! Регистрация (`PCI_ATTACH`) под той же блокировкой меряет BAR сама, сверяет их с 32-битным
-//! окном моста и с областями других функций, выключает функции декодирование, DMA и MSI —
+//! Регистрация (`PCI_ATTACH`) под той же блокировкой меряет BAR сама, сверяет их с обоими
+//! окнами моста и с областями других функций, выключает функции декодирование, DMA и MSI —
 //! так две декодирующие функции не перекрываются, а устройство не получит DMA в обход домена.
 //!
 //! `Dma` даёт устройствам вне SMMU физические адреса страниц объектов памяти: драйвер с
@@ -28,7 +28,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use aid_abi::Error;
+use aid_abi::{Error, pci};
 use aid_abi::device::{PCI, PCI_HOST, REGION_SHIFT};
 
 use crate::irq::its;
@@ -36,7 +36,7 @@ use crate::kprintln;
 use crate::lock::SpinLock;
 use crate::mmio::Mmio;
 use crate::pcie::{self, Bdf, Ecam};
-use crate::platform::{Device, Io, MAX_PCI_HOSTS, PciHost, Platform};
+use crate::platform::{Device, Io, MAX_PCI_HOSTS, PciHost, PciWindow, Platform};
 use crate::port::Target;
 use crate::racy::InitCell;
 use crate::{dma, irq, mm, smmu};
@@ -86,14 +86,14 @@ pub struct Entry {
     pub regions: [Region; REGIONS],
 }
 
-/// Мост PCIe: конфигурация (ECAM), его описание из DT и окно 32-битной памяти, отображённое
-/// в ядро целиком при загрузке (окна BAR функций — его части: таблицы ядра во время работы
-/// не меняются).
+/// Мост PCIe с ECAM и двумя окнами памяти, отображёнными целиком при загрузке.
+/// Для назначения BAR таблицы ядра менять не требуется.
 #[derive(Clone, Copy)]
 pub struct Host {
     pub ecam: Ecam,
     pub host: PciHost,
     mem32_va: usize,
+    mem64_va: usize,
 }
 
 /// Взятость устройства: capabilities на регистры и на прерывание, привязка прерывания.
@@ -150,7 +150,50 @@ fn publish(e: Entry) -> Option<u32> {
     Some(i as u32)
 }
 
-/// Записать устройства из DT и мосты PCIe (окна ECAM и 32-битной памяти — в ядро целиком) —
+/// Окна MMIO не должны давать драйверам ОЗУ, ECAM, регистры ядра или
+/// чужие устройства. Концы диапазонов считаем без переполнения.
+fn overlaps(a: u64, n: u64, b: u64, m: u64) -> bool {
+    n != 0 && m != 0 && if a <= b { b - a < n } else { a - b < m }
+}
+
+/// Оставляем в описании только окна, целиком отображённые до запуска SMP.
+/// Разные мосты могут иметь одинаковые адреса на шине, но не у ЦП.
+fn map_window(
+    p: &Platform,
+    io: &Io,
+    previous: &[Option<Host>],
+    low: Option<PciWindow>,
+    w: PciWindow,
+) -> Option<usize> {
+    let end = w.pci.checked_add(w.size)?;
+    if w.size == 0 || !w.cpu.abs_diff(w.pci).is_multiple_of(8) {
+        return None;
+    }
+    let clash = |base, size| overlaps(w.cpu, w.size, base, size);
+    if let Some(low) = low {
+        if overlaps(w.pci, w.size, low.pci, low.size) || clash(low.cpu, low.size) {
+            return None;
+        }
+    } else if end > 1 << 32 || w.prefetch_only {
+        return None;
+    }
+    if p.memory().iter().any(|&(a, n)| clash(a, n))
+        || p.devices.iter().any(|d| clash(d.base, d.size))
+        || io.smmus().iter().any(|s| clash(s.base, s.size))
+        || p.gic.is_some_and(|g| clash(g.dist, g.dist_size)
+            || clash(g.cpu_or_redist, g.cpu_or_redist_size)
+            || g.its.is_some_and(|its| clash(its, 0x2_0000)))
+        || io.pci_hosts().iter().any(|h| clash(h.ecam, (u64::from(h.bus_end - h.bus_start) + 1) << 20))
+        || previous.iter().flatten().any(|h| {
+            [h.host.mem32, h.host.mem64].iter().any(|v| clash(v.cpu, v.size))
+        })
+    {
+        return None;
+    }
+    mm::ioremap(w.cpu, w.size)
+}
+
+/// Записать устройства из DT и мосты PCIe (ECAM и окна памяти — в ядро целиком) —
 /// до запуска init, на одном ЦП-ядре (ioremap меняет таблицы ядра). Функции PCIe добавит
 /// сервис шины. Сколько записей.
 pub fn init(p: &Platform, io: &Io) -> usize {
@@ -195,20 +238,24 @@ pub fn init(p: &Platform, io: &Io) -> usize {
     }
     let mut hosts = [None; MAX_PCI_HOSTS];
     for (h, host) in io.pci_hosts().iter().enumerate() {
-        let Some(ecam) = Ecam::map(host) else {
+        let mut host = *host;
+        let mem32_va = map_window(p, io, &hosts[..h], None, host.mem32).unwrap_or(0);
+        if mem32_va == 0 {
+            host.mem32 = PciWindow::default();
+        }
+        let mem64_va = map_window(p, io, &hosts[..h], Some(host.mem32), host.mem64).unwrap_or(0);
+        if mem64_va == 0 {
+            host.mem64 = PciWindow::default();
+        }
+        let Some(ecam) = Ecam::map(&host) else {
             continue;
         };
-        let w = host.mem32;
-        let mem32_va = if w.size != 0 {
-            mm::ioremap(w.cpu, w.size).unwrap_or(0)
-        } else {
-            0
-        };
-        quiesce_root_bus(&ecam, host);
+        quiesce_root_bus(&ecam, &host);
         hosts[h] = Some(Host {
             ecam,
-            host: *host,
+            host,
             mem32_va,
+            mem64_va,
         });
         // Доступ к конфигурации — через `Ecam` с фильтром: окна в ядре у записи нет.
         let mut regions = [Region::NONE; REGIONS];
@@ -268,19 +315,20 @@ fn attached(h: u8, rid: u32) -> bool {
 }
 
 /// Окна моста (`PCI_HOST_INFO`): что — `pci::WINDOW32`, `WINDOW64` или `BUSES`.
-pub fn pci_host_info(i: u32, what: u64) -> Result<(u64, u64), Error> {
+pub fn pci_host_info(i: u32, what: u64) -> Result<(u64, u64, u64), Error> {
     let h = info(i).and_then(|e| e.bridge).ok_or(Error::InvalidArgs)?;
     let host = host(h).ok_or(Error::NotSupported)?.host;
-    match what {
-        aid_abi::pci::WINDOW32 => Ok((host.mem32.pci, host.mem32.size)),
-        aid_abi::pci::WINDOW64 => Ok((host.mem64.pci, host.mem64.size)),
-        aid_abi::pci::BUSES => Ok((u64::from(host.bus_start), u64::from(host.bus_end))),
-        _ => Err(Error::InvalidArgs),
-    }
+    let w = match what {
+        pci::WINDOW32 => host.mem32,
+        pci::WINDOW64 => host.mem64,
+        pci::BUSES => return Ok((u64::from(host.bus_start), u64::from(host.bus_end), 0)),
+        _ => return Err(Error::InvalidArgs),
+    };
+    Ok((w.pci, w.size, w.flags()))
 }
 
 /// Зарегистрировать функцию `rid` моста устройства `i` (`PCI_ATTACH`): BAR ядро меряет само,
-/// области памяти — в 32-битном окне моста и без пересечений с другими функциями;
+/// каждая область памяти должна целиком помещаться в одно окно без пересечений,
 /// декодирование, DMA и MSI функции выключены до её взятия. Номер устройства — в ответе.
 pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
     let h = info(i).and_then(|e| e.bridge).ok_or(Error::InvalidArgs)?;
@@ -307,25 +355,32 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
     // До замера: функция не декодирует, не ведёт DMA и не шлёт MSI по чужому адресу.
     host.ecam.enable(f, false, false);
     host.ecam.msi_disable(f);
-    let w = host.host.mem32;
+    if host.ecam.read32(f, pcie::COMMAND) & (pcie::CMD_MEMORY | pcie::CMD_MASTER) != 0 {
+        return Err(Error::BadState);
+    }
+    let probe = host.ecam.probe(f).ok_or(Error::InvalidArgs)?;
+    let windows = pci::Windows {
+        low: host.host.mem32.bus_window(),
+        high: host.host.mem64.bus_window(),
+    };
     let mut regions = [Region::NONE; REGIONS];
-    let mut b = 0;
-    while b < pcie::BARS {
-        let Some((pci, size, wide)) = host.ecam.size_bar(f, b) else {
-            b += 1;
-            continue;
+    for (b, &bar) in probe.bars().iter().enumerate().filter(|(_, b)| b.size != 0) {
+        let pci = probe.address(b).ok_or(Error::InvalidArgs)?;
+        let (high, off) = windows.offset(pci, bar, probe.prefetch(b)).ok_or(Error::OutOfRange)?;
+        let (w, va) = if high {
+            (host.host.mem64, host.mem64_va)
+        } else {
+            (host.host.mem32, host.mem32_va)
         };
-        let inside = pci >= w.pci && pci.checked_add(size).is_some_and(|e| e <= w.pci + w.size);
-        if !inside || host.mem32_va == 0 {
-            return Err(Error::OutOfRange);
+        let base = w.cpu.checked_add(off).ok_or(Error::OutOfRange)?;
+        if regions[..b].iter().any(|r| overlaps(base, bar.size, r.base, r.size)) {
+            return Err(Error::Busy);
         }
-        let off = pci - w.pci;
         regions[b] = Region {
-            base: w.cpu + off,
-            size,
-            va: host.mem32_va + off as usize,
+            base,
+            size: bar.size,
+            va: va.checked_add(off as usize).ok_or(Error::OutOfRange)?,
         };
-        b += if wide { 2 } else { 1 };
     }
     // Области — без пересечений с областями других функций моста.
     for j in 0..count() as u32 {
@@ -337,7 +392,7 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
                 .regions
                 .iter()
                 .filter(|o| o.size != 0)
-                .any(|o| r.base < o.base + o.size && o.base < r.base + r.size)
+                .any(|o| overlaps(r.base, r.size, o.base, o.size))
         });
         if clash {
             return Err(Error::Busy);
@@ -589,12 +644,11 @@ fn teardown_irq(i: u32) {
 /// Окно области устройства для доступа `width` байт по смещению `off` (номер области — в
 /// старших битах): (окно, смещение в нём).
 fn window(e: &Entry, off: u64, width: u64) -> Result<(Mmio, usize), Error> {
-    let r = e
-        .regions
-        .get((off >> REGION_SHIFT) as usize)
+    let r = crate::arch::index_nospec(off >> REGION_SHIFT, e.regions.len())
+        .and_then(|i| e.regions.get(i))
         .ok_or(Error::OutOfRange)?;
     let off = off & ((1 << REGION_SHIFT) - 1);
-    if !matches!(width, 1 | 2 | 4 | 8) || !off.is_multiple_of(width) {
+    if !matches!(width, 1 | 2 | 4 | 8) || !off.is_multiple_of(width) || !r.base.is_multiple_of(width) {
         return Err(Error::InvalidArgs);
     }
     if off.checked_add(width).is_none_or(|end| end > r.size) || r.va == 0 {

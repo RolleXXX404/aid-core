@@ -20,6 +20,7 @@ mod framebuffer;
 mod gpu;
 mod net;
 mod pager;
+mod pci_bars;
 mod rng;
 mod sched_budget;
 
@@ -8711,6 +8712,9 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
     // прав); сервису уходит сама capability.
     let keep = new_handle(dup(mmio, rights::READ | rights::WRITE | rights::MANAGE));
     close(irq);
+    if has_arg("aid.pci_test=bars") {
+        pci_bars::rejected(t, keep);
+    }
     let mut funcs = [(0u32, 0u32, 0u32); 16];
     let count = scan_pci(log, clock, pkg, mmio, true, &mut funcs);
     t.check("pcid обошёл шину, отчитался и вышел (код 0)", count.is_some());
@@ -8768,7 +8772,7 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
         syscall(sys::MMIO_READ, [keep, off + 0x04, 4, 0])[1] & 0b110
     };
     let (memory, master) = (0b010, 0b100);
-    for &(i, rid, _) in &funcs[..n] {
+    for &(i, rid, ids) in &funcs[..n] {
         let i = u64::from(i);
         let r = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
         if failed_with(r, Error::NotSupported) {
@@ -8780,6 +8784,14 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
         }
         let [st, m, irq, dom] = r;
         let held = if st == 0 { command(rid) } else { u64::MAX };
+        if st == 0 {
+            let off = (u64::from(rid) - (bus0 << 8)) << 12;
+            match ids {
+                pci_bars::TESTDEV if has_arg("aid.pci_test=bars") => pci_bars::check(t, log, keep, off, m),
+                pci_bars::NEC_XHCI if has_arg("aid.kbd_test=1") => pci_bars::xhci(t, log, keep, off, m),
+                _ => {}
+            }
+        }
         if st == 0 {
             for h in [m, irq, dom].into_iter().filter(|&h| h != 0) {
                 close(h);
@@ -11791,6 +11803,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::DMA_DOMAIN != 0
             && feats & features::MSI != 0
             && feats & features::PCI_BUS != 0
+            && feats & features::PCI_BAR64 != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0

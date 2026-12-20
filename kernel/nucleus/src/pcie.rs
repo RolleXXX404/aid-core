@@ -6,6 +6,8 @@
 //! самопроверки SMMU.
 #![forbid(unsafe_code)]
 
+use aid_abi::pci::{BarIo, Probe};
+
 use crate::mmio::Window;
 use crate::platform::PciHost;
 
@@ -27,8 +29,22 @@ pub const HEADER: usize = 0x0c;
 pub const BAR0: usize = 0x10;
 /// Класс «мост к хосту»: его не раздают.
 pub const CLASS_HOST_BRIDGE: u32 = 0x0600;
-/// BAR у конечной функции (заголовок типа 0).
-pub const BARS: usize = 6;
+/// Доступ ядра к BAR конкретной функции под блокировкой моста.
+struct Config<'a> {
+    ecam: &'a Ecam,
+    f: Bdf,
+}
+
+impl BarIo for Config<'_> {
+    fn read(&self, i: usize) -> Option<u32> {
+        Some(self.ecam.read32(self.f, BAR0 + 4 * i))
+    }
+
+    fn write(&self, i: usize, value: u32) -> bool {
+        self.ecam.write32(self.f, BAR0 + 4 * i, value);
+        true
+    }
+}
 
 /// Адрес функции на шине.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +78,9 @@ pub struct Ecam {
 
 impl Ecam {
     pub fn map(host: &PciHost) -> Option<Ecam> {
+        if !host.ecam.is_multiple_of(4) {
+            return None;
+        }
         let buses = u64::from(host.bus_end.checked_sub(host.bus_start)?) + 1;
         Some(Ecam {
             win: Window::map(host.ecam, buses << 20)?,
@@ -115,50 +134,26 @@ impl Ecam {
             .find(|&f| self.read32(f, 0) == want)
     }
 
-    /// Самопроверка: назначить 32-битному BAR0 адрес в начале 32-битного окна моста;
-    /// (адрес ЦП, размер).
-    pub fn assign_bar0(&self, f: Bdf) -> Option<(u64, u64)> {
-        let w = self.host.mem32;
-        let (_, size, wide) = self.size_bar(f, 0)?;
-        if wide || w.size < size {
-            return None;
-        }
-        self.write32(f, BAR0, w.pci as u32);
-        Some((w.cpu, size))
+    /// Ядро повторяет замер всех BAR, не принимая размеры от сервиса шины.
+    pub fn probe(&self, f: Bdf) -> Option<Probe> {
+        Probe::read(&Config { ecam: self, f })
     }
 
-    /// Замерить BAR памяти `i`: (адрес на шине, размер, 64-битный). Значение BAR
-    /// восстанавливается; декодирование функции должно быть выключено. BAR ввода-вывода и
-    /// пустой — `None`.
-    pub fn size_bar(&self, f: Bdf, i: usize) -> Option<(u64, u64, bool)> {
-        let reg = BAR0 + 4 * i;
-        let old = self.read32(f, reg);
-        if old & 1 != 0 {
+    /// Самопроверка с edu, единственный BAR0 в 32-битном окне.
+    pub fn assign_bar0(&self, f: Bdf) -> Option<(u64, u64)> {
+        let w = self.host.mem32;
+        let probe = self.probe(f)?;
+        let bar = probe.bars()[0];
+        if bar.wide || bar.size == 0 {
             return None;
         }
-        let wide = (old >> 1) & 0b11 == 0b10;
-        if wide && i + 1 >= BARS {
+        let pci = w.pci.checked_next_multiple_of(bar.size)?;
+        let top = pci.checked_add(bar.size)?;
+        if top > w.pci.checked_add(w.size)? || top > 1 << 32 {
             return None;
         }
-        self.write32(f, reg, u32::MAX);
-        let lo = self.read32(f, reg) & !0xf;
-        self.write32(f, reg, old);
-        let (hi_old, hi) = if wide {
-            let hi_old = self.read32(f, reg + 4);
-            self.write32(f, reg + 4, u32::MAX);
-            let hi = self.read32(f, reg + 4);
-            self.write32(f, reg + 4, hi_old);
-            (hi_old, hi)
-        } else {
-            (0, u32::MAX)
-        };
-        if lo == 0 && (!wide || hi == 0) {
-            return None;
-        }
-        let mask = (u64::from(hi) << 32) | u64::from(lo);
-        let size = (!mask).wrapping_add(1);
-        let pci = (u64::from(hi_old) << 32) | u64::from(old & !0xf);
-        Some((pci, size, wide))
+        self.write32(f, BAR0, pci as u32);
+        Some((w.cpu.checked_add(pci - w.pci)?, bar.size))
     }
 
     /// Смещение capability `id` в конфигурации функции. Список строит устройство

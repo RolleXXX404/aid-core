@@ -61,6 +61,17 @@ pub struct PciWindow {
     pub pci: u64,
     pub cpu: u64,
     pub size: u64,
+    pub prefetch_only: bool,
+}
+
+impl PciWindow {
+    pub fn flags(self) -> u64 {
+        if self.prefetch_only { aid_abi::pci::PREFETCH_ONLY } else { 0 }
+    }
+
+    pub fn bus_window(self) -> aid_abi::pci::Window {
+        aid_abi::pci::Window::new(self.pci, self.size, self.flags()).unwrap_or_default()
+    }
 }
 
 /// Запись `iommu-map`: RID `rid_base..rid_base + len` → StreamID `sid_base..` у SMMU с
@@ -454,9 +465,14 @@ fn find_pci_hosts(fdt: &Fdt<'static>) -> ([PciHost; MAX_PCI_HOSTS], usize) {
             && child.address == 3
         {
             for r in aid_fdt::pci_ranges(ranges.value, parent.address, child.size) {
-                let (flags, w) = (r.flags, PciWindow { pci: r.pci, cpu: r.cpu, size: r.size });
-                match (flags >> 24) & 3 {
-                    2 if h.mem32.size == 0 && flags & (1 << 30) == 0 => h.mem32 = w,
+                let w = PciWindow {
+                    pci: r.pci,
+                    cpu: r.cpu,
+                    size: r.size,
+                    prefetch_only: r.flags & (1 << 30) != 0,
+                };
+                match (r.flags >> 24) & 3 {
+                    2 if h.mem32.size == 0 && !w.prefetch_only => h.mem32 = w,
                     3 if h.mem64.size == 0 => h.mem64 = w,
                     _ => {}
                 }

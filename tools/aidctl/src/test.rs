@@ -214,6 +214,7 @@ pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
             serial_steps: case.service.map_or(&[], |s| s.steps),
             smmu: case.smmu,
             edu_pair: case.edu_pair,
+            pci_bars: case.pci_bars,
             reboot: case.esp_log,
             acpi: case.acpi,
             icount: case.icount,

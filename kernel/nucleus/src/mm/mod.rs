@@ -612,30 +612,22 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
 /// Новые таблицы берутся из аллокатора кадров — звать после `frames::init`.
 pub fn ioremap(pa: u64, size: u64) -> Option<usize> {
     let mm = state_mut();
-    let g = mm.granule.size();
-    let start = align_down(pa, g);
-    let end = checked_align_up(pa.checked_add(size)?, g)?;
-    // Крупное окно (окно памяти моста PCIe, ECAM) — блоками уровня 2: VA совпадает с PA по
-    // модулю блока, иначе каждая страница — своя запись.
-    let block = mm.granule.level_size(2);
-    let va = if end - start >= block {
-        checked_align_up(mm.mmio_next, block)?.checked_add(start % block)?
-    } else {
-        mm.mmio_next
-    };
-    if va.checked_add(end - start)? > MMIO_BASE + MMIO_SIZE {
-        return None;
-    }
+    let (va, phys) = layout::mmio_range(
+        mm.granule,
+        mm.mmio_next,
+        pa,
+        size,
+        pa_limit((mm.tcr >> 32) & 7),
+    )?;
+    // При нехватке кадров часть записей уже могла появиться. Повторно этот VA не выдаём.
+    mm.mmio_next = va + phys.size();
     let mut store = FrameStore::new(mm.granule, mm.linear_offset);
-    let mapped = mm
-        .kernel
-        .map(&mut store, va, start, end - start, Attrs::DEVICE);
+    let mapped = mm.kernel.map(&mut store, va, phys.start, phys.size(), Attrs::DEVICE);
     mm.tables += store.count;
     mapped.ok()?;
-    mm.mmio_next = va + (end - start);
     // Запись было «пусто → отображено»: TLB чистить не нужно, нужна видимость для обхода таблиц.
     arch::mapping_barrier();
-    Some((va + (pa - start)) as usize)
+    Some((va + (pa - phys.start)) as usize)
 }
 
 /// Отобразить стек ЦП-ядра `index` (кадры с `pa`, `STACK_SIZE` байт) в его слот окна стеков:

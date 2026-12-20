@@ -42,6 +42,13 @@ pub enum Keyboard {
     Usb,
 }
 
+/// Проверка распределения BAR на корневой шине PCIe в матрице.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciBars {
+    High,
+    Low,
+}
+
 /// Параметры машины.
 #[derive(Clone, Debug)]
 pub struct Machine {
@@ -83,6 +90,7 @@ pub struct Machine {
     /// `0xfff8` (`aid.pci_rid_mask`, отладочное ядро): общий StreamID и DeviceID, как у функций
     /// одного устройства при `iommu-map-mask` (ADR 042).
     pub edu_pair: bool,
+    pub pci_bars: Option<PciBars>,
     /// Перезагрузка гостя — не конец прогона (без `-no-reboot`): журнал на ESP
     /// (`aid.log=esp`) сохраняет загрузчик при следующем запуске, после тёплой перезагрузки.
     pub reboot: bool,
@@ -366,6 +374,7 @@ impl Default for Machine {
             uefi: None,
             smmu: false,
             edu_pair: false,
+            pci_bars: None,
             reboot: false,
             acpi: false,
             serial_steps: &[],
@@ -384,6 +393,9 @@ impl Machine {
         if self.uefi.is_some() && !self.acpi {
             // Прошивка отдаёт DT (как плата в режиме Device Tree), а не таблицы ACPI.
             machine.push_str(",acpi=off");
+        }
+        if self.pci_bars == Some(PciBars::Low) {
+            machine.push_str(",highmem-mmio=off");
         }
         if self.smmu {
             machine.push_str(",iommu=smmuv3");
@@ -539,6 +551,15 @@ impl Machine {
             // на экран (ADR 046).
             args.push("-device".into());
             args.push("ramfb".into());
+        }
+        if let Some(bars) = self.pci_bars {
+            // Без подложки: объём BAR2 не увеличивает расход ОЗУ на хосте.
+            let size = match bars {
+                PciBars::High => "8G",
+                PciBars::Low => "2M",
+            };
+            args.push("-device".into());
+            args.push(format!("pci-testdev,membar={size}"));
         }
         if self.smmu && self.edu_pair {
             args.push("-device".into());
@@ -1085,6 +1106,12 @@ mod tests {
         let pair = Machine { net_pair: true, ..Machine::default() }.args(Path::new("/x/aid.img")).join(" ");
         assert_eq!(pair.matches("-netdev hubport,").count(), 2);
         assert_eq!(pair.matches("-device virtio-net-device,").count(), 2);
+        for (bars, size) in [(PciBars::High, "8G"), (PciBars::Low, "2M")] {
+            let args = Machine { pci_bars: Some(bars), ..Machine::default() }
+                .args(Path::new("/x/aid.img")).join(" ");
+            assert!(args.contains(&format!("-device pci-testdev,membar={size}")));
+            assert_eq!(args.contains(",highmem-mmio=off"), bars == PciBars::Low);
+        }
         let smmu = Machine {
             smmu: true,
             ..Machine::default()

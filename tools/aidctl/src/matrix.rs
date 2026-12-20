@@ -2,7 +2,7 @@
 //! Интеграционная матрица QEMU: модели ЦП × EL входа × GIC × топология × память.
 
 use aid_hwgraph::IsaLevel;
-use crate::qemu::Keyboard;
+use crate::qemu::{Keyboard, PciBars};
 use crate::run;
 
 /// Кейс: машина, параметры ядра и ожидания `(событие, ключ, значение)` по строкам `@aid:`.
@@ -32,6 +32,7 @@ pub struct Case {
     pub smmu: bool,
     /// Две функции edu с общим StreamID и DeviceID (`Machine::edu_pair`).
     pub edu_pair: bool,
+    pub pci_bars: Option<PciBars>,
     /// Журнал на ESP (`aid.log=esp`, путь UEFI): перезагрузка гостя — не конец, после
     /// прогона сверяется `AID/LOG.TXT` (`run::check_esp_log`).
     pub esp_log: bool,
@@ -155,6 +156,7 @@ const BASE: Case = Case {
     uefi: false,
     smmu: false,
     edu_pair: false,
+    pci_bars: None,
     esp_log: false,
     acpi: false,
     debug_only: false,
@@ -578,6 +580,32 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Откат PCI_ATTACH возвращает оба окна. Второй кейс убирает верхнее окно из DT.
+    Case {
+        name: "pci-bar64",
+        smp: 2,
+        pci_bars: Some(PciBars::High),
+        append: "aid.pci_test=bars",
+        expect: &[
+            ("user", "text", "pcid: ядро не приняло функцию — BAR и окно восстановлены"),
+            ("user", "text", "PCI: BAR размером 8 ГиБ в верхнем окне"),
+            G4K, INIT_OK, CAPS_CLEAN, PAGES_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "pci-bar64-low",
+        cpu: "max",
+        smp: 2,
+        pci_bars: Some(PciBars::Low),
+        append: "aid.pci_test=bars",
+        expect: &[
+            ("user", "text", "pcid: ядро не приняло функцию — BAR и окно восстановлены"),
+            ("user", "text", "PCI: 64-битный BAR в нижнем окне"),
+            G16K, INIT_OK, CAPS_CLEAN, PAGES_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     // SMMUv3 (12.5): edu на PCIe делает DMA через домен ядра; init — как обычно, а DMA
     // устройств без домена заблокирован.
     Case {
@@ -872,6 +900,7 @@ pub const CASES: &[Case] = &[
         keyboard: Some(Keyboard::Usb),
         append: "aid.kbd_test=1 aid.granule=4k",
         expect: &[
+            ("user", "text", "PCI: регистр версии xHCI прочитан выше 4 ГиБ"),
             FB_ON, ("proc-spawn", "name", "usbkbd"), ("proc-spawn", "name", "fbterm"),
             ("smmu", "two_level", "1"), DMA_TESTED, INIT_OK,
             CAPS_CLEAN, THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, MEMOBJS_CLEAN,

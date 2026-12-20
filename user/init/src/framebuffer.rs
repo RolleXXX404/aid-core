@@ -295,13 +295,12 @@ impl Service {
 
     fn usb_keyboard(&self, seat: &mut Seat) -> Result<Driver, Failure> {
         // NEC uPD720200, модель nec-usb-xhci. К чужим BAR не обращаемся.
-        const NEC_XHCI: u64 = 0x0194_1033;
         for i in 0..64 {
             let r = ipc_raw(sys::DEVICE_INFO, self.devs, [i, 0, 0, 0, 0, 0, 0]);
             if r.status != 0 {
                 break;
             }
-            if r.w[0] != aid_abi::device::PCI || r.w[3] >> 32 != NEC_XHCI {
+            if r.w[0] != aid_abi::device::PCI || r.w[3] >> 32 != u64::from(super::pci_bars::NEC_XHCI) {
                 continue;
             }
             // Без права доверенного DMA. Запуск возможен только за SMMU.

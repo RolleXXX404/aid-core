@@ -13,6 +13,7 @@ pub mod ethernet;
 pub mod file;
 pub mod framebuffer;
 pub mod pager;
+pub mod pci;
 pub mod term;
 pub mod volume;
 
@@ -339,13 +340,13 @@ pub mod sys {
     pub const DMA_BIND: u64 = 67;
     /// Окна моста PCIe (12.6): x0 — `Mmio` моста (`device::PCI_HOST`, READ), x1 — что:
     /// `pci::WINDOW32` или `pci::WINDOW64` — x1 ← база окна (адрес на шине PCI), x2 ← размер
-    /// (0 — окна нет); `pci::BUSES` — x1 ← первая шина, x2 ← последняя.
+    /// (0 — окна нет), x3 ← флаги (`pci::PREFETCH_ONLY`). `pci::BUSES` — x1 ← первая шина, x2 ← последняя.
     pub const PCI_HOST_INFO: u64 = 68;
     /// Зарегистрировать функцию PCIe как устройство: x0 — `Mmio` моста (MANAGE), x1 — RID
     /// (шина << 8 | устройство << 3 | функция), x2 — 0 или `pci::ATTACH_FAULT` (заказанный
     /// отказ, только отладочное ядро; release-ядро — `NOT_SUPPORTED`). Ядро само меряет BAR функции (адреса
-    /// назначает сервис шины): области памяти обязаны лежать в 32-битном окне моста и не
-    /// пересекаться с областями других функций (`OUT_OF_RANGE`, `BUSY`); декодирование, DMA и
+    /// назначает сервис шины). Каждая область памяти должна целиком лежать в одном из
+    /// подходящих окон. Пересечения областей запрещены (`OUT_OF_RANGE`, `BUSY`); декодирование, DMA и
     /// MSI функции ядро выключает до взятия. x1 ← номер устройства (`DEVICE_*`). Функции нет —
     /// `NOT_FOUND`, уже зарегистрирована — `ALREADY_EXISTS`, не конечная (мост) — `BAD_STATE`.
     pub const PCI_ATTACH: u64 = 69;
@@ -637,51 +638,6 @@ pub mod device {
     /// Признак: DMA устройства когерентен с кэшами ЦП (`dma-coherent` в DT; у функции PCIe —
     /// у её моста). Без него DMA устройству не разрешается (ADR 041).
     pub const DMA_COHERENT: u64 = 1;
-}
-
-/// Сервис шины PCI (раздел 12.6, ADR 035): `PCI_HOST_INFO`.
-pub mod pci {
-    /// 32-битное окно памяти моста: сюда сервис шины кладёт BAR функций.
-    pub const WINDOW32: u64 = 0;
-    /// 64-битное окно памяти моста (BAR в нём ядро пока не принимает).
-    pub const WINDOW64: u64 = 1;
-    /// Номера шин моста.
-    pub const BUSES: u64 = 2;
-    /// BAR у конечной функции (заголовок типа 0).
-    pub const BARS: usize = 6;
-    /// `PCI_ATTACH`, x2: заказанный отказ после всех проверок (функция не регистрируется) —
-    /// проверка отката у сервиса шины. Только отладочное ядро.
-    pub const ATTACH_FAULT: u64 = 1;
-
-    /// BAR памяти функции по замеру: размер (0 — BAR нет, ввода-вывода или вторая половина
-    /// 64-битного) и 64-битный ли он.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct Bar {
-        pub size: u64,
-        pub wide: bool,
-    }
-
-    /// Разместить BAR функции в окне `[next, end)` по порядку, каждый — выровненным на свой
-    /// размер. Ответ — адреса BAR (0 у пустых) и новое начало свободного места; `None` —
-    /// не помещаются, размер не степень двойки или переполнение. Только расчёт: применять
-    /// его вызывающий может целиком или никак.
-    pub fn place_bars(bars: &[Bar; BARS], next: u64, end: u64) -> Option<([u64; BARS], u64)> {
-        let mut at = [0u64; BARS];
-        let mut cur = next;
-        for (i, b) in bars.iter().enumerate() {
-            if b.size == 0 {
-                continue;
-            }
-            if !b.size.is_power_of_two() || b.wide && i + 1 >= BARS {
-                return None;
-            }
-            let addr = cur.checked_next_multiple_of(b.size)?;
-            let top = addr.checked_add(b.size).filter(|&top| top <= end)?;
-            at[i] = addr;
-            cur = top;
-        }
-        Some((at, cur))
-    }
 }
 
 /// Домены DMA (раздел 12.5).
@@ -1203,6 +1159,8 @@ pub mod features {
     pub const PAGER: u64 = 1 << 41;
     /// FB_CLAIM, FB_INFO, FB_PRESENT и FB_FILL. Наличие экрана проверяет FB_CLAIM.
     pub const FRAMEBUFFER: u64 = 1 << 42;
+    /// PCI_ATTACH принимает BAR в WINDOW64. PCI_HOST_INFO сообщает флаги окна в x3.
+    pub const PCI_BAR64: u64 = 1 << 43;
 }
 
 /// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;

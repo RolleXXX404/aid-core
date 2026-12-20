@@ -413,6 +413,7 @@ pub fn features() -> u64 {
         | features::BOOTPKG_LIST
         | features::PAGER
         | features::FRAMEBUFFER
+        | features::PCI_BAR64
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -970,7 +971,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::DMA_BIND => dma_bind(pid, a[0], a[1], a[2]),
         sys::PCI_HOST_INFO => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
             .and_then(|c| crate::dev::pci_host_info(c.obj.id, a[1]))
-            .map(|(x, y)| [x, y, 0, 0]),
+            .map(|(x, y, flags)| [x, y, flags, 0]),
         sys::PCI_ATTACH => {
             let host = lookup(pid, a[0], ObjKind::Mmio, Rights::MANAGE)?;
             let rid = u32::try_from(a[1]).map_err(|_| Error::OutOfRange)?;
