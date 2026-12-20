@@ -3299,6 +3299,7 @@ virtio-console, UART или сеть).
 | `aidctl build [--level A0..A3\|all] [--release]` | собирает образы arm64 Image и проверяет их: только `R_AARCH64_RELATIVE`, заголовок, `image_size` покрывает `.bss`; позже — aid-boot, загрузочный пакет, профиль hardened |
 | `aidctl image` | загрузочный диск: ESP (FAT32) с `aid-boot.efi` и образом |
 | `aidctl run [--kvm] [--cpu cortex-a53\|cortex-a72\|cortex-a76\|neoverse-n2\|max] [--smp N] [--clusters N] [--gic 2\|3] [--el1] [--selftest …]` | запуск в QEMU `virt` (TCG по умолчанию, KVM по запросу) с захватом журнала, таймаутом, разбором строк `@aid:` и символизацией бэктрейса |
+| `aidctl console [--kvm] [--uefi\|--acpi]` | Живой UART в терминале хоста до `poweroff` или Ctrl+A, x. В отчёте только исход запуска, ввод и вывод пользователя не сохраняются |
 | `aidctl run --service` | Сценарий службы через UART. В матрице для второго терминала добавляется virtio-console |
 | `aidctl run --usb-keyboard` | Экран через EDK2, клавиатура USB HID за PCI xHCI и SMMUv3. Сверяются в том числе строки после оборота колец контроллера |
 | `aidctl run --keyboard` | Служба через EDK2, virtio-input и ramfb с проверкой пикселей. С `--append aid.tty=uart,vcon,screen` проверяются все три терминала, с `--selftest fbpanic` проверяется возврат экрана ядру |

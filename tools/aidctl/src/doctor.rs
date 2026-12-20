@@ -138,6 +138,17 @@ pub fn run(_root: &Path) -> Report {
             "proot: KVM недоступен, QEMU работает в режиме TCG",
         );
         data.set("proot", true);
+    } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        // Наличие host в -cpu help не означает, что пользователь может открыть KVM.
+        // Права сеанса SSH и локального сеанса после перезапуска могут различаться.
+        let access = std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm");
+        data.set("kvm_access", access.is_ok());
+        match access {
+            Ok(_) => r.ok("KVM", "/dev/kvm доступен, проверка гостя — cargo aidctl test kvm"),
+            Err(e) => {
+                r.info("AID-ENV-0013", format!("нет доступа к /dev/kvm ({e}), доступен режим TCG"));
+            }
+        }
     }
     r.data = data;
     r

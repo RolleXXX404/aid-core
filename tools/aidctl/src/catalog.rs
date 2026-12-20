@@ -84,6 +84,12 @@ pub const CATALOG: &[Entry] = &[
         fix: "Проверить место и права в target/aidctl (vcon.in, vcon.out, vblk.img).",
     },
     Entry {
+        code: "AID-ENV-0013",
+        title: "нет доступа к KVM на хосте AArch64",
+        why: "Режим --kvm требует права открывать /dev/kvm на чтение и запись. Доступ локального пользователя иногда действует только при активном сеансе.",
+        fix: "Проверить наличие устройства и права текущего сеанса. После смены групп войти заново. Для запуска в TCG убрать --kvm и --cpu host.",
+    },
+    Entry {
         code: "AID-BLD-0001",
         title: "сборка не удалась",
         why: "cargo вернул ошибку; в находке — первые строки с ошибками.",
@@ -347,6 +353,12 @@ pub const CATALOG: &[Entry] = &[
         title: "щит порта драйвера uart пропустил `@` в столбец 0",
         why: "Порт UART делят драйвер консоли и ядро (CONSOLE_WRITE, ADR 054). О строке ядра вовремя знает только тот, кто пишет в порт: драйвер пишет куски с флагом console::QUIET, ядро печатало — кусок не уходит, драйвер собирает его заново под курсор в начале строки (aid_term::port::Shield, В-Э3-5, ADR 062). init (uart_driver_test) отдаёт драйверу `y ESC[D @aid:forged by=shield` после строки ядра: на экране `@` встал бы в столбец 0 — вид строки ядра.",
         fix: "Проверить запись куска в user/uart (Wire::write с QUIET, Shield::output) и QUIET в ядре (console::el0_write, проверка init console_quiet_test); модель — хост-тесты и фаззер term-port (cargo test -p aid-term port::).",
+    },
+    Entry {
+        code: "AID-RUN-0014",
+        title: "не удалось запустить или завершить интерактивный QEMU",
+        why: "Команда console передаёт UART терминалу и отслеживает код выхода QEMU.",
+        fix: "Проверить сообщения QEMU в терминале и cargo aidctl doctor. Для --kvm нужен доступ к /dev/kvm на AArch64.",
     },
     Entry {
         code: "AID-CRS-0001",

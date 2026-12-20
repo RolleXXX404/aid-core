@@ -26,6 +26,8 @@
     `cargo aidctl run` (одна машина) или `cargo aidctl test integ` (матрица). Только часть
     кейсов (мутант, разбор одного кейса) — `AIDCTL_CASES=имя,имя cargo aidctl test integ`
     (предупреждение `AID-TST-0015`; вывод «матрица зелёная» — только по полной).
+  - Для ручной работы есть `cargo aidctl console` (UART, выход через `poweroff`
+    или Ctrl+A, x). Для автоматических проверок нужен `run --service`.
   - На Linux AArch64 с KVM для проверки хоста есть `cargo aidctl run --kvm`
     и `cargo aidctl test kvm` (EDK2, ADR 072). Модели ЦП и `--icount` проверяются
     отдельной матрицей TCG. В ВМ время с входа в ядро даёт `@aid:time kernel_ns`.

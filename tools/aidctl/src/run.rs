@@ -895,18 +895,54 @@ pub fn bootargs(selftest: Option<&str>, halt: bool, extra: &str) -> String {
     parts.join(" ")
 }
 
-pub fn run(root: &Path, opts: &RunOptions) -> Report {
-    let mut r = Report::new("run");
+fn prepare(root: &Path, opts: &RunOptions, r: &mut Report) -> Option<(kbuild::Built, Machine)> {
     if qemu::version().is_none() {
         r.error("AID-ENV-0003", format!("не найден {}", qemu::binary()));
-        return r;
+        return None;
     }
     let level = opts.level.unwrap_or_else(|| auto_level(&opts.machine.cpu));
-    let Some(built) = kbuild::build(root, level, opts.release, &mut r) else {
-        return r;
-    };
+    let built = kbuild::build(root, level, opts.release, r)?;
     let mut machine = opts.machine.clone();
     machine.append = bootargs(opts.selftest.as_deref(), opts.halt, &machine.append);
+    machine.initrd = Some(built.package.clone());
+    Some((built, machine))
+}
+
+/// Прямой UART. Сеанс может длиться сколько угодно. В отчёт попадает
+/// только исход запуска QEMU, вывод пользователя остаётся в терминале.
+pub fn console(root: &Path, opts: &RunOptions) -> Report {
+    let mut r = Report::new("console");
+    let Some((built, mut machine)) = prepare(root, opts, &mut r) else {
+        return r;
+    };
+    if opts.uefi {
+        let esp = root.join("target").join("aidctl").join("esp-console");
+        let paths = (built.image.as_path(), built.package.as_path());
+        if !setup_uefi(root, &mut machine, paths, opts.release, &esp, false, &mut r) {
+            return r;
+        }
+    }
+    eprintln!("AID Core · UART · help / poweroff · QEMU exit Ctrl+A, x");
+    match std::process::Command::new(qemu::binary())
+        .args(machine.console_args(&built.image))
+        .status()
+    {
+        Ok(status) if status.success() => r.ok("console", "сеанс QEMU завершён"),
+        Ok(status) => {
+            r.error("AID-RUN-0014", format!("QEMU завершился с {status}"));
+        }
+        Err(e) => {
+            r.error("AID-RUN-0014", format!("запуск QEMU прерван ({e})"));
+        }
+    }
+    r
+}
+
+pub fn run(root: &Path, opts: &RunOptions) -> Report {
+    let mut r = Report::new("run");
+    let Some((built, mut machine)) = prepare(root, opts, &mut r) else {
+        return r;
+    };
     if opts.esp_log {
         machine.append = format!("{} aid.log=esp", machine.append).trim().to_string();
         machine.reboot = true;
@@ -922,7 +958,6 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
         machine.append = format!("{} aid.qr=1", machine.append).trim().to_string();
         machine.screenshots = Some(qr_screens(&qr_dir));
     }
-    machine.initrd = Some(built.package.clone());
     let usb = machine.keyboard == Some(Keyboard::Usb);
     let expected = if machine.keyboard.is_some() && opts.selftest.as_deref() == Some("fbpanic") {
         Expected::Panic

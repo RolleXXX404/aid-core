@@ -45,6 +45,7 @@ const USAGE: &str = "\
   build [--level a0..a3|all] [--release]
                             собрать образы arm64 Image в target/aid/
   run [параметры машины]    собрать и запустить ядро в QEMU virt
+  console [--kvm] [--smp N] открыть оболочку на UART, выход через poweroff или Ctrl+A, x
   esp [--level L] [--release] [--out КАТАЛОГ] [--append \"параметры\"]
                             ESP для настоящей платы (UEFI, раздел 5.1): aid-boot, ядро и
                             пакет — скопировать на раздел FAT32 (карта, флешка, NVMe)
@@ -249,6 +250,23 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
     })
 }
 
+/// В живой консоли вводом и выводом управляет сам QEMU.
+fn console_options(mut args: Args, json: bool) -> Result<RunOptions, String> {
+    if json || args.value("--timeout")?.is_some() {
+        return Err("console работает до выхода из QEMU, без --json и --timeout".into());
+    }
+    let mut opts = run_options(&mut args, true)?;
+    if !args.finish()?.is_empty() || opts.halt || opts.service || opts.esp_log || opts.machine.gpu {
+        return Err("console запускает оболочку UART без автоматических сценариев".into());
+    }
+    let append = &mut opts.machine.append;
+    if append.split_whitespace().any(|a| a.starts_with("aid.init=") || a.starts_with("aid.tty=")) {
+        return Err("console задаёт aid.init и aid.tty самостоятельно".into());
+    }
+    *append = format!("{append} aid.init=service aid.tty=uart").trim().to_string();
+    Ok(opts)
+}
+
 enum Outcome {
     Report(Report),
     Done(u8),
@@ -311,6 +329,14 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             let append = args.value("--append")?.unwrap_or_default();
             args.finish()?;
             run::esp(root, level, release, out.as_deref(), &append)
+        }
+        "console" => {
+            use std::io::IsTerminal;
+            let opts = console_options(args, json)?;
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err("console требует терминал ввода и вывода (через SSH используйте -t)".into());
+            }
+            run::console(root, &opts)
         }
         "run" if args.items.first().is_some_and(|a| a == "all") => {
             args.items.remove(0);
@@ -756,6 +782,23 @@ mod tests {
         );
         assert_eq!(o.selftest.as_deref(), Some("brk,panic"));
         assert_eq!(a.finish().unwrap(), ["x"]);
+    }
+
+    #[test]
+    fn terminal_is_a_live_uart_without_a_script() {
+        let o = console_options(args(&["--kvm", "--smp=2"]), false).unwrap();
+        assert_eq!(o.machine.smp, 2);
+        assert!(o.machine.serial_steps.is_empty());
+        let command = o.machine.console_args(Path::new("Image")).join(" ");
+        assert!(command.contains("-accel kvm"));
+        assert!(command.contains("aid.init=service aid.tty=uart"));
+        assert!(command.contains("-serial chardev:ser0"));
+        assert!(command.contains("-chardev stdio,id=ser0,mux=on,signal=off"));
+        assert!(console_options(args(&[]), true).is_err());
+        for arg in ["--keyboard", "--usb-keyboard", "--timeout=15", "--qr", "--halt",
+                    "--append=aid.tty=screen", "--append=aid.init=test", "extra"] {
+            assert!(console_options(args(&[arg]), false).is_err(), "{arg}");
+        }
     }
 
     #[test]

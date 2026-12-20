@@ -386,6 +386,15 @@ impl Default for Machine {
 
 impl Machine {
     pub fn args(&self, image: &Path) -> Vec<String> {
+        self.args_with_mux(image, needs_mux(self.serial_steps))
+    }
+
+    /// Ctrl+C остаётся вводом гостя. Ctrl+A, x завершает QEMU.
+    pub fn console_args(&self, image: &Path) -> Vec<String> {
+        self.args_with_mux(image, true)
+    }
+
+    fn args_with_mux(&self, image: &Path, mux: bool) -> Vec<String> {
         let mut machine = format!("virt,gic-version={}", self.gic);
         if self.el2 {
             machine.push_str(",virtualization=on");
@@ -412,7 +421,6 @@ impl Machine {
         };
         // BREAK в сценарии — консоль через мультиплексор знаков (`C-a b`), иначе — прямо в stdio:
         // без него `C-a` в выводе и вводе ничего не значит.
-        let mux = needs_mux(self.serial_steps);
         let serial = match self.serial.as_deref() {
             Some(s) => s,
             None if mux => "chardev:ser0",
