@@ -12,6 +12,7 @@ const MAX_SMMUS: usize = 4;
 const MAX_MAP: usize = 4;
 const SMMU_PHANDLE: u32 = 0x20;
 const MAX_NODES: usize = 128;
+const MAX_RMR: usize = 16;
 
 pub(super) struct Root {
     segment: u16,
@@ -245,6 +246,24 @@ impl<'a> Node<'a> {
         self.data.get(off..)?.as_chunks::<20>().0.get(..count)
     }
 
+    /// RMR (DEN0049). Описатели и список ID имеют независимые смещения
+    /// относительно начала узла. Нельзя читать байты одного как поля другого.
+    fn rmr(self) -> Option<&'a [[u8; 20]]> {
+        let h = self.data.get(..28)?;
+        let n = u32_at(h, 20) as usize;
+        let off = u32_at(h, 24) as usize;
+        if off < 28 || !off.is_multiple_of(4) || !(1..=MAX_RMR).contains(&n) {
+            return None;
+        }
+        let ranges = self.data.get(off..)?.as_chunks::<20>().0.get(..n)?;
+        let m = u32_at(h, 8) as usize;
+        let start = u32_at(h, 12) as usize;
+        if m > 0 && start < off + 20 * n && start.checked_add(m.checked_mul(20)?)? > off {
+            return None;
+        }
+        Some(ranges)
+    }
+
     fn phandle(self) -> u32 {
         SMMU_PHANDLE + self.index as u32
     }
@@ -318,6 +337,38 @@ impl Smmu {
     }
 }
 
+type Span = (u64, u64);
+
+/// Суммы для всех этих интервалов проверены при чтении таблиц.
+fn overlaps((x, n): Span, (y, m): Span) -> bool {
+    n != 0 && m != 0 && x < y + m && y < x + n
+}
+
+struct Protection {
+    keep: [bool; MAX_NODES],
+    smmus: [u64; MAX_SMMUS],
+    reserved: [Span; MAX_RMR],
+}
+
+impl Protection {
+    /// Даже контроллер, который не попадёт в DT, занимает место. Сравниваем
+    /// окна в адресах ЦП, уже с учётом смещения из _CRS.
+    fn conflicts(&self, root: &Root, ecam: Span) -> bool {
+        let clash = |range| {
+            self.reserved.iter().any(|&r| overlaps(range, r))
+                || self
+                    .smmus
+                    .iter()
+                    .any(|&base| base != 0 && overlaps(range, (base, 0x2_0000)))
+        };
+        let memory = |r: [u32; 7]| {
+            let pair = |i: usize| (u64::from(r[i]) << 32) | u64::from(r[i + 1]);
+            clash((pair(3), pair(5)))
+        };
+        clash(ecam) || memory(root.mem32) || root.mem64.is_some_and(memory)
+    }
+}
+
 /// Ссылка IORT допустима только на начало узла. Обход ограничен цепочкой
 /// RC → [SMMUv3 →] ITS. Рекурсии и переходов по циклу нет.
 struct Iort<'a> {
@@ -335,19 +386,11 @@ impl<'a> Iort<'a> {
             return None;
         }
         let mut offsets = [0; MAX_NODES];
-        let mut smmus = 0;
         for slot in &mut offsets[..n] {
             let head = t.get(off..)?.get(..16)?;
             let len = usize::from(u16_at(head, 1));
             if len < 16 || len > t.len() - off {
                 return None;
-            }
-            // Регион RMR от прошивки может уже обслуживать дисплей. До поддержки
-            // его сохранения такой контроллер нельзя передавать драйверу ядра.
-            match head[0] {
-                0 | 2 => {}
-                4 if smmus < MAX_SMMUS => smmus += 1,
-                _ => return None,
             }
             *slot = off as u32;
             off += len;
@@ -373,6 +416,97 @@ impl<'a> Iort<'a> {
 
     fn target(&self, reference: u32) -> Option<Node<'a>> {
         Some(self.node(self.offsets[..self.n].binary_search(&reference).ok()?))
+    }
+
+    /// Резервы важны и при выключенном PCI. Включённый дисплей может
+    /// обращаться к памяти через другой контроллер ещё до запуска ядра.
+    fn reserve(&self, w: &mut Writer<'_>) -> Result<[Span; MAX_RMR], &'static str> {
+        let mut ranges = [(0u64, 0u64); MAX_RMR];
+        let mut n = 0;
+        for i in 0..self.n {
+            let node = self.node(i);
+            if node.data[0] != 6 {
+                continue;
+            }
+            for d in node.rmr().ok_or("invalid IORT RMR descriptors")? {
+                let (base, len) = (u64_at(d, 0), u64_at(d, 8));
+                if len == 0 || base.checked_add(len).is_none_or(|end| end > 1 << 52) {
+                    return Err("invalid IORT RMR range");
+                }
+                // Несколько устройств могут пользоваться одним резервом.
+                if let Some(r) = ranges[..n].iter_mut().find(|r| r.0 == base) {
+                    r.1 = r.1.max(len);
+                    continue;
+                }
+                *ranges.get_mut(n).ok_or("too many IORT RMR ranges")? = (base, len);
+                n += 1;
+            }
+        }
+        if n != 0 {
+            w.begin("reserved-memory");
+            w.cells("#address-cells", &[2]);
+            w.cells("#size-cells", &[2]);
+            w.prop("ranges", &[]);
+            for range in &ranges[..n] {
+                w.begin(Name::new().at("rmr@", range.0).as_str());
+                w.reg(core::slice::from_ref(range));
+                w.end();
+            }
+            w.end();
+        }
+        Ok(ranges)
+    }
+
+    /// Контроллер с потоками Named Component или RMR нельзя переинициализировать
+    /// для PCI. Если ссылка неоднозначна, запрещаем передачу всех контроллеров.
+    fn protected(&self, reserved: [Span; MAX_RMR]) -> Option<Protection> {
+        let mut keep = [false; MAX_NODES];
+        let mut bases = [0u64; MAX_SMMUS];
+        let mut count = 0;
+        for i in 0..self.n {
+            let node = self.node(i);
+            let min = match node.data[0] {
+                0 | 2 => continue,
+                4 => {
+                    let base = node.smmu()?.base;
+                    if bases[..count].iter().any(|b| b.abs_diff(base) < 0x2_0000)
+                        || reserved.iter().any(|&r| overlaps((base, 0x2_0000), r))
+                    {
+                        return None;
+                    }
+                    *bases.get_mut(count)? = base;
+                    count += 1;
+                    continue;
+                }
+                1 => {
+                    // Имя компонента заканчивается нулём до первой записи ID.
+                    let off = u32_at(node.data, 12) as usize;
+                    let name = node.data.get(29..off)?;
+                    if name.first()? != &b'\\' || !name.contains(&0) {
+                        return None;
+                    }
+                    31
+                }
+                6 => 28,
+                _ => return None,
+            };
+            for entry in node.mappings(min)? {
+                // При Single Mapping не используем поля входного диапазона.
+                if u32_at(entry, 16) != 1 {
+                    Mapping::read(entry)?;
+                }
+                let target = self.target(u32_at(entry, 12))?;
+                if target.data[0] != 4 {
+                    return None;
+                }
+                keep[target.index] = true;
+            }
+        }
+        Some(Protection {
+            keep,
+            smmus: bases,
+            reserved,
+        })
     }
 
     fn add_msi(&self, out: &mut Map, m: Mapping, its_ids: &[u32]) -> Option<()> {
@@ -436,17 +570,38 @@ pub(super) fn write(
     mcfg: &[u8],
     iort: &[u8],
     ids: &[u32],
-) {
-    let Some(iort) = Iort::read(iort) else { return };
+) -> Result<(), &'static str> {
+    let Some(iort) = Iort::read(iort) else {
+        // В ревизиях с RMR нельзя молча потерять резерв при повреждении структуры.
+        return if iort.get(8).is_some_and(|&revision| revision >= 5) {
+            Err("invalid IORT node list")
+        } else {
+            Ok(())
+        };
+    };
+    let reserved = iort.reserve(w)?;
+    let Some(protection) = iort.protected(reserved) else {
+        return Ok(());
+    };
     let mut used = [false; MAX_NODES];
     for root in roots.iter().flatten() {
         let Some(ecam) = root.ecam(mcfg) else {
             continue;
         };
+        if protection.conflicts(root, ecam) {
+            continue;
+        }
         let Some(routes) = iort.routes(root, ids) else {
             continue;
         };
-        for entry in &routes.iommu.entries[..routes.iommu.n] {
+        let streams = &routes.iommu.entries[..routes.iommu.n];
+        if streams
+            .iter()
+            .any(|e| protection.keep[(e[1] - SMMU_PHANDLE) as usize])
+        {
+            continue;
+        }
+        for entry in streams {
             used[(entry[1] - SMMU_PHANDLE) as usize] = true;
         }
         root.write(w, ecam, &routes);
@@ -456,4 +611,5 @@ pub(super) fn write(
             s.write(w);
         }
     }
+    Ok(())
 }

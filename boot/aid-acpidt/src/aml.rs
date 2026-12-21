@@ -6,6 +6,8 @@
 
 use super::{Name, Writer, pci, u16_at, u32_at, u64_at};
 
+mod sky1;
+
 fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (data, rest) = input.split_at_checked(n)?;
     *input = rest;
@@ -61,6 +63,7 @@ enum Value<'a> {
     Integer(u64),
     String(&'a [u8]),
     Buffer(&'a [u8]),
+    Method(u8, &'a [u8]),
     Opaque,
 }
 
@@ -112,11 +115,33 @@ fn term<'a>(input: &mut &'a [u8]) -> Option<Term<'a>> {
             let mut s = package(input)?;
             Term::Scope(path(&mut s)?.1, s)
         }
-        0x5b if byte(input)? == 0x82 => {
-            let mut d = package(input)?;
-            let (root, name) = path(&mut d)?;
-            Term::Device(root, name, d)
-        }
+        0x5b => match byte(input)? {
+            0x82 => {
+                let mut d = package(input)?;
+                let (root, name) = path(&mut d)?;
+                Term::Device(root, name, d)
+            }
+            // Mutex и OperationRegion пропускаем только при известной длине.
+            0x01 => {
+                path(input)?;
+                byte(input)?;
+                Term::Other
+            }
+            0x80 => {
+                path(input)?;
+                byte(input)?;
+                integer(byte(input)?, input)?;
+                integer(byte(input)?, input)?;
+                Term::Other
+            }
+            0x81 | 0x85 => {
+                package(input)?; // Field, ThermalZone
+                Term::Other
+            }
+            _ => return None,
+        },
+        // Объявления External в If (Zero) не создают активных устройств.
+        0xa0 if package(input)?.first() == Some(&0) => Term::Other,
         0x08 => {
             let (false, name) = path(input)? else {
                 return None;
@@ -128,16 +153,8 @@ fn term<'a>(input: &mut &'a [u8]) -> Option<Term<'a>> {
             let (false, name) = path(&mut method)? else {
                 return None;
             };
-            // Распознаём только метод без аргументов с единственным Return(константа).
-            let result = if byte(&mut method)? & 7 == 0 && method.first() == Some(&0xa4) {
-                let mut expr = &method[1..];
-                value(&mut expr)
-                    .filter(|_| expr.is_empty())
-                    .unwrap_or(Value::Opaque)
-            } else {
-                Value::Opaque
-            };
-            Term::Binding(name, result)
+            let flags = byte(&mut method)?;
+            Term::Binding(name, Value::Method(flags, method))
         }
         0xa3 => Term::Other,
         _ => return None,
@@ -151,16 +168,42 @@ struct Device<'a> {
     segment: u16,
     bbn: Option<u8>,
     cba: Option<u64>,
+    flag: Option<usize>,
 }
 
-fn device(mut body: &[u8]) -> Option<Device<'_>> {
+/// Метод без аргументов с единственным Return(константа). Ещё одна
+/// статическая форма _CRS — Name(RBUF, Buffer(...)) и сразу Return(RBUF).
+fn constant<'a>(name: &[u8], val: Value<'a>) -> Value<'a> {
+    let Value::Method(flags, body) = val else {
+        return val;
+    };
+    if flags & 7 == 0
+        && let Some(mut expr) = body.strip_prefix(b"\xa4")
+    {
+        return value(&mut expr)
+            .filter(|_| expr.is_empty())
+            .unwrap_or(Value::Opaque);
+    }
+    if name == b"_CRS"
+        && flags == 8
+        && let Some(mut expr) = body.strip_prefix(b"\x08RBUF")
+        && let Some(Value::Buffer(buf)) = value(&mut expr)
+        && expr == b"\xa4RBUF"
+    {
+        return Value::Buffer(buf);
+    }
+    val
+}
+
+fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
+    let (mut has_sta, mut flag, mut shadow) = (false, None, false);
     let (mut hid, mut coherent, mut crs) = (None, None, None);
     let (mut segment, mut bbn, mut cba) = (None, None, None);
     while !body.is_empty() {
         let Term::Binding(name, value) = term(&mut body)? else {
             continue;
         };
-        match (name, value) {
+        match (name, constant(name, value)) {
             (b"_HID", Value::String(id)) if hid.is_none() => hid = Some(id),
             // EISA ID PNP0A08 в целочисленной записи.
             (b"_HID", Value::Integer(0x080a_d041)) if hid.is_none() => hid = Some(b"PNP0A08"),
@@ -172,15 +215,25 @@ fn device(mut body: &[u8]) -> Option<Device<'_>> {
             (b"_BBN", Value::Integer(v)) if bbn.is_none() => bbn = Some(u8::try_from(v).ok()?),
             (b"_CBA", Value::Integer(v)) if cba.is_none() => cba = Some(v),
             // При отсутствии _STA устройство считается присутствующим и включённым.
-            (b"_STA", Value::Integer(v)) if v & 3 == 3 => {}
+            (b"_STA", Value::Integer(v)) if !has_sta && v & 3 == 3 => has_sta = true,
+            (b"_STA", Value::Method(8, body)) if !has_sta => {
+                flag = Some(sky1::index(path, body)?);
+                has_sta = true;
+            }
+            (b"GETV", _) => shadow = true,
             (b"_STA" | b"_HID" | b"_CRS" | b"_CCA" | b"_SEG" | b"_BBN" | b"_CBA", _) => {
                 return None;
             }
             _ => {}
         }
     }
+    let hid = hid?;
+    if flag.is_some() && (shadow || hid != b"PNP0A08") {
+        return None;
+    }
     Some(Device {
-        hid: hid?,
+        hid,
+        flag,
         coherent: coherent.unwrap_or(false),
         crs: crs?,
         segment: segment.unwrap_or(0),
@@ -197,14 +250,14 @@ fn visit(mut aml: &[u8], mut found: impl FnMut(Device<'_>)) {
                 while let Some(child) = term(&mut body) {
                     if let Term::Device(false, name, data) = child
                         && name.len() == 4
-                        && let Some(d) = device(data)
+                        && let Some(d) = device(name, data)
                     {
                         found(d);
                     }
                 }
             }
             Term::Device(_, name, data) if name.len() == 8 && name.starts_with(b"_SB_") => {
-                if let Some(d) = device(data) {
+                if let Some(d) = device(&name[4..], data) {
                     found(d);
                 }
             }
@@ -298,13 +351,35 @@ pub(super) struct Devices {
 
 impl Devices {
     pub(super) fn read(&mut self, aml: &[u8]) {
+        self.read_enabled(aml, |flag| flag.is_none());
+    }
+
+    pub(super) fn read_sky1(
+        &mut self,
+        aml: &[u8],
+        mut read: impl FnMut(u64, usize, usize) -> Option<u8>,
+    ) {
+        let base = sky1::base(aml);
+        // На этой прошивке каждый корень должен подтвердить свой индекс.
+        // При потере _STA обычное правило «нет _STA — включён» неприменимо.
+        self.read_enabled(aml, |flag| {
+            base.zip(flag)
+                .and_then(|(a, i)| read(a, sky1::LEN, i))
+                .is_some_and(|v| v != 0)
+        });
+    }
+
+    fn read_enabled(&mut self, aml: &[u8], mut enabled: impl FnMut(Option<usize>) -> bool) {
         visit(aml, |d| {
             let slots: &mut [_] = match d.hid {
                 b"LNRO0005" => &mut self.virtio,
                 b"ARMH0011" => &mut self.ports,
                 b"PNP0A08" => {
-                    if let Some(slot) = self.roots.iter_mut().find(|s| s.is_none()) {
-                        *slot = pci::Root::read(d.crs, d.segment, d.bbn, d.cba, d.coherent);
+                    if let Some(root) = pci::Root::read(d.crs, d.segment, d.bbn, d.cba, d.coherent)
+                        && enabled(d.flag)
+                        && let Some(slot) = self.roots.iter_mut().find(|s| s.is_none())
+                    {
+                        *slot = Some(root);
                     }
                     return;
                 }

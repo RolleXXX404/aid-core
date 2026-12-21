@@ -420,7 +420,25 @@ impl Efi {
         ))
         .ok()?;
         let map: &'static [u8] = map;
-        (stride >= 40).then_some((&map[..got.min(map.len())], stride))
+        if stride < 40 || !got.is_multiple_of(stride) {
+            return None;
+        }
+        Some((map.get(..got)?, stride))
+    }
+
+    /// Только до ExitBootServices. Карту получаем при первом запросе,
+    /// не выделяем память на пути других DSDT. Ошибка тоже запоминается.
+    pub fn nvs_reader(&self) -> impl FnMut(u64, usize, usize) -> Option<u8> + '_ {
+        let mut snapshot = None;
+        move |base, len, offset| {
+            let (map, stride) = (*snapshot.get_or_insert_with(|| self.memory_map()))?;
+            let addr = aid_acpidt::nvs_byte_address(map, stride, base, len, offset)?;
+            // SAFETY: карта получена здесь от Boot Services, не из AML. Вся
+            // область в EfiACPIMemoryNVS (ОЗУ, отображена тождественно на
+            // AArch64 до ExitBootServices, UEFI §2.3.6). Читаем только нужный
+            // байт без ссылок на изменяемые данные прошивки.
+            Some(unsafe { ptr::read_volatile(addr as *const u8) })
+        }
     }
 
     /// Сторож прошивки (5 минут) не перезагрузит машину посреди загрузки.

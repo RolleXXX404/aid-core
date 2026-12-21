@@ -13,8 +13,11 @@
 #![forbid(unsafe_code)]
 
 mod aml;
+mod nvs;
 mod pci;
 mod srat;
+
+pub use nvs::nvs_byte_address;
 
 /// Окно в физическую память прошивки: `None` — адрес не годится. Тексты ошибок — для
 /// консоли UEFI, по-английски (кириллицу она не покажет).
@@ -107,6 +110,16 @@ fn table(phys: Phys, addr: u64) -> Option<&'static [u8]> {
 
 /// Разобрать таблицы ACPI от RSDP (ACPI 2.0+: через XSDT).
 pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
+    parse_with_nvs(phys, rsdp, |_, _, _| None)
+}
+
+/// Вариант для загрузчика. Чтение NVS отдельно от доступа к таблицам:
+/// проверка типа и границ области в карте UEFI обязательна.
+pub fn parse_with_nvs(
+    phys: Phys,
+    rsdp: u64,
+    mut read: impl FnMut(u64, usize, usize) -> Option<u8>,
+) -> Result<Acpi, &'static str> {
     let r = phys(rsdp, 36).ok_or("RSDP unreadable")?;
     if &r[..8] != b"RSD PTR " || r[15] < 2 || r.iter().fold(0u8, |s, &b| s.wrapping_add(b)) != 0 {
         return Err("RSDP is not a valid ACPI 2.0+ RSDP");
@@ -147,7 +160,19 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
     let mut madt = false;
     let mut dbg2 = None;
     let mut pptt = None;
-    for t in tables(phys, xsdt) {
+    let (entries, tail) = xsdt[HEADER..].as_chunks::<8>();
+    if !tail.is_empty() {
+        return Err("bad XSDT length");
+    }
+    for entry in entries {
+        let addr = u64_at(entry, 0);
+        let Some(t) = table(phys, addr) else {
+            // В испорченной IORT могут быть резервы работающих устройств.
+            if phys(addr, HEADER).is_some_and(|h| h.starts_with(b"IORT")) {
+                return Err("unreadable IORT");
+            }
+            continue;
+        };
         match &t[..4] {
             // Вторая MADT — не повод раздвоить ЦП-ядра.
             b"APIC" if !madt => {
@@ -178,13 +203,18 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
             b"PPTT" if pptt.is_none() => pptt = Some(t),
             b"MCFG" if a.mcfg.is_none() => a.mcfg = Some(t),
             b"IORT" if a.iort.is_none() => a.iort = Some(t),
+            b"IORT" => return Err("multiple IORTs"),
             b"SRAT" if a.srat.is_none() => a.srat = Some(t),
             // ARM_BOOT_ARCH: бит 0 — PSCI, бит 1 — вызов через HVC.
             b"FACP" if t.len() >= 131 => {
                 let arch = u16_at(t, 129);
                 a.psci = (arch & 1 != 0).then_some(arch & 2 != 0);
                 if let Some(t) = dsdt(phys, t) {
-                    a.devices.read(&t[HEADER..]);
+                    if &t[10..24] == b"CIXTEKSKY1EDK2" {
+                        a.devices.read_sky1(&t[HEADER..], &mut read);
+                    } else {
+                        a.devices.read(&t[HEADER..]);
+                    }
                 }
             }
             _ => {}
@@ -591,8 +621,9 @@ impl Acpi {
             a.write_memory(&mut w);
         }
         self.devices.write(&mut w);
-        if self.gic_version >= 3 && let (Some(mcfg), Some(iort)) = (self.mcfg, self.iort) {
-            pci::write(&mut w, &self.devices.roots, mcfg, iort, &self.its_ids[..self.nits]);
+        if let Some(iort) = self.iort {
+            let mcfg = self.mcfg.filter(|_| self.gic_version >= 3).unwrap_or_default();
+            pci::write(&mut w, &self.devices.roots, mcfg, iort, &self.its_ids[..self.nits])?;
         }
         w.end();
         w.finish()

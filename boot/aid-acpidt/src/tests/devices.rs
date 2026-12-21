@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 
+mod cix;
+mod sky1;
+
 /// Пакеты AML с тем же представлением длины, что у QEMU virt.
 fn package(op: &[u8], body: &[u8]) -> Vec<u8> {
     let mut out = op.to_vec();
@@ -138,7 +141,7 @@ fn no_devices_from_opaque_aml_disabled_nodes_or_bad_resources() {
 }
 
 /// Корень из DSDT. Шины 2…3 сегмента 7, непустое смещение адресов на выходе.
-fn pci_dsdt() -> Vec<u8> {
+fn pci_resources() -> Vec<u8> {
     let mut res = vec![0x88, 13, 0, 2, 0x0c, 0];
     for v in [0u16, 2, 3, 0, 2] {
         res.extend_from_slice(&v.to_le_bytes());
@@ -152,11 +155,15 @@ fn pci_dsdt() -> Vec<u8> {
         res.extend_from_slice(&v.to_le_bytes());
     }
     res.extend_from_slice(&[0x79, 0]);
+    res
+}
+
+fn pci_dsdt() -> Vec<u8> {
     dsdt(&device(
         b"PCI0",
         b"PNP0A08",
         b"\x08_SEG\x0a\x07\x08_BBN\x0a\x02\x08_CCA\x01",
-        &res,
+        &pci_resources(),
     ))
 }
 
@@ -356,7 +363,9 @@ fn fuzz_pci_tables() {
             } else {
                 (&m[..], t)
             };
-            pci::write(&mut w, &a.devices.roots, mcfg, iort, &[42]);
+            if pci::write(&mut w, &a.devices.roots, mcfg, iort, &[42]).is_err() {
+                return;
+            }
             w.end();
             let n = w.finish().unwrap();
             let fdt = Fdt::new(&out[..n]).unwrap();

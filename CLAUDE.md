@@ -132,6 +132,10 @@
   test -p aid-acpidt -- --ignored real_board`. Без `cpu-map` ядро угадывает кластеры по MPIDR
   (`aid_hwgraph::topology`, DynamIQ — Aff1 номер ядра); `@aid:hw topo=…`, `mixed_clusters`;
   запасной путь в QEMU — `aid.cpumap=off` (кейс `mpidr-2-clusters`).
+  На CIX Sky1 (ADR 074) байт статуса PCIe читается только через `Efi::nvs_reader`.
+  Резервы IORT учитываются и без PCIe. Для сверки четырёх корней на Linux добавить
+  `AID_CIX_SYSFS=/sys/bus/acpi/devices` к проверке `real_board`. Без статусов
+  PCI0…PCI4 не публикуются. Файлы дампов и журналы в Git не добавлять.
   Калибровка ЦП-ядер (ADR 052, 052a): PMU — только описанный прошивкой (`Platform::pmu`: узел DT
   PMU, на пути ACPI — из прерывания PMU в GICC, смещение 20); без него — часы-цепочка зависимых
   сложений (`clock=chain`), `aid.pmu=off` проверяет этот путь в QEMU. `calib::run_all` после SMP, до самопроверок; ЦП-ядра — по

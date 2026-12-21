@@ -76,3 +76,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [071](adr/071-pci-windows.md) | PCIe memory windows | Окна памяти PCIe |
 | [072](adr/072-kvm-its.md) | ITS command queue on KVM | Очередь команд ITS на KVM |
 | [073](adr/073-uart-backpressure.md) | UART input when the channel fills | Ввод UART при заполнении канала |
+| [074](adr/074-cix-acpi.md) | CIX PCIe roots and firmware memory | Корни PCIe и память прошивки CIX |

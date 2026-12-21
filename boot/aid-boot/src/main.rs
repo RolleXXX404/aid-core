@@ -879,7 +879,17 @@ fn save_acpi(efi: &Efi, root: &uefi::Dir) {
 /// Прошивка в режиме ACPI: дерево для ядра из таблиц ACPI (ADR 044).
 fn dt_from_acpi(efi: &Efi, cmdline: &str) -> Option<&'static [u8]> {
     let rsdp = efi.config_table(&uefi::ACPI_20_TABLE)?;
-    let mut tables = match acpi::parse(&Efi::phys, rsdp) {
+    let mut nvs = efi.nvs_reader();
+    let mut skipped = false;
+    let parsed = acpi::parse_with_nvs(&Efi::phys, rsdp, |base, len, offset| {
+        let flag = nvs(base, len, offset);
+        skipped |= flag.is_none();
+        flag
+    });
+    if skipped {
+        efi.print("aid-boot: ACPI NVS unavailable, skipping PCI roots with unknown status\n");
+    }
+    let mut tables = match parsed {
         Ok(t) => t,
         Err(why) => {
             efi.print("aid-boot: ACPI tables unusable: ");
