@@ -277,6 +277,19 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Вариант из подсказки AID-TST-0003. К моменту запуска init нет
+    // самопроверок irq и timers, которые заранее подняли бы счётчики.
+    Case {
+        name: "brk-only",
+        cpu: "max",
+        smp: 1,
+        selftest: "brk",
+        expect: &[
+            ("selftest", "name", "brk"), BRK_OK, INIT_OK, CAPS_CLEAN,
+            THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, TIMERS_CLEAN, SLEEPS_CLEAN, OK,
+        ],
+        ..BASE
+    },
     Case {
         name: "a53-el1-only",
         smp: 2,

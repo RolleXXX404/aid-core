@@ -11907,6 +11907,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let [s1, t1, _, _] = call1(sys::CLOCK_READ, clock);
     t.check("CLOCK_READ", s0 == 0 && s1 == 0 && t1 >= t0);
     trace_test(&mut t, u64::from(info.find(obj::TRACE).unwrap_or(0)), proc_h, total);
+    // В системе без тика до первого сна таймер мог ещё не сработать
+    // (например, при aid.selftest=brk). Снимок CPU и IRQ проверяет
+    // ненулевые счётчики после пробуждения по сроку CLOCK_SLEEP.
+    sleep_test(&mut t, log, clock);
     let diag_h = u64::from(info.find(obj::DIAG).unwrap_or(0));
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let sys_view = SysView { feats, granule, online, total };
@@ -12112,7 +12116,6 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     launch_test(&mut t, log, clock, proc_h, pkg_h);
     channel_test(&mut t, log, clock, proc_h, pkg_h);
     events_test(&mut t, log, clock);
-    sleep_test(&mut t, log, clock);
     ring_test(&mut t, log, clock, proc_h);
     multishot_test(&mut t, log, proc_h);
     ring_sleep_test(&mut t, clock, proc_h, ctl_h, online, main_core);
