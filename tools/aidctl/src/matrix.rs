@@ -227,6 +227,15 @@ pub const KVM_CASES: &[Case] = &[
     },
 ];
 
+/// Для проверок с пропуском номера ЦП-ядра используем режим службы.
+const STACK_FAILURE: Case = Case {
+    smp: 4,
+    debug_only: true,
+    selftest: "irq,lpi,smp",
+    service: Some(&run::SERVICE),
+    ..BASE
+};
+
 pub const CASES: &[Case] = &[
     Case {
         name: "a53-el2-classic",
@@ -980,6 +989,83 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    Case {
+        name: "smp-stack-fail-4k",
+        append: "aid.smp_fail=stack:2",
+        order: &["smp-rollback", "smp-plan", "smp"],
+        expect: &[
+            G4K, ("smp-rollback", "index", "2"),
+            ("smp-rollback", "stage", "stack"),
+            ("smp-rollback", "returned", "0"),
+            ("smp-plan", "prepared", "2"), ("smp-plan", "refused", "1"),
+            ("smp", "online", "3"), ("smp", "failed", "1"), ("smp", "held", "0"),
+            ("selftest", "delivered", "3"), ("selftest", "peers", "2"),
+            ("power", "op", "off"), OK,
+        ],
+        ..STACK_FAILURE
+    },
+    Case {
+        name: "smp-spare-fail-4k",
+        append: "aid.smp_fail=spare:1",
+        order: &["smp-rollback", "smp-plan", "smp"],
+        expect: &[
+            G4K, ("smp-rollback", "index", "1"),
+            ("smp-rollback", "stage", "spare"),
+            ("smp-rollback", "returned", "16"),
+            ("smp-plan", "prepared", "2"), ("smp-plan", "refused", "1"),
+            ("smp", "online", "3"), ("smp", "failed", "1"), ("smp", "held", "0"),
+            ("selftest", "delivered", "3"), ("selftest", "peers", "2"),
+            ("power", "op", "off"), OK,
+        ],
+        ..STACK_FAILURE
+    },
+    Case {
+        name: "smp-data-fail-16k",
+        cpu: "max",
+        append: "aid.smp_fail=data:2",
+        order: &["smp-rollback", "smp-plan", "smp"],
+        expect: &[
+            G16K, ("smp-rollback", "index", "2"),
+            ("smp-rollback", "stage", "data"),
+            ("smp-rollback", "returned", "5"),
+            ("smp-plan", "prepared", "2"), ("smp-plan", "refused", "1"),
+            ("smp", "online", "3"), ("smp", "failed", "1"), ("smp", "held", "0"),
+            ("selftest", "delivered", "3"), ("selftest", "peers", "2"),
+            ("power", "op", "off"), OK,
+        ],
+        ..STACK_FAILURE
+    },
+    Case {
+        name: "smp-map-fail-4k",
+        append: "aid.smp_fail=map:1",
+        order: &["smp-rollback", "smp-plan", "smp"],
+        expect: &[
+            G4K, ("smp-rollback", "index", "1"),
+            ("smp-rollback", "stage", "map"),
+            ("smp-tables", "reserved", "3"), ("smp-tables", "kept", "0"),
+            ("smp-plan", "prepared", "2"), ("smp-plan", "refused", "1"),
+            ("smp", "online", "3"), ("smp", "failed", "1"), ("smp", "held", "0"),
+            ("selftest", "delivered", "3"), ("selftest", "peers", "2"),
+            ("power", "op", "off"), OK,
+        ],
+        ..STACK_FAILURE
+    },
+    Case {
+        name: "smp-map-fail-16k",
+        cpu: "max",
+        append: "aid.smp_fail=map:1",
+        order: &["smp-rollback", "smp-plan", "smp"],
+        expect: &[
+            G16K, ("smp-rollback", "index", "1"),
+            ("smp-rollback", "stage", "map"),
+            ("smp-tables", "reserved", "2"), ("smp-tables", "kept", "0"),
+            ("smp-plan", "prepared", "2"), ("smp-plan", "refused", "1"),
+            ("smp", "online", "3"), ("smp", "failed", "1"), ("smp", "held", "0"),
+            ("selftest", "delivered", "3"), ("selftest", "peers", "2"),
+            ("power", "op", "off"), OK,
+        ],
+        ..STACK_FAILURE
+    },
     // Опоздавшее вторичное ЦП-ядро (AUD2-03): отладочное ядро задерживает вход ЦП-ядра 1 на
     // 1,5 с (`aid.smp_delay=1`) — загрузочное его не дождалось, остальные запущены со своими
     // блоками параметров, опоздавшее паркуется, паники нет. Режим службы: проверки init
@@ -989,7 +1075,10 @@ pub const CASES: &[Case] = &[
         smp: 4,
         service: Some(&run::SERVICE),
         append: "aid.smp_delay=1",
+        debug_only: true,
         expect: &[
+            ("smp-plan", "prepared", "3"),
+            ("smp-plan", "refused", "0"),
             ("smp", "failed", "1"),
             ("smp", "held", "1"),
             ("smp-late", "index", "1"),
@@ -1512,6 +1601,20 @@ pub const CASES: &[Case] = &[
             ("trace", "ev", "irq.enter"),
             RECORDER,
             ("done", "status", "panic"),
+        ],
+        crash_symbol: Some("overflow_stack_at"),
+        ..BASE
+    },
+    Case {
+        name: "stack-guard-smp-16k",
+        cpu: "max",
+        smp: 2,
+        selftest: "stackguard",
+        expect: &[
+            G16K, ("smp-plan", "guards", "1"),
+            ("panic", "msg", "стек ядра переполнен: указатель стека в защитной странице"),
+            ("panic", "core", "0x1"), ("trace", "core", "1"),
+            ("trace", "ev", "irq.enter"), RECORDER, ("done", "status", "panic"),
         ],
         crash_symbol: Some("overflow_stack_at"),
         ..BASE

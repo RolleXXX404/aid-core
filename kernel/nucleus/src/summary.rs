@@ -369,6 +369,7 @@ fn print_idregs(class: usize, r: &IdRegs) {
 pub fn print_mm() {
     let mm = crate::mm::state();
     let (free, tables, next) = mm.setup_stats();
+    let (idmap, kernel) = mm.roots();
     let el = arch::current_el();
     let kaslr = if mm.kaslr == crate::mm::KaslrSource::Off {
         "off"
@@ -405,8 +406,8 @@ pub fn print_mm() {
         mm.ram.total(),
         free,
         tables,
-        mm.kernel.root,
-        mm.idmap.root,
+        kernel,
+        idmap,
         next - aid_mm::layout::MMIO_BASE,
         early = u8::from(mm.early)
     );

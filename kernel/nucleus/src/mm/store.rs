@@ -135,6 +135,14 @@ impl FrameStore {
     }
 }
 
+impl aid_mm::stack::StackStore for FrameStore {
+    fn return_table(&mut self, table: u64) {
+        // Таблица ещё не связана с TTBR1. Её не мог увидеть обходчик.
+        assert!(crate::frames::free(table, 0, self.pool).is_ok());
+        self.count -= 1;
+    }
+}
+
 impl TableStore for FrameStore {
     fn alloc_table(&mut self) -> Option<u64> {
         let pa = crate::frames::alloc(0, self.pool).ok()?;

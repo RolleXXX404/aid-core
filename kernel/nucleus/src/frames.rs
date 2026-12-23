@@ -140,7 +140,7 @@ pub fn init() {
     let Some(meta_pa) = free.take(align_up(meta_bytes, gsize), gsize, 0) else {
         panic!("нет места под метаданные кадров ({meta_bytes} байт)");
     };
-    let meta_va = mm::phys_to_virt(meta_pa as usize) as *mut FrameMeta;
+    let meta_va = meta_pa.wrapping_add(mm.linear_offset) as *mut FrameMeta;
     // SAFETY: диапазон только что изъят из свободной памяти, лежит в ОЗУ и отображён
     // линейно (RW); FrameMeta — простые поля, Buddy::new заполнит их целиком.
     let meta: &'static mut [FrameMeta] =

@@ -441,34 +441,62 @@ pub struct CoreData {
     pub sched: CoreLocal<sched::CoreSched>,
 }
 
-/// Выделить и заполнить `CoreData` ЦП-ядра `index` (зовёт загрузочное ЦП-ядро, до
-/// запуска этого ЦП-ядра).
-pub fn attach_data(index: usize) -> Result<(), &'static str> {
+/// Кадры CoreData до публикации принадлежат BSP. При отказе
+/// выделения или отображения стека они возвращаются вместе с блоком.
+pub struct ReservedData {
+    index: usize,
+    core: &'static PerCore,
+    memory: frames::Block,
+    address: usize,
+}
+
+pub fn reserve_data(index: usize) -> Result<ReservedData, &'static str> {
     let core = get(index).ok_or("нет такого ЦП-ядра")?;
     if core.data.load(Ordering::Acquire) != 0 {
-        return Ok(());
+        return Err("данные ЦП-ядра уже установлены");
     }
-    let order = frames::order_for(core::mem::size_of::<CoreData>());
-    let pa = frames::alloc(order, frames::get().kernel_pool)
-        .map_err(|_| "нет памяти под данные ЦП-ядра")?;
-    let ptr = mm::phys_to_virt(pa as usize) as *mut CoreData;
-    // SAFETY: блок только что выдан, выровнен по кадру и отображён линейно (RW);
-    // размера хватает (order_for).
-    unsafe {
-        ptr.write(CoreData {
-            timers: CoreLocal::new(index, timer::Timers::new()),
-            sched: CoreLocal::new(index, sched::CoreSched::new(core)),
-        })
-    };
-    core.data.store(ptr as usize, Ordering::Release);
-    Ok(())
+    let memory = frames::Block::for_bytes(core::mem::size_of::<CoreData>())
+        .ok_or("нет памяти под данные ЦП-ядра")?;
+    let address = mm::phys_to_virt(memory.pa() as usize);
+    Ok(ReservedData {
+        index,
+        core,
+        memory,
+        address,
+    })
+}
+
+impl ReservedData {
+    /// Только после успешного отображения стека. Право публикации
+    /// передаётся по значению и используется ровно один раз.
+    pub fn install(self) {
+        let Self {
+            index,
+            core,
+            memory,
+            address,
+        } = self;
+        assert!(core.data.load(Ordering::Acquire) == 0);
+        let ptr = address as *mut CoreData;
+        // SAFETY: BSP единолично владеет выровненным блоком в линейном
+        // отображении. Размер проверен при резервировании. До Release
+        // адрес никому не доступен, после публикации блок не возвращается.
+        unsafe {
+            ptr.write(CoreData {
+                timers: CoreLocal::new(index, timer::Timers::new()),
+                sched: CoreLocal::new(index, sched::CoreSched::new(core)),
+            })
+        };
+        core::mem::forget(memory);
+        core.data.store(address, Ordering::Release);
+    }
 }
 
 /// `CoreData` ЦП-ядра `index`, если уже выделены.
 #[inline]
 pub fn data_of(index: usize) -> Option<&'static CoreData> {
     let addr = get(index)?.data.load(Ordering::Acquire);
-    // SAFETY: адрес записан attach_data после полной инициализации блока; блок не
+    // SAFETY: адрес записан ReservedData::install после полной инициализации блока; блок не
     // освобождается.
     (addr != 0).then(|| unsafe { &*(addr as *const CoreData) })
 }

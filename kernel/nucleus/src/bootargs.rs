@@ -7,7 +7,9 @@
 //! нет затронутых моделей), `aid.pci_rid_mask=0x…` (только отладочное ядро: маска RID поверх
 //! `iommu-map-mask` и `msi-map-mask` из DT — функции PCI с общим StreamID и DeviceID в QEMU).
 //! Отладочное ядро ещё: `aid.spi_alias=<k>` (устройству k — SPI устройства k − 1, AUD2-01),
-//! `aid.smp_delay=<i>` (вход ЦП-ядра i позже срока ожидания, AUD2-03) и `aid.exit_pause=<мкс>`
+//! `aid.smp_delay=<i>` (вход ЦП-ядра i позже срока ожидания, AUD2-03),
+//! `aid.smp_fail=stack|spare|data|map:<i>` (отказ подготовки стека на этапе S9)
+//! и `aid.exit_pause=<мкс>`
 //! (пауза в конце разбора процесса после публикации его смерти, ADR 061).
 //! Журнал ядра: `aid.klog=<КиБ>` (кольцо `LOG_READ`, ADR 060; 16 … 16384, по умолчанию 256).
 //! Аварийная сводка: `aid.dump=sys,cpu,mem,obj,proc,thread,pool,irq,dev|all|off` (по умолчанию

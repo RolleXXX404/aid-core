@@ -13,7 +13,7 @@ pub const AF: u64 = 1 << 10;
 pub const NG: u64 = 1 << 11;
 pub const PXN: u64 = 1 << 53;
 pub const UXN: u64 = 1 << 54;
-/// Выходной адрес, биты [47:12].
+/// Выходной адрес, биты `[47:12]`.
 pub const OA_MASK: u64 = 0x0000_ffff_ffff_f000;
 
 /// Тип памяти; значение — индекс в MAIR.

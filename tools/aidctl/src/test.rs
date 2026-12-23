@@ -307,6 +307,9 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
             sub.error("AID-TST-0016", why);
         }
         let mut failures = Vec::new();
+        if let Err(why) = check_smp(&outcome.events) {
+            failures.push(why.into());
+        }
         for f in sub
             .findings
             .iter()
@@ -388,9 +391,98 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
     r
 }
 
+/// Независимая сверка журналов обеих фаз S9, включая повторную
+/// загрузку. Отказ до CPU_ON не может увеличить число удержанных стеков.
+fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
+    fn num(e: &qemu::Event, key: &str) -> Result<u64, &'static str> {
+        e.get(key)
+            .and_then(|v| v.parse().ok())
+            .ok_or("SMP: отсутствует числовое поле")
+    }
+    let mut rolled = 0u128;
+    let mut plan = None;
+    for e in events {
+        match e.name.as_str() {
+            "smp-rollback" => {
+                let index = u32::try_from(num(e, "index")?).map_err(|_| "SMP: неверное ЦП-ядро")?;
+                let bit = 1u128.checked_shl(index).ok_or("SMP: неверное ЦП-ядро")?;
+                if rolled & bit != 0
+                    || plan.is_some()
+                    || e.get("restored") != Some("1")
+                    || num(e, "before")? != num(e, "after")?
+                {
+                    return Err("SMP: кадры не возвращены или нарушен порядок отката");
+                }
+                rolled |= bit;
+            }
+            "smp-plan" => {
+                let prepared = num(e, "prepared")?;
+                let refused = num(e, "refused")?;
+                if plan.is_some()
+                    || num(e, "sealed")? != 1
+                    || num(e, "guards")? != prepared
+                    || refused != u64::from(rolled.count_ones())
+                {
+                    return Err("SMP: неверная фаза, число стеков или защитных областей");
+                }
+                plan = Some((prepared, refused));
+            }
+            "smp" => {
+                let (prepared, refused) = plan.take().ok_or("SMP: запуск без закрытого плана")?;
+                let online = num(e, "online")?;
+                let held = num(e, "held")?;
+                if online == 0
+                    || (online - 1).checked_add(held) != Some(prepared)
+                    || refused.checked_add(held) != Some(num(e, "failed")?)
+                {
+                    return Err(
+                        "SMP: расходятся числа подготовленных, запущенных и удержанных стеков",
+                    );
+                }
+                rolled = 0;
+            }
+            _ => {}
+        }
+    }
+    if rolled != 0 || plan.is_some() {
+        return Err("SMP: нет итога запуска");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smp_start_requires_prior_seal_and_accounts_for_every_stack() {
+        let line = |s: &str| qemu::Event::parse(s).unwrap();
+        let rollback = line("@aid:smp-rollback index=1 before=80 after=80 restored=1");
+        let plan = line("@aid:smp-plan sealed=1 prepared=2 guards=2 refused=1");
+        let started = line("@aid:smp online=3 failed=1 held=0");
+        let ok = [rollback.clone(), plan.clone(), started.clone()];
+        assert_eq!(check_smp(&ok), Ok(()));
+        assert_eq!(check_smp(&[ok.clone(), ok.clone()].concat()), Ok(()));
+        for (slot, changed) in [
+            (0, "@aid:smp-rollback index=1 before=80 after=79 restored=1"),
+            (1, "@aid:smp-plan sealed=0 prepared=2 guards=2 refused=1"),
+            (1, "@aid:smp-plan sealed=1 prepared=2 guards=1 refused=1"),
+            (2, "@aid:smp online=3 failed=1 held=1"),
+            (2, "@aid:smp online=2 failed=1 held=0"),
+        ] {
+            let mut bad = ok.clone();
+            bad[slot] = line(changed);
+            assert!(check_smp(&bad).is_err());
+        }
+        assert!(check_smp(&[started, plan, rollback]).is_err());
+        assert_eq!(
+            check_smp(&[
+                line("@aid:smp-plan sealed=1 prepared=3 guards=3 refused=0"),
+                line("@aid:smp online=3 failed=1 held=1")
+            ]),
+            Ok(())
+        );
+    }
 
     #[test]
     fn counts_from_test_summary() {

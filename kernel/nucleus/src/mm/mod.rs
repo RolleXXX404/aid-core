@@ -29,10 +29,8 @@ use crate::{EarlyBoot, bootargs, kprintln};
 pub struct MmState {
     pub granule: Granule,
     pub va_bits: u32,
-    /// Таблицы TTBR1: образ, линейное отображение, MMIO.
-    pub kernel: Mapper,
-    /// Тождественные таблицы для включения MMU (понадобятся вторичным ЦП-ядрам).
-    pub idmap: Mapper,
+    /// Неизменяемые параметры адресации, включая оба корня.
+    regs: MmuRegs,
     pub ram: RangeSet,
     setup: SpinLock<Setup>,
     /// VA = PA + linear_offset в линейном отображении.
@@ -41,9 +39,6 @@ pub struct MmState {
     /// Физический адрес образа.
     pub phys_base: usize,
     pub kaslr_offset: usize,
-    /// Регистры, с которыми включался MMU (TCR — с TTBR0): их же берут вторичные ЦП-ядра.
-    pub mair: u64,
-    pub tcr: u64,
     pub kaslr: KaslrSource,
     pub uart_va: usize,
     /// Окно буфера журнала ядра (`aid.log=esp`); 0 — буфера нет.
@@ -58,9 +53,20 @@ pub struct MmState {
 /// блокировка впервые берётся уже при работающей MMU. Владельцам корней
 /// таблиц на других ЦП-ядрах не требуется доступ к этим полям.
 struct Setup {
+    phase: Phase,
+    mapper: Option<Mapper>,
     free: RangeSet,
     mmio_next: u64,
     tables: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Relocation,
+    Protected,
+    Devices,
+    Stacks,
+    Sealed,
 }
 
 static MM: RacyCell<Option<MmState>> = RacyCell::new(None);
@@ -85,14 +91,18 @@ impl MmState {
 
     /// Передача свободных диапазонов аллокатору после защиты .rodata.
     pub fn take_free(&self) -> RangeSet {
-        core::mem::take(&mut self.setup.lock().free)
+        let mut setup = self.setup.lock();
+        assert!(
+            setup.phase == Phase::Protected,
+            "повторная или ранняя передача кадров"
+        );
+        setup.phase = Phase::Devices;
+        core::mem::take(&mut setup.free)
     }
-}
 
-/// VA внутри образа ядра → физический адрес (для PSCI CPU_ON и данных ЦП-ядер без MMU).
-pub fn image_phys(va: usize) -> usize {
-    let mm = state();
-    va - mm.kva_base + mm.phys_base
+    pub fn roots(&self) -> (u64, u64) {
+        (self.regs.ttbr0, self.regs.ttbr1)
+    }
 }
 
 /// Физический адрес → VA в линейном отображении (после включения MMU).
@@ -580,16 +590,22 @@ pub fn switch(boot: &EarlyBoot, cont: extern "C" fn(usize) -> !) -> ! {
         *MM.get() = Some(MmState {
             granule,
             va_bits,
-            kernel,
-            idmap,
+            regs,
             ram,
-            setup: SpinLock::ranked(crate::lock::rank::KERNEL_MAP, Setup { free, mmio_next, tables }),
+            setup: SpinLock::ranked(
+                crate::lock::rank::KERNEL_MAP,
+                Setup {
+                    phase: Phase::Relocation,
+                    mapper: Some(kernel),
+                    free,
+                    mmio_next,
+                    tables,
+                },
+            ),
             linear_offset,
             kva_base,
             phys_base: text,
             kaslr_offset: offset,
-            mair: regs.mair,
-            tcr: regs.tcr,
             kaslr,
             uart_va,
             memlog_va,
@@ -620,17 +636,23 @@ pub fn switch(boot: &EarlyBoot, cont: extern "C" fn(usize) -> !) -> ! {
 pub fn ioremap(pa: u64, size: u64) -> Option<usize> {
     let mm = state();
     let mut setup = mm.setup.lock();
+    if setup.phase != Phase::Devices {
+        return None;
+    }
     let (va, phys) = layout::mmio_range(
         mm.granule,
         setup.mmio_next,
         pa,
         size,
-        pa_limit((mm.tcr >> 32) & 7),
+        pa_limit((mm.regs.tcr >> 32) & 7),
     )?;
     // При нехватке кадров часть записей уже могла появиться. Повторно этот VA не выдаём.
     setup.mmio_next = va + phys.size();
     let mut store = FrameStore::new(mm.granule, mm.linear_offset);
-    let mapped = mm.kernel.map(&mut store, va, phys.start, phys.size(), Attrs::DEVICE);
+    let mapped = setup
+        .mapper
+        .as_ref()?
+        .map(&mut store, va, phys.start, phys.size(), Attrs::DEVICE);
     setup.tables += store.count;
     mapped.ok()?;
     // Запись было «пусто → отображено»: TLB чистить не нужно, нужна видимость для обхода таблиц.
@@ -638,26 +660,101 @@ pub fn ioremap(pa: u64, size: u64) -> Option<usize> {
     Some((va + (pa - phys.start)) as usize)
 }
 
-/// Отобразить стек ЦП-ядра `index` (кадры с `pa`, `STACK_SIZE` байт) в его слот окна стеков:
-/// под ним — неотображённая защитная половина (ADR 039). Границы стека — в ответе. Звать
-/// на загрузочном ЦП-ядре до CPU_ON именно этого ядра. Ранее запущенные
-/// ЦП-ядра уже читают MmState, поэтому меняется только защищённый учёт.
-pub fn map_stack(index: usize, pa: u64) -> Option<(usize, usize)> {
+/// Уникальный владелец построителя TTBR1 на этапе подготовки стеков.
+/// Значение не Copy и не Clone. После seal возможности изменять карту нет.
+#[must_use]
+pub struct StackBuilder {
+    mapper: Mapper,
+    regs: MmuRegs,
+    tables: usize,
+    linear_offset: u64,
+    image_delta: usize,
+}
+
+/// Только числа для кода запуска. Дескриптор Mapper здесь недоступен.
+#[derive(Clone, Copy)]
+pub struct CpuEntry {
+    pub regs: MmuRegs,
+    image_delta: usize,
+}
+
+impl CpuEntry {
+    pub fn image_phys(self, va: usize) -> usize {
+        va.wrapping_sub(self.image_delta)
+    }
+}
+
+/// Все окна устройств должны быть назначены до перехода к стекам.
+/// Взять Mapper можно ровно один раз, до первого CPU_ON этапа S9.
+pub fn begin_stacks() -> StackBuilder {
     let mm = state();
     let mut setup = mm.setup.lock();
-    let (lo, hi) = layout::stack_slot(index as u64);
-    if hi > layout::STACKS_BASE + layout::STACKS_SIZE {
-        return None;
+    assert!(
+        setup.phase == Phase::Devices,
+        "неверная фаза подготовки стеков"
+    );
+    let mapper = setup.mapper.take().expect("нет построителя TTBR1");
+    setup.phase = Phase::Stacks;
+    StackBuilder {
+        mapper,
+        regs: mm.regs,
+        tables: setup.tables,
+        linear_offset: mm.linear_offset,
+        image_delta: mm.kva_base.wrapping_sub(mm.phys_base),
     }
-    let mut store = FrameStore::new(mm.granule, mm.linear_offset);
-    let mapped = mm
-        .kernel
-        .map(&mut store, lo, pa, layout::STACK_SIZE, Attrs::DATA);
-    setup.tables += store.count;
-    mapped.ok()?;
-    // Запись было «пусто → отображено»: TLB чистить не нужно, нужна видимость для обхода таблиц.
-    arch::mapping_barrier();
-    Some((lo as usize, hi as usize))
+}
+
+impl StackBuilder {
+    pub fn linear_offset(&self) -> u64 {
+        self.linear_offset
+    }
+
+    pub fn tables(&self) -> usize {
+        self.tables
+    }
+
+    /// Отказ после резервирования таблиц проверяет возврат всех
+    /// промежуточных кадров до первой записи в TTBR1.
+    pub fn map_stack(&mut self, index: usize, pa: u64, abort: bool) -> Option<(usize, usize)> {
+        let mut store = FrameStore::new(self.mapper.granule, self.linear_offset);
+        let pending = aid_mm::stack::prepare(&self.mapper, &mut store, index, pa).ok()?;
+        if abort {
+            let reserved = pending.tables();
+            drop(pending);
+            kprintln!(
+                "@aid:smp-tables index={index} reserved={reserved} kept={}",
+                store.count
+            );
+            assert_eq!(store.count, 0, "не все таблицы стека возвращены");
+            return None;
+        }
+        let (lo, hi) = pending.commit();
+        self.tables += store.count;
+        arch::mapping_barrier();
+        Some((lo as usize, hi as usize))
+    }
+
+    /// Чтение настоящего дерева после завершения или отката операции.
+    pub fn slot(&self, index: usize, pa: Option<u64>) -> bool {
+        let store = FrameStore::new(self.mapper.granule, self.linear_offset);
+        aid_mm::stack::matches_slot(&self.mapper, &store, index, pa)
+    }
+
+    pub fn seal(self) -> CpuEntry {
+        let mut setup = state().setup.lock();
+        assert!(setup.phase == Phase::Stacks && setup.mapper.is_none());
+        setup.tables = self.tables;
+        arch::mapping_barrier();
+        setup.phase = Phase::Sealed;
+        CpuEntry {
+            regs: self.regs,
+            image_delta: self.image_delta,
+        }
+    }
+}
+
+pub fn sealed() -> bool {
+    state().setup.lock().phase == Phase::Sealed
 }
 
 /// Продолжение по VA после повторной релокации: .rodata — только чтение,
@@ -665,15 +762,25 @@ pub fn map_stack(index: usize, pa: u64) -> Option<(usize, usize)> {
 pub fn finish_switch() {
     let mm = state();
     let mut setup = mm.setup.lock();
+    assert!(
+        setup.phase == Phase::Relocation,
+        "повторное завершение релокации"
+    );
     let [_, (rodata, data), _] = arch::image_sections();
-    let mut store = PhysStore::new(&mut setup.free, mm.granule, mm.linear_offset, 0);
+    let Setup { mapper, free, .. } = &mut *setup;
+    let mut store = PhysStore::new(free, mm.granule, mm.linear_offset, 0);
     let size = (data - rodata) as u64;
     check(
-        mm.kernel
-            .protect(&mut store, rodata as u64, size, Attrs::RODATA),
+        mapper.as_ref().expect("нет построителя TTBR1").protect(
+            &mut store,
+            rodata as u64,
+            size,
+            Attrs::RODATA,
+        ),
         ".rodata",
     );
     setup.tables += store.count;
     arch::tlb_flush_all();
     arch::disable_ttbr0();
+    setup.phase = Phase::Protected;
 }

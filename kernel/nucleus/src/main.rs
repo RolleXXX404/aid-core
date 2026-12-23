@@ -319,6 +319,7 @@ extern "C" fn secondary_main(index: usize) -> ! {
         .and_then(|c| c.stack())
         .unwrap_or((0, 0));
     percore::set_current(index, stack);
+    debug_assert!(mm::sealed(), "вход вторичного ЦП-ядра до закрытия TTBR1");
     if let Err(e) = irq::init_cpu() {
         panic!("GIC ЦП-ядра {index}: {e}");
     }
@@ -401,9 +402,9 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     let state = boot_state();
     summary::print_mm();
     frames::init();
-    if let Err(e) = percore::attach_data(smp::boot_index()) {
-        panic!("данные ядра: {e}");
-    }
+    percore::reserve_data(smp::boot_index())
+        .unwrap_or_else(|e| panic!("данные ядра: {e}"))
+        .install();
     thread::init();
     summary::print_frames();
     // Журнал ядра для EL0 (ADR 060): строки до него (адреса KASLR в `@aid:mm`) в кольцо не идут.
@@ -476,7 +477,8 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     summary::stage("irq");
     // Самописец (ADR 053) — до вторичных ЦП-ядер: их прерывания и просьбы тоже в нём.
     trace::init();
-    let smp = smp::start_secondaries(state.mode, secondary_main);
+    let prepared = smp::prepare_secondaries(state.mode, secondary_main);
+    let smp = smp::start_secondaries(prepared);
     summary::stage("smp");
     summary::print_smp(&smp);
     if irq::its::running() {

@@ -576,6 +576,7 @@ pub unsafe fn relocate(delta: usize) -> bool {
 }
 
 /// Значения регистров для включения MMU.
+#[derive(Clone, Copy)]
 pub struct MmuRegs {
     pub mair: u64,
     pub tcr: u64,

@@ -38,7 +38,7 @@ use aid_abi::device::{PCI, PCI_HOST, REGION_SHIFT};
 use crate::irq::its;
 use crate::kprintln;
 use crate::lock::SpinLock;
-use crate::mmio::Mmio;
+use crate::mmio::{Mmio, Window};
 use crate::pcie::{self, Bdf, Ecam};
 use crate::platform::{Device, Io, MAX_PCI_HOSTS, PciHost, PciWindow, Platform};
 use crate::port::Target;
@@ -100,8 +100,8 @@ pub struct Entry {
 pub struct Host {
     pub ecam: Ecam,
     pub host: PciHost,
-    mem32_va: usize,
-    mem64_va: usize,
+    mem32: Option<Window>,
+    mem64: Option<Window>,
 }
 
 /// Взятость устройства: capabilities на регистры и на прерывание, привязка прерывания.
@@ -203,7 +203,7 @@ fn map_window(
     index: usize,
     low: Option<PciWindow>,
     w: PciWindow,
-) -> Option<usize> {
+) -> Option<Window> {
     let end = w.pci.checked_add(w.size)?;
     if w.size == 0 || !w.cpu.abs_diff(w.pci).is_multiple_of(8) {
         return None;
@@ -224,7 +224,7 @@ fn map_window(
     {
         return None;
     }
-    mm::ioremap(w.cpu, w.size)
+    Window::map(w.cpu, w.size)
 }
 
 /// Записать устройства из DT и мосты PCIe (ECAM и окна памяти — в ядро целиком) —
@@ -292,12 +292,12 @@ pub fn init(p: &Platform, io: &Io) -> usize {
             kprintln!("@aid:pci-skip host={h} reason=overlap");
             continue;
         }
-        let mem32_va = map_window(p, io, h, None, host.mem32).unwrap_or(0);
-        if mem32_va == 0 {
+        let mem32 = map_window(p, io, h, None, host.mem32);
+        if mem32.is_none() {
             host.mem32 = PciWindow::default();
         }
-        let mem64_va = map_window(p, io, h, Some(host.mem32), host.mem64).unwrap_or(0);
-        if mem64_va == 0 {
+        let mem64 = map_window(p, io, h, Some(host.mem32), host.mem64);
+        if mem64.is_none() {
             host.mem64 = PciWindow::default();
         }
         let Some(ecam) = Ecam::map(&host) else {
@@ -310,8 +310,8 @@ pub fn init(p: &Platform, io: &Io) -> usize {
         hosts[h] = Some(Host {
             ecam,
             host,
-            mem32_va,
-            mem64_va,
+            mem32,
+            mem64,
         });
         // Доступ к конфигурации — через `Ecam` с фильтром: окна в ядре у записи нет.
         let mut regions = [Region::NONE; REGIONS];
@@ -347,6 +347,17 @@ pub fn info(i: u32) -> Option<Entry> {
         .get(crate::arch::index_nospec(u64::from(i), ENTRIES.len())?)?
         .get()
         .copied()
+}
+
+impl Host {
+    /// Самопроверка edu использует уже отображённое младшее окно хоста.
+    pub fn bar0(&self, pa: u64, size: u64) -> Option<Window> {
+        if size < 0xa0 || !pa.is_multiple_of(8) {
+            return None;
+        }
+        self.mem32?
+            .subwindow(pa.checked_sub(self.host.mem32.cpu)?, size)
+    }
 }
 
 /// Отображённые корни для самопроверки SMMU. После отказа отображения
@@ -491,16 +502,19 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
         let (high, off) = windows
             .offset(pci, bar, probe.prefetch(b))
             .ok_or(Error::OutOfRange)?;
-        let (w, va) = if high {
-            (host.host.mem64, host.mem64_va)
+        let (w, mapping) = if high {
+            (host.host.mem64, host.mem64)
         } else {
-            (host.host.mem32, host.mem32_va)
+            (host.host.mem32, host.mem32)
         };
+        let view = mapping
+            .and_then(|m| m.subwindow(off, bar.size))
+            .ok_or(Error::OutOfRange)?;
         let base = w.cpu.checked_add(off).ok_or(Error::OutOfRange)?;
         regions[b] = Region {
             base,
             size: bar.size,
-            va: va.checked_add(off as usize).ok_or(Error::OutOfRange)?,
+            va: view.base(),
         };
     }
     let e = Entry {

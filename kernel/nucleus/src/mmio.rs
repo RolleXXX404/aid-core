@@ -83,6 +83,25 @@ impl Window {
         })
     }
 
+    /// Вид на уже отображённую область. Не меняет таблиц страниц.
+    pub fn subwindow(self, off: u64, size: u64) -> Option<Window> {
+        let off = usize::try_from(off).ok()?;
+        let size = usize::try_from(size).ok()?;
+        if size == 0 || off.checked_add(size)? > self.size {
+            return None;
+        }
+        let base = self.mmio.base.checked_add(off)?;
+        base.checked_add(size - 1)?;
+        Some(Window {
+            mmio: Mmio { base },
+            size,
+        })
+    }
+
+    pub const fn base(&self) -> usize {
+        self.mmio.base
+    }
+
     fn at(&self, off: usize, width: usize) -> Mmio {
         match off.checked_add(width) {
             Some(end) if end <= self.size && off.is_multiple_of(width) => self.mmio,

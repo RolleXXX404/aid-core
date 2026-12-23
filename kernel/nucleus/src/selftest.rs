@@ -489,7 +489,11 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
         return Err("edu за другой SMMU");
     }
     let (bar, size) = host.ecam.assign_bar0(f).ok_or("BAR0 edu не назначен")?;
-    let regs = Window::map(bar, size.min(1 << 20)).ok_or("BAR0 edu не отобразился")?;
+    let regs = host.bar0(bar, size).ok_or("BAR0 edu вне отображённого окна хоста")?;
+    #[cfg(debug_assertions)]
+    if mm::ioremap(bar, size).is_some() {
+        return Err("после завершения построения разрешена новая карта MMIO");
+    }
     let off = |on: bool| host.ecam.enable(f, on, on);
     off(true);
     regs.write32(EDU_LIVENESS, 0x5a5a_1234);

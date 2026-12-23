@@ -427,61 +427,160 @@ pub struct SmpResult {
     pub held: usize,
 }
 
-/// Запустить опрошенные вторичные ЦП-ядра в ядро — по одному, ожидая каждое.
-pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> SmpResult {
-    let mm = mm::state();
-    let pool = frames::get().kernel_pool;
-    let order = ((STACK_BYTES >> frames::get().shift) as usize).trailing_zeros() as usize;
-    let overflow_order = (arch::OVERFLOW_STACK_SIZE >> frames::get().shift)
-        .max(1)
-        .next_power_of_two()
-        .trailing_zeros() as usize;
-    let second = arch::counter_freq().max(1);
-    let mut result = SmpResult {
-        online: 1,
-        failed: 0,
-        held: 0,
+/// План S9 не копируется. Создать его можно только после закрытия
+/// построителя карты и очистки кэша всех блоков SecondaryBoot.
+#[must_use]
+pub struct Prepared {
+    ready: [bool; MAX_CORES],
+    refused: usize,
+    entry_pa: usize,
+    mm: mm::CpuEntry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Stack,
+    Spare,
+    Data,
+    Map,
+}
+
+impl Failure {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stack => "stack",
+            Self::Spare => "spare",
+            Self::Data => "data",
+            Self::Map => "map",
+        }
+    }
+
+    fn requested(index: usize) -> Option<Self> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        crate::bootargs::cmdline()
+            .split_ascii_whitespace()
+            .find_map(|arg| {
+                let (stage, cpu) = arg.strip_prefix("aid.smp_fail=")?.split_once(':')?;
+                if cpu.parse::<usize>().ok()? != index {
+                    return None;
+                }
+                match stage {
+                    "stack" => Some(Self::Stack),
+                    "spare" => Some(Self::Spare),
+                    "data" => Some(Self::Data),
+                    "map" => Some(Self::Map),
+                    _ => None,
+                }
+            })
+    }
+}
+
+/// Все три блока до commit принадлежат локальным значениям. Ошибка
+/// не оставляет ни адреса CoreData, ни стека, ни ссылки из TTBR1.
+fn reserve_cpu(
+    i: usize,
+    core: &percore::PerCore,
+    builder: &mut mm::StackBuilder,
+    before: u64,
+) -> Result<u64, (Failure, u64)> {
+    let fault = Failure::requested(i);
+    let fail = |stage| (stage, before.saturating_sub(frames::free_split().0));
+    let reserve = |stage, bytes| {
+        if fault == Some(stage) {
+            return Err(fail(stage));
+        }
+        frames::Block::for_bytes(bytes).ok_or_else(|| fail(stage))
     };
+    let stack = reserve(Failure::Stack, STACK_BYTES as usize)?;
+    let spare = reserve(Failure::Spare, arch::OVERFLOW_STACK_SIZE)?;
+    if fault == Some(Failure::Data) {
+        return Err(fail(Failure::Data));
+    }
+    let data = percore::reserve_data(i).map_err(|_| fail(Failure::Data))?;
+    let pa = stack.pa();
+    let (lo, hi) = builder
+        .map_stack(i, pa, fault == Some(Failure::Map))
+        .ok_or_else(|| fail(Failure::Map))?;
+    // После публикации дескрипторов стек удерживается даже при отказе
+    // PSCI. Ядро ещё может запуститься и прочитать блок параметров.
+    let top = spare.pa().wrapping_add(builder.linear_offset()) as usize + arch::OVERFLOW_STACK_SIZE;
+    core::mem::forget(stack);
+    core::mem::forget(spare);
+    data.install();
+    arch::set_overflow_stack(i, top);
+    percore::paint_stack(lo, hi);
+    core.stack_lo.store(lo, Ordering::Relaxed);
+    core.stack_hi.store(hi, Ordering::Relaxed);
+    core.online.store(0, Ordering::Release);
+    Ok(pa)
+}
+
+/// Фаза 1. Единственный построитель принадлежит BSP. До окончания
+/// цикла не выполняется ни одного CPU_ON этапа S9.
+pub fn prepare_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Prepared {
+    let mut builder = mm::begin_stacks();
+    let mut mapped = [None; MAX_CORES];
+    let mut refused = 0;
     for (i, cpu) in table().cpus().iter().enumerate() {
         if cpu.state != ProbeState::Probed {
             continue;
         }
-        let (Some(core), Some(ctx)) = (percore::get(i), SECONDARY.get(i).map(RacyCell::get)) else {
-            result.failed += 1;
+        let core = percore::get(i).expect("индекс за пределами таблицы ЦП-ядер");
+        let before = frames::free_split().0;
+        let charged = frames::pool_used(frames::get().kernel_pool);
+        let tables = builder.tables();
+        match reserve_cpu(i, core, &mut builder, before) {
+            Ok(pa) => mapped[i] = Some(pa),
+            Err((stage, returned)) => {
+                refused += 1;
+                // Сравнение точное: до первого CPU_ON параллельных
+                // потребителей кадров нет, прерывания BSP замаскированы.
+                let after = frames::free_split().0;
+                let restored = before == after
+                    && charged == frames::pool_used(frames::get().kernel_pool)
+                    && tables == builder.tables()
+                    && builder.slot(i, None)
+                    && core.stack().is_none()
+                    && percore::data_of(i).is_none();
+                kprintln!(
+                    "@aid:smp-rollback index={i} stage={} before={before} after={after} returned={returned} restored={}",
+                    stage.name(),
+                    u8::from(restored)
+                );
+                assert!(restored, "SMP: неполный возврат памяти ЦП-ядра {i}");
+            }
+        }
+    }
+    let prepared = mapped.iter().flatten().count();
+    let mut ready = [false; MAX_CORES];
+    let mut guards = 0;
+    for (i, cpu) in table().cpus().iter().enumerate() {
+        if cpu.state != ProbeState::Probed {
             continue;
-        };
-        // До `CPU_ON` ЦП-ядро заведомо не исполняет ничего нашего: на отказах здесь кадры
-        // возвращаются (AUD2-04).
-        let Ok(pa) = frames::alloc(order, pool) else {
-            result.failed += 1;
-            continue;
-        };
-        let Ok(spare) = frames::alloc(overflow_order, pool) else {
-            let _ = frames::free(pa, order, pool);
-            result.failed += 1;
-            continue;
-        };
-        // Стек — в окне стеков, над неотображённой защитной половиной; запасной стек для
-        // отчёта о переполнении — в линейном отображении (ADR 039).
-        let mapped = percore::attach_data(i).ok().and_then(|()| mm::map_stack(i, pa));
-        let Some((lo, hi)) = mapped else {
-            let _ = frames::free(pa, order, pool);
-            let _ = frames::free(spare, overflow_order, pool);
-            result.failed += 1;
-            continue;
-        };
-        arch::set_overflow_stack(
-            i,
-            mm::phys_to_virt(spare as usize) + arch::OVERFLOW_STACK_SIZE,
+        }
+        assert!(
+            builder.slot(i, mapped[i]),
+            "SMP: изменён стек или защитные страницы ЦП-ядра {i}"
         );
-        percore::paint_stack(lo, hi);
-        core.stack_lo.store(lo, Ordering::Relaxed);
-        core.stack_hi.store(hi, Ordering::Relaxed);
-        core.online.store(0, Ordering::Release);
-        core.start.store(percore::START_WAIT, Ordering::Release);
-        let delay = match crate::bootargs::smp_delay() {
-            Some(k) if k == i => second + second / 2,
-            _ => 0,
+        let stack = percore::get(i).and_then(percore::PerCore::stack);
+        let bounds = aid_mm::layout::stack_slot(i as u64);
+        ready[i] = stack == Some((bounds.0 as usize, bounds.1 as usize))
+            && percore::data_of(i).is_some();
+        assert_eq!(ready[i], mapped[i].is_some(), "SMP: неполная подготовка стека");
+        guards += usize::from(ready[i]);
+    }
+    let tables = builder.tables();
+    let mm = builder.seal();
+    let second = arch::counter_freq().max(1);
+    for (i, ctx) in SECONDARY.iter().enumerate().filter(|(i, _)| ready[*i]) {
+        let core = percore::get(i).expect("нет подготовленного ЦП-ядра");
+        let (_, stack) = core.stack().expect("нет подготовленного стека");
+        let delay = if crate::bootargs::smp_delay() == Some(i) {
+            second + second / 2
+        } else {
+            0
         };
         let boot = SecondaryBoot {
             mode: match mode {
@@ -489,28 +588,57 @@ pub fn start_secondaries(mode: BootMode, entry: extern "C" fn(usize) -> !) -> Sm
                 BootMode::Classic => 1,
                 BootMode::El1Only => 2,
             },
-            mair: mm.mair,
-            tcr: mm.tcr,
-            ttbr0: mm.idmap.root,
-            ttbr1: mm.kernel.root,
-            sctlr: arch::SCTLR_MMU_ON,
+            mair: mm.regs.mair,
+            tcr: mm.regs.tcr,
+            ttbr0: mm.regs.ttbr0,
+            ttbr1: mm.regs.ttbr1,
+            sctlr: mm.regs.sctlr,
             entry: entry as usize as u64,
-            stack: hi as u64,
+            stack: stack as u64,
             index: i as u64,
             delay,
         };
-        // SAFETY: блок этого ЦП-ядра; его ещё не запускали (CPU_ON — ниже), читает блок только
-        // оно.
-        unsafe { ctx.write(boot) };
-        // Вторичное ЦП-ядро прочитает это с выключенным MMU — мимо кэша.
+        let ptr = ctx.get();
+        // SAFETY: BSP единолично заполняет отдельные блоки входа до
+        // запуска первого ЦП-ядра. После публикации записи в них нет.
+        unsafe { ptr.write(boot) };
         arch::dcache_clean(
-            ctx as usize,
-            ctx as usize + core::mem::size_of::<SecondaryBoot>(),
+            ptr as usize,
+            ptr as usize + core::mem::size_of::<SecondaryBoot>(),
         );
-        let entry_pa = mm::image_phys(aid_secondary_entry as *const () as usize);
-        if psci::cpu_on(cpu.mpidr, entry_pa, mm::image_phys(ctx as usize)) != psci::SUCCESS {
-            // Отказ CPU_ON не гарантирует, что ЦП-ядро выключено (ALREADY_ON, ON_PENDING), а
-            // стек уже в окне стеков ядра: удержать (AUD2-04).
+        // CAS встречи с Acquire видит закрытую карту, данные ЦП-ядра
+        // и его блок входа. До MMU asm читает очищенный блок по PA.
+        core.start.store(percore::START_WAIT, Ordering::Release);
+    }
+    assert!(mm::sealed(), "карта ядра не закрыта");
+    kprintln!(
+        "@aid:smp-plan sealed=1 prepared={prepared} guards={guards} refused={refused} tables={tables}"
+    );
+    let entry_pa = mm.image_phys(aid_secondary_entry as *const () as usize);
+    Prepared {
+        ready,
+        refused,
+        entry_pa,
+        mm,
+    }
+}
+
+/// Фаза 2. Только готовые параметры по значению и уже созданные
+/// стеки. После попытки CPU_ON освобождать стек небезопасно.
+pub fn start_secondaries(plan: Prepared) -> SmpResult {
+    let second = arch::counter_freq().max(1);
+    let mut result = SmpResult {
+        online: 1,
+        failed: plan.refused,
+        held: 0,
+    };
+    for (i, cpu) in table().cpus().iter().enumerate() {
+        if !plan.ready[i] {
+            continue;
+        }
+        let core = percore::get(i).expect("нет подготовленного ЦП-ядра");
+        let ctx = SECONDARY[i].get() as usize;
+        if psci::cpu_on(cpu.mpidr, plan.entry_pa, plan.mm.image_phys(ctx)) != psci::SUCCESS {
             result.failed += 1;
             result.held += 1;
             continue;

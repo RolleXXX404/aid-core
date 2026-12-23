@@ -14,6 +14,7 @@ pub mod pagetree;
 pub mod physmap;
 pub mod pool;
 pub mod pte;
+pub mod stack;
 
 pub use buddy::{Buddy, FrameMeta, FreeError};
 pub use granule::Granule;
