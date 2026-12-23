@@ -57,7 +57,7 @@ pub fn rejected(t: &mut Checks, host: u64) {
     );
 }
 
-pub const NEC_XHCI: u32 = 0x0194_1033;
+pub use aid_abi::pci::NEC_XHCI;
 
 /// На машине с NEC xHCI верхнее окно имеет физические адреса шины.
 /// Сверяем адреса в ECAM и MMIO_REGION, читаем действующий регистр HCIVERSION.

@@ -6,6 +6,9 @@ pub mod bridge;
 pub mod msi;
 pub mod topology;
 
+/// Контроллер USB, который поддерживает драйвер usbkbd.
+pub const NEC_XHCI: u32 = 0x0194_1033;
+
 /// Окна памяти моста и диапазон шин для PCI_HOST_INFO.
 pub const WINDOW32: u64 = 0;
 pub const WINDOW64: u64 = 1;

@@ -84,3 +84,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [077](adr/077-msix-lpi.md) | MSI-X and per-CPU ITS collections | MSI-X и коллекции ITS для отдельных ЦП-ядер |
 | [078](adr/078-smp-publication.md) | Boot state publication and two-phase CPU bring-up | Публикация состояния и две фазы запуска ЦП-ядер |
 | [079](adr/079-pci-topology.md) | PCIe switches and isolation groups | Коммутаторы PCIe и группы изоляции |
+| [080](adr/080-device-services.md) | Device manager and service supervisor | Менеджер устройств и надзор за службами |

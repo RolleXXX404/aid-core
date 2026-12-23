@@ -307,6 +307,11 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
             sub.error("AID-TST-0016", why);
         }
         let mut failures = Vec::new();
+        if case.service.is_some_and(|s| s.power_by == "shell")
+            && let Err(why) = check_services(case.name, &outcome.events)
+        {
+            failures.push(why.into());
+        }
         if let Err(why) = check_smp(&outcome.events) {
             failures.push(why.into());
         }
@@ -391,6 +396,89 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
     r
 }
 
+/// Учитываем начала и исходы по событиям ядра. Строки о проверке
+/// полномочий принимает только от программы, которая сделала вызов.
+fn check_services(name: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
+    let count = |program: &str| {
+        events
+            .iter()
+            .filter(|e| e.name == "proc-spawn" && e.get("name") == Some(program))
+            .count()
+    };
+    let reports = |program: &str, value: &str| {
+        events
+            .iter()
+            .filter(|e| {
+                e.name == "user" && e.get("name") == Some(program) && e.get("text") == Some(value)
+            })
+            .count()
+    };
+    let batches = if name == "service-reboot-log" { 2 } else { 1 };
+    let supervisor_restarts = usize::from(name == "service-supervisor-restart");
+    let device_restarts = usize::from(name == "service-devmgr-restart");
+    let supervisors = batches + supervisor_restarts;
+    let managers = supervisors + device_restarts;
+    if count("supervisor") != supervisors
+        || reports("supervisor", "@supervisor ready=1 claim=0") != supervisors
+        || count("devmgr") != managers
+        || reports("devmgr", "@devmgr ready=1 claim=1 dma=0 power=0") != managers
+    {
+        return Err("надзор: не подтверждены запуски и границы прав supervisor/devmgr");
+    }
+    let first = |program: &str| {
+        events
+            .iter()
+            .position(|e| e.name == "proc-spawn" && e.get("name") == Some(program))
+    };
+    if !matches!((first("supervisor"),first("tty"),first("devmgr")), (Some(s),Some(t),Some(d)) if s<t && t<d)
+    {
+        return Err("надзор: порядок запуска supervisor, tty и devmgr нарушен");
+    }
+    for (program, n) in [
+        ("supervisor", supervisor_restarts),
+        ("devmgr", device_restarts),
+    ] {
+        if n == 0 {
+            continue;
+        }
+        let start = first(program).ok_or("надзор: нет проверяемой службы")?;
+        let pid = events[start].get("pid").ok_or("надзор: нет pid")?;
+        let exited = events[start + 1..]
+            .iter()
+            .take_while(|e| {
+                e.name != "proc-spawn"
+                    || (e.get("pid") != Some(pid) && e.get("name") != Some(program))
+            })
+            .any(|e| {
+                e.name == "proc-exit"
+                    && e.get("pid") == Some(pid)
+                    && e.get("code") == Some("95")
+                    && e.get("leaked_pages") == Some("0")
+            });
+        if !exited {
+            return Err("надзор: старое поколение не завершилось без утечек до повторного запуска");
+        }
+    }
+    if device_restarts != 0
+        && (count("tty") != 1
+            || count("uart") != 1
+            || reports("devmgr", "@devmgr fault=after-claim") != 1
+            || reports("supervisor", "@supervisor reconnect=devmgr") != 1)
+    {
+        return Err("надзор: при потере devmgr должен смениться только менеджер");
+    }
+    if supervisor_restarts != 0
+        && (count("tty") != 2
+            || count("vcon") != 2
+            || reports("supervisor", "@supervisor fault=after-ready") != 1
+            || reports("init", "@init-restart service=supervisor") != 1
+            || reports("init", "@init-queue reset=1 previous=returned") != 1)
+    {
+        return Err("надзор: нет возврата очереди virtio-console после сброса того же транспорта");
+    }
+    Ok(())
+}
+
 /// Независимая сверка журналов обеих фаз S9, включая повторную
 /// загрузку. Отказ до CPU_ON не может увеличить число удержанных стеков.
 fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
@@ -453,6 +541,46 @@ fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_services_require_kernel_events_and_attributed_checks() {
+        let line = |s: &str| qemu::Event::parse(s).unwrap();
+        let ok = [
+            line("@aid:proc-spawn name=supervisor pid=1"),
+            line("@aid:user name=supervisor text=\"@supervisor ready=1 claim=0\""),
+            line("@aid:proc-spawn name=tty pid=2"),
+            line("@aid:proc-spawn name=devmgr pid=3"),
+            line("@aid:user name=devmgr text=\"@devmgr ready=1 claim=1 dma=0 power=0\""),
+        ];
+        assert_eq!(check_services("service-uart", &ok), Ok(()));
+        assert_eq!(
+            check_services("service-reboot-log", &[ok.clone(), ok.clone()].concat()),
+            Ok(())
+        );
+        let mut bad = ok.clone();
+        bad.swap(0, 2);
+        assert!(check_services("service-uart", &bad).is_err());
+        bad = ok.clone();
+        bad[1] = line("@aid:user name=init text=\"@supervisor ready=1 claim=0\"");
+        assert!(check_services("service-uart", &bad).is_err());
+        assert!(check_services("service-supervisor-restart", &ok).is_err());
+
+        let mut retry = ok.to_vec();
+        retry.extend([
+            line("@aid:user name=devmgr text=\"@devmgr fault=after-claim\""),
+            line("@aid:proc-exit pid=3 code=95 leaked_pages=0"),
+            line("@aid:user name=supervisor text=\"@supervisor reconnect=devmgr\""),
+            ok[3].clone(),
+            ok[4].clone(),
+            line("@aid:proc-spawn name=uart pid=4"),
+        ]);
+        assert_eq!(check_services("service-devmgr-restart", &retry), Ok(()));
+        retry[6] = line("@aid:proc-exit pid=3 code=95 leaked_pages=1");
+        assert!(check_services("service-devmgr-restart", &retry).is_err());
+        retry[6] = line("@aid:proc-exit pid=3 code=95 leaked_pages=0");
+        retry.swap(6, 8);
+        assert!(check_services("service-devmgr-restart", &retry).is_err());
+    }
 
     #[test]
     fn smp_start_requires_prior_seal_and_accounts_for_every_stack() {

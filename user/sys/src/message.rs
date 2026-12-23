@@ -102,6 +102,14 @@ impl Message {
         Some(u64::from(self.handles[0]))
     }
 
+    /// Забрать ровно N дескрипторов после проверки заголовка и видов.
+    /// При несовпадении приёмник сохраняет владение всеми правами.
+    pub fn take<const N: usize>(&mut self) -> Option<[u32; N]> {
+        let handles = self.caps().try_into().ok()?;
+        self.count = 0;
+        Some(handles)
+    }
+
     /// Перенос всех прав с новыми данными. При ошибке права остаются здесь.
     pub fn forward(&mut self, end: u64, data: &[u8]) -> Result<(), Error> {
         send(end, data, self.caps())?;

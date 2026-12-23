@@ -10,7 +10,7 @@ Use this overview to find the code behind an AID boot or IPC request. The [desig
 graph TB
     subgraph EL0["EL0 — Userspace"]
         APP[Applications]
-        SVCS["Services<br/>init, tty, shell, mon, pcid, block, fs"]
+        SVCS["Services<br/>init, supervisor, devmgr, tty, shell, mon, pcid, block, fs"]
         DRV["Drivers<br/>virtio, PL011, xHCI"]
     end
     TRUST["Trust boundary"]
@@ -84,6 +84,8 @@ AID targets AArch64 (ARMv8-A and later). The platform model collects CPU topolog
 ## Current implementation and limits
 
 Start an interactive UART session with `cargo aidctl console`. The [screen terminal](docs/adr/069-screen-terminal.md) and [USB keyboard](docs/adr/070-usb-keyboard.md) have their own QEMU tests. [KVM](docs/adr/072-kvm-its.md) runs the host CPU at EL1 and exercises interrupt delivery from PCIe devices.
+
+In [service mode](docs/adr/080-device-services.md), `devmgr` selects devices and transfers their handles to `supervisor`. The supervisor starts drivers and manages terminal sessions. Init retains references to direct DMA queues while recovering the service tree.
 
 The [file service](docs/adr/067-files.md) supports writable RAM storage and read-only FAT32. A [user-space pager](docs/adr/068-pager.md) can bring file pages into a process on demand. Device supervision and persistent writes remain part of M3. See the [board log](AID%20Labs/Запуск-на-плате.md) for the configurations tested on physical hardware.
 

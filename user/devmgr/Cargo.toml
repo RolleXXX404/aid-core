@@ -1,0 +1,23 @@
+[package]
+name = "aid-devmgr"
+description = "AID: менеджер устройств и выдача прав конкретному драйверу (ADR 080)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[[bin]]
+name = "aid-devmgr"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }
+aid-virtio = { path = "../virtio" }

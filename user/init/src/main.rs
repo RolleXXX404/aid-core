@@ -14,7 +14,10 @@
 #![no_std]
 #![no_main]
 
+use aid_supervisor::{driver::*, runtime::*, tty::*};
+
 mod block;
+mod bootstrap;
 mod files;
 mod framebuffer;
 mod gpu;
@@ -40,32 +43,12 @@ use aid_sys::{
     start_info, syscall, syscall8, write, write_parts,
 };
 
-fn dup(h: u64, mask: u32) -> [u64; 4] {
-    syscall(sys::HANDLE_DUP, [h, u64::from(mask), 0, 0])
-}
-
 fn mint(h: u64, mask: u32, badge: u64, revoker: u64) -> [u64; 4] {
     syscall(sys::HANDLE_MINT, [h, u64::from(mask), badge, revoker])
 }
 
-fn close(h: u64) -> [u64; 4] {
-    call1(sys::HANDLE_CLOSE, h)
-}
-
 fn inspect(h: u64) -> [u64; 4] {
     call1(sys::HANDLE_INSPECT, h)
-}
-
-/// Корневой пул программ (ADR 057) — из стартового сообщения.
-static ROOT_POOL: AtomicU64 = AtomicU64::new(0);
-
-fn pool() -> u64 {
-    ROOT_POOL.load(Ordering::Relaxed)
-}
-
-/// Объект памяти с корневого пула: весь размер оплачен при создании.
-fn memobj(size: u64) -> [u64; 4] {
-    syscall(sys::MEMOBJ_CREATE, [pool(), size, 0, 0])
 }
 
 /// Сведения о пуле: x1 = 0 — лимит, занято, мягкий, пик; `1 + вид` — квота и занято.
@@ -78,51 +61,12 @@ fn pool_used(p: u64) -> u64 {
     pool_info(p, 0)[2]
 }
 
-/// Дочерний пул с лимитом `limit`, мягким лимитом `soft` и квотами `quota`.
-fn pool_create(parent: u64, limit: u64, soft: u64, quota: &[u32]) -> [u64; 4] {
-    syscall8(
-        sys::POOL_CREATE,
-        [
-            parent,
-            limit,
-            soft,
-            quota.as_ptr() as u64,
-            quota.len() as u64,
-            0,
-            0,
-            0,
-        ],
-    )
-}
-
 /// Дескрипторов в CSpace процесса: слотов ядра (`cap::CSPACE_SLOTS`) — 256, нулевой не выдаётся.
 const CSPACE_HANDLES: usize = 255;
 
 /// Слотов процессов в ядре (`process::MAX_PROCESSES`, Н9 — ADR 061); снимок OBJ сверяет число:
 /// проверки отката повторяют отказ больше раз, чем слотов, — утёкший слот кончился бы отказом.
 const PROCESS_SLOTS: usize = 32;
-
-/// Пул программы из пакета (`spawn`): 16 МиБ и квоты на её собственные объекты — процесс
-/// (она сама), потоки, объекты памяти, IPC и события; дочерних пулов программам из пакета не
-/// нужно.
-const CHILD_LIMIT: u64 = 16 << 20;
-const CHILD_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 8, 16, 8, 8, 8, 4, 4, 4, 4, 4, 0];
-
-/// Пул оболочки режима службы (кошелёк администратора, ADR 061): её объекты — процесс, поток,
-/// порт сеанса, каналы конвейера (на k звеньев — k − 1 между ними, k − 1 потоков ошибок, вывод
-/// последнего и подсеанс) и пулы на запуск — и квоты этих пулов: до четырёх звеньев (ADR 063), у последнего —
-/// `RUN_QUOTA` оболочки [1, 2, 4, 1, 2, 2, 2, 1, 1, 1, 1, 0], у прочих — то же без порта (они
-/// ждут на уведомлении). Квоты вырезаются у корня (ADR 057): у программ режима службы они — по
-/// делу, а не с запасом, иначе стек на три терминала не уместится в таблицы объектов ядра
-/// (портов в системе — 16, каналов — 64, процессов — 32). Память — пулы четырёх звеньев по 4 МиБ
-/// и своя.
-const SHELL_LIMIT: u64 = 20 << 20;
-const SHELL_QUOTA: [u32; aid_abi::pool::KINDS] = [5, 9, 16, 4, 8, 16, 8, 4, 2, 4, 4, 4];
-/// Сервер терминалов: процесс, главный поток, порт; каналы ему отдаёт init (они — в пуле init).
-const TTY_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
-/// Драйвер консоли режима службы: процесс, главный поток, уведомление (`vcon`) или порт (`uart`, `kbd`);
-/// память очередей и каналы — от init.
-const DRIVER_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
 
 /// Счёт проверок; провал печатается сразу, успехи — итогом.
 struct Checks {
@@ -176,10 +120,6 @@ const W_OK: u64 = 0;
 const W_BARRIER: u64 = 2;
 const W_FP_LOST: u64 = 3;
 const W_FP_DIRTY: u64 = 4;
-
-fn now(clock: u64) -> u64 {
-    call1(sys::CLOCK_READ, clock)[1]
-}
 
 /// Загрузить V0–V31 и FPCR. Компилятор этих регистров не трогает (цель softfloat).
 fn fp_load(v: &[u128; 32], fpcr: u64) {
@@ -431,74 +371,6 @@ extern "C" fn spinner(_: u64) -> ! {
         core::hint::spin_loop();
     }
     exit(0)
-}
-
-/// Подождать `ns`: сон по часам (`CLOCK_SLEEP`) оставляет ЦП-ядро другим потокам. Срок не
-/// взвёлся (квота таймеров ЦП-ядра) — уступать ЦП-ядро до срока.
-fn sleep_ns(clock: u64, ns: u64) {
-    // Сторож среды взведён (режим службы, ADR 060): спать кусками не длиннее четверти срока,
-    // гладя его перед каждым — долгие паузы и ожидания init его не будят.
-    let ms = WDOG_MS.load(Ordering::Relaxed);
-    if WDOG_POWER.load(Ordering::Relaxed) != 0 && ms != 0 {
-        let chunk = (ms * 1_000_000 / 4).max(1_000_000);
-        let mut left = ns;
-        while left > 0 {
-            pet();
-            let step = left.min(chunk);
-            sleep_once(clock, step);
-            left -= step;
-        }
-        pet();
-        return;
-    }
-    sleep_once(clock, ns);
-}
-
-fn sleep_once(clock: u64, ns: u64) {
-    let t0 = now(clock);
-    if !ok(aid_sys::sleep(clock, ns)) {
-        while now(clock).saturating_sub(t0) < ns {
-            call1(sys::THREAD_YIELD, 0);
-        }
-    }
-}
-
-/// Дождаться завершения потоков (не дольше 10 с).
-fn wait_dead(clock: u64, handles: &[u64]) -> bool {
-    wait_dead_bounded(clock, handles, 10_000_000_000)
-}
-
-/// `wait_dead` с явным сроком: для фаззера он зависит от его бюджета (прогон длиннее 10 с).
-fn wait_dead_bounded(clock: u64, handles: &[u64], bound_ns: u64) -> bool {
-    let t0 = now(clock);
-    loop {
-        if handles
-            .iter()
-            .all(|&h| call1(sys::THREAD_INFO, h)[1] == thread_state::DEAD)
-        {
-            return true;
-        }
-        if now(clock).saturating_sub(t0) > bound_ns {
-            return false;
-        }
-        call1(sys::THREAD_YIELD, 0);
-    }
-}
-
-/// Дождаться, пока поток заснёт в ожидании (до 2 с). Синхронизация по состоянию, а не по
-/// времени: под TCG пауза хоста растягивает любой фиксированный сон, и поток мог ещё не
-/// дойти до ожидания.
-fn wait_blocked(clock: u64, th: u64) -> bool {
-    let t0 = now(clock);
-    loop {
-        if call1(sys::THREAD_INFO, th)[1] == thread_state::BLOCKED {
-            return true;
-        }
-        if now(clock).saturating_sub(t0) > 2_000_000_000 {
-            return false;
-        }
-        call1(sys::THREAD_YIELD, 0);
-    }
 }
 
 /// Запустить `entry(arg)` на стеке `slot`, привязав к подготовленному контексту `sc`.
@@ -1127,109 +999,6 @@ fn free_slots(clock: u64) -> usize {
     n
 }
 
-/// Запустить программу пакета, переместив в неё `caps`; `sc` — контекст главного потока.
-fn spawn(pkg: u64, name: &str, caps: &[u32], sc: u64) -> [u64; 4] {
-    spawn_failing(pkg, name, caps, sc, 0)
-}
-
-/// `spawn` с отказом на шаге `fault` (`spawn_fault`; 0 — без отказа): отладочное ядро
-/// откажет там по заказу, release-ядро на заказ ответит `NOT_SUPPORTED`. Программе — свой
-/// дочерний пул (ADR 057): первым из перемещаемых; не запустилась — пул закрывается.
-fn spawn_failing(pkg: u64, name: &str, caps: &[u32], sc: u64, fault: u64) -> [u64; 4] {
-    spawn_with(pkg, name, caps, sc, fault, CHILD_LIMIT, &CHILD_QUOTA)
-}
-
-/// `spawn_failing` с лимитом и квотами пула программы.
-fn spawn_with(
-    pkg: u64,
-    name: &str,
-    caps: &[u32],
-    sc: u64,
-    fault: u64,
-    limit: u64,
-    quota: &[u32],
-) -> [u64; 4] {
-    spawn_with_args(pkg, name, caps, sc, fault, limit, quota, 0, 0)
-}
-
-/// Печать всех перемещаемых (`spawn_with_args`): маска шире любого массива.
-const SEAL_ALL: u16 = u16::MAX;
-
-/// Права программы на её пул (`spawn_with_args`): всё, кроме TERMINATE (ADR 062).
-const PROGRAM_POOL: u32 =
-    rights::DUPLICATE | rights::TRANSFER | rights::INSPECT | rights::WRITE | rights::MANAGE;
-
-/// `spawn_with` с блоком аргументов по адресу `args` (x7 `PROCESS_SPAWN`, ADR 061; 0 — без них) и
-/// маской запечатанных `seal` (ADR 061) по всему массиву: бит 0 — пул программы, бит i + 1 —
-/// `caps[i]`; биты за числом перемещаемых отбрасываются.
-#[allow(clippy::too_many_arguments)]
-fn spawn_with_args(
-    pkg: u64,
-    name: &str,
-    caps: &[u32],
-    sc: u64,
-    fault: u64,
-    limit: u64,
-    quota: &[u32],
-    args: u64,
-    seal: u16,
-) -> [u64; 4] {
-    spawn_pooled(pkg, name, caps, sc, fault, limit, quota, args, seal, false).0
-}
-
-/// `spawn_with_args`, а пул программы остаётся и у init — со всеми правами, TERMINATE в том числе
-/// (ADR 062, В-Э3-1): по нему завершается всё дерево программы (оболочка и её потомки — дерево
-/// сеанса). Ответ — ответ вызова и дескриптор пула (при отказе — 0).
-fn spawn_tree(pkg: u64, name: &str, caps: &[u32], limit: u64, quota: &[u32], args: u64, seal: u16) -> ([u64; 4], u64) {
-    spawn_pooled(pkg, name, caps, 0, 0, limit, quota, args, seal, true)
-}
-
-/// Запуск программы на своём дочернем пуле; `keep` — оставить init дескриптор пула (иначе он
-/// закрыт ещё до запуска: пул держит сама программа).
-#[allow(clippy::too_many_arguments)]
-fn spawn_pooled(
-    pkg: u64,
-    name: &str,
-    caps: &[u32],
-    sc: u64,
-    fault: u64,
-    limit: u64,
-    quota: &[u32],
-    args: u64,
-    seal: u16,
-    keep: bool,
-) -> ([u64; 4], u64) {
-    let mut all = [0u32; aid_abi::SPAWN_CAPS_MAX];
-    if caps.len() >= all.len() {
-        return ([Error::InvalidArgs.status() as u64, 0, 0, 0], 0);
-    }
-    let p = pool_create(pool(), limit, 0, quota);
-    if !ok(p) {
-        return (p, 0);
-    }
-    // Программе — её пул без TERMINATE (ADR 062): завершить своё поддерево (и себя) ей нечем.
-    let own = new_handle(dup(p[1], PROGRAM_POOL));
-    let kept = if keep { p[1] } else { 0 };
-    if !keep {
-        close(p[1]);
-    }
-    if own == 0 {
-        close(kept);
-        return ([Error::NoResources.status() as u64, 0, 0, 0], 0);
-    }
-    let n = caps.len() + 1;
-    all[0] = own as u32;
-    all[1..n].copy_from_slice(caps);
-    let seal = seal & ((1u32 << n) - 1) as u16;
-    let r = spawn_raw_sealed(pkg, name, &all[..n], sc, fault, args, seal);
-    if !ok(r) {
-        close(own);
-        close(kept);
-        return (r, 0);
-    }
-    (r, kept)
-}
-
 /// `PROCESS_SPAWN` как есть: `caps[0]` — пул процесса.
 fn spawn_raw(pkg: u64, name: &str, caps: &[u32], sc: u64, fault: u64) -> [u64; 4] {
     spawn_raw_args(pkg, name, caps, sc, fault, 0)
@@ -1238,24 +1007,6 @@ fn spawn_raw(pkg: u64, name: &str, caps: &[u32], sc: u64, fault: u64) -> [u64; 4
 /// `spawn_raw` с блоком аргументов по адресу `args` (x7, ADR 061; 0 — без аргументов).
 fn spawn_raw_args(pkg: u64, name: &str, caps: &[u32], sc: u64, fault: u64, args: u64) -> [u64; 4] {
     spawn_raw_sealed(pkg, name, caps, sc, fault, args, 0)
-}
-
-/// `spawn_raw_args` с маской запечатанных `seal` в x4 (ADR 061: бит i — `caps[i]` придёт без
-/// TRANSFER).
-fn spawn_raw_sealed(pkg: u64, name: &str, caps: &[u32], sc: u64, fault: u64, args: u64, seal: u16) -> [u64; 4] {
-    syscall8(
-        sys::PROCESS_SPAWN,
-        [
-            pkg,
-            name.as_ptr() as u64,
-            name.len() as u64,
-            caps.as_ptr() as u64,
-            aid_abi::seal::spawn_count(caps.len(), seal),
-            sc,
-            fault,
-            args,
-        ],
-    )
 }
 
 /// Аргументы до потомка (ADR 061): `echo` с аргументами возвращает их (`LABEL_ARGS`) байт в байт;
@@ -2471,28 +2222,6 @@ fn spawn_probe(pkg: u64, ctl: u64, log: u64) -> (u64, u64) {
     if ok(r) { (r[1], r[2]) } else { (0, 0) }
 }
 
-/// Дождаться завершения процесса и вернуть его код. Поток помечается мёртвым чуть
-/// раньше, чем завершается разбор процесса на его ЦП-ядре, — ждать состояния процесса.
-fn process_code(clock: u64, proc_h: u64, th: u64) -> Option<i64> {
-    if !wait_dead(clock, &[th]) {
-        return None;
-    }
-    let t0 = now(clock);
-    loop {
-        let [st, state, code, _] = call1(sys::PROCESS_INFO, proc_h);
-        if st != 0 {
-            return None;
-        }
-        if state == process_state::DEAD {
-            return Some(code as i64);
-        }
-        if now(clock).saturating_sub(t0) > 10_000_000_000 {
-            return None;
-        }
-        call1(sys::THREAD_YIELD, 0);
-    }
-}
-
 /// Обработчик исключений у потока и процесса, так и не запущенных (ADR 042): их освобождение
 /// отпускает и ссылку на точку входа обработчика. Кругов больше, чем точек входа в таблице
 /// ядра (128): утечка её исчерпала бы.
@@ -3135,30 +2864,6 @@ fn log_read_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, init_pid: Op
     close(mo);
 }
 
-/// Сторож пользовательской среды (ADR 060): capability `Power` для `WATCHDOG_PET` и срок, мс;
-/// 0 — сторож не взведён или init его не гладит (`aid.init.stall=1`).
-static WDOG_POWER: AtomicU64 = AtomicU64::new(0);
-static WDOG_MS: AtomicU64 = AtomicU64::new(0);
-
-/// Погладить сторожа среды, если init его гладит.
-fn pet() {
-    let p = WDOG_POWER.load(Ordering::Relaxed);
-    if p != 0 {
-        let _ = syscall(sys::WATCHDOG_PET, [p, 0, 0, 0]);
-    }
-}
-
-/// Значение параметра `key=<значение>` из строки параметров ядра (копия — в `buf`).
-fn arg_value<'a>(key: &str, buf: &'a mut [u8; 1024]) -> Option<&'a str> {
-    let [st, len, _, _] = syscall(sys::SYSTEM_ARGS, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]);
-    if st != 0 {
-        return None;
-    }
-    let text = core::str::from_utf8(buf.get(..len as usize)?).ok()?;
-    text.split_ascii_whitespace()
-        .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
-}
-
 /// Сколько ждать пакетный монитор: под TCG вывод на кадровый буфер медленный, а журнал программы
 /// ограничен долей консоли (ADR 059).
 const MON_WAIT_NS: u64 = 180_000_000_000;
@@ -3229,21 +2934,6 @@ fn run_mon(
     close(r[1]);
     close(r[2]);
     code
-}
-
-/// Параметр init `arg` есть в строке параметров ядра (`SYSTEM_ARGS`).
-fn has_arg(arg: &str) -> bool {
-    let mut buf = [0u8; 1024];
-    let [st, len, _, _] = syscall(sys::SYSTEM_ARGS, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]);
-    st == 0
-        && core::str::from_utf8(buf.get(..len as usize).unwrap_or(&[]))
-            .is_ok_and(|a| a.split_ascii_whitespace().any(|t| t == arg))
-}
-
-/// Число параметра init `key=<число>` из строки параметров ядра.
-fn arg_number(key: &str) -> Option<u64> {
-    let mut buf = [0u8; 1024];
-    arg_value(key, &mut buf)?.parse().ok()
 }
 
 /// Свои дескрипторы (`HANDLE_LIST`, ADR 061): справка — занятых слотов не меньше записей; каждая
@@ -3517,10 +3207,6 @@ fn percore_server_test(t: &mut Checks, clock: u64, trace_h: u64, proc_h: u64, ct
     }
     aspace_unmap(proc_h, VA, size);
     close(mo);
-}
-
-fn aspace_map(proc_h: u64, mo: u64, va: u64, off: u64, len: u64, prot: u64) -> [u64; 4] {
-    syscall8(sys::ASPACE_MAP, [proc_h, mo, va, off, len, prot, 0, 0])
 }
 
 fn aspace_unmap(proc_h: u64, va: u64, len: u64) -> [u64; 4] {
@@ -5017,38 +4703,6 @@ fn unstarted_nest_test(t: &mut Checks) {
     for h in [me, th, child, g0] {
         close(h);
     }
-}
-
-fn ch_write(end: u64, data: &[u8], caps: &[u32]) -> [u64; 4] {
-    syscall8(
-        sys::CHANNEL_WRITE,
-        [
-            end,
-            data.as_ptr() as u64,
-            data.len() as u64,
-            caps.as_ptr() as u64,
-            caps.len() as u64,
-            0,
-            0,
-            0,
-        ],
-    )
-}
-
-fn ch_read(end: u64, buf: &mut [u8], caps: &mut [u32], flags: u64) -> [u64; 4] {
-    syscall8(
-        sys::CHANNEL_READ,
-        [
-            end,
-            buf.as_mut_ptr() as u64,
-            buf.len() as u64,
-            caps.as_mut_ptr() as u64,
-            caps.len() as u64,
-            flags,
-            0,
-            0,
-        ],
-    )
 }
 
 /// Конец канала для потока-читателя.
@@ -7185,18 +6839,6 @@ extern "C" fn exit_with(code: u64) -> ! {
     exit(code)
 }
 
-/// Пакет порта `p` (срок — `timeout_ns`): (статус, ключ, сигналы, счётчик, значение).
-fn port_wait(p: u64, timeout_ns: u64) -> (i64, u64, u16, u16, u32) {
-    let [st, key, info, _] = syscall(sys::PORT_WAIT, [p, timeout_ns, 0, 0]);
-    (
-        st as i64,
-        key,
-        port::signals(info),
-        port::count(info),
-        port::value(info),
-    )
-}
-
 /// Порты (11.3, ADR 038): пакеты программы и срок ожидания; источники с ключами — конец
 /// канала (сообщения сливаются в один пакет со счётчиком, закрытие другого конца — новый
 /// пакет), таймер без уведомления, выход потока (привязка до запуска) и процесса; привязка
@@ -8578,14 +8220,7 @@ fn multishot_test(t: &mut Checks, log: u64, proc_h: u64) {
     );
 }
 
-/// Регистры virtio-mmio (virtio 1.x, раздел 4.2.2 спецификации).
-const VIRTIO_MAGIC: u64 = 0x7472_6976;
 const VIRTIO_BLOCK: u64 = 2;
-const VIRTIO_CONSOLE: u64 = 3;
-
-fn mmio_read(m: u64, off: u64) -> u64 {
-    syscall(sys::MMIO_READ, [m, off, 4, 0])[1]
-}
 
 fn mmio_put(m: u64, off: u64, width: u64, value: u64) -> [u64; 4] {
     syscall(sys::MMIO_WRITE, [m, off, width, value])
@@ -8645,125 +8280,6 @@ fn bridge_filter_test(t: &mut Checks, keep: u64) {
             && read(off + 0x18) == buses
             && read(off + 0x20) == window,
     );
-}
-
-/// Предел таблицы устройств ядра (dev::MAX). В отчёте одного корня
-/// может быть больше записей, чем мест в очереди канала.
-const DEVICE_SLOTS: usize = 64;
-
-struct PciRoot {
-    mmio: u64,
-    first: u64,
-    last: u64,
-}
-
-/// Номера шин в разных сегментах могут совпадать. Выбираем каждый
-/// PCI_HOST по индексу. PCI_ATTACH дописывает только конечные функции.
-fn pci_hosts(devs: u64) -> impl Iterator<Item = u64> {
-    (0..DEVICE_SLOTS as u64)
-        .map_while(move |i| {
-            let r = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
-            ok(r).then_some((i, r[1]))
-        })
-        .filter_map(|(i, kind)| (kind == aid_abi::device::PCI_HOST).then_some(i))
-}
-
-fn claim_pci_host(devs: u64, index: u64) -> Option<PciRoot> {
-    let [0, mmio, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, index, 0, 0]) else {
-        return None;
-    };
-    close(irq);
-    let [0, first, last, _] = syscall(sys::PCI_HOST_INFO, [mmio, aid_abi::pci::BUSES, 0, 0]) else {
-        close(mmio);
-        return None;
-    };
-    Some(PciRoot { mmio, first, last })
-}
-
-/// Один процесс pcid получает ровно один корень. Канал отчёта, срок
-/// и границы свободных окон принадлежат только этому обходу.
-/// Запрос отказа при первой регистрации посылается только в проверке ADR 041.
-fn scan_pci(
-    log: u64,
-    clock: u64,
-    pkg: u64,
-    root: PciRoot,
-    fault: bool,
-    funcs: &mut [(u32, u32, u32); DEVICE_SLOTS],
-) -> Option<usize> {
-    use aid_abi::pci::ScanRecord;
-
-    let PciRoot { mmio, first, last } = root;
-    let [0, a, b, _] = call1(sys::CHANNEL_CREATE, 0) else {
-        close(mmio);
-        return None;
-    };
-    if fault && !ok(ch_write(a, b"attach-fault", &[])) {
-        for h in [mmio, a, b] {
-            close(h);
-        }
-        return None;
-    }
-    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
-    let [0, process, thread, _] = spawn(pkg, "pcid", &[child_log as u32, mmio as u32, b as u32], 0) else {
-        for h in [child_log, mmio, a, b] {
-            close(h);
-        }
-        return None;
-    };
-    let mut n = 0;
-    let deadline = now(clock).saturating_add(DRIVER_READY_NS);
-    // В проверке длинного отчёта на PCI0 начинаем читать только после
-    // блокировки pcid. Срабатывание WRITABLE отдельно сверяет aidctl.
-    let fill = fault && first == 0 && has_arg("aid.pci_test=queue");
-    let ready = !fill || wait_blocked(clock, thread);
-    let ended = loop {
-        let mut buf = [0u8; ScanRecord::BYTES];
-        let left = deadline.saturating_sub(now(clock));
-        if left == 0 {
-            break false;
-        }
-        let Got::Msg(len) = tt_recv(clock, a, &mut buf, &mut [], left) else {
-            break false;
-        };
-        let (index, rid, ids) = match ScanRecord::parse(&buf[..len], first, last) {
-            Some(ScanRecord::End(count)) => break count as usize == n,
-            Some(ScanRecord::Function { index, rid, ids }) => (index, rid, ids),
-            None => break false,
-        };
-        if index as usize >= DEVICE_SLOTS
-            || funcs[..n].iter().any(|&(i, r, _)| i == index || r == rid)
-        {
-            break false;
-        }
-        let Some(slot) = funcs.get_mut(n) else {
-            break false;
-        };
-        *slot = (index, rid, ids);
-        n += 1;
-    };
-    close(a);
-    if !ended {
-        syscall(sys::PROCESS_TERMINATE, [process, aid_abi::exit::UNRESPONSIVE as u64, 0, 0]);
-    }
-    let code = process_code(clock, process, thread);
-    close(thread);
-    close(process);
-    if !ready || !ended || code != Some(0) {
-        return None;
-    }
-    let mut bus = [0u8; 20];
-    let mut count = [0u8; 20];
-    write_parts(
-        log,
-        &[
-            "@pci-root bus=",
-            decimal(first, &mut bus),
-            " functions=",
-            decimal(n as u64, &mut count),
-        ],
-    );
-    Some(n)
 }
 
 /// Сервис шины PCI (12.6, ADR 035): init берёт мост PCIe и отдаёт его pcid. Тот назначает
@@ -9255,12 +8771,6 @@ fn virtio_count(devs: u64) -> u64 {
         .count() as u64
 }
 
-/// Признак когерентного DMA устройства `i` (`DEVICE_INFO`, признаки; ADR 041).
-fn dma_coherent(devs: u64, i: u64) -> bool {
-    let [st, f, _, _] = syscall(sys::DEVICE_INFO, [devs, i, aid_abi::device::INFO_FLAGS, 0]);
-    st == 0 && f & aid_abi::device::DMA_COHERENT != 0
-}
-
 /// Устройства для драйверов EL0 (12): обойти список, взять каждое устройство и прочитать
 /// его регистры; DMA-адрес страницы объекта памяти — для названного устройства и только
 /// когерентного (ADR 041).
@@ -9411,20 +8921,6 @@ const CONSOLE_RESTARTED: &[u8] = "AID: консоль после перезап�
 /// Бэдж capability, по которой ядро сообщает супервизору об исключениях драйвера.
 const SUPERVISOR_BADGE: u64 = 0x5e1f;
 
-/// Запущенный драйвер virtio.
-struct Driver {
-    process: u64,
-    thread: u64,
-    /// Управляющий канал и клиентский конец (у init, пока не отдан клиенту).
-    control: u64,
-    client: u64,
-    memory: u64,
-}
-
-/// Срок готовности драйвера: инициализация устройства и очередей — миллисекунды, запас — на
-/// медленную эмуляцию.
-const DRIVER_READY_NS: u64 = 20_000_000_000;
-
 /// В параметрах ядра — `aid.init=service` (`SYSTEM_ARGS`).
 fn service_requested() -> bool {
     let mut buf = [0u8; 1024];
@@ -9434,758 +8930,8 @@ fn service_requested() -> bool {
             .is_ok_and(|a| a.split_ascii_whitespace().any(|t| t == "aid.init=service"))
 }
 
-/// Пауза перед повтором в режиме службы: удваивается с каждым сбоем подряд, до предела, —
-/// сбой, который не проходит, не заполняет журнал и не исчерпывает объекты памяти (память
-/// очередей драйвера без подтверждённого сброса держится, S1).
-const SERVICE_RETRY_NS: (u64, u64) = (1_000_000_000, 32_000_000_000);
-/// Проживший столько — не «сбой подряд»: пауза перед его перезапуском снова наименьшая.
-const SERVICE_STABLE_NS: u64 = 10_000_000_000;
-/// Сколько ждать, пока оболочки и драйверы выйдут вслед за сервером терминалов.
-const SERVICE_LEAVE_NS: u64 = 5_000_000_000;
-/// Сколько ждать после выхода оболочки, пока `tty` сообщит о закрытом корневом сеансе: он
-/// сообщает, приняв весь её вывод, а на медленном порту вывод ждёт в канале секунды (буфер `tty`
-/// и очередь канала на 115200 бод — около десяти).
-const SERVICE_DRAIN_NS: u64 = 30_000_000_000;
-
-/// Живость `tty` (концепт TTY 3.6): `PING` раз в `PING_PERIOD_NS`, ответ — не позже `PONG_WAIT_NS`;
-/// нет ответа — `tty` завершается (код 124) и стек терминалов запускается заново: зависший `tty`
-/// отменил бы SAK.
-const PING_PERIOD_NS: u64 = 5_000_000_000;
-const PONG_WAIT_NS: u64 = 2_000_000_000;
-/// SAK чаще — новая оболочка с растущей паузой: шум линии (BREAK очередью) не крутит перезапуски.
-const SAK_MIN_NS: u64 = 1_000_000_000;
-
-/// Ключи пакетов порта супервизора: сервер терминалов, его канал управления и по два на
-/// терминал — драйвер и оболочка (`svc_driver`, `svc_shell`).
-const SVC_TTY: u64 = 0;
-const SVC_CONTROL: u64 = 1;
-const SVC_SEATS: u64 = 2;
 // Отказ DMA может остаться в очереди порта после выхода драйвера.
 // Младшие биты ключа несут дескриптор домена с его поколением.
-const SVC_DMA: u64 = 1 << 63;
-
-const fn svc_driver(t: usize) -> u64 {
-    SVC_SEATS + 2 * t as u64
-}
-
-const fn svc_shell(t: usize) -> u64 {
-    SVC_SEATS + 2 * t as u64 + 1
-}
-
-/// Процесс `h` завершён (событие о завершении — не запоздавший пакет прежнего процесса с тем же
-/// ключом).
-fn process_dead(h: u64) -> bool {
-    let [st, state, _, _] = call1(sys::PROCESS_INFO, h);
-    st == 0 && state == process_state::DEAD
-}
-
-/// Снять привязку к порту и закрыть: событие объекта в порт уже не придёт.
-fn unbind_close(handles: &[u64]) {
-    for &h in handles.iter().filter(|&&h| h != 0) {
-        syscall(sys::PORT_BIND, [0, h, 0, 0]);
-        close(h);
-    }
-}
-
-/// Пакет порта `p`, не дольше `timeout_ns` (0 — без срока). Сторож среды гладится (ADR 060):
-/// ожидание идёт кусками не длиннее четверти его срока, как `sleep_ns`.
-fn port_wait_pet(p: u64, clock: u64, timeout_ns: u64) -> (i64, u64, u16, u16, u32) {
-    let ms = WDOG_MS.load(Ordering::Relaxed);
-    let chunk = if WDOG_POWER.load(Ordering::Relaxed) != 0 && ms != 0 { (ms * 1_000_000 / 4).max(1_000_000) } else { 0 };
-    let t0 = now(clock);
-    loop {
-        pet();
-        let spent = now(clock).saturating_sub(t0);
-        if timeout_ns != 0 && spent >= timeout_ns {
-            return (Error::TimedOut.status(), 0, 0, 0, 0);
-        }
-        let left = if timeout_ns == 0 { u64::MAX } else { timeout_ns - spent };
-        // Сторожа нет — одно ожидание на весь срок (0 — без срока).
-        let step = match chunk {
-            0 if timeout_ns == 0 => 0,
-            0 => left,
-            c => c.min(left),
-        };
-        let r = port_wait(p, step);
-        if r.0 != Error::TimedOut.status() || chunk == 0 {
-            return r;
-        }
-    }
-}
-
-/// Что супервизор режима службы раздаёт и чем ждёт.
-struct Service {
-    log: u64,
-    clock: u64,
-    topo: u64,
-    pkg: u64,
-    devs: u64,
-    dma: u64,
-    power: u64,
-    diag: u64,
-    trace: u64,
-    port: u64,
-}
-
-/// Сервер терминалов: процесс, поток и наш конец канала управления.
-struct Tty {
-    process: u64,
-    thread: u64,
-    control: u64,
-}
-
-/// Проверка живости `tty`: номер последнего `PING`, когда слать следующий, срок ответа (0 —
-/// ответ пришёл).
-struct Liveness {
-    seq: u32,
-    next: u64,
-    due: u64,
-}
-
-/// Терминал режима службы: драйвер устройства и оболочка в корневом сеансе.
-struct Seat {
-    /// Драйвер устройства — `uart`, `vcon` или пара `kbd` и `fbterm` (`screen`).
-    name: &'static str,
-    /// Терминал из списка по умолчанию: устройства нет с самого начала, а другой терминал есть —
-    /// без этого (`off`), а не повторы. Названный в `aid.tty` ждётся всегда.
-    optional: bool,
-    off: bool,
-    drv: Option<Driver>,
-    /// Для screen основной драйвер — kbd. Оба процесса наблюдаются
-    /// с одним ключом. Пара fbterm — процесс и поток.
-    frame: Option<(u64, u64)>,
-    keyboard: Option<u64>,
-    dma_key: Option<u64>,
-    /// Когда драйвер запущен: проживший `SERVICE_STABLE_NS` — не сбой подряд.
-    since: u64,
-    /// Память очередей драйвера, вышедшего без подтверждённого сброса устройства: держится,
-    /// пока следующий драйвер не скажет `ready` (S1).
-    stale: u64,
-    /// У терминала уже было устройство: корневой сеанс открывать можно (`HELLO` ждёт `INFO`).
-    wired: bool,
-    /// Наш конец корневого сеанса, пока `tty` его не подтвердил (`OPENED`): затем он уходит
-    /// оболочке.
-    root: u64,
-    /// У `tty` есть корневой сеанс терминала: от `OPENED` до `HUNG_UP` (корень закрыт — весь его
-    /// вывод `tty` уже принял).
-    opened: bool,
-    /// Оболочка: процесс, поток и её пул с TERMINATE — дерево сеанса (ADR 062).
-    shell: Option<(u64, u64, u64)>,
-    /// Оболочка вышла, а `tty` о закрытом корне ещё не сообщил: ждать не дольше этого срока.
-    drained_by: u64,
-    /// Оболочка потеряла канал раньше, чем tty сообщил причину обрыва.
-    /// До SAK, HUNG_UP или drained_by отложена только оценка выхода.
-    disconnect_at: Option<u64>,
-    /// Дерево оболочки завершает init (SAK, закрытый корень): её выход — не сбой.
-    hung: bool,
-    /// Когда был последний SAK (частота — `SAK_MIN_NS`).
-    sak_at: u64,
-    /// Не раньше — следующий запуск драйвера и оболочки; пауза после сбоя растёт.
-    drv_at: u64,
-    drv_retry: u64,
-    sh_at: u64,
-    sh_retry: u64,
-}
-
-impl Seat {
-    const fn new(name: &'static str, optional: bool) -> Seat {
-        Seat {
-            name,
-            optional,
-            off: false,
-            drv: None,
-            frame: None,
-            keyboard: None,
-            dma_key: None,
-            since: 0,
-            stale: 0,
-            wired: false,
-            root: 0,
-            opened: false,
-            shell: None,
-            drained_by: 0,
-            disconnect_at: None,
-            hung: false,
-            sak_at: 0,
-            drv_at: 0,
-            drv_retry: SERVICE_RETRY_NS.0,
-            sh_at: 0,
-            sh_retry: SERVICE_RETRY_NS.0,
-        }
-    }
-
-    /// Нужен новый корневой сеанс: устройство было, оболочки и открываемого сеанса нет.
-    fn wants_session(&self) -> bool {
-        self.wired && self.shell.is_none() && self.root == 0
-    }
-
-    /// Нужен драйвер: терминал не выключен, драйвера нет.
-    fn wants_driver(&self) -> bool {
-        !self.off && self.drv.is_none()
-    }
-
-    /// Когда его открывать: не раньше паузы после сбоя, а пока `tty` держит прежний корень —
-    /// не раньше срока ожидания. Новый корень заменил бы прежний сразу, и вывод вышедшей
-    /// оболочки, ещё не прочитанный `tty` (медленный порт), пропал бы.
-    fn session_at(&self) -> u64 {
-        if self.opened { self.sh_at.max(self.drained_by) } else { self.sh_at }
-    }
-}
-
-/// Завершить дерево оболочки (её пул) с кодом `HANGUP`: ответ — завершение началось хоть у одного
-/// процесса (оболочка могла уже выйти сама).
-fn hang_up(pool: u64) -> bool {
-    let [st, count, _, _] = syscall(sys::PROCESS_TERMINATE, [pool, aid_abi::exit::HANGUP as u64, 0, 0]);
-    st == 0 && count != 0
-}
-
-/// Отложить следующую попытку: пауза растёт до предела.
-fn backoff(at: &mut u64, retry: &mut u64, now: u64) {
-    *at = now.saturating_add(*retry);
-    *retry = (*retry * 2).min(SERVICE_RETRY_NS.1);
-}
-
-impl Service {
-    fn new(info: &aid_abi::StartInfo, log: u64, clock: u64, topo: u64) -> Self {
-        let h = |kind| u64::from(info.find(kind).unwrap_or(0));
-        Self {
-            log,
-            clock,
-            topo,
-            pkg: h(obj::BOOT_PACKAGE),
-            devs: h(obj::DEVICES),
-            dma: h(obj::DMA),
-            power: h(obj::POWER),
-            diag: h(obj::DIAG),
-            trace: h(obj::TRACE),
-            port: new_handle(call1(sys::PORT_CREATE, 0)),
-        }
-    }
-
-    /// О сбое — один раз за серию, а не на каждом повторе.
-    fn fail(&self, retry: u64, why: &str) {
-        if retry == SERVICE_RETRY_NS.0 {
-            write_parts(self.log, &["init: ", why, " — повтор с паузой"]);
-        }
-    }
-
-    /// Запустить `tty` и дождаться `READY`; его завершение и канал управления — в порт. `stall` —
-    /// с `--stall`: на `PING` он не отвечает (проверка надзора, `aid.tty.stall=1`).
-    fn start_tty(&self, stall: bool) -> Option<Tty> {
-        use aid_abi::term::TERMINALS_MAX;
-        use aid_abi::term::control::FromTty;
-        let (process, thread, control) = tt_start_with(self.log, self.clock, self.pkg, 0, stall, &TTY_QUOTA)?;
-        let tty = Tty { process, thread, control };
-        let ready = tt_ctl_next(self.clock, control) == Some(FromTty::Ready { terminals: TERMINALS_MAX as u8 });
-        let bound = ready
-            && ok(syscall(sys::PORT_BIND, [self.port, process, SVC_TTY, 0]))
-            && ok(syscall(sys::PORT_BIND, [self.port, control, SVC_CONTROL, 0]));
-        if !bound {
-            self.leave(tty, &mut []);
-            return None;
-        }
-        Some(tty)
-    }
-
-    /// Оболочка в корневом сеансе `session`. Кошелёк администратора (ADR 061, концепт 9.2, В9):
-    /// что оболочка копирует для `mon` (`Log`, `Clock`, `Diag`, `Trace`) — с DUPLICATE и TRANSFER
-    /// (копии она запечатывает сама), остальное — запечатанным: сеанс, `Topology`, `Power` (не
-    /// передаётся никогда), `BootPackage` и её пул. Ответ — процесс, поток и пул оболочки с
-    /// TERMINATE у init. Запуск — целиком или никак: при отказе всё закрыто, конец сеанса тоже.
-    fn spawn_shell(&self, session: u64) -> Result<(u64, u64, u64), u64> {
-        // Бит 0 маски печати — пул (`spawn_pooled`).
-        let (mut gifts, mut n, mut seal) = ([0u32; 10], 0, 1u16);
-        let dt = rights::DUPLICATE | rights::TRANSFER;
-        // Кошелёк администратора (концепт TTY 9.2): ещё `Devices` и корневой пул — только
-        // просмотр (INSPECT); `Devices` оболочка передаёт по `run +devices`, пул — нет.
-        for (h, sealed) in [
-            (new_handle(dup(self.log, rights::WRITE | rights::READ | dt)), false),
-            (session, true),
-            (new_handle(dup(self.clock, rights::READ | dt)), false),
-            (new_handle(dup(self.topo, rights::READ | rights::TRANSFER)), true),
-            (new_handle(dup(self.power, rights::MANAGE | rights::TRANSFER)), true),
-            (new_handle(dup(self.pkg, rights::READ | rights::TRANSFER)), true),
-            (if self.diag != 0 { new_handle(dup(self.diag, rights::READ | rights::INSPECT | dt)) } else { 0 }, false),
-            (if self.trace != 0 { new_handle(dup(self.trace, rights::READ | dt)) } else { 0 }, false),
-            (new_handle(dup(self.devs, rights::INSPECT | dt)), false),
-            (new_handle(dup(pool(), rights::INSPECT | rights::TRANSFER)), true),
-        ] {
-            if h != 0 {
-                gifts[n] = h as u32;
-                if sealed {
-                    seal |= 1 << (n + 1);
-                }
-                n += 1;
-            }
-        }
-        let gifts = &gifts[..n];
-        let (r, pool) = spawn_tree(self.pkg, "shell", gifts, SHELL_LIMIT, &SHELL_QUOTA, 0, seal);
-        if !ok(r) {
-            for &h in gifts {
-                close(u64::from(h));
-            }
-            return Err(r[0]);
-        }
-        Ok((r[1], r[2], pool))
-    }
-
-    /// Устройство терминала `t`: взять, запустить драйвер, отдать конец его канала `tty`.
-    /// `others` — у другого терминала устройство есть или было.
-    fn bring_up(&self, tty: &Tty, t: usize, seat: &mut Seat, others: bool) {
-        use aid_abi::term::control::ToTty;
-        let name = seat.name;
-        let mut drv = match self.terminal_driver(seat) {
-            Ok(d) => d,
-            Err(framebuffer::Failure::Missing(_)) if seat.optional && !seat.wired && others => {
-                seat.off = true;
-                write_parts(self.log, &["init: терминала ", name, " нет — работаем без него"]);
-                return;
-            }
-            Err(reason) => {
-                let why = match reason {
-                    framebuffer::Failure::Missing(why) => why,
-                    framebuffer::Failure::Start => "драйвер консоли не запустился",
-                };
-                self.fail(seat.drv_retry, why);
-                return backoff(&mut seat.drv_at, &mut seat.drv_retry, now(self.clock));
-            }
-        };
-        // Новый драйвер сказал `ready` — устройство сброшено: память очередей прежнего свободна.
-        free_queues(core::mem::take(&mut seat.stale), true);
-        syscall(sys::PORT_BIND, [self.port, drv.process, svc_driver(t), 0]);
-        if let Some((frame, _)) = seat.frame {
-            syscall(sys::PORT_BIND, [self.port, frame, svc_driver(t), 0]);
-        }
-        // Конец Device — `tty`, запечатанным; в сообщении — его номер у `tty`. Не отдан —
-        // закрыть: драйвер выйдет сам (собеседника нет), повтор — по его завершению.
-        let handle = tt_hand(tty.process, drv.client);
-        if handle == 0 || !tt_ctl(tty.control, ToTty::Device { terminal: t as u8, handle }) {
-            close(drv.client);
-        }
-        drv.client = 0;
-        if seat.opened && name == "vcon" {
-            ch_write(drv.control, b"rx-on", &[]);
-        }
-        seat.since = now(self.clock);
-        seat.wired = true;
-        seat.drv = Some(drv);
-    }
-
-    /// Корневой сеанс терминала `t`: новый канал, один конец — `tty`; оболочка — после
-    /// `OPENED`.
-    fn open_session(&self, tty: &Tty, t: usize, seat: &mut Seat) {
-        use aid_abi::term::control::ToTty;
-        if core::mem::take(&mut seat.opened) {
-            write(self.log, "init: tty не сообщил о закрытом корневом сеансе — новый сеанс без ожидания");
-        }
-        let (ours, handle) = tt_give(tty.process);
-        if ours != 0 && tt_ctl(tty.control, ToTty::Session { terminal: t as u8, handle }) {
-            seat.root = ours;
-            return;
-        }
-        close(ours);
-        self.fail(seat.sh_retry, "корневой сеанс терминала не открыт");
-        backoff(&mut seat.sh_at, &mut seat.sh_retry, now(self.clock));
-    }
-
-    /// `tty` подтвердил корневой сеанс терминала `t`: запустить в нём оболочку; virtio-console —
-    /// принимать ввод (до того он ждёт в устройстве: читателя не было).
-    fn opened(&self, t: usize, seat: &mut Seat) {
-        let session = core::mem::take(&mut seat.root);
-        if session == 0 {
-            return;
-        }
-        seat.opened = true;
-        match self.spawn_shell(session) {
-            Ok(shell) => {
-                syscall(sys::PORT_BIND, [self.port, shell.0, svc_shell(t), 0]);
-                seat.shell = Some(shell);
-                if let Some(drv) = seat.drv.as_ref().filter(|_| seat.name == "vcon") {
-                    ch_write(drv.control, b"rx-on", &[]);
-                }
-            }
-            // Конец сеанса закрыт вместе с прочим: `tty` сообщит о закрытом корне.
-            Err(st) => {
-                // Конец сеанса закрыт: `tty` скажет `HUNG_UP` — тогда и новый.
-                seat.drained_by = now(self.clock).saturating_add(SERVICE_DRAIN_NS);
-                if seat.sh_retry == SERVICE_RETRY_NS.0 {
-                    let mut d = [0u8; 20];
-                    write_parts(self.log, &["init: оболочка не запустилась, статус -", decimal(st.wrapping_neg(), &mut d)]);
-                }
-                self.fail(seat.sh_retry, "оболочка не запустилась");
-                backoff(&mut seat.sh_at, &mut seat.sh_retry, now(self.clock));
-            }
-        }
-    }
-
-    /// Сообщения `tty` по каналу управления. `false` — канал закрыт или нарушен протокол: стек
-    /// терминалов — заново.
-    fn control(&self, tty: &Tty, seats: &mut [Seat], live: &mut Liveness) -> bool {
-        use aid_abi::term::control::{self, FromTty};
-        let mut b = [0u8; 64];
-        let mut caps = [0u32; channel::CAPS_MAX];
-        loop {
-            let [st, len, n, _] = ch_read(tty.control, &mut b, &mut caps, 0);
-            if st as i64 == Error::WouldBlock.status() {
-                return true;
-            }
-            if st != 0 {
-                return false;
-            }
-            let n = (n as usize).min(caps.len());
-            for &h in &caps[..n] {
-                close(u64::from(h));
-            }
-            match control::parse_from_tty(&b[..(len as usize).min(b.len())], n) {
-                Ok(FromTty::Opened { terminal, .. }) => {
-                    if let Some(seat) = seats.get_mut(usize::from(terminal)) {
-                        self.opened(usize::from(terminal), seat);
-                    }
-                }
-                // Корня у терминала больше нет: весь его вывод `tty` принял — можно открывать
-                // новый. Оболочка ещё жива (закрыла сеанс сама или нарушила протокол) — её
-                // дерево завершается: без сеанса ей нечего делать (ADR 062).
-                Ok(FromTty::HungUp { terminal, reason: reason @ (control::CLOSED | control::PROTOCOL) }) => {
-                    if let Some(seat) = seats.get_mut(usize::from(terminal)) {
-                        seat.opened = false;
-                        if let Some((_, _, pool)) = seat.shell {
-                            seat.hung |= hang_up(pool);
-                        }
-                    }
-                    if reason == control::PROTOCOL {
-                        let mut d = [0u8; 20];
-                        write_parts(self.log, &["init: tty оборвал сеанс терминала ", decimal(u64::from(terminal), &mut d), " — нарушение протокола"]);
-                    }
-                }
-                Ok(FromTty::Sak(terminal)) => {
-                    if let Some(seat) = seats.get_mut(usize::from(terminal)) {
-                        self.sak(usize::from(terminal), seat);
-                    }
-                }
-                Ok(FromTty::Pong(seq)) if seq == live.seq => live.due = 0,
-                // Ушедшее устройство init видит и сам — по завершению драйвера.
-                Ok(_) => {}
-                Err(_) => {
-                    write(self.log, "init: tty нарушил протокол управления — стек терминалов заново");
-                    return false;
-                }
-            }
-        }
-    }
-
-    /// SAK (концепт TTY 3.6): `tty` уже оборвал стек терминала `t`; init завершает дерево сеанса
-    /// (пул оболочки — всё, что она запустила, В-Э3-1) и открывает новый корневой сеанс с новой
-    /// оболочкой — её запускает init, а не кто-то из прежнего сеанса (доверенный путь). SAK чаще
-    /// `SAK_MIN_NS` — новая оболочка с растущей паузой.
-    fn sak(&self, t: usize, seat: &mut Seat) {
-        let mut d = [0u8; 20];
-        write_parts(self.log, &["init: SAK на терминале ", decimal(t as u64, &mut d), " — дерево сеанса завершается, новая оболочка"]);
-        seat.opened = false;
-        seat.disconnect_at = None;
-        if let Some((_, _, pool)) = seat.shell {
-            hang_up(pool);
-            seat.hung = true;
-        }
-        let at = now(self.clock);
-        if at.saturating_sub(core::mem::replace(&mut seat.sak_at, at)) < SAK_MIN_NS {
-            self.fail(seat.sh_retry, "SAK чаще раза в секунду");
-            backoff(&mut seat.sh_at, &mut seat.sh_retry, at);
-        } else {
-            (seat.sh_at, seat.sh_retry) = (at, SERVICE_RETRY_NS.0);
-        }
-    }
-
-    /// Драйвер терминала вышел: память очередей — по коду выхода, перезапуск — с паузой.
-    fn driver_exit(&self, seat: &mut Seat) {
-        let Some(driver) = &seat.drv else { return };
-        if !process_dead(driver.process) {
-            if !seat.frame.is_some_and(|(p, _)| process_dead(p)) {
-                return;
-            }
-            self.stop_partner(driver.process, driver.thread);
-            if !process_dead(driver.process) {
-                return;
-            }
-        }
-        self.close_frame(seat);
-        let Some(drv) = seat.drv.take() else { return };
-        seat.dma_key = None;
-        let code = process_code(self.clock, drv.process, drv.thread);
-        if reset_exit(code) {
-            free_queues(drv.memory, true);
-        } else {
-            seat.stale = drv.memory;
-        }
-        for h in [drv.process, drv.thread, drv.control] {
-            close(h);
-        }
-        let t = now(self.clock);
-        if t.saturating_sub(seat.since) >= SERVICE_STABLE_NS {
-            seat.drv_retry = SERVICE_RETRY_NS.0;
-        }
-        self.fail(seat.drv_retry, "драйвер консоли вышел");
-        backoff(&mut seat.drv_at, &mut seat.drv_retry, t);
-    }
-
-    fn failed_shell(&self, seat: &mut Seat, at: u64) {
-        self.fail(seat.sh_retry, "оболочка завершилась сбоем");
-        backoff(&mut seat.sh_at, &mut seat.sh_retry, at);
-    }
-
-    /// Оболочка вышла: корневой сеанс — заново; после её сбоя — с паузой.
-    fn shell_exit(&self, seat: &mut Seat) {
-        if !seat.shell.is_some_and(|s| process_dead(s.0)) {
-            return;
-        }
-        let Some((process, thread, pool)) = seat.shell.take() else { return };
-        let code = process_code(self.clock, process, thread);
-        // Дерево оболочки завершает init: дочерние процессы (запуски `run`) не переживают её
-        // выход. SAK и обрыв сеанса могут вывести оболочку раньше, чем `sak` дойдёт до пула, —
-        // поддерево завершается здесь, до закрытия пула (ADR 062).
-        hang_up(pool);
-        for h in [process, thread, pool] {
-            close(h);
-        }
-        let t = now(self.clock);
-        seat.drained_by = t.saturating_add(SERVICE_DRAIN_NS);
-        if core::mem::take(&mut seat.hung) {
-            // Её завершил init (SAK, закрытый корень): срок следующей уже назначен.
-        } else if code == Some(0) {
-            (seat.sh_at, seat.sh_retry) = (t, SERVICE_RETRY_NS.0);
-        } else if code == Some(2) && seat.opened {
-            // При SAK tty сначала закрывает каналы. Если оболочка уже
-            // вышла на этом закрытии, сообщение SAK ещё может быть в пути.
-            seat.disconnect_at = Some(t);
-        } else {
-            self.failed_shell(seat, t);
-        }
-    }
-
-    /// Стек терминалов кончился: закрыть управление — `tty` выходит, за ним оболочки (сеанс
-    /// оборван) и драйверы (собеседника нет: сброс устройства и выход). Кто не вышел за срок —
-    /// `tty` и дерево оболочки завершаются (`PROCESS_TERMINATE`, ADR 062); драйвер не трогаем: не
-    /// подтвердив сброс, он обязан держать память очередей (S1).
-    fn leave(&self, tty: Tty, seats: &mut [Seat]) {
-        use aid_abi::exit;
-        close(tty.control);
-        if !wait_dead_bounded(self.clock, &[tty.thread], SERVICE_LEAVE_NS) {
-            syscall(sys::PROCESS_TERMINATE, [tty.process, exit::UNRESPONSIVE as u64, 0, 0]);
-            wait_dead_bounded(self.clock, &[tty.thread], SERVICE_LEAVE_NS);
-        }
-        unbind_close(&[tty.process, tty.thread]);
-        for seat in seats.iter_mut() {
-            if let Some((process, thread, pool)) = seat.shell.take() {
-                if !wait_dead_bounded(self.clock, &[thread], SERVICE_LEAVE_NS) {
-                    syscall(sys::PROCESS_TERMINATE, [pool, exit::HANGUP as u64, 0, 0]);
-                    wait_dead_bounded(self.clock, &[thread], SERVICE_LEAVE_NS);
-                }
-                unbind_close(&[process, thread, pool]);
-            }
-            close(core::mem::take(&mut seat.root));
-            self.close_frame(seat);
-            if let Some(drv) = seat.drv.take() {
-                let code = if wait_dead_bounded(self.clock, &[drv.thread], SERVICE_LEAVE_NS) {
-                    process_code(self.clock, drv.process, drv.thread)
-                } else {
-                    None
-                };
-                // Сброс не подтверждён — память очередей держится: дескриптор не закрывается.
-                free_queues(drv.memory, reset_exit(code));
-                unbind_close(&[drv.process, drv.thread, drv.control]);
-            }
-        }
-        // Пакеты прежнего стека новому не достанутся.
-        while port_wait(self.port, 1).0 == 0 {}
-    }
-
-    /// Работа стека терминалов — до смерти `tty`: запуск и перезапуск драйвера и оболочки,
-    /// события. `tick_ns` — период строки журнала `aid.init.tick` (0 — нет).
-    fn serve(&self, tty: &Tty, seats: &mut [Seat], tick_ns: u64) {
-        use aid_abi::term::control::ToTty;
-        let mut tick_at = now(self.clock).saturating_add(tick_ns);
-        let mut live = Liveness { seq: 0, next: now(self.clock).saturating_add(PING_PERIOD_NS), due: 0 };
-        loop {
-            let t0 = now(self.clock);
-            if live.due != 0 && t0 >= live.due {
-                // Не ответил: завершить и запустить стек терминалов заново.
-                write(self.log, "init: tty не ответил на PING — завершается, стек терминалов заново");
-                syscall(sys::PROCESS_TERMINATE, [tty.process, aid_abi::exit::UNRESPONSIVE as u64, 0, 0]);
-                return;
-            }
-            if live.due == 0 && t0 >= live.next {
-                live.seq = live.seq.wrapping_add(1);
-                // Очередь полна — тоже повод ждать ответа: `tty`, который не читает управление,
-                // не ответит.
-                tt_ctl(tty.control, ToTty::Ping(live.seq));
-                (live.next, live.due) = (t0.saturating_add(PING_PERIOD_NS), t0.saturating_add(PONG_WAIT_NS));
-            }
-            for t in 0..seats.len() {
-                let others = seats.iter().enumerate().any(|(i, x)| i != t && x.wired);
-                let seat = &mut seats[t];
-                if seat.wants_driver() && t0 >= seat.drv_at {
-                    self.bring_up(tty, t, seat, others);
-                }
-                if let Some(at) = seat.disconnect_at
-                    && (!seat.opened || t0 >= seat.drained_by)
-                {
-                    // Обрыв без SAK. Паузу отсчитываем от выхода оболочки.
-                    seat.disconnect_at = None;
-                    self.failed_shell(seat, at);
-                }
-                if seat.wants_session() && t0 >= seat.session_at() {
-                    self.open_session(tty, t, seat);
-                }
-            }
-            if tick_ns != 0 && t0 >= tick_at {
-                // Строка ядра в порт между кусками драйвера: проверка перерисовки строки ввода.
-                write(self.log, "init: tick");
-                tick_at = now(self.clock).saturating_add(tick_ns);
-            }
-            // Ждать события — не дольше ближайшего срока.
-            let mut wake = if tick_ns != 0 { tick_at } else { u64::MAX };
-            wake = wake.min(if live.due != 0 { live.due } else { live.next });
-            for seat in seats.iter() {
-                if seat.wants_driver() {
-                    wake = wake.min(seat.drv_at);
-                }
-                if seat.wants_session() {
-                    wake = wake.min(seat.session_at());
-                }
-            }
-            let wait = if wake == u64::MAX { 0 } else { wake.saturating_sub(now(self.clock)).max(1) };
-            let (st, key, signals, ..) = port_wait_pet(self.port, self.clock, wait);
-            if st != 0 {
-                continue;
-            }
-            match key {
-                SVC_TTY if process_dead(tty.process) => return,
-                SVC_CONTROL => {
-                    if !self.control(tty, seats, &mut live) {
-                        return;
-                    }
-                }
-                k if k & SVC_DMA != 0 => {
-                    if signals & port::DMA_FAULT != 0 {
-                        self.dma_fault(seats, k);
-                    }
-                }
-                k if k >= SVC_SEATS => {
-                    let (t, shell) = (((k - SVC_SEATS) / 2) as usize, (k - SVC_SEATS) % 2 == 1);
-                    match seats.get_mut(t) {
-                        Some(seat) if shell => self.shell_exit(seat),
-                        Some(seat) => self.driver_exit(seat),
-                        None => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Терминалы режима службы: `aid.tty=<список через запятую>` (`uart`, `vcon`, `screen`; не больше
-/// `TERMINALS_MAX`) — каждый ждётся, пока не появится; по умолчанию — UART платы и
-/// virtio-console и экран с клавиатурой, какие найдутся (ADR 062, 069).
-fn terminals(log: u64) -> ([Seat; aid_abi::term::TERMINALS_MAX], usize) {
-    let mut seats = [const { Seat::new("", true) }; aid_abi::term::TERMINALS_MAX];
-    let mut buf = [0u8; 1024];
-    let mut n = 0;
-    if let Some(list) = arg_value("aid.tty", &mut buf) {
-        for name in list.split(',').filter(|x| !x.is_empty()) {
-            let known = match name {
-                "uart" => "uart",
-                "vcon" => "vcon",
-                "screen" => "screen",
-                _ => {
-                    write_parts(log, &["init: aid.tty — неизвестный терминал «", name, "» (есть uart, vcon, screen)"]);
-                    continue;
-                }
-            };
-            if n < seats.len() {
-                seats[n] = Seat::new(known, false);
-                n += 1;
-            }
-        }
-    }
-    if n == 0 {
-        seats = [Seat::new("uart", true), Seat::new("vcon", true), Seat::new("screen", true)];
-        n = seats.len();
-    }
-    (seats, n)
-}
-
-/// Режим службы (`aid.init=service`, веха M-b; Э3, ADR 062): без набора проверок и без выключения
-/// в конце. init — супервизор стека терминалов: сервер терминалов `tty`, драйвер консоли (UART
-/// платы, virtio-console или экран) — его устройство, оболочка с правом питания (`reboot`,
-/// `poweroff`) — в корневом сеансе. Всё ожидание — один порт: завершения процессов, сообщения
-/// `tty`, сроки пауз. Оболочка вышла — новый корневой сеанс и новая оболочка (драйвер и `tty`
-/// живут); драйвер вышел — перезапуск и то же устройство `tty` заново (сеансы живут); вышел
-/// `tty` — весь стек заново. Сбой (консоли нет — например, её ещё держит разбор прежнего
-/// драйвера; что-то не запустилось) — повтор с растущей паузой: система не остаётся без консоли
-/// навсегда. init не выходит: система работает, пока её не выключат.
-fn service_mode(info: &aid_abi::StartInfo, log: u64, clock: u64, topo: u64) -> ! {
-    let s = Service::new(info, log, clock, topo);
-    write(log, "init: режим службы — консоль и оболочка, без проверок");
-    // Сторож среды (ADR 060): гладить во всех ожиданиях (`sleep_ns`, `port_wait_pet`).
-    // `aid.init.stall=1` — не гладить вовсе: проверка сторожа (кейс матрицы `service-wdog`).
-    if has_arg("aid.init.stall=1") {
-        write(log, "init: aid.init.stall=1 — сторож среды не гладится");
-    } else {
-        let [st, ms, _, _] = syscall(sys::WATCHDOG_PET, [s.power, 0, 0, 0]);
-        if st == 0 && ms != 0 {
-            WDOG_MS.store(ms, Ordering::Relaxed);
-            WDOG_POWER.store(s.power, Ordering::Relaxed);
-        }
-    }
-    // Пакетный монитор (В10): один раз до консоли; `aid.mon.then=off|reboot` — монитор сам
-    // завершает работу после отчёта (по умолчанию — `stay`, дальше консоль).
-    let mut mon_args = [0u8; 1024];
-    if let Some(list) = arg_value("aid.mon", &mut mon_args) {
-        let mut then_buf = [0u8; 1024];
-        let then = arg_value("aid.mon.then", &mut then_buf).filter(|t| matches!(*t, "off" | "reboot"));
-        let code = run_mon(log, clock, s.pkg, s.diag, s.trace, s.power, list, then);
-        let mut d = [0u8; 20];
-        let shown = code.map_or("нет", |c| decimal(c as u64, &mut d));
-        write_parts(log, &["init: монитор aid.mon — код ", shown]);
-    }
-    // `aid.init.hold=<мс>` — пауза до консоли (кейс `service-pet`: сторож короче паузы — она
-    // проходит, только если init гладит его во время ожидания).
-    if let Some(ms) = arg_number("aid.init.hold").filter(|&ms| ms > 0) {
-        let mut d = [0u8; 20];
-        write_parts(log, &["init: aid.init.hold=", decimal(ms, &mut d), " мс — пауза со сторожем"]);
-        sleep_ns(clock, ms.saturating_mul(1_000_000));
-    }
-    // `aid.init.tick=<мс>` — с этим периодом init пишет строку журнала (кейс `service-redraw`).
-    let tick_ns = arg_number("aid.init.tick").map_or(0, |ms| ms.saturating_mul(1_000_000));
-    let mut retry = SERVICE_RETRY_NS.0;
-    // `aid.tty.stall=1` — первый `tty` не отвечает на `PING` (кейс `service-tty-stall`).
-    let mut stall = has_arg("aid.tty.stall=1");
-    let mut scan_usb = has_arg("aid.kbd=usb");
-    loop {
-        pet();
-        let started = now(clock);
-        match s.start_tty(core::mem::take(&mut stall)) {
-            Some(tty) => {
-                let (mut seats, n) = terminals(log);
-                if core::mem::take(&mut scan_usb)
-                    && seats[..n].iter().any(|seat| seat.name == "screen")
-                    && !s.scan_usb_buses()
-                {
-                    write(log, "init: не удалось обойти PCI для USB-клавиатуры");
-                }
-                s.serve(&tty, &mut seats[..n], tick_ns);
-                s.leave(tty, &mut seats[..n]);
-                if now(clock).saturating_sub(started) >= SERVICE_STABLE_NS {
-                    retry = SERVICE_RETRY_NS.0;
-                }
-                s.fail(retry, "сервер терминалов tty вышел");
-            }
-            None => s.fail(retry, "сервер терминалов tty не запустился"),
-        }
-        sleep_ns(clock, retry);
-        retry = (retry * 2).min(SERVICE_RETRY_NS.1);
-    }
-}
 
 /// Драйвер `uart` как устройство терминала (Э3, ADR 062; В-Э3-5): init изображает `tty`.
 /// Первым драйвер называет себя (`INFO`: UART, ANSI, BREAK, порт с ядром, кусок 480); вывод
@@ -10427,302 +9173,9 @@ ok @user \\@x\n\
     t.check("CONSOLE_WRITE: защита помнит строку между кусками — `@` посреди строки без вставки", carried);
 }
 
-/// Взять UART консоли (`device::UART_PL011`): регистры и прерывание.
-fn claim_uart(devs: u64) -> Option<(u64, u64)> {
-    for i in 0..64 {
-        let [st, kind, _, _] = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
-        if st != 0 {
-            break;
-        }
-        if kind != aid_abi::device::UART_PL011 {
-            continue;
-        }
-        let [st, m, irq, domain] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
-        if st == 0 {
-            if domain != 0 {
-                close(domain);
-            }
-            return Some((m, irq));
-        }
-    }
-    None
-}
-
-/// Отпустить память очередей драйвера — только после подтверждённого сброса устройства (S1):
-/// драйвер вышел с кодом 0 или 95 (сбросил до выхода) или следующий драйвер сказал `ready`.
-/// Иначе устройство может писать в неё по физическим адресам (доверенный DMA, 12.5) —
-/// память держится.
-fn free_queues(memory: u64, reset: bool) {
-    if reset && memory != 0 {
-        close(memory);
-    }
-}
-
-/// Драйвер вышел, подтвердив сброс устройства: код 0 (клиент ушёл) или 95 (нарушение протокола
-/// или паника).
-fn reset_exit(code: Option<i64>) -> bool {
-    matches!(code, Some(0 | 95))
-}
-
-/// Прекратить работу клиента и дождаться подтверждения сброса устройства драйвером.
-fn finish_driver(clock: u64, d: Driver) -> bool {
-    close(d.client);
-    let status = process_code(clock, d.process, d.thread);
-    free_queues(d.memory, reset_exit(status));
-    for h in [d.process, d.thread, d.control] {
-        close(h);
-    }
-    status == Some(0)
-}
-
-/// Взять устройство virtio-mmio с идентификатором `id`: регистры, прерывание и признак
-/// когерентного DMA.
-fn claim_virtio(devs: u64, id: u64) -> Option<(u64, u64, bool)> {
-    claim_virtio_from(devs, id, &mut (0..64))
-}
-
-fn claim_virtio_from(devs: u64, id: u64, ids: &mut core::ops::Range<u64>) -> Option<(u64, u64, bool)> {
-    // Только транспорты virtio-mmio (S8): функции PCI не берутся — их регистры читать вслепую
-    // нельзя, а взятие отдало бы ещё и домен DMA, который здесь никому не нужен.
-    for i in ids {
-        let [st, kind, _, _] = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
-        if st != 0 {
-            break;
-        }
-        if kind != aid_abi::device::VIRTIO_MMIO {
-            continue;
-        }
-        let [st, m, irq, domain] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
-        if st != 0 {
-            continue;
-        }
-        if domain != 0 {
-            close(domain);
-        }
-        if mmio_read(m, 0x00) == VIRTIO_MAGIC && mmio_read(m, 0x08) == id {
-            return Some((m, irq, dma_coherent(devs, i)));
-        }
-        close(m);
-        close(irq);
-    }
-    None
-}
-
-/// Драйверу нужны память очередей и DMA (virtio или xHCI); `uart` обходится регистрами и прерыванием.
-fn needs_queues(name: &str) -> bool {
-    name != "uart"
-}
-
-/// Запустить драйвер `name` для устройства `(mmio, irq)`: дать ему объект памяти под
-/// очереди (если нужен — `needs_queues`), назначить супервизора обработчиком его исключений
-/// (0 — без него), отправить конфигурацию и дождаться готовности.
-fn start_driver(
-    log: u64,
-    clock: u64,
-    dma: u64,
-    pkg: u64,
-    name: &str,
-    dev: (u64, u64),
-    supervisor: u64,
-) -> Option<Driver> {
-    start_driver_with(
-        log, clock, DriverDma::Trusted(dma), pkg, name, dev, supervisor, &CHILD_QUOTA,
-    )
-}
-
-enum DriverDma {
-    Trusted(u64),
-    /// За SMMU очередь закреплена доменом. Право MAP остаётся у init.
-    Domain(u64),
-}
-
-/// `start_driver` с квотами пула драйвера `quota`.
-#[allow(clippy::too_many_arguments)]
-fn start_driver_with(
-    log: u64,
-    clock: u64,
-    dma: DriverDma,
-    pkg: u64,
-    name: &str,
-    (mmio, irq): (u64, u64),
-    supervisor: u64,
-    quota: &[u32],
-) -> Option<Driver> {
-    let queues = needs_queues(name);
-    let size = if name == "vgpu" {
-        vm::ALIGN + (aid_abi::display::BYTES as u64).next_multiple_of(vm::ALIGN)
-    } else {
-        vm::ALIGN
-    };
-    let memory = if queues {
-        new_handle(memobj(size))
-    } else {
-        0
-    };
-    let [_, control, ctl_b, _] = call1(sys::CHANNEL_CREATE, 0);
-    let [_, client, cli_b, _] = call1(sys::CHANNEL_CREATE, 0);
-    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
-    let r = spawn_with(pkg, name, &[child_log as u32, ctl_b as u32], 0, 0, CHILD_LIMIT, quota);
-    if !ok(r) {
-        for h in [mmio, irq, memory, control, ctl_b, client, cli_b, child_log] {
-            close(h);
-        }
-        return None;
-    }
-    let (process, thread) = (r[1], r[2]);
-    let mut gifts = [mmio as u32, irq as u32, cli_b as u32, 0, 0];
-    let rw = vm::PROT_READ | vm::PROT_WRITE;
-    let n = if queues {
-        match dma {
-            DriverDma::Trusted(h) => {
-                gifts[2] = new_handle(dup(h, rights::MANAGE | rights::TRANSFER)) as u32;
-                gifts[3] = new_handle(dup(
-                    memory,
-                    rights::MAP | rights::READ | rights::WRITE | rights::TRANSFER,
-                )) as u32;
-            }
-            DriverDma::Domain(h) => {
-                if ok(syscall8(sys::DMA_MAP, [h, memory, aid_usb::xhci::IOVA, 0, size, rw, 0, 0])) {
-                    gifts[2] = new_handle(dup(h, rights::INSPECT | rights::TRANSFER)) as u32;
-                    gifts[3] = new_handle(dup(clock, rights::READ | rights::TRANSFER)) as u32;
-                } else {
-                    gifts[2] = 0;
-                }
-            }
-        }
-        gifts[4] = cli_b as u32;
-        5
-    } else {
-        3
-    };
-    let gifts = &gifts[..n];
-    if gifts.contains(&0)
-        || (supervisor != 0 && !ok(syscall(sys::EXCEPTION_SET, [process, supervisor, 0, 0])))
-        || (queues && !ok(aspace_map(process, memory, vm::MAP_BASE, 0, size, rw)))
-        || !ok(ch_write(control, &vm::MAP_BASE.to_le_bytes(), gifts))
-    {
-        // Перемещение прав атомарно. До успешной записи в канал у драйвера
-        // нет доступа к устройству. Сброс не требуется, все права ещё у init.
-        close(control);
-        for &h in gifts {
-            if h != 0 {
-                close(u64::from(h));
-            }
-        }
-        close(client);
-        if queues {
-            close(memory);
-        }
-        process_code(clock, process, thread);
-        close(process);
-        close(thread);
-        return None;
-    }
-    // С доменом объект удерживают адресное пространство и отображение
-    // DMA. Ядро освобождает его после подтверждения от SMMU.
-    let memory = if matches!(dma, DriverDma::Domain(_)) {
-        close(memory);
-        0
-    } else {
-        memory
-    };
-    // `ready` — со сроком (S5): зависший драйвер не держит супервизора вечно; сдавшись,
-    // супервизор держит память очередей (сброс не подтверждён — `free_queues`).
-    let mut buf = [0u8; 16];
-    let mut caps = [0u32; 1];
-    let deadline = now(clock).saturating_add(DRIVER_READY_NS);
-    let (st, len) = loop {
-        let [st, len, _, _] = ch_read(control, &mut buf, &mut caps, 0);
-        if st as i64 != Error::WouldBlock.status() || now(clock) > deadline {
-            break (st, len);
-        }
-        sleep_ns(clock, 1_000_000);
-    };
-    if st != 0 || &buf[..len as usize] != b"ready" {
-        if matches!(dma, DriverDma::Domain(_)) && st as i64 != Error::PeerClosed.status() {
-            syscall(sys::PROCESS_TERMINATE, [process, aid_abi::exit::UNRESPONSIVE as u64, 0, 0]);
-            process_code(clock, process, thread);
-        }
-        // Инициализация тоже может закончиться подтверждённым сбросом. До выхода
-        // процесса (или в случае reset-failed) право на память остаётся у супервизора.
-        if queues && st as i64 == Error::PeerClosed.status() {
-            free_queues(memory, reset_exit(process_code(clock, process, thread)));
-        }
-        for h in [process, thread, control, client] {
-            close(h);
-        }
-        return None;
-    }
-    Some(Driver {
-        process,
-        thread,
-        control,
-        client,
-        memory,
-    })
-}
-
-/// Что пришло из канала в проверке `tty`.
-enum Got {
-    Msg(usize),
-    /// Собеседник закрыл канал.
-    Closed,
-    /// За срок — ничего.
-    Silent,
-}
-
-/// Срок ожидания сообщения в проверке `tty`: сторож зависания, не замер.
-const TT_WAIT_NS: u64 = 20_000_000_000;
-
-/// Сообщение из канала, не дольше `ns`.
-fn tt_recv(clock: u64, end: u64, buf: &mut [u8], caps: &mut [u32], ns: u64) -> Got {
-    let t0 = now(clock);
-    loop {
-        let [st, len, _, _] = ch_read(end, buf, caps, 0);
-        if st == 0 {
-            return Got::Msg(len as usize);
-        }
-        if st as i64 != Error::WouldBlock.status() {
-            return Got::Closed;
-        }
-        if now(clock).saturating_sub(t0) > ns {
-            return Got::Silent;
-        }
-        sleep_ns(clock, 200_000);
-    }
-}
-
-fn tt_ctl(end: u64, m: aid_abi::term::control::ToTty) -> bool {
-    let mut b = [0u8; 16];
-    m.encode(&mut b).is_some_and(|n| ok(ch_write(end, &b[..n], &[])))
-}
-
-/// Следующее сообщение `tty` для init.
-fn tt_ctl_next(clock: u64, end: u64) -> Option<aid_abi::term::control::FromTty> {
-    let mut b = [0u8; 64];
-    match tt_recv(clock, end, &mut b, &mut [], TT_WAIT_NS) {
-        Got::Msg(n) => aid_abi::term::control::parse_from_tty(&b[..n], 0).ok(),
-        _ => None,
-    }
-}
-
 fn tt_dev(end: u64, m: aid_abi::term::device::FromDriver<'_>) -> bool {
     let mut b = [0u8; 512];
     m.encode(&mut b).is_some_and(|n| ok(ch_write(end, &b[..n], &[])))
-}
-
-fn tt_cli(end: u64, m: aid_abi::term::session::FromClient<'_>, caps: &[u32]) -> bool {
-    let mut b = [0u8; channel::DATA_MAX];
-    m.encode(&mut b).is_some_and(|n| ok(ch_write(end, &b[..n], caps)))
-}
-
-/// Следующее сообщение сеанса — ровно `want`.
-fn tt_expect(clock: u64, end: u64, want: aid_abi::term::session::FromServer<'_>) -> bool {
-    let mut b = [0u8; 4 + aid_abi::term::LINE_MAX];
-    match tt_recv(clock, end, &mut b, &mut [], TT_WAIT_NS) {
-        Got::Msg(n) => aid_abi::term::session::parse_from_server(&b[..n], 0) == Ok(want),
-        _ => false,
-    }
 }
 
 /// Что `tty` отдал устройству — ровно `want` (данные `OUTPUT` подряд; на барьер — ответ).
@@ -10749,50 +9202,6 @@ fn tt_out_is(clock: u64, end: u64, want: &[u8]) -> bool {
 /// всё запечатанным. Ответ — (процесс, поток, наш конец управления).
 fn tt_start(log: u64, clock: u64, pkg: u64, extra: u64, stall: bool) -> Option<(u64, u64, u64)> {
     tt_start_with(log, clock, pkg, extra, stall, &CHILD_QUOTA)
-}
-
-/// `tt_start` с квотами пула `tty` `quota`.
-fn tt_start_with(log: u64, clock: u64, pkg: u64, extra: u64, stall: bool, quota: &[u32]) -> Option<(u64, u64, u64)> {
-    let [st, ours, theirs, _] = call1(sys::CHANNEL_CREATE, 0);
-    if st != 0 {
-        return None;
-    }
-    let lg = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
-    let ck = new_handle(dup(clock, rights::READ | rights::TRANSFER));
-    let caps = [lg as u32, ck as u32, theirs as u32, extra as u32];
-    let n = if extra != 0 { 4 } else { 3 };
-    let mut b = aid_abi::args::Builder::new();
-    let args = if stall && b.push("--stall") { aid_abi::args::SpawnBlock::new(b.as_bytes()) } else { None };
-    let r = spawn_with_args(pkg, "tty", &caps[..n], 0, 0, CHILD_LIMIT, quota, aid_abi::args::SpawnBlock::addr_or_zero(args.as_ref()), SEAL_ALL);
-    if !ok(r) {
-        for h in [lg, ck, theirs, ours] {
-            close(h);
-        }
-        return None;
-    }
-    Some((r[1], r[2], ours))
-}
-
-/// Отдать `tty` конец канала `end` запечатанным (`HANDLE_GIVE`): номер дескриптора у `tty`;
-/// 0 — отказ, конец остался у init.
-fn tt_hand(process: u64, end: u64) -> u32 {
-    let g = syscall(sys::HANDLE_GIVE, [process, end, aid_abi::seal::GIVE, 0]);
-    if ok(g) { g[1] as u32 } else { 0 }
-}
-
-/// Канал, один конец которого отдан `tty` запечатанным: (наш конец, номер дескриптора у `tty`).
-fn tt_give(process: u64) -> (u64, u32) {
-    let [st, ours, theirs, _] = call1(sys::CHANNEL_CREATE, 0);
-    if st != 0 {
-        return (0, 0);
-    }
-    let handle = tt_hand(process, theirs);
-    if handle == 0 {
-        close(theirs);
-        close(ours);
-        return (0, 0);
-    }
-    (ours, handle)
 }
 
 /// Сервер терминалов в живой системе (Э3, ADR 062; У1–У14 карты этапа): init изображает
@@ -11846,7 +10255,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ROOT_POOL.store(u64::from(info.find(obj::POOL).unwrap_or(0)), Ordering::Relaxed);
     let (log, clock, topo) = (u64::from(log), u64::from(clock), u64::from(topo));
     if service_requested() {
-        service_mode(&info, log, clock, topo);
+        bootstrap::start(&info, log, clock);
     }
     let mut t = Checks {
         log,
@@ -12203,6 +10612,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
     device_test(&mut t, log, devs_h, dma_h, diag_h);
+    bootstrap::check_manager(&mut t,&info,log,clock);
     console_write_test(&mut t, log, devs_h);
     uart_driver_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     log_budget_test(&mut t, log, clock, ctl_h, pkg_h, main_core);
@@ -12212,9 +10622,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     shared_sid_test(&mut t, log, devs_h);
     tty_test(&mut t, log, clock, pkg_h, power, devs_h);
     if has_arg("aid.kbd_test=1") || has_arg("aid.kbd_test=no-smmu") {
-        let s = Service::new(&info, log, clock, topo);
-        s.screen_test(&mut t);
-        close(s.port);
+        aid_supervisor::verify_screen(&info, log, clock, topo, |name, ok| t.check(name, ok));
     }
     console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
     block_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, proc_h, online);

@@ -8,7 +8,7 @@
 graph TB
     subgraph EL0["EL0 — Пользовательское пространство"]
         APP["Приложения"]
-        SVCS["Системные сервисы\n(init, tty, shell, mon, pcid, block, fs)"]
+        SVCS["Системные сервисы\n(init, supervisor, devmgr, tty, shell, mon, pcid, block, fs)"]
         DRV["Драйверы\n(virtio, PL011, xHCI)"]
     end
 
@@ -71,9 +71,12 @@ graph TD
     ROOT --> UPOOL
     
     UPOOL --> INIT["init\n(квота на старт)"]
-    INIT --> TTY["tty server\n(порт, каналы)"]
-    INIT --> SHELL["shell\n(порт, каналы)"]
-    INIT --> DRIVERS["Драйверы\n(отдельные квоты)"]
+    INIT --> SUP["supervisor"]
+    INIT --> DEVMGR["devmgr"]
+    DEVMGR -->|Права на устройство| SUP
+    SUP --> TTY["tty server\n(порт, каналы)"]
+    SUP --> SHELL["shell\n(порт, каналы)"]
+    SUP --> DRIVERS["Драйверы\n(отдельные квоты)"]
     
     subgraph OBJ["Объекты памяти (MemObj)"]
         direction TB
@@ -137,7 +140,7 @@ graph LR
     
     KERNEL --> INIT["init (EL0)\nпервая программа"]
     INIT --> SELFT["Самопроверки и проверка ABI"]
-    INIT --> SERVICE["Режим службы\n(tty, shell, mon)"]
+    INIT --> SERVICE["Режим службы\n(supervisor, devmgr, tty, shell, mon)"]
     
     style UEFI fill:#f3e5f5,stroke:#7b1fa2
     style BOOT fill:#fff3e0,stroke:#ef6c00

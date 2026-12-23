@@ -14,6 +14,7 @@ test = false
 bench = false
 
 [dependencies]
+aid-supervisor = { path = "../supervisor" }
 aid-abi = { path = "../../abi" }
 aid-launch = { path = "../launch" }
 aid-sys = { path = "../sys" }

@@ -17,6 +17,8 @@ members = [
     "boot/aid-boot",
     "boot/aid-acpidt",
     "user/init",
+    "user/devmgr",
+    "user/supervisor",
     "user/sys",
     "user/launch",
     "user/echo",

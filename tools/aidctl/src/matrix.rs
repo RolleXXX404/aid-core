@@ -544,8 +544,11 @@ pub const CASES: &[Case] = &[
         cpu: "max",
         smp: 2,
         level: Some(IsaLevel::A2),
-        append: "aid.granule=4k aid.fat_test=1",
+        append: "aid.granule=4k aid.fat_test=1 aid.devmgr.test=1",
         expect: &[
+            ("@devmgr-inventory", "drivers", "4"),
+            ("@devmgr-inventory", "reclaims", "4"),
+            ("@devmgr-inventory", "replay", "denied"),
             ("user", "text", "virtio-net передал 18 кадров в обе стороны через изолированный концентратор"),
             ("user", "text", "block проверен на двух разделах с разными правами и повторной выдачей"),
             ("user", "text", "RAM-ФС проверена через ссылки, каналы и окно данных"),
@@ -1737,6 +1740,42 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Потеря devmgr с полученным Mmio до выдачи прав. Драйвер
+    // на том же UART может запуститься только после возврата устройства.
+    Case {
+        name: "service-devmgr-restart",
+        smp: 4,
+        service: Some(&run::SERVICE),
+        debug_only: true,
+        append: "aid.tty=uart aid.devmgr.fail=claim",
+        expect: &[("@devmgr", "fault", "after-claim"), ("@supervisor", "reconnect", "devmgr"),
+            ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Первая очередь уже передана vcon. После потери супервизора
+    // повторный драйвер подтверждает сброс и обслуживает отдельную оболочку.
+    Case {
+        name: "service-supervisor-restart",
+        smp: 4,
+        service: Some(&run::SERVICE_TWO_TTY),
+        debug_only: true,
+        append: "aid.tty=vcon,uart aid.supervisor.fail=driver",
+        expect: &[("@supervisor", "fault", "after-ready"), ("@init-restart", "service", "supervisor"),
+            ("@init-queue", "previous", "returned"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Минимум из раздела 2.1. Помимо EL0, в 128 МиБ входят
+    // резервы ядра, пакет, DTB и буферы командной строки.
+    Case {
+        name: "service-128m",
+        smp: 2,
+        mem_mib: 128,
+        service: Some(&run::SERVICE),
+        append: "aid.tty=uart",
+        expect: &[("mm", "ram_bytes", "134217728"), ("@supervisor", "claim", "0"), ("@devmgr", "claim", "1"),
+            ("power", "op", "off"), OK],
+        ..BASE
+    },
     Case {
         name: "service-uart",
         smp: 2,
@@ -1765,7 +1804,7 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     // SAK (Э3, ADR 062; концепт TTY 3.6): BREAK линии через мультиплексор QEMU при программе, которая
-    // Ctrl+C не слушает, — `tty` обрывает стек, init завершает дерево сеанса (`proc-terminate by=0
+    // Ctrl+C не слушает, — `tty` обрывает стек, супервизор завершает дерево сеанса (`proc-terminate
     // code=129`) и запускает новую оболочку. Вердикт — `run::SERVICE_SAK`.
     Case {
         name: "service-sak",
@@ -1933,8 +1972,8 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
-    // Сторож пользовательской среды (ADR 060): init ждёт 5 с до консоли (`aid.init.hold`) при
-    // сроке сторожа 2 с — служба доходит до сценария, только если init гладит сторожа в ожиданиях.
+    // Сторож пользовательской среды (ADR 060): супервизор ждёт 5 с до консоли (`aid.init.hold`) при
+    // сроке сторожа 2 с — служба доходит до сценария, только если супервизор гладит сторожа в ожиданиях.
     Case {
         name: "service-pet",
         smp: 2,
@@ -1942,7 +1981,7 @@ pub const CASES: &[Case] = &[
         append: "aid.wdog=2 aid.init.hold=5000",
         expect: &[
             ("watchdog-arm", "after_s", "2"),
-            ("user", "text", "init: aid.init.hold=5000 мс — пауза со сторожем"),
+            ("user", "text", "supervisor: aid.init.hold=5000 мс — пауза со сторожем"),
             ("power", "op", "off"),
             OK,
         ],

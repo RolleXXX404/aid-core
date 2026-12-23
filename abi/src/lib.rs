@@ -12,6 +12,7 @@ pub mod entropy;
 pub mod ethernet;
 pub mod file;
 pub mod framebuffer;
+pub mod manager;
 pub mod pager;
 pub mod pci;
 pub mod term;

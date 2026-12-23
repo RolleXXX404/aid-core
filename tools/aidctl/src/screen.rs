@@ -205,7 +205,7 @@ pub fn exercise(
         f.panel(true)
             && f.lines("aid>") == 0
             && f.lines("@aid:") == 0
-            && f.lines("[init] init: экран") == 1
+            && f.lines("[supervisor] supervisor: экран") == 1
     })?;
     // Набранное на странице журнала не должно изменить скрытую команду.
     m.keys("x alt-f1 b ret")?;

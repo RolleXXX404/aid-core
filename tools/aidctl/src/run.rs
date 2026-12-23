@@ -83,7 +83,7 @@ const MON_OK: (&str, &str) = ("mon", "0");
 
 /// Основной сценарий: первая оболочка отвечает на команды — свои и монитора (каждая команда
 /// монитора — свой запуск `mon` в подсеансе, ADR 061, 062), запускает `hog cpu` и прерывает его
-/// Ctrl+C (он выходит сам, код 130), по Ctrl+D выходит (init открывает новый сеанс и запускает
+/// Ctrl+C (он выходит сам, код 130), по Ctrl+D выходит (супервизор открывает новый сеанс и запускает
 /// новую оболочку), вторая выключает систему.
 pub const SERVICE: Service = Service {
     steps: &[
@@ -150,7 +150,7 @@ pub const SERVICE_INTR: Service = Service {
 const SHELL_FAILURE: &str = "оболочка завершилась сбоем";
 
 /// SAK (концепт TTY 3.6; Э3, ADR 062): BREAK линии (мультиплексор QEMU, `C-a b`) при программе,
-/// которая Ctrl+C не слушает, — `tty` обрывает стек терминала, init завершает дерево сеанса
+/// которая Ctrl+C не слушает, — `tty` обрывает стек терминала, супервизор завершает дерево сеанса
 /// (оболочку и `hog`, код 129) и запускает новую оболочку; она выключает систему. Оболочка на
 /// обрыве сеанса может успеть выйти сама (код 2).
 pub const SERVICE_SAK: Service = Service {
@@ -159,25 +159,25 @@ pub const SERVICE_SAK: Service = Service {
         Step { after: qemu::Trigger::Line("hog: считаю и ничего не слушаю"), send: qemu::Send::Break },
         Step::shell("poweroff\n"),
     ],
-    markers: &["init: SAK на терминале 0", "система: poweroff"],
+    markers: &["supervisor: SAK на терминале 0", "система: poweroff"],
     absent: &[LOST_OUTPUT, SHELL_FAILURE],
     power: &["off"],
     power_by: "shell",
-    children: &[("shell", "2|129 by init"), ("hog", "129 by init"), ("shell", "power")],
+    children: &[("shell", "2|129 by supervisor"), ("hog", "129 by supervisor"), ("shell", "power")],
     redraw: None,
     console: None,
 };
 
 /// Живость `tty` (концепт TTY 3.6; Э3, ADR 062): первый `tty` на `PING` не отвечает
-/// (`aid.tty.stall=1`) — init завершает его (код 124) и запускает стек терминалов заново; новая
+/// (`aid.tty.stall=1`) — супервизор завершает его (код 124) и запускает стек терминалов заново; новая
 /// оболочка выключает систему. Прежняя на обрыве сеанса выходит сама (код 2) или её завершает init.
 pub const SERVICE_TTY_STALL: Service = Service {
     steps: &[Step::shell("help\n"), Step::shell("poweroff\n")],
-    markers: &["init: tty не ответил на PING", "система: poweroff"],
+    markers: &["supervisor: tty не ответил на PING", "система: poweroff"],
     absent: &[LOST_OUTPUT],
     power: &["off"],
     power_by: "shell",
-    children: &[("tty", "124 by init"), ("shell", "2|129 by init"), ("tty", "—"), ("shell", "power")],
+    children: &[("tty", "124 by supervisor"), ("shell", "2|129 by supervisor"), ("tty", "—"), ("shell", "power")],
     redraw: None,
     console: None,
 };
@@ -344,7 +344,7 @@ pub const SERVICE_PACED: Service = Service {
     console: None,
 };
 
-/// Перерисовка строки ввода после строк ядра (Э3, ADR 062; концепт TTY 6.9): init пишет в журнал
+/// Перерисовка строки ввода после строк ядра (Э3, ADR 062; концепт TTY 6.9): супервизор пишет в журнал
 /// строку раз в секунду (`aid.init.tick=1000`) — она рвёт набранное `aid> ech`. Сценарий сам
 /// ждёт этого разрыва (строка порта `aid> ech` кончается только переводом строки ядра) и
 /// донабирает команду: сервер терминалов узнаёт о строке ядра раньше набранного и рисует
@@ -413,22 +413,22 @@ pub const SERVICE_MON: Service = Service {
 /// и исходы процессов по тем же событиям ядра, что у терминала UART.
 pub const SERVICE_SCREEN: Service = Service {
     steps: &[],
-    markers: &["init: SAK на терминале 0"],
+    markers: &["supervisor: SAK на терминале 0"],
     absent: &["драйвер консоли вышел", "tty не ответил на PING", SHELL_FAILURE],
     power: &["off"],
     power_by: "shell",
-    children: &[("kbd", "—"), ("fbterm", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power")],
+    children: &[("kbd", "—"), ("fbterm", "—"), ("shell", "2|129 by supervisor"), ("hog", "130"), ("shell", "power")],
     redraw: None,
     console: None,
 };
 
 /// Смена USB-клавиатуры в середине команды. Терминал и вторая оболочка
-/// живы до выключения, пару драйверов init запускает повторно без pcid.
+/// живы до выключения, пару драйверов супервизор запускает повторно без pcid.
 pub const SERVICE_USB_SCREEN: Service = Service {
     absent: &["tty не ответил на PING", LOST_OUTPUT, SHELL_FAILURE],
     children: &[
         ("tty", "—"), ("pcid", "0"), ("usbkbd", "95"), ("fbterm", "0"),
-        ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
+        ("shell", "2|129 by supervisor"), ("hog", "130"), ("shell", "power"),
         ("usbkbd", "—"), ("fbterm", "—"),
     ],
     ..SERVICE_SCREEN
@@ -439,7 +439,7 @@ pub const SERVICE_USB_SCREEN: Service = Service {
 pub const SERVICE_USB_ROOTS: Service = Service {
     children: &[
         ("tty", "—"), ("pcid", "0"), ("pcid", "0"), ("pcid", "0"), ("pcid", "0"),
-        ("usbkbd", "95"), ("fbterm", "0"), ("shell", "2|129 by init"),
+        ("usbkbd", "95"), ("fbterm", "0"), ("shell", "2|129 by supervisor"),
         ("hog", "130"), ("shell", "power"), ("usbkbd", "—"), ("fbterm", "—"),
     ],
     ..SERVICE_USB_SCREEN
@@ -449,11 +449,11 @@ pub const SERVICE_USB_ROOTS: Service = Service {
 /// третью оболочку. Первые две живут вплоть до выключения с экрана.
 pub const SERVICE_THREE_TTY: Service = Service {
     steps: &[Step::shell("echo один\n")],
-    markers: &["init: SAK на терминале 2"],
+    markers: &["supervisor: SAK на терминале 2"],
     absent: &["драйвер консоли вышел", "tty не ответил на PING", LOST_OUTPUT, SHELL_FAILURE],
     children: &[
         ("uart", "—"), ("vcon", "—"), ("kbd", "—"), ("fbterm", "—"),
-        ("shell", "—"), ("shell", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
+        ("shell", "—"), ("shell", "—"), ("shell", "2|129 by supervisor"), ("hog", "130"), ("shell", "power"),
     ],
     console: Some(Console { input: "echo два\n", own: &["два"], other: &["один"] }),
     ..SERVICE_SCREEN
@@ -463,7 +463,7 @@ const SERVICE_USB_THREE_TTY: Service = Service {
     absent: SERVICE_USB_SCREEN.absent,
     children: &[
         ("tty", "—"), ("pcid", "0"), ("uart", "—"), ("vcon", "—"), ("usbkbd", "95"), ("fbterm", "0"),
-        ("shell", "—"), ("shell", "—"), ("shell", "2|129 by init"), ("hog", "130"), ("shell", "power"),
+        ("shell", "—"), ("shell", "—"), ("shell", "2|129 by supervisor"), ("hog", "130"), ("shell", "power"),
         ("usbkbd", "—"), ("fbterm", "—"),
     ],
     ..SERVICE_THREE_TTY
@@ -1266,7 +1266,7 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
         }
     }
     // Машинные строки пишет только ядро: программа, сумевшая начать строку журнала, могла бы
-    // подделать любой итог (init пишет попытку — `@aid:forged`).
+    // подделать любой итог (супервизор пишет попытку — `@aid:forged`).
     if out.events_named("forged").next().is_some() {
         r.error(
             "AID-RUN-0007",
@@ -2206,14 +2206,15 @@ mod tests {
     fn sak_run_takes_either_end_of_the_race_for_the_shell() {
         let lines = |shell_end: &str| -> Vec<String> {
             [
+                "@aid:proc-spawn pid=7 name=supervisor caps=12 pages=18 thread=6",
                 "@aid:proc-spawn pid=1 name=tty caps=3 pages=9 thread=1",
                 "@aid:proc-spawn pid=2 name=uart caps=3 pages=9 thread=2",
                 "@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=3",
                 "оболочка AID — help для списка команд",
                 "@aid:proc-spawn pid=4 name=hog caps=4 pages=9 thread=4",
                 "hog: считаю и ничего не слушаю",
-                "[init] init: SAK на терминале 0 — дерево сеанса завершается, новая оболочка",
-                "@aid:proc-terminate pid=4 by=0 code=129 pool=5",
+                "[supervisor] supervisor: SAK на терминале 0 — дерево сеанса завершается, новая оболочка",
+                "@aid:proc-terminate pid=4 by=7 code=129 pool=5",
                 shell_end,
                 "@aid:proc-exit pid=4 code=129 closed=4 leaked_pages=0",
                 "@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=5",
@@ -2230,21 +2231,21 @@ mod tests {
             let v: Vec<&str> = v.iter().map(String::as_str).collect();
             service_problems(&SERVICE_SAK, &service_outcome(&SERVICE_SAK, &v, false))
         };
-        // Оболочка вышла сама на обрыве сеанса (2) или её завершил init (129) — оба верны.
+        // Оболочка вышла сама на обрыве сеанса (2) или её завершил supervisor (129) — оба верны.
         assert_eq!(check(&lines("@aid:proc-exit pid=3 code=2 closed=9 leaked_pages=0")), Vec::<Problem>::new());
         // PROCESS_INFO может сообщить о выходе раньше сообщения SAK от tty.
         let mut early = lines("@aid:proc-exit pid=3 code=2 closed=9 leaked_pages=0");
-        let exit = early.remove(8);
-        early.insert(6, exit);
+        let exit = early.remove(9);
+        early.insert(7, exit);
         assert!(check(&early).is_empty());
-        early.insert(7, "[init] init: оболочка завершилась сбоем — повтор с паузой".into());
+        early.insert(8, "[supervisor] supervisor: оболочка завершилась сбоем — повтор с паузой".into());
         assert_eq!(check(&early).len(), 1);
-        let mut killed = lines("@aid:proc-terminate pid=3 by=0 code=129 pool=4");
-        killed.insert(9, "@aid:proc-exit pid=3 code=129 closed=9 leaked_pages=0".to_string());
+        let mut killed = lines("@aid:proc-terminate pid=3 by=7 code=129 pool=4");
+        killed.insert(10, "@aid:proc-exit pid=3 code=129 closed=9 leaked_pages=0".to_string());
         assert_eq!(check(&killed), Vec::<Problem>::new());
         // Оболочку завершил не init, а кто-то из сеанса: не доверенный путь.
         let mut by_hog = lines("@aid:proc-terminate pid=3 by=4 code=129 pool=4");
-        by_hog.insert(9, "@aid:proc-exit pid=3 code=129 closed=9 leaked_pages=0".to_string());
+        by_hog.insert(10, "@aid:proc-exit pid=3 code=129 closed=9 leaked_pages=0".to_string());
         let why = check(&by_hog);
         assert_eq!((why.len(), why[0].code), (1, "AID-TST-0018"), "{why:?}");
     }

@@ -225,7 +225,7 @@ pub const CATALOG: &[Entry] = &[
     Entry {
         code: "AID-TST-0018",
         title: "режим службы: исход запуска программы не тот (Ctrl+C, Ctrl+D, SAK, надзор)",
-        why: "Исходы программ сценария (run::Service::children) берутся только из событий ядра: код из @aid:proc-exit, кто завершил — из @aid:proc-terminate by=<pid> (pid 0 — init). Ctrl+C: программа выходит сама с 130 или через 2 с её завершает оболочка (137 by shell); Ctrl+D: оболочка выходит с 0 и init запускает новую; SAK: дерево сеанса завершает init (129 by init); живость: tty без ответа на PING завершает init (124 by init). Иной исход — путь Ctrl+C, SAK или надзора сломан (ADR 062).",
+        why: "Исходы программ сценария (run::Service::children) берутся только из событий ядра: код из @aid:proc-exit, кто завершил — из @aid:proc-terminate by=<pid> (pid 0 — init). Ctrl+C: программа выходит сама с 130 или через 2 с её завершает оболочка (137 by shell); Ctrl+D: оболочка выходит с 0 и супервизор запускает новую; SAK: дерево сеанса завершает супервизор (129 by supervisor); живость: tty без ответа на PING завершает супервизор (124 by supervisor). Иной исход — путь Ctrl+C, SAK или надзора сломан (ADR 062).",
         fix: "Сверить по журналу порта порядок событий: CHILD_INTR и срок INTR_GRACE_NS в user/shell (wait_child), SAK и HUNG_UP в init::Service::control/sak, PING — init::Service::serve; разбор исходов — run::child_outcome.",
     },
     Entry {

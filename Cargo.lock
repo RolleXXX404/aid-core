@@ -65,6 +65,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-devmgr"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+ "aid-virtio",
+]
+
+[[package]]
 name = "aid-diag"
 version = "0.1.0"
 dependencies = [
@@ -157,6 +166,7 @@ dependencies = [
  "aid-abi",
  "aid-diag",
  "aid-launch",
+ "aid-supervisor",
  "aid-sys",
  "aid-trace",
  "aid-usb",
@@ -277,6 +287,16 @@ version = "0.1.0"
 dependencies = [
  "aid-abi",
  "aid-mutfuzz",
+]
+
+[[package]]
+name = "aid-supervisor"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-devmgr",
+ "aid-sys",
+ "aid-usb",
 ]
 
 [[package]]
