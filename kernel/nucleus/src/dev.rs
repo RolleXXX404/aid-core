@@ -116,6 +116,8 @@ struct Claim {
     held: bool,
     /// Домен DMA устройства (номер), пока не разобран.
     dma: Option<u32>,
+    /// Разрешение на прямой DMA проверено при этом DEVICE_CLAIM.
+    trusted_dma: bool,
     /// Цель линии SPI. У MSI и MSI-X своей ссылкой владеет каждый LPI.
     target: Option<Target>,
     /// Общая ITT и векторы функции PCI с первой привязки прерывания.
@@ -142,6 +144,7 @@ static CLAIMS: [SpinLock<Claim>; MAX] = [const {
             irq_refs: 0,
             held: false,
             dma: None,
+            trusted_dma: false,
             target: None,
             msi: None,
             by: None,
@@ -597,6 +600,7 @@ pub fn claim(i: u32, trusted: bool, by: crate::process::Ident) -> Result<Option<
         }
     };
     c.dma = domain;
+    c.trusted_dma = trusted && sid.is_none() && master;
     c.by = Some(by);
     // При отказе домен и занятые номера остаются за взятием до release_dma.
     if !pci_enable(i, true, master) {
@@ -616,6 +620,7 @@ pub fn claim(i: u32, trusted: bool, by: crate::process::Ident) -> Result<Option<
 fn on_free(i: u32, c: &mut Claim) {
     if c.mmio_refs == 0 && c.irq_refs == 0 && c.dma.is_none() {
         c.by = None;
+        c.trusted_dma = false;
         // Выключить декодирование и DMA нужно и у функции, чей
         // DeviceID придётся удерживать из-за неподтверждённого снятия.
         c.held |= !pci_enable(i, false, false);

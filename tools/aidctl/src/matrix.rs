@@ -1133,6 +1133,7 @@ pub const CASES: &[Case] = &[
         append: "aid.kbd_test=no-smmu",
         expect: &[
             FB_ON, ("user", "text", "USB: отказ без домена SMMU проверен"), INIT_OK,
+            ("user", "text", "PCIe: без домена и права Dma привязка MSI отклонена"),
             CAPS_CLEAN, THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, MEMOBJS_CLEAN,
             DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, PORTS_CLEAN, OK,
         ],

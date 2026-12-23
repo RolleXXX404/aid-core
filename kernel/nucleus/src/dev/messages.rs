@@ -86,7 +86,8 @@ impl Group {
         let bell = its::doorbell().ok_or(Error::NotSupported)?;
         let address = match (c.dma, pci.stream) {
             (Some(d), _) => dma::msi_doorbell(d, bell)?,
-            (None, None) => bell,
+            (None, None) if c.trusted_dma => bell,
+            (None, None) => return Err(Error::AccessDenied),
             (None, Some(_)) => return Err(Error::BadState),
         };
         Ok(Self {

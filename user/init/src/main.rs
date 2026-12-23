@@ -8884,6 +8884,19 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
             match ids {
                 pci_bars::TESTDEV if has_arg("aid.pci_test=bars") => pci_bars::check(t, log, keep, off, m),
                 pci_bars::NEC_XHCI if has_arg("aid.kbd_test=1") => pci_bars::xhci(t, log, keep, off, m),
+                pci_bars::NEC_XHCI if has_arg("aid.kbd_test=no-smmu") => {
+                    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+                    let denied = dom == 0 && n != 0
+                        && failed_with(syscall(sys::IRQ_BIND, [irq, n, 1, 0]), Error::AccessDenied)
+                        && failed_with(syscall8(sys::IRQ_VECTOR_BIND, [irq, n, 2, 0, ANY_CORE, 0, 0, 0]), Error::AccessDenied)
+                        && matches!(syscall(sys::IRQ_VECTOR_INFO, [irq, 0, 0, 0]), [0, _, 0, 0])
+                        && command(rid) == memory;
+                    close(n);
+                    t.check("PCIe: без домена и права Dma прерывания запрещены", denied);
+                    if denied {
+                        write(log, "PCIe: без домена и права Dma привязка MSI отклонена");
+                    }
+                }
                 _ => {}
             }
         }
@@ -8901,6 +8914,13 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
         }
         let [st2, m2, irq2, _] = syscall(sys::DEVICE_CLAIM, [devs, i, dma, 0]);
         let trusted = st2 == 0 && command(rid) == memory | master;
+        if trusted && ids == pci_bars::NEC_XHCI && has_arg("aid.kbd_test=no-smmu") {
+            let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+            let bound = ok(syscall(sys::IRQ_BIND, [irq2, n, 1, 0]))
+                && matches!(syscall(sys::IRQ_VECTOR_INFO, [irq2, 0, 0, 0]), [0, _, cpu, _] if cpu != 0);
+            t.check("PCIe: при явном праве Dma привязка MSI доступна", bound);
+            close(n);
+        }
         if st2 == 0 {
             close(m2);
             close(irq2);
