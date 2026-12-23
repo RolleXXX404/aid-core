@@ -22,7 +22,7 @@ use store::PhysStore;
 
 use crate::arch::{self, MmuRegs};
 use crate::lock::SpinLock;
-use crate::racy::RacyCell;
+use crate::racy::{InitCell, RacyCell};
 use crate::{EarlyBoot, bootargs, kprintln};
 
 /// Состояние памяти ядра.
@@ -69,7 +69,7 @@ enum Phase {
     Sealed,
 }
 
-static MM: RacyCell<Option<MmState>> = RacyCell::new(None);
+static MM: InitCell<MmState> = InitCell::new();
 
 pub fn state() -> &'static MmState {
     try_state().expect("память ещё не настроена")
@@ -77,9 +77,7 @@ pub fn state() -> &'static MmState {
 
 /// Состояние памяти, если уже настроено (аварийная сводка — и до этого).
 pub fn try_state() -> Option<&'static MmState> {
-    // SAFETY: switch однократно устанавливает MM на BSP до запуска
-    // остальных ЦП-ядер. Затем доступны только общие ссылки и setup.lock().
-    unsafe { (*MM.get()).as_ref() }
+    MM.get()
 }
 
 impl MmState {
@@ -415,9 +413,28 @@ pub fn early_on(boot: &EarlyBoot) {
     };
 }
 
-/// Построить карту и таблицы, включить MMU и перейти в `cont` по VA. После `early_on` MMU уже
+/// Построить карту и таблицы, включить MMU и перейти в `kmain_va` по VA. После `early_on` MMU уже
 /// включён тождественной картой: таблицы строятся с кэшами, и остаётся подключить TTBR1.
-pub fn switch(boot: &EarlyBoot, cont: extern "C" fn(usize) -> !) -> ! {
+pub fn switch(boot: &EarlyBoot) -> ! {
+    // Только для передачи значения через смену стека BSP. До MMU
+    // память может быть Device, поэтому CAS InitCell здесь ещё нельзя.
+    static PENDING: RacyCell<Option<MmState>> = RacyCell::new(None);
+
+    // Отдельный кадр освобождается до продолжения загрузки.
+    #[inline(never)]
+    fn publish() {
+        // SAFETY: единственный вход отсюда — на BSP после установки
+        // TTBR1. Запись ниже закончена, ссылок на PENDING не выдавали.
+        let state = unsafe { (*PENDING.get()).take() }.expect("нет карты BSP");
+        assert!(MM.set(state).is_ok(), "повторная публикация карты BSP");
+    }
+
+    extern "C" fn enter_va(_: usize) -> ! {
+        publish();
+        crate::kmain_va()
+    }
+
+    let cont: extern "C" fn(usize) -> ! = enter_va;
     let granule = choose_granule(boot.system);
     let gsize = granule.size();
     let va_bits = granule.default_va_bits();
@@ -587,7 +604,7 @@ pub fn switch(boot: &EarlyBoot, cont: extern "C" fn(usize) -> !) -> ! {
     };
     // SAFETY: единственная запись до TTBR1; работает одно ЦП-ядро.
     unsafe {
-        *MM.get() = Some(MmState {
+        *PENDING.get() = Some(MmState {
             granule,
             va_bits,
             regs,

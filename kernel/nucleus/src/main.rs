@@ -301,7 +301,7 @@ fn kmain() -> ! {
         summary::stage("early-mmu");
         summary::print(state);
         summary::stage("summary");
-        mm::switch(state, kmain_va)
+        mm::switch(state)
     })
 }
 
@@ -364,7 +364,8 @@ fn publish_platform(mode: BootMode, dtb: usize, handoff: Option<(u64, u64)>) -> 
 }
 
 /// Ядро по виртуальным адресам (верхняя половина, TTBR1).
-extern "C" fn kmain_va(_arg: usize) -> ! {
+#[inline(never)]
+fn kmain_va() -> ! {
     let mm = mm::state();
     // Консоль — первой: UART больше не доступен по физическому адресу.
     console::init_pl011(mm.uart_va);

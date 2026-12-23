@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! На хосте собираем ту же ячейку, что публикует BootState после релокации.
+//! На хосте собираем ту же ячейку, что публикует MmState и BootState.
 //! Ранний RacyCell здесь не используется.
 #[allow(dead_code)]
 #[path = "../../../kernel/nucleus/src/racy.rs"]
