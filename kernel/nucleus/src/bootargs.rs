@@ -114,6 +114,8 @@ static SMP_DELAY: AtomicU32 = AtomicU32::new(0);
 /// столько (0 — не ждёт). Всё, на что опирается наблюдатель смерти процесса, сделано до этой
 /// точки — пауза растягивает окно, если порядок нарушат (проверка init `exit_release_test`).
 static EXIT_PAUSE_US: AtomicU32 = AtomicU32::new(0);
+#[cfg(debug_assertions)]
+static WAIT_HANDOFF: AtomicU32 = AtomicU32::new(0);
 /// `aid.pause=<с>`: пауза перед перезагрузкой или выключением (0 — без неё).
 static PAUSE_S: AtomicU32 = AtomicU32::new(0);
 /// `aid.qr=1`: в конце работы журнал — QR-кодами на экране (ADR 049).
@@ -221,6 +223,8 @@ pub fn parse(args: &str) {
                 Ok(i) => SMP_DELAY.store(i, Ordering::Relaxed),
                 Err(_) => kprintln!("Предупреждение: aid.smp_delay «{value}» — не номер ЦП-ядра"),
             },
+            #[cfg(debug_assertions)]
+            "aid.terminate_test" if value == "wait" => WAIT_HANDOFF.store(1, Ordering::Relaxed),
             "aid.exit_pause" if cfg!(debug_assertions) => match value.parse::<u32>() {
                 Ok(us) => EXIT_PAUSE_US.store(us.min(1_000_000), Ordering::Relaxed),
                 Err(_) => kprintln!("Предупреждение: aid.exit_pause «{value}» — не число микросекунд"),
@@ -307,6 +311,12 @@ pub fn spi_alias() -> Option<usize> {
 /// `aid.exit_pause=<мкс>` (отладочное ядро): пауза разбора процесса после `publish_dead`.
 pub fn exit_pause_us() -> u32 {
     EXIT_PAUSE_US.load(Ordering::Relaxed)
+}
+
+/// Заказать один возврат токена с другого ЦП (только стенд).
+#[cfg(debug_assertions)]
+pub fn take_wait_handoff() -> bool {
+    WAIT_HANDOFF.load(Ordering::Relaxed) != 0 && WAIT_HANDOFF.swap(0, Ordering::Relaxed) != 0
 }
 
 /// `aid.smp_delay=<i>` (отладочное ядро): ЦП-ядро, которому опоздать со входом.

@@ -89,6 +89,10 @@ pub struct Tcb {
     /// потока один, корень и ASID процесса не меняются. Её сверяет вход в поток.
     pub ttbr0: AtomicU64,
     refs: AtomicU32,
+    /// Доступ удалённых ЦП к кадру от попытки CAS до возврата
+    /// Claimed или Readied. Пока есть участники, поток не отдаёт
+    /// собственную ссылку, в том числе после перехода в Dead.
+    pub claims: aid_sync::claims::Claims,
     pub exit_code: AtomicI64,
     /// Процессорное время, нс.
     pub cpu_ns: AtomicU64,
@@ -162,6 +166,7 @@ impl Tcb {
             process: AtomicU32::new(0),
             ttbr0: AtomicU64::new(0),
             refs: AtomicU32::new(0),
+            claims: aid_sync::claims::Claims::closed(),
             exit_code: AtomicI64::new(0),
             cpu_ns: AtomicU64::new(0),
             sc: AtomicU32::new(u32::MAX),
@@ -390,28 +395,24 @@ pub fn release(id: u32) {
 /// себя. Домашнее ЦП-ядро занимает первый из одновременных запусков, остальным — `false`.
 pub fn mark_started(id: u32, home: usize, kstack: u64) -> bool {
     let t = tcb(id);
-    if t.home
-        .compare_exchange(u32::MAX, home as u32, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
+    if t.state() != State::New
+        || t.home
+            .compare_exchange(u32::MAX, home as u32, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
     {
         return false;
     }
     // SAFETY: поток ещё не запущен, и запускает его только занявший `home`: других
     // писателей нет, а читать поле (vectors.S) начнут после постановки в очередь.
     unsafe { *t.kstack.get() = kstack };
-    let ok = t
-        .state
-        .compare_exchange(
-            State::New as u32,
-            State::Runnable as u32,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        )
-        .is_ok();
-    if ok {
-        t.refs.fetch_add(1, Ordering::Relaxed);
-    }
-    ok
+    // После CAS home у New единственный запускающий. До Runnable
+    // никто не может снять поток, а вызывающий держит ссылку на слот.
+    // Ссылка исполнения и учёт ожиданий должны появиться раньше, чем
+    // с другого ЦП станет виден Runnable (в том числе для снятия).
+    t.refs.fetch_add(1, Ordering::Relaxed);
+    t.claims.open();
+    t.state.store(State::Runnable as u32, Ordering::Release);
+    true
 }
 
 /// Цель события о завершении потока `id` (`None` — снять); прежняя — в ответе (её

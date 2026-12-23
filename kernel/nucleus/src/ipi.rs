@@ -42,6 +42,9 @@ const RING_WORDS: usize = MAX_RINGS.div_ceil(64);
 struct Pending {
     wake: [AtomicU64; WORDS],
     kill: [AtomicU64; WORDS],
+    finish: [AtomicU64; WORDS],
+    #[cfg(debug_assertions)]
+    return_wait: [AtomicU64; 1],
     update: [AtomicU64; WORDS],
     sweep: [AtomicU64; TIMER_WORDS],
     ring_sweep: [AtomicU64; RING_WORDS],
@@ -57,6 +60,9 @@ impl Pending {
         Pending {
             wake: [const { AtomicU64::new(0) }; WORDS],
             kill: [const { AtomicU64::new(0) }; WORDS],
+            finish: [const { AtomicU64::new(0) }; WORDS],
+            #[cfg(debug_assertions)]
+            return_wait: [const { AtomicU64::new(0) }; 1],
             update: [const { AtomicU64::new(0) }; WORDS],
             sweep: [const { AtomicU64::new(0) }; TIMER_WORDS],
             ring_sweep: [const { AtomicU64::new(0) }; RING_WORDS],
@@ -97,6 +103,11 @@ pub enum Work {
     Calibrate,
     /// Самопроверка `diagbusy`: взять блокировку кадров и не отпускать (номер — 0).
     Hold,
+    /// Последний участник работы с кадром ушёл. Закончить разбор потока.
+    Finish,
+    /// Стенд: вернуть токен, пока домашний ЦП уже снял поток.
+    #[cfg(debug_assertions)]
+    ReturnWait,
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static PONGS: AtomicU64 = AtomicU64::new(0);
@@ -156,6 +167,9 @@ pub fn post(to: usize, work: Work, id: u32) {
     let set: &[AtomicU64] = match work {
         Work::Wake => &p.wake,
         Work::Kill => &p.kill,
+        Work::Finish => &p.finish,
+        #[cfg(debug_assertions)]
+        Work::ReturnWait => &p.return_wait,
         Work::Update => &p.update,
         Work::Sweep => &p.sweep,
         Work::RingSweep => &p.ring_sweep,
@@ -220,6 +234,9 @@ fn on_doorbell(_intid: u32) {
     let p = &PENDING[me];
     // Сначала снятие: снятый поток будить незачем.
     drain(&p.kill, sched::kill_requested);
+    #[cfg(debug_assertions)]
+    drain(&p.return_wait, sched::return_wait);
+    drain(&p.finish, sched::finish_thread);
     drain(&p.wake, sched::enqueue_local);
     drain(&p.update, sched::update_local);
     drain(&p.sweep, ktimer::sweep);

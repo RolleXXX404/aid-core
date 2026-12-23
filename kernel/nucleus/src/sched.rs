@@ -508,15 +508,31 @@ fn retire(cs: &mut CoreSched, id: u32, code: i64, now: u64) -> bool {
     true
 }
 
-/// Разобрать снятый поток: клиенту, ждущему его ответа, — `PEER_CLOSED`; отпустить
-/// ссылку потока на себя и сообщить процессу.
-fn finish_thread(id: u32, code: i64) {
+/// Новых обращений к кадру больше нет. Если другой ЦП уже
+/// забрал ожидание, он пришлёт Finish после своего последнего доступа.
+/// Пока разбор отложен, живы и собственная ссылка, и учёт в процессе.
+fn after_retire(id: u32) {
+    if thread::get(id)
+        .expect("снят несуществующий поток")
+        .claims
+        .close()
+    {
+        finish_thread(id);
+    }
+}
+
+/// Единственный завершающий путь, всегда на домашнем ЦП без блокировок.
+/// К этому моменту все Claimed и Readied отданы.
+pub fn finish_thread(id: u32) {
+    let t = thread::get(id).expect("завершение несуществующего потока");
+    assert!(homed_here(id) && t.state() == State::Dead);
+    let code = t.exit_code.load(Ordering::Acquire);
     ipc::server_died(id);
     crate::excmsg::forget_thread(id);
     thread::exited(id, code);
-    let pid = thread::get(id).map_or(0, |t| t.process.load(Ordering::Relaxed));
+    let pid = t.process.load(Ordering::Relaxed);
     // Время ЦП ушедшего потока — процессу (слот потока скоро достанется другому).
-    process::add_cpu(pid, thread::get(id).map_or(0, |t| t.cpu_ns.load(Ordering::Relaxed)));
+    process::add_cpu(pid, t.cpu_ns.load(Ordering::Relaxed));
     thread::release(id);
     process::thread_exited(pid, code);
 }
@@ -529,7 +545,7 @@ pub fn exit_current(code: i64) {
         retire(cs, id, code, now).then_some(id)
     });
     if let Some(id) = retired {
-        finish_thread(id, code);
+        after_retire(id);
     }
 }
 
@@ -562,11 +578,42 @@ fn kill_local(id: u32) {
     // После снятия ожидания этот токен больше не нужен. При успехе
     // retire собственная ссылка потока жива вплоть до finish_thread.
     if let Some(c) = claimed {
+        #[cfg(debug_assertions)]
+        if retired && crate::bootargs::take_wait_handoff()
+            && let Some(other) = (0..smp::table().count).find(|&i| {
+                Some(i) != percore::current_index()
+                    && percore::get(i).is_some_and(|p| p.online.load(Ordering::Acquire) != 0)
+                    && percore::data_of(i).is_some()
+            })
+        {
+            // Реальный токен сохраняется до закрытия входа. Прямой
+            // вызов finish_thread здесь был бы преждевременным.
+            after_retire(id);
+            *REMOTE_WAIT.lock() = Some(c);
+            ipi::post(other, Work::ReturnWait, 0);
+            return;
+        }
         wait::abandon(c);
     }
     if retired {
-        finish_thread(id, KILLED);
+        after_retire(id);
     }
+}
+
+#[cfg(debug_assertions)]
+static REMOTE_WAIT: crate::lock::SpinLock<Option<wait::Claimed>> = crate::lock::SpinLock::new(None);
+
+/// Стенд: после возврата последнего токена Finish должен исполниться
+/// на домашнем ЦП, а не в контексте этого обработчика.
+#[cfg(debug_assertions)]
+pub fn return_wait(_: u32) {
+    let c = REMOTE_WAIT.lock().take().expect("нет переданного ожидания");
+    let id = c.tid();
+    let owner = thread::get(id).and_then(|t| t.home()).expect("нет владельца");
+    let peer = percore::current_index().expect("не задан номер ЦП");
+    assert_ne!(peer, owner);
+    crate::kprintln!("@aid:wait-handoff remote=1 thread={id} owner={owner} peer={peer}");
+    wait::abandon(c);
 }
 
 /// Текущий поток ушёл в ожидание (вид уже записан под блокировкой объекта): снять его
@@ -650,7 +697,10 @@ pub fn start(id: u32) -> bool {
         .filter(|&c| percore::get(c).is_some_and(|core| core.online.load(Ordering::Acquire) != 0))
         .filter(|&c| percore::data_of(c).is_some())
         .unwrap_or_else(place);
-    let Some((_, kstack)) = percore::get(home).and_then(|c| c.stack()) else {
+    let Some(core) = percore::get(home) else {
+        return false;
+    };
+    let Some((_, kstack)) = core.stack() else {
         return false;
     };
     // Сначала учёт в процессе, потом исполняемость: снятие процесса (перебор потоков) и
@@ -658,12 +708,12 @@ pub fn start(id: u32) -> bool {
     if !process::add_thread(pid) {
         return false;
     }
+    // Снятие может начаться сразу после публикации Runnable.
+    core.load.fetch_add(1, Ordering::Relaxed);
     if !thread::mark_started(id, home, kstack as u64) {
+        core.load.fetch_sub(1, Ordering::Relaxed);
         process::drop_thread(pid);
         return false;
-    }
-    if let Some(core) = percore::get(home) {
-        core.load.fetch_add(1, Ordering::Relaxed);
     }
     wake(id);
     // Процесс начали снимать, пока поток запускался: перебор его мог не застать. Проверка —

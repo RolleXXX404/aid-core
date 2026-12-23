@@ -245,6 +245,7 @@ pub const CASES: &[Case] = &[
         debug_only: true,
         append: "aid.terminate_test=wait aid.exit_pause=20000",
         expect: &[
+            ("wait-handoff", "remote", "1"),
             ("@terminate-reuse", "blocked", "4"), ("@terminate-reuse", "used", "0"),
             INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN,
             MEMOBJS_CLEAN, POOLS_LIVE, OK,

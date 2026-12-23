@@ -4,9 +4,10 @@
 //!
 //! Разбудить ждущий поток вправе ровно один: тот, кто первым сменит вид ожидания на
 //! `CLAIMED` (CAS), — отправитель, сервер с ответом, таймаут или снятие потока. Победитель
-//! держит ссылку на поток и владеет его кадром (кладёт туда результат вызова), пока не
+//! владеет его кадром (кладёт туда результат вызова), пока не
 //! вернёт поток домашнему ЦП-ядру (`finish`). Поток, снятый тем временем (`Dead`),
-//! не будится.
+//! не будится. Учёт участника начинается до CAS. Поток сохраняет собственную
+//! ссылку и учёт в процессе до ухода последнего участника.
 //!
 //! Слово `Tcb::block` — `номер ожидания << 32 | вид`. Номер растёт с каждым ожиданием
 //! слота и не сбрасывается при его повторном занятии, поэтому ссылка на ожидание извне
@@ -172,7 +173,7 @@ impl Readied {
     pub fn release(self) {
         let id = self.0;
         core::mem::forget(self);
-        thread::release(id);
+        release_claim(id);
     }
 }
 
@@ -202,12 +203,36 @@ impl Drop for LocalClaim {
     }
 }
 
+/// Сначала защитить срок жизни слота, потом менять вид ожидания.
+/// Наоборот нельзя: между успешным CAS и взятием ссылки домашний ЦП
+/// мог успеть завершить поток, освободить слот и отдать его другому.
+#[inline]
+fn take(id: u32, action: impl FnOnce(&thread::Tcb) -> Option<u32>) -> Option<(Claimed, u32)> {
+    let t = thread::get(id)?;
+    if !t.claims.enter() {
+        return None;
+    }
+    if let Some(kind) = action(t) {
+        return Some((Claimed(id), kind));
+    }
+    release_claim(id);
+    None
+}
+
+#[inline]
+fn release_claim(id: u32) {
+    let t = thread::get(id).expect("неверный номер забранного потока");
+    if t.claims.leave() {
+        // Участник может находиться под блокировкой объекта. Разбор
+        // оставляем домашнему ЦП. До обработки Finish слот занят.
+        let home = t.home().expect("у забранного потока нет домашнего ЦП");
+        crate::ipi::post(home, crate::ipi::Work::Finish, id);
+    }
+}
+
 /// Забрать поток, ждущий вида `kind`.
 pub fn claim(id: u32, kind: u32) -> Option<Claimed> {
-    let t = thread::get(id)?;
-    swap_kind(t, |k| k == kind, CLAIMED)?;
-    thread::retain(id);
-    Some(Claimed(id))
+    take(id, |t| swap_kind(t, |k| k == kind, CLAIMED)).map(|(claim, _)| claim)
 }
 
 /// Забрать поток, только если он всё в том же ожидании `link` вида `kind`.
@@ -215,18 +240,19 @@ pub fn claim_link(link: Link, kind: u32) -> Option<Claimed> {
     if link.is_none() {
         return None;
     }
-    let t = thread::get(link.tid())?;
     let seq = u64::from(link.seq()) << 32;
-    t.block
-        .compare_exchange(
-            seq | u64::from(kind),
-            seq | u64::from(CLAIMED),
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        )
-        .ok()?;
-    thread::retain(link.tid());
-    Some(Claimed(link.tid()))
+    take(link.tid(), |t| {
+        t.block
+            .compare_exchange(
+                seq | u64::from(kind),
+                seq | u64::from(CLAIMED),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| kind)
+    })
+    .map(|(claim, _)| claim)
 }
 
 /// Забрать поток, ждущий вида `kind`, не беря ссылку на него: только поток, чьё
@@ -270,10 +296,7 @@ pub fn is_waiting(link: Link, kind: u32) -> bool {
 
 /// Забрать поток при любом виде ожидания (снятие потока); вид — если забрали.
 pub fn claim_any(id: u32) -> Option<(Claimed, u32)> {
-    let t = thread::get(id)?;
-    let kind = swap_kind(t, |k| k != NONE && k != CLAIMED, CLAIMED)?;
-    thread::retain(id);
-    Some((Claimed(id), kind))
+    take(id, |t| swap_kind(t, |k| k != NONE && k != CLAIMED, CLAIMED))
 }
 
 /// Сменить вид ожидания забранного потока (вызов дождался получателя — теперь ждёт
@@ -285,7 +308,7 @@ pub fn rewait(c: Claimed, kind: u32) {
         t.block
             .store((v & !KIND) | u64::from(kind), Ordering::Release);
     }
-    thread::release(id);
+    release_claim(id);
 }
 
 /// Забранный поток снова готов (результат уже в его кадре) — на его ЦП-ядро.
@@ -336,7 +359,7 @@ pub fn ready_local(c: LocalClaim) -> u32 {
 
 /// Отпустить забранный поток, ничего с ним не делая (его снимают).
 pub fn abandon(c: Claimed) {
-    thread::release(c.spend());
+    release_claim(c.spend());
 }
 
 /// Отменить ожидание, подготовленное текущим потоком `me` (`prepare`), — оно не
