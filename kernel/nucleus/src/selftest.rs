@@ -488,6 +488,12 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
 fn smmu_fault_paths(sid: u32) -> Result<(), &'static str> {
     use smmu::{Domain, attach, detach, inject_failures};
     let fresh = || Domain::new().map_err(|_| "домен SMMU не создан");
+    // У потока за концом таблицы нет STE. Домен должен остаться свободным.
+    let mut d = fresh()?;
+    let rejected = attach(1 << 16, &mut d) == Err(aid_abi::Error::OutOfRange);
+    if !rejected || d.attached() != 0 || d.destroy().is_err() {
+        return Err("недопустимый StreamID удержал домен");
+    }
     // Поток уже в «abort» (V = 1): у привязки четыре подачи — снять, сбросить, записать,
     // сбросить.
     for skip in 0..4 {

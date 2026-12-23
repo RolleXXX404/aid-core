@@ -488,7 +488,7 @@ pub fn claim(i: u32, trusted: bool, by: crate::process::Ident) -> Result<Option<
     let incoherent = !coherent(&e);
     let (sid, master) = match e.pci.map(|p| p.stream) {
         Some(Some(_)) if incoherent => return Err(Error::NotSupported),
-        Some(Some((owner, sid))) if Some(owner) == smmu::phandle() => (Some(sid), true),
+        Some(Some((owner, sid))) if smmu::supports(owner, sid) => (Some(sid), true),
         Some(Some(_)) => return Err(Error::NotSupported),
         Some(None) if trusted && incoherent => return Err(Error::NotSupported),
         Some(None) => (None, trusted),

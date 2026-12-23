@@ -689,6 +689,7 @@ pub const CASES: &[Case] = &[
             ),
             SMMU_TEST,
             ("smmu", "two_level", "1"),
+            ("smmu", "sid_bits", "16"),
             DMA_TESTED,
             MMU_ON,
             EARLY_MMU,

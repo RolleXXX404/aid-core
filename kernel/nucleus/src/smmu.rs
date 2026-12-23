@@ -100,10 +100,8 @@ const CD_TTB0: u64 = 0x000f_ffff_ffff_fff0;
 
 /// Двухуровневая таблица: в таблице второго уровня 2^8 STE (16 КиБ).
 const SPLIT: u32 = 8;
-/// Записей первого уровня не больше 2^6: StreamID до 2^14 (шины PCI 0–63 при RID =
-/// StreamID); поток за пределом SMMU отвергает. Больше — место в `State` (и его копии на
-/// стеке в отладочной сборке).
-const L1_LOG2_MAX: u32 = 6;
+/// При RID = StreamID для всех 256 шин PCIe нужны 16 бит.
+const L1_LOG2_MAX: u32 = 16 - SPLIT;
 const L1_MAX: usize = 1 << L1_LOG2_MAX;
 /// Линейная таблица — не больше 2^10 STE (64 КиБ).
 const LINEAR_LOG2_MAX: u32 = 10;
@@ -146,8 +144,6 @@ impl Queue {
 struct Strtab {
     /// Линейная таблица STE или первый уровень двухуровневой.
     base: Block,
-    /// Таблицы второго уровня; у линейной — пусто.
-    l2: [Option<Block>; L1_MAX],
     two_level: bool,
 }
 
@@ -167,7 +163,22 @@ struct State {
     overflows: u32,
 }
 
-static SMMU: SpinLock<Option<State>> = SpinLock::ranked(crate::lock::rank::SMMU, None);
+/// Массив владельцев таблиц второго уровня сразу живёт в статической
+/// памяти. Конструирование State на загрузочном стеке его не копирует.
+type L2Tables = [Option<Block>; L1_MAX];
+
+struct Controller {
+    state: Option<State>,
+    l2: L2Tables,
+}
+
+static SMMU: SpinLock<Controller> = SpinLock::ranked(
+    crate::lock::rank::SMMU,
+    Controller {
+        state: None,
+        l2: [const { None }; L1_MAX],
+    },
+);
 
 /// Сведения о запущенной SMMU.
 #[derive(Clone, Copy, Debug)]
@@ -283,7 +294,6 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
     };
     let strtab = Strtab {
         base: Block::for_bytes(bytes).ok_or("нет памяти под SMMU")?,
-        l2: [const { None }; L1_MAX],
         two_level,
     };
     regs.write64(STRTAB_BASE, BASE_ALLOC | (strtab.base.pa() & STE_S1CTXPTR));
@@ -362,7 +372,7 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
         oas_bits,
         stage2: idr0 & 1 != 0,
     };
-    *SMMU.lock() = Some(s);
+    SMMU.lock().state = Some(s);
     Ok(Some(info))
 }
 
@@ -451,7 +461,7 @@ impl State {
     }
 
     /// Блок и номер первого слова STE потока `sid`; таблица второго уровня заводится здесь.
-    fn ste(&mut self, sid: u32) -> Result<(&mut Block, usize), Error> {
+    fn ste<'a>(&'a mut self, tables: &'a mut L2Tables, sid: u32) -> Result<(&'a mut Block, usize), Error> {
         if sid >> self.sid_bits != 0 {
             return Err(Error::OutOfRange);
         }
@@ -460,7 +470,7 @@ impl State {
             return Ok((&mut t.base, sid as usize * STE_WORDS));
         }
         let j = (sid >> SPLIT) as usize;
-        let slot = t.l2.get_mut(j).ok_or(Error::OutOfRange)?;
+        let slot = tables.get_mut(j).ok_or(Error::OutOfRange)?;
         if slot.is_none() {
             let l2 = Block::for_bytes((1 << SPLIT) * STE_WORDS * 8).ok_or(Error::NoMemory)?;
             // Таблица нулевая — все её STE недействительны (поток отвергается).
@@ -477,8 +487,8 @@ impl State {
 
     /// Записать STE потока `sid`: сперва снять (V = 0) и сбросить кэш, затем слова 1–7 и
     /// последним — слово 0. После — сброс кэшей конфигурации и ожидание.
-    fn write_ste(&mut self, sid: u32, words: [u64; STE_WORDS]) -> Result<(), Error> {
-        let (b, at) = self.ste(sid)?;
+    fn write_ste(&mut self, tables: &mut L2Tables, sid: u32, words: [u64; STE_WORDS]) -> Result<(), Error> {
+        let (b, at) = self.ste(tables, sid)?;
         let live = b.read(at) & STE_V != 0;
         if live {
             b.write(at, 0);
@@ -489,7 +499,7 @@ impl State {
                 .map_err(hw)?;
             self.sync().map_err(hw)?;
         }
-        let (b, at) = self.ste(sid)?;
+        let (b, at) = self.ste(tables, sid)?;
         for (i, &w) in words.iter().enumerate().skip(1) {
             b.write(at + i, w);
         }
@@ -512,15 +522,27 @@ impl State {
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
-    match SMMU.lock().as_mut() {
+    match SMMU.lock().state.as_mut() {
         Some(s) => f(s),
         None => Err(Error::NotSupported),
     }
 }
 
+fn write_ste(sid: u32, words: [u64; STE_WORDS]) -> Result<(), Error> {
+    let mut guard = SMMU.lock();
+    let Controller { state, l2 } = &mut *guard;
+    state.as_mut().ok_or(Error::NotSupported)?.write_ste(l2, sid, words)
+}
+
+/// Проверяем до выделения домена. При неподдержанном SID даже запись
+/// ABORT невозможна, поэтому начинать привязку такого потока нельзя.
+pub fn supports(owner: u32, sid: u32) -> bool {
+    SMMU.lock().state.as_ref().is_some_and(|s| s.phandle == owner && sid >> s.sid_bits == 0)
+}
+
 /// `phandle` запущенной SMMU (для `iommu-map`).
 pub fn phandle() -> Option<u32> {
-    SMMU.lock().as_ref().map(|s| s.phandle)
+    SMMU.lock().state.as_ref().map(|s| s.phandle)
 }
 
 /// ASID занят (домен жив или удержан после неподтверждённого разбора).
@@ -537,7 +559,7 @@ pub fn asids_in_use() -> usize {
 
 /// Событий, потерянных при переполнении очереди (сколько раз она переполнялась).
 pub fn overflows() -> u32 {
-    SMMU.lock().as_ref().map_or(0, |s| s.overflows)
+    SMMU.lock().state.as_ref().map_or(0, |s| s.overflows)
 }
 
 /// Домен трансляции: своё пространство IOVA (таблицы страниц этапа 1) и ASID. Кадры,
@@ -725,6 +747,9 @@ impl Domain {
 /// При отказе поток возвращается в «abort»; не подтвердилось и это — домен остаётся
 /// привязанным (`attached`), и разобрать его нельзя.
 pub fn attach(sid: u32, d: &mut Domain) -> Result<(), Error> {
+    if !with(|s| Ok(sid >> s.sid_bits == 0))? {
+        return Err(Error::OutOfRange);
+    }
     let words = [
         STE_V | STE_CFG_S1 | (d.cd.pa() & STE_S1CTXPTR),
         STE1_S1_WB_ISH,
@@ -736,10 +761,10 @@ pub fn attach(sid: u32, d: &mut Domain) -> Result<(), Error> {
         0,
     ];
     d.attached += 1;
-    let Err(e) = with(|s| s.write_ste(sid, words)) else {
+    let Err(e) = write_ste(sid, words) else {
         return Ok(());
     };
-    if with(|s| s.write_ste(sid, ABORT)).is_ok() {
+    if write_ste(sid, ABORT).is_ok() {
         d.attached -= 1;
     } else {
         kprintln!("SMMU: поток {sid} не вернулся в abort — домен удержан");
@@ -752,7 +777,7 @@ const ABORT: [u64; STE_WORDS] = [STE_V | STE_CFG_ABORT, 0, 0, 0, 0, 0, 0, 0];
 
 /// Отвязать поток `sid` от домена `d`: дальше его транзакции отвергаются.
 pub fn detach(sid: u32, d: &mut Domain) -> Result<(), Error> {
-    with(|s| s.write_ste(sid, ABORT))?;
+    write_ste(sid, ABORT)?;
     d.attached = d.attached.saturating_sub(1);
     Ok(())
 }
@@ -844,7 +869,7 @@ fn on_eventq(_: u32) {
 
 fn on_gerror(_: u32) {
     let mut g = SMMU.lock();
-    let Some(s) = g.as_mut() else {
+    let Some(s) = g.state.as_mut() else {
         return;
     };
     let active = s.regs.read32(GERROR) ^ s.regs.read32(GERRORN);
@@ -859,7 +884,7 @@ fn on_gerror(_: u32) {
 /// Забрать накопленные события; сколько забрано.
 fn take_events(mut f: impl FnMut(Event)) -> usize {
     let mut g = SMMU.lock();
-    let Some(s) = g.as_mut() else {
+    let Some(s) = g.state.as_mut() else {
         return 0;
     };
     let prod = s.regs.read32(EVTQ_PROD);
