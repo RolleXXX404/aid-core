@@ -18,6 +18,7 @@ use aid_supervisor::{driver::*, runtime::*, tty::*};
 
 mod block;
 mod bootstrap;
+mod dma_watch;
 mod files;
 mod framebuffer;
 mod gpu;
@@ -8584,6 +8585,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
     let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
     let tm = new_handle(syscall(sys::TIMER_CREATE, [n, WATCHDOG_BIT, 0, 0]));
     let fault_bound = ok(syscall(sys::DMA_BIND, [dom, n, FAULT_BIT, 0]));
+    let mut observer = dma_watch::Observer::bind(t,dom);
     mmio_put(m, 0x04, 4, 0x1234_5678);
     let alive = mmio_read(m, 0x04) == u64::from(!0x1234_5678u32);
     let map = |obj: u64, iova: u64, prot: u64| {
@@ -8620,6 +8622,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
         "отказ домена приходит в привязанное уведомление (DMA_BIND)",
         fault_bound && woke,
     );
+    observer.first(t, IOVA_BAD);
     // MSI через ITS: устройство за SMMU пишет звонок через окно в своём домене.
     let msi = through && ok(syscall(sys::IRQ_BIND, [irq, n, IRQ_BIT, 0]));
     mmio_put(m, 0x60, 4, 1);
@@ -8651,6 +8654,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
             && maps2 == 0
             && (32..40).all(|i| peek(va, i) == 0),
     );
+    observer.second(t, IOVA);
     // Те же источники — в порт (PORT_BIND заменяет уведомления): прерывание edu и отказ
     // трансляции на неотображённом IOVA — пакетами с ключами.
     let p = new_handle(call1(sys::PORT_CREATE, 0));
@@ -8677,6 +8681,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
             && fault_pkt.2 == port::DMA_FAULT
             && u64::from(fault_pkt.4) & !0xfff == IOVA_BAD,
     );
+    observer.retire(t);
     close(p);
     // Ошибки: выравнивание, права объекта (запись устройством — только с WRITE, закрепление —
     // только с MANAGE, AUD-07), пересечение, границы IOVA, снятие неотображённого.
@@ -8745,6 +8750,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
     close(dom);
     let [st, m2, irq2, dom2] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
     let again = st == 0 && dom2 != 0;
+    if again { observer.reused(t,clock,m2,dom2,IOVA_BAD); }
     if st == 0 {
         for h in [dom2, m2, irq2] {
             close(h);
@@ -8755,6 +8761,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
         busy && again,
     );
     if t.failed == failed {
+        write(log, "@dma-watch targets=2 rebound=1 fresh=1");
         write(
             log,
             "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI через ITS и снятие проверены",
@@ -10340,6 +10347,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::IRQ_VECTORS != 0
             && feats & features::PCI_TREE != 0
             && feats & features::IRQ_DELIVERIES != 0
+            && feats & features::DMA_WATCH != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0

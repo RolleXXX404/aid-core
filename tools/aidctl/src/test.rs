@@ -467,6 +467,13 @@ fn check_services(name: &str, events: &[qemu::Event]) -> Result<(), &'static str
     {
         return Err("надзор: при потере devmgr должен смениться только менеджер");
     }
+    if name == "service-vcon-reset"
+        && (count("tty") != 1 || count("vcon") != 2 || count("uart") != 1
+            || reports("supervisor", "@driver-stop reason=reset-failed") != 1
+            || reports("init", "@init-queue reset=1 previous=returned") != 1)
+    {
+        return Err("надзор: сбросить очередь и сменить только vcon");
+    }
     if supervisor_restarts != 0
         && (count("tty") != 2
             || count("vcon") != 2

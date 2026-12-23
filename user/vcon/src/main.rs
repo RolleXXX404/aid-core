@@ -601,13 +601,13 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         // Команды — после данных клиента: всё, что клиент успел отдать, уйдёт в устройство
         // раньше, чем команда (например, проверочная точка останова) изменит состояние.
         if bits & CONTROL_BIT != 0 {
-            control(&mut d, ctl, log);
+            control(&mut d, n, ctl, log);
         }
     }
 }
 
-/// Команды init по управляющему каналу.
-fn control(d: &mut Dev, ctl: u64, log: u64) {
+/// Команды супервизора по управляющему каналу.
+fn control(d: &mut Dev, n: u64, ctl: u64, log: u64) {
     let mut buf = [0u8; 16];
     let mut none = [0u32; 1];
     loop {
@@ -629,6 +629,9 @@ fn control(d: &mut Dev, ctl: u64, log: u64) {
         }
         match &buf[..r[1] as usize] {
             b"rx-on" => rx_on(d),
+            // В отладочном сценарии очереди уже выставлены. Сброс
+            // здесь не подтверждаем, его выполнит следующая выдача.
+            b"reset-stall" if cfg!(debug_assertions) => park(n, ctl, log),
             b"fault-test" => {
                 write(
                     log,

@@ -47,6 +47,9 @@ pub enum Fault {
     Completion(u8),
     Descriptor,
     PeerClosed,
+    Dma,
+    #[cfg(debug_assertions)]
+    CheckDma,
     System,
 }
 
@@ -543,6 +546,31 @@ impl Controller {
         self.request(bus, [0x21, 10, 0, 0, k.interface, 0, 0, 0], &mut [])?;
         self.dci = k.dci;
         Ok(k)
+    }
+
+    /// На проверочном стенде после снятия окна отправить No Op
+    /// Command. Адрес командного кольца и его границы остаются прежними.
+    /// На завершение через снятое кольцо событий полагаться нельзя.
+    #[cfg(debug_assertions)]
+    pub fn check_dma(&mut self, bus: &mut impl Bus) -> Result<()> {
+        self.command.push(
+            bus,
+            Trb {
+                ptr: 0,
+                status: 0,
+                flags: 23 << 10,
+            },
+        );
+        bus.fence();
+        bus.write(self.regs.db, 0)?;
+        let deadline = bus.now()?.saturating_add(TIMEOUT);
+        loop {
+            let left = deadline.saturating_sub(bus.now()?);
+            if left == 0 {
+                return Err(Fault::Timeout);
+            }
+            bus.wait(left)?;
+        }
     }
 
     pub fn report(&mut self, bus: &mut impl Bus) -> Result<[u8; 8]> {

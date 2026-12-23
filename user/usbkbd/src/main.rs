@@ -16,9 +16,14 @@ use core::arch::asm;
 const IRQ: u64 = 1;
 const CLIENT: u64 = 2;
 const CONTROL: u64 = 3;
+const DMA: u64 = 4;
 const _: () = assert!(vm::ALIGN as usize == xhci::SIZE);
 
 struct Host {
+    #[cfg(debug_assertions)]
+    control: u64,
+    #[cfg(debug_assertions)]
+    domain: u64,
     mmio: u64,
     irq: u64,
     clock: u64,
@@ -121,13 +126,42 @@ impl Bus for Host {
         if !ok(r) {
             return Err(Fault::System);
         }
+        if r[1] == DMA && port::signals(r[2]) & port::DMA_FAULT != 0 {
+            return Err(Fault::Dma);
+        }
+        #[cfg(debug_assertions)]
+        if r[1] == CONTROL && port::signals(r[2]) & port::READABLE != 0 {
+            let mut command = [0; 16];
+            let read = syscall8(
+                sys::CHANNEL_READ,
+                [
+                    self.control,
+                    command.as_mut_ptr() as u64,
+                    command.len() as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            if matches!(read, [0, 9, 0, _])
+                && &command[..9] == b"check-dma"
+                && matches!(call1(sys::DMA_INFO, self.domain), [0, _, _, 0])
+            {
+                return Err(Fault::CheckDma);
+            }
+            return Err(Fault::System);
+        }
         if r[1] == IRQ {
             // До первого пакета прерывания контроллер мог закончить
             // инициализацию опросом. Сверяем уже доставленное событие.
             if let Some(log) = self.irq_log.take() {
                 let route = aid_sys::ipc_raw(sys::IRQ_VECTOR_INFO, self.irq, [0; 7]);
-                if route.status == 0 && route.w[3] == aid_abi::irq::MSIX
-                    && route.w[1] != 0 && route.w[1] == route.w[2]
+                if route.status == 0
+                    && route.w[3] == aid_abi::irq::MSIX
+                    && route.w[1] != 0
+                    && route.w[1] == route.w[2]
                 {
                     write(log, "@usb-irq mode=msix delivered=1");
                 }
@@ -176,6 +210,9 @@ fn describe(e: Fault) -> &'static str {
         Fault::Completion(_) => "usbkbd: контроллер отклонил запрос",
         Fault::Descriptor => "usbkbd: нет интерфейса клавиатуры HID Boot",
         Fault::System => "usbkbd: ошибка канала, прерывания или часов",
+        Fault::Dma => "usbkbd: отказ трансляции DMA",
+        #[cfg(debug_assertions)]
+        Fault::CheckDma => "usbkbd: проверка трансляции DMA",
         Fault::PeerClosed => "usbkbd: клиент отключился",
     }
 }
@@ -216,12 +253,23 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let [0, _, size, _] = syscall(sys::MMIO_REGION, [mmio, 0, 0, 0]) else {
         exit(92)
     };
-    // Дескриптор домена только для проверки. Переназначать память
-    // драйвер не может. Даже после аварии его отображение снимает ядро.
-    if !matches!(call1(sys::DMA_INFO, domain), [0, 0, _, 1]) {
+    let port = new_handle(call1(sys::PORT_CREATE, 0));
+    // Привязка предшествует снимку. Ранний отказ виден в DMA_INFO.
+    // Драйвер не может менять карту и привязку супервизора.
+    let watch = syscall(sys::SYSTEM_INFO, [0; 4])[2] & aid_abi::features::DMA_WATCH != 0;
+    let [0, _, mask, _] = call1(sys::HANDLE_INSPECT, domain) else {
+        exit(92)
+    };
+    if mask & u64::from(aid_abi::rights::MAP | aid_abi::rights::MANAGE) != 0
+        || watch
+            && !ok(syscall(
+                sys::DMA_WATCH,
+                [domain, port, DMA, aid_abi::dma::PORT],
+            ))
+        || !matches!(call1(sys::DMA_INFO, domain), [0, 0, _, 1])
+    {
         exit(92);
     }
-    let port = new_handle(call1(sys::PORT_CREATE, 0));
     for (h, key) in [(irq, IRQ), (client, CLIENT), (ctl, CONTROL)] {
         if !ok(syscall(sys::PORT_BIND, [port, h, key, 0])) {
             write(log, "usbkbd: не удалось привязать MSI и каналы к порту");
@@ -229,6 +277,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         }
     }
     let mut bus = Host {
+        #[cfg(debug_assertions)]
+        control: ctl,
+        #[cfg(debug_assertions)]
+        domain,
         mmio,
         irq,
         clock,
@@ -242,6 +294,22 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         exit(94)
     });
     let outcome = serve(&mut bus, &mut hc, log, ctl);
+    #[cfg(debug_assertions)]
+    let outcome = if outcome == Err(Fault::CheckDma) {
+        let result = hc.check_dma(&mut bus);
+        if result == Err(Fault::Dma) && matches!(call1(sys::DMA_INFO,domain),[0,n,_,0] if n>0) {
+            write(log, "@usb-watch fault=1");
+            if aid_sys::message::send(ctl, b"dma-fault", &[]).is_err() {
+                exit(95);
+            }
+            // В проверочном режиме родитель сверяет сигнал у обеих
+            // сторон и завершает процесс. При его потере ждём ограниченно.
+            aid_sys::sleep(clock, 5_000_000_000);
+        }
+        result
+    } else {
+        outcome
+    };
     let reset = hc.reset(&mut bus).is_ok();
     if let Err(e) = outcome {
         write(log, describe(e));
@@ -259,6 +327,6 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     // В отличие от доверенного DMA, отображения за SMMU принадлежат
-    // домену. При выходе процесс теряет и его последнюю ссылку.
+    // домену. Супервизор отпустит свою ссылку после выхода драйвера.
     exit(101)
 }

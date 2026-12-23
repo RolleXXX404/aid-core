@@ -8,9 +8,9 @@
 //! SMMU сброшен), объекты памяти отпускаются, и только тогда устройство можно взять снова.
 //!
 //! Отказы трансляции считаются по домену без блокировок (`on_fault` зовёт разбор очереди
-//! событий SMMU, и из прерывания тоже): поток → домен по атомарному `Slot::sid`. Привязанное
-//! уведомление (`DMA_BIND`) получает биты уже после разбора, вне блокировки SMMU
-//! (`deliver_faults`), — под блокировкой привязки, как прерывания драйверов.
+//! событий SMMU, и из прерывания тоже): поток → домен по атомарному `Slot::sid`.
+//! Цели владельца (MANAGE) и драйвера (WAIT) независимы. Обе получают отказ
+//! уже после разбора, вне блокировки SMMU, под защитой ссылок (ADR 081).
 //!
 //! Домен, который нельзя разобрать (SMMU не подтвердила отказ потока от него, снятие
 //! отображений или сброс TLB), не забывается: он удерживается вместе с неотпущенными объектами
@@ -61,6 +61,14 @@ struct Inner {
     broken: bool,
 }
 
+/// Раздельные права и ссылки у супервизора (MANAGE) и драйвера
+/// (WAIT). Любой из них может ждать свой порт или уведомление.
+#[derive(Clone, Copy)]
+pub enum Recipient {
+    Owner,
+    Driver,
+}
+
 struct Slot {
     state: AtomicU32,
     refs: AtomicU32,
@@ -70,8 +78,8 @@ struct Slot {
     last_fault: AtomicU64,
     /// Был отказ, о котором уведомление ещё не знает.
     pending: AtomicBool,
-    /// Уведомление для отказов и биты (`DMA_BIND`); ссылку на уведомление держит привязка.
-    bind: SpinLock<Option<Target>>,
+    /// Цели одного поколения. Под блокировкой проходит и доставка, и снятие.
+    bind: SpinLock<[Option<Target>; 2]>,
     inner: SpinLock<Option<Inner>>,
 }
 
@@ -84,7 +92,7 @@ impl Slot {
             faults: AtomicU64::new(0),
             last_fault: AtomicU64::new(0),
             pending: AtomicBool::new(false),
-            bind: SpinLock::new(None),
+            bind: SpinLock::new([None; 2]),
             inner: SpinLock::ranked(crate::lock::rank::DOMAIN, None),
         }
     }
@@ -258,10 +266,14 @@ pub fn teardown() {
 }
 
 fn teardown_one(id: u32, s: &Slot) {
-    s.sid.store(NO_SID, Ordering::Release);
-    let bound = s.bind.lock().take();
-    if let Some(t) = bound {
-        t.release();
+    let old = {
+        let mut routes = s.bind.lock();
+        s.sid.store(NO_SID, Ordering::Release);
+        s.pending.store(false, Ordering::Release);
+        core::mem::take(&mut *routes)
+    };
+    for target in old.into_iter().flatten() {
+        target.release();
     }
     let inner = s.inner.lock().take();
     if let Some(mut inner) = inner {
@@ -294,6 +306,10 @@ fn teardown_one(id: u32, s: &Slot) {
                 maps: [None; MAX_MAPS],
             });
         }
+        // После CFGI/SYNC дочитать записи прежнего потока до того,
+        // как устройство снова станет доступно. Реестр привязок,
+        // домен и блокировка SMMU здесь уже освобождены.
+        smmu::drain();
         dev::release_dma(inner.dev);
     }
     s.state.store(FREE, Ordering::Release);
@@ -448,16 +464,14 @@ pub fn info(id: u32) -> Result<(u64, u64, u64), Error> {
         .iter()
         .flatten()
         .count() as u64;
-    Ok((
-        s.faults.load(Ordering::Relaxed),
-        s.last_fault.load(Ordering::Relaxed),
-        maps,
-    ))
+    let (count, addr) = smmu::fault_pair(&s.faults, &s.last_fault);
+    Ok((count, addr, maps))
 }
 
 /// Отказ из очереди событий SMMU — домену его потока (без блокировок: зовётся и из
 /// прерывания, под блокировкой SMMU).
 pub fn on_fault(e: &smmu::Event) {
+    if e.sid == NO_SID { return; }
     for s in &DOMAINS {
         if s.sid.load(Ordering::Acquire) == e.sid {
             s.faults.fetch_add(1, Ordering::Relaxed);
@@ -473,28 +487,31 @@ pub fn on_fault(e: &smmu::Event) {
 /// событием.
 pub fn deliver_faults() {
     for s in &DOMAINS {
-        if !s.pending.swap(false, Ordering::AcqRel) {
+        if !s.pending.load(Ordering::Acquire) {
             continue;
         }
-        let bind = s.bind.lock();
-        if let Some(t) = *bind {
-            t.fire(
-                aid_abi::port::DMA_FAULT,
-                s.last_fault.load(Ordering::Relaxed),
-            );
+        // Забираем признак только под защитой ссылок на обе цели.
+        // Иначе между swap и lock можно разобрать домен, занять слот
+        // заново и разбудить уже следующее поколение устройства.
+        let routes = s.bind.lock();
+        if s.pending.swap(false, Ordering::AcqRel) && s.sid.load(Ordering::Acquire) != NO_SID {
+            let addr = s.last_fault.load(Ordering::Relaxed);
+            for target in routes.iter().flatten() {
+                target.fire(aid_abi::port::DMA_FAULT, addr);
+            }
         }
     }
 }
 
-/// Привязать отказы домена к уведомлению `notif` (ссылку на него вызывающий уже взял) с
-/// битами `bits`; `None` — снять. Прежнее уведомление — в ответе (ссылку отпустить ему).
-pub fn bind(id: u32, target: Option<Target>) -> Result<Option<Target>, Error> {
+/// Привязка владеет отдельной ссылкой. Ссылка прежней цели той же
+/// стороны возвращается вызывающему для освобождения вне блокировки.
+pub fn bind(id: u32, who: Recipient, target: Option<Target>) -> Result<Option<Target>, Error> {
     let s = slot(id)?;
-    if s.inner.lock().is_none() {
+    let mut routes = s.bind.lock();
+    if s.sid.load(Ordering::Acquire) == NO_SID {
         return Err(Error::BadState);
     }
-    let mut b = s.bind.lock();
-    Ok(core::mem::replace(&mut *b, target))
+    Ok(core::mem::replace(&mut routes[who as usize], target))
 }
 
 /// Самопроверка удержания (отладочное ядро, заказанные отказы SMMU): домен, чей поток не

@@ -85,6 +85,7 @@ struct Memory {
     wake: bool,
     ack: u64,
     forbid_mmio: bool,
+    dma_fault: bool,
 }
 
 impl Bus for Memory {
@@ -115,6 +116,9 @@ impl Bus for Memory {
         Ok(self.now)
     }
     fn wait(&mut self, ns: u64) -> Result<()> {
+        if self.dma_fault {
+            return Err(Fault::Dma);
+        }
         if ns == 0 {
             return Err(Fault::PeerClosed);
         }
@@ -124,6 +128,30 @@ impl Bus for Memory {
             success(address(COMMAND), 0).write(self, EVENTS, 1);
         }
         Ok(())
+    }
+}
+
+#[test]
+fn an_iommu_fault_interrupts_the_current_wait() {
+    let mut m = Memory {
+        words: std::vec![0;SIZE/4],
+        dma_fault: true,
+        ..Memory::default()
+    };
+    let mut c = Controller::new(&m, BAR).unwrap();
+    assert_eq!(c.event(&mut m, address(COMMAND), 0), Err(Fault::Dma));
+    assert_eq!(m.now, 0);
+    assert_eq!(m.ack, 0);
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(c.check_dma(&mut m), Err(Fault::Dma));
+        assert_eq!(
+            &m.words[COMMAND / 4..COMMAND / 4 + 4],
+            &[0, 0, 0, 23 << 10 | 1]
+        );
+        m.dma_fault = false;
+        assert_eq!(c.check_dma(&mut m), Err(Fault::Timeout));
+        assert_eq!(m.now, TIMEOUT);
     }
 }
 

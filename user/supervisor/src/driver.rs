@@ -143,8 +143,41 @@ pub fn dma_coherent(devs: u64, i: u64) -> bool {
     st == 0 && f & aid_abi::device::DMA_COHERENT != 0
 }
 
-/// Запущенный драйвер virtio.
+/// Ссылка супервизора на домен и его собственный получатель событий.
+/// Снятие при завершении драйвера исключает утечку наблюдателя и при
+/// неудачном старте. Ключ включает поколение capability.
+pub(crate) struct FaultRoute(u64);
+
+impl FaultRoute {
+    pub fn bind(port: u64, domain: u64) -> Result<Self, Error> {
+        if domain == 0 {
+            return Err(Error::InvalidHandle);
+        }
+        let route = Self(domain);
+        if !ok(syscall(sys::PORT_BIND, [port, domain, route.key(), 0])) {
+            return Err(Error::NoResources);
+        }
+        Ok(route)
+    }
+
+    pub const fn key(&self) -> u64 {
+        crate::SVC_DMA | self.0
+    }
+    pub const fn domain(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Drop for FaultRoute {
+    fn drop(&mut self) {
+        syscall(sys::PORT_BIND, [0, self.0, 0, 0]);
+        close(self.0);
+    }
+}
+
+/// Запущенный драйвер устройства.
 pub struct Driver {
+    pub(crate) watch: Option<FaultRoute>,
     pub process: u64,
     pub thread: u64,
     /// Управляющий канал и клиентский конец до передачи клиенту.
@@ -194,15 +227,82 @@ pub fn reset_exit(code: Option<i64>) -> bool {
     matches!(code, Some(0 | 95))
 }
 
+/// Управляющий канал после ready. Вызывающий сохраняет память в
+/// отдельном пуле, в том числе пока процесс прекращает исполнение.
+#[inline(never)]
+pub(crate) fn stop_notice(d: &Driver) -> Option<&'static str> {
+    let mut packet = aid_sys::message::Message::new();
+    let reason = match packet.read(d.control, false) {
+        Ok(()) if packet.caps().is_empty() && packet.data() == b"reset-failed" => "reset-failed",
+        Err(Error::WouldBlock | Error::PeerClosed) => return None,
+        _ => "protocol",
+    };
+    ok(syscall(
+        sys::PROCESS_TERMINATE,
+        [d.process, aid_abi::exit::KILLED as u64, 0, 0],
+    ))
+    .then_some(reason)
+}
+
+/// Ожидание с пределом. Если устройство не подтверждает сброс,
+/// драйвер паркуется и ждёт окончания своего процесса супервизором.
+fn shutdown(clock: u64, d: &Driver) -> (Option<i64>, Option<&'static str>) {
+    let deadline = now(clock).saturating_add(5_000_000_000);
+    let mut reason = None;
+    while !crate::process_dead(d.process) {
+        reason = stop_notice(d);
+        if reason.is_some() {
+            break;
+        }
+        if now(clock) >= deadline {
+            syscall(
+                sys::PROCESS_TERMINATE,
+                [d.process, aid_abi::exit::UNRESPONSIVE as u64, 0, 0],
+            );
+            reason = Some("timeout");
+            break;
+        }
+        sleep_ns(clock, 1_000_000);
+    }
+    (process_code(clock, d.process, d.thread), reason)
+}
+
 /// Прекратить работу клиента и дождаться подтверждения сброса устройства драйвером.
 pub fn finish_driver(clock: u64, d: Driver) -> bool {
     close(d.client);
-    let status = process_code(clock, d.process, d.thread);
+    let (status, reason) = shutdown(clock, &d);
     free_queues(d.memory, reset_exit(status));
     for h in [d.process, d.thread, d.control] {
         close(h);
     }
-    status == Some(0)
+    status == Some(0) && reason.is_none()
+}
+
+/// Отладочная проверка без закрытия клиентского канала. После
+/// принудительного снятия процесса вызывающий всё ещё держит память
+/// очереди и вернёт её лишь после сброса того же транспорта.
+#[cfg(debug_assertions)]
+pub(crate) fn stalled_queue(clock: u64, d: Driver) -> Result<u64, Error> {
+    let sent = ok(ch_write(d.control, b"reset-stall", &[]));
+    if !sent {
+        close(d.client);
+    }
+    let (status, reason) = shutdown(clock, &d);
+    if sent {
+        close(d.client);
+    }
+    for h in [d.process, d.thread, d.control] {
+        close(h);
+    }
+    if !sent
+        || reason != Some("reset-failed")
+        || status != Some(aid_abi::exit::KILLED as i64)
+        || !matches!(call1(sys::HANDLE_INSPECT,d.memory),[0,k,_,_] if k==u64::from(aid_abi::obj::MEMOBJ))
+    {
+        free_queues(d.memory, reset_exit(status));
+        return Err(Error::BadState);
+    }
+    Ok(d.memory)
 }
 
 /// Взять устройство virtio-mmio с идентификатором `id`: регистры, прерывание и признак
@@ -279,6 +379,19 @@ pub enum DriverDma {
     Domain(u64),
 }
 
+#[inline(never)]
+fn ready(clock: u64, control: u64) -> bool {
+    let mut packet = aid_sys::message::Message::new();
+    let deadline = now(clock).saturating_add(DRIVER_READY_NS);
+    loop {
+        match packet.read(control, false) {
+            Ok(()) => return packet.data() == b"ready" && packet.caps().is_empty(),
+            Err(Error::WouldBlock) if now(clock) < deadline => sleep_ns(clock, 1_000_000),
+            Err(_) => return false,
+        }
+    }
+}
+
 /// `start_driver` с квотами пула драйвера `quota`.
 #[allow(clippy::too_many_arguments)]
 pub fn start_driver_with(
@@ -339,7 +452,15 @@ pub fn start_driver_with(
                     sys::DMA_MAP,
                     [h, memory, aid_usb::xhci::IOVA, 0, size, rw, 0, 0],
                 )) {
-                    gifts[2] = new_handle(dup(h, rights::INSPECT | rights::TRANSFER)) as u32;
+                    let watch =
+                        if syscall(sys::SYSTEM_INFO, [0; 4])[2] & aid_abi::features::DMA_WATCH != 0
+                        {
+                            rights::WAIT
+                        } else {
+                            0
+                        };
+                    gifts[2] =
+                        new_handle(dup(h, rights::INSPECT | rights::TRANSFER | watch)) as u32;
                     gifts[3] = new_handle(dup(clock, rights::READ | rights::TRANSFER)) as u32;
                 } else {
                     gifts[2] = 0;
@@ -383,37 +504,26 @@ pub fn start_driver_with(
     } else {
         memory
     };
-    // `ready` — со сроком (S5): зависший драйвер не держит супервизора вечно; сдавшись,
-    // супервизор держит память очередей (сброс не подтверждён — `free_queues`).
-    let mut buf = [0u8; 16];
-    let mut caps = [0u32; 1];
-    let deadline = now(clock).saturating_add(DRIVER_READY_NS);
-    let (st, len) = loop {
-        let [st, len, _, _] = ch_read(control, &mut buf, &mut caps, 0);
-        if st as i64 != Error::WouldBlock.status() || now(clock) > deadline {
-            break (st, len);
-        }
-        sleep_ns(clock, 1_000_000);
-    };
-    if st != 0 || &buf[..len as usize] != b"ready" {
-        if matches!(dma, DriverDma::Domain(_)) && st as i64 != Error::PeerClosed.status() {
+    // До ready допускается ровно одно сообщение без прав. При
+    // таймауте или reset-failed нельзя оставить незавершённый
+    // процесс с устройством. Память без подтверждения сброса
+    // по-прежнему удерживает init либо изолированный домен.
+    if !ready(clock, control) {
+        if !crate::process_dead(process) {
             syscall(
                 sys::PROCESS_TERMINATE,
                 [process, aid_abi::exit::UNRESPONSIVE as u64, 0, 0],
             );
-            process_code(clock, process, thread);
         }
-        // Инициализация тоже может закончиться подтверждённым сбросом. До выхода
-        // процесса (или в случае reset-failed) право на память остаётся у супервизора.
-        if queues && st as i64 == Error::PeerClosed.status() {
-            free_queues(memory, reset_exit(process_code(clock, process, thread)));
-        }
+        let code = process_code(clock, process, thread);
+        free_queues(memory, reset_exit(code));
         for h in [process, thread, control, client] {
             close(h);
         }
         return None;
     }
     Some(Driver {
+        watch: None,
         process,
         thread,
         control,

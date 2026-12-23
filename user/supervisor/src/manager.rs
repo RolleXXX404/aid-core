@@ -114,12 +114,35 @@ pub fn inventory(peer: u64, log: u64, clock: u64, pkg: u64, dma: u64) -> Result<
             0,
         )
         .ok_or(Error::BadState)?;
+        // У vblk свой тест со сбросом и отдельным окном клиента.
+        #[cfg(debug_assertions)]
+        let held = if class != Class::Block && has_arg("aid.devmgr.stall=1") {
+            Some(crate::driver::stalled_queue(clock, driver)?)
+        } else {
+            if !finish_driver(clock, driver) {
+                return Err(Error::BadState);
+            }
+            None
+        };
+        #[cfg(not(debug_assertions))]
         if !finish_driver(clock, driver) {
             return Err(Error::BadState);
         }
         let again = ask(class, slot, slot + 1)?;
         if again.slot != slot || mmio_read(again.mmio(), 8) != wanted {
             return Err(Error::BadState);
+        }
+        #[cfg(debug_assertions)]
+        if let Some(memory) = held {
+            if !matches!(
+                aid_sys::syscall(sys::MMIO_READ, [again.mmio(), 0x70, 4, 0]),
+                [0, 0, _, _]
+            ) || !aid_sys::ok(close(memory))
+                || !aid_sys::failed_with(call1(sys::HANDLE_INSPECT, memory), Error::InvalidHandle)
+            {
+                return Err(Error::BadState);
+            }
+            aid_sys::write_parts(log, &["@trusted-dma returned=", class.program()]);
         }
     }
     let repeat = Request {

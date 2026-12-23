@@ -57,6 +57,8 @@ const SVC_CONTROL: u64 = 1;
 const SVC_SEATS: u64 = 2;
 
 const SVC_DMA: u64 = 1 << 63;
+/// Уведомления о невозможности сброса по отдельному каналу каждого драйвера.
+const SVC_DRIVER_CONTROL: u64 = 1 << 62;
 
 const fn svc_driver(t: usize) -> u64 {
     SVC_SEATS + 2 * t as u64
@@ -120,6 +122,7 @@ struct Service {
     manager: manager::Manager,
     view: u64,
     fail_driver: bool,
+    stall_reset: core::cell::Cell<bool>,
     log: u64,
     clock: u64,
     topo: u64,
@@ -160,7 +163,6 @@ struct Seat {
     /// с одним ключом. Пара fbterm — процесс и поток.
     frame: Option<(u64, u64)>,
     keyboard: Option<u64>,
-    dma_key: Option<u64>,
     /// Когда драйвер запущен: проживший `SERVICE_STABLE_NS` — не сбой подряд.
     since: u64,
     /// Память очередей драйвера, вышедшего без подтверждённого сброса устройства: держится,
@@ -193,6 +195,10 @@ struct Seat {
 }
 
 impl Seat {
+    fn dma_key(&self) -> Option<u64> {
+        self.drv.as_ref()?.watch.as_ref().map(FaultRoute::key)
+    }
+
     const fn new(name: &'static str, optional: bool) -> Seat {
         Seat {
             name,
@@ -201,7 +207,6 @@ impl Seat {
             drv: None,
             frame: None,
             keyboard: None,
-            dma_key: None,
             since: 0,
             stale: 0,
             wired: false,
@@ -268,6 +273,9 @@ impl Service {
                 .nth(1)
                 .map_or_else(pool, |c| u64::from(c.handle)),
             fail_driver: cfg!(debug_assertions) && info.args() == b"fail-driver\0",
+            stall_reset: core::cell::Cell::new(
+                cfg!(debug_assertions) && h(obj::CHANNEL) != 0 && has_arg("aid.vcon.reset=stall"),
+            ),
             log,
             clock,
             topo,
@@ -418,9 +426,38 @@ impl Service {
         }
         // Новый драйвер сказал `ready` — устройство сброшено: память очередей прежнего свободна.
         free_queues(core::mem::take(&mut seat.stale), true);
-        syscall(sys::PORT_BIND, [self.port, drv.process, svc_driver(t), 0]);
-        if let Some((frame, _)) = seat.frame {
-            syscall(sys::PORT_BIND, [self.port, frame, svc_driver(t), 0]);
+        let bound = ok(syscall(
+            sys::PORT_BIND,
+            [self.port, drv.process, svc_driver(t), 0],
+        )) && seat
+            .frame
+            .is_none_or(|(p, _)| ok(syscall(sys::PORT_BIND, [self.port, p, svc_driver(t), 0])))
+            && (self.manager.parent == 0
+                || ok(syscall(
+                    sys::PORT_BIND,
+                    [self.port, drv.control, SVC_DRIVER_CONTROL | drv.control, 0],
+                )));
+        if !bound {
+            close(drv.client);
+            self.stop_partner(drv.process, drv.thread);
+            self.close_frame(seat);
+            free_queues(
+                drv.memory,
+                reset_exit(process_code(self.clock, drv.process, drv.thread)),
+            );
+            unbind_close(&[drv.process, drv.thread, drv.control]);
+            self.fail(seat.drv_retry, "не удалось установить надзор над драйвером");
+            return backoff(&mut seat.drv_at, &mut seat.drv_retry, now(self.clock));
+        }
+        if name == "vcon"
+            && self.stall_reset.replace(false)
+            && ok(ch_write(drv.control, b"reset-stall", &[]))
+        {
+            // До нового поколения не открываем tty канал с устройством,
+            // которое не подтвердило сброс. Клиент остаётся за нами.
+            seat.since = now(self.clock);
+            seat.drv = Some(drv);
+            return;
         }
         // Конец Device — `tty`, запечатанным; в сообщении — его номер у `tty`. Не отдан —
         // закрыть: драйвер выйдет сам (собеседника нет), повтор — по его завершению.
@@ -606,6 +643,23 @@ impl Service {
         }
     }
 
+    /// Реагируем только на канал текущего поколения. Сообщения
+    /// об отказе и нарушение протокола ведут к остановке одного
+    /// драйвера. Ресурсы возвращает обычный путь завершения.
+    #[inline(never)]
+    fn driver_notice(&self, seats: &[Seat], key: u64) {
+        let Some(drv) = seats
+            .iter()
+            .filter_map(|s| s.drv.as_ref())
+            .find(|d| SVC_DRIVER_CONTROL | d.control == key)
+        else {
+            return;
+        };
+        if let Some(reason) = stop_notice(drv) {
+            write_parts(self.log, &["@driver-stop reason=", reason]);
+        }
+    }
+
     /// Драйвер терминала вышел: память очередей — по коду выхода, перезапуск — с паузой.
     fn driver_exit(&self, seat: &mut Seat) {
         let Some(driver) = &seat.drv else { return };
@@ -620,16 +674,13 @@ impl Service {
         }
         self.close_frame(seat);
         let Some(drv) = seat.drv.take() else { return };
-        seat.dma_key = None;
         let code = process_code(self.clock, drv.process, drv.thread);
         if reset_exit(code) {
             free_queues(drv.memory, true);
         } else {
             seat.stale = drv.memory;
         }
-        for h in [drv.process, drv.thread, drv.control] {
-            close(h);
-        }
+        unbind_close(&[drv.process, drv.thread, drv.control, drv.client]);
         let t = now(self.clock);
         if t.saturating_sub(seat.since) >= SERVICE_STABLE_NS {
             seat.drv_retry = SERVICE_RETRY_NS.0;
@@ -700,10 +751,14 @@ impl Service {
             close(core::mem::take(&mut seat.root));
             self.close_frame(seat);
             if let Some(drv) = seat.drv.take() {
+                if drv.client != 0 {
+                    close(drv.client);
+                }
                 let code = if wait_dead_bounded(self.clock, &[drv.thread], SERVICE_LEAVE_NS) {
                     process_code(self.clock, drv.process, drv.thread)
                 } else {
-                    None
+                    self.stop_partner(drv.process, drv.thread);
+                    process_code(self.clock, drv.process, drv.thread)
                 };
                 // Сброс не подтверждён — память очередей держится: дескриптор не закрывается.
                 free_queues(drv.memory, reset_exit(code));
@@ -800,6 +855,11 @@ impl Service {
                 k if k & SVC_DMA != 0 => {
                     if signals & port::DMA_FAULT != 0 {
                         self.dma_fault(seats, k);
+                    }
+                }
+                k if k & SVC_DRIVER_CONTROL != 0 => {
+                    if signals & port::READABLE != 0 {
+                        self.driver_notice(seats, k);
                     }
                 }
                 k if k >= SVC_SEATS => {

@@ -108,8 +108,8 @@ const TIMER_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MANAGE);
 const RING_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::READ).union(Rights::WRITE);
 /// Права capability нового потока и процесса init на себя.
 const THREAD_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MANAGE).union(Rights::TERMINATE);
-/// Права capability домена DMA: отображать объекты памяти, привязывать уведомление.
-const DMA_DOMAIN_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MAP).union(Rights::MANAGE);
+/// Права домена DMA. MAP управляет картой, MANAGE и WAIT — разными целями отказов.
+const DMA_DOMAIN_RIGHTS: Rights = ROOT_RIGHTS.union(Rights::MAP).union(Rights::MANAGE).union(Rights::WAIT);
 /// Права capability порта: ждать пакеты, класть свои, привязывать источники.
 const PORT_RIGHTS: Rights = ROOT_RIGHTS
     .union(Rights::WAIT)
@@ -418,6 +418,7 @@ pub fn features() -> u64 {
         | features::IRQ_VECTORS
         | features::PCI_TREE
         | features::IRQ_DELIVERIES
+        | features::DMA_WATCH
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -985,6 +986,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|c| crate::dma::info(c.obj.id))
             .map(|(faults, last, maps)| [faults, last, maps, 0]),
         sys::DMA_BIND => dma_bind(pid, a[0], a[1], a[2]),
+        sys::DMA_WATCH => dma_watch(pid, a),
         sys::PCI_HOST_INFO => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
             .and_then(|c| crate::dev::pci_host_info(c.obj.id, a[1]))
             .map(|(x, y, flags)| [x, y, flags, 0]),
@@ -2044,7 +2046,7 @@ fn port_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     let id = obj.obj.id;
     let old = match kind {
         ObjKind::Channel => return bind_channel(id, to),
-        ObjKind::DmaDomain => return bind_dma(id, to),
+        ObjKind::DmaDomain => return bind_dma(id, crate::dma::Recipient::Owner, to),
         ObjKind::Interrupt => return bind_irq(id, to.ok_or(Error::Internal)?, crate::dev::IrqRequest::default()),
         ObjKind::Timer => crate::ktimer::rebind(id, to),
         ObjKind::Thread => crate::thread::watch_exit(id, to),
@@ -3087,12 +3089,36 @@ fn dma_bind(pid: u32, dom_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], E
             Some(notify_target(n.obj.id, bits))
         }
     };
-    bind_dma(dom.obj.id, target)
+    bind_dma(dom.obj.id, crate::dma::Recipient::Owner, target)
+}
+
+/// У драйвера нет MANAGE на домен. Замена его получателя не даёт
+/// возможности отключить надзор. Все проверки до захвата ссылки на цель.
+fn dma_watch(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    use aid_abi::dma::PORT;
+    let domain = lookup(pid, a[0], ObjKind::DmaDomain, Rights::WAIT)?;
+    if a[4..] != [0; 4] {
+        return Err(Error::InvalidArgs);
+    }
+    let target = match (a[1], a[2], a[3]) {
+        (0, 0, 0) => None,
+        (0, _, _) | (_, 0, 0) => return Err(Error::InvalidArgs),
+        (h, bits, 0) => {
+            let n = lookup(pid, h, ObjKind::Notification, Rights::SIGNAL)?;
+            Some(notify_target(n.obj.id, bits))
+        }
+        (h, key, PORT) => {
+            let p = lookup(pid, h, ObjKind::Port, Rights::MANAGE)?;
+            Some(Target::Port(port::attach(p.obj.id, key)?))
+        }
+        _ => return Err(Error::InvalidArgs),
+    };
+    bind_dma(domain.obj.id, crate::dma::Recipient::Driver, target)
 }
 
 /// Домен DMA `dom` — к цели `to` (её ссылку вызывающий уже взял); прежняя отпускается.
-fn bind_dma(dom: u32, to: Option<Target>) -> Result<[u64; 4], Error> {
-    match crate::dma::bind(dom, to) {
+fn bind_dma(dom: u32, who: crate::dma::Recipient, to: Option<Target>) -> Result<[u64; 4], Error> {
+    match crate::dma::bind(dom, who, to) {
         Ok(old) => {
             if let Some(t) = old {
                 t.release();

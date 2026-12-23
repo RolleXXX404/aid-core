@@ -90,6 +90,10 @@ fn stop(code: u64) -> ! {
     if reset(mmio) {
         exit(code);
     }
+    park()
+}
+
+fn park() -> ! {
     // Сброс не подтверждён. Пока устройство может писать в память, удерживаем
     // процесс и сообщаем об этом супервизору. Так же поступаем при панике.
     send(CONTROL.load(Ordering::Relaxed), b"reset-failed");
@@ -392,6 +396,16 @@ impl Device {
             {
                 self.fail("virtio — ошибка после прерывания");
             }
+        } else if key == KEY_CONTROL && port::signals(info) & port::READABLE != 0 {
+            #[cfg(debug_assertions)]
+            {
+                let mut m = aid_sys::message::Message::new();
+                if m.read(CONTROL.load(Ordering::Relaxed), false).is_ok()
+                    && m.data() == b"reset-stall" && m.caps().is_empty() {
+                    park();
+                }
+            }
+            self.fail("virtio — неизвестная команда супервизора");
         } else if port::signals(info) & port::PEER_CLOSED != 0 {
             stop(0);
         }

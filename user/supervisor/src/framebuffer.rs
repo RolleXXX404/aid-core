@@ -111,11 +111,13 @@ impl Service {
         };
         let mem = kbd.memory;
         let index = seat.keyboard;
-        let old_key = seat.dma_key;
-        // Реальное прерывание DMA_FAULT проверяет edu. Здесь подаём его ключ
-        // прямо обработчику супервизора, не меняя таблицу работающего xHCI.
+        let old_key = seat.dma_key();
         let (stopped, code) = if keyboard && has_arg("aid.kbd=usb") {
             let key = old_key.ok_or("экран: домен не привязан к порту")?;
+            #[cfg(debug_assertions)]
+            if has_arg("aid.usb_dma_probe=1") {
+                self.probe_dma(kbd, key)?;
+            }
             (
                 self.dma_fault(core::slice::from_ref(seat), key),
                 i64::from(aid_abi::exit::KILLED),
@@ -163,7 +165,7 @@ impl Service {
             return Err("экран: не подключена та же клавиатура или потерян вывод");
         }
         if let Some(key) = old_key
-            && (seat.dma_key.is_none() || self.dma_fault(core::slice::from_ref(seat), key))
+            && (seat.dma_key().is_none() || self.dma_fault(core::slice::from_ref(seat), key))
         {
             return Err("экран: прежнее событие DMA принято за отказ нового драйвера");
         }
@@ -225,12 +227,56 @@ impl Service {
         found && complete
     }
 
+    /// Реальный отказ на стенде QEMU. Команда xHCI обращается только
+    /// к ранее выданному кольцу после завершения DMA_UNMAP. Отдельно
+    /// ждём пакет своего порта и ответ наблюдателя в процессе usbkbd.
+    #[cfg(debug_assertions)]
+    fn probe_dma(&self, driver: &Driver, key: u64) -> Result<(), &'static str> {
+        let domain = driver
+            .watch
+            .as_ref()
+            .ok_or("экран: нет домена у usbkbd")?
+            .domain();
+        let base = aid_usb::xhci::IOVA;
+        let size = aid_abi::vm::ALIGN;
+        if !matches!(call1(sys::DMA_INFO, domain), [0, 0, _, 1])
+            || !ok(syscall(sys::DMA_UNMAP, [domain, base, size, 0]))
+            || !ok(ch_write(driver.control, b"check-dma", &[]))
+        {
+            return Err("экран: не удалось снять окно DMA перед проверкой");
+        }
+        let deadline = now(self.clock).saturating_add(5_000_000_000);
+        loop {
+            let left = deadline.saturating_sub(now(self.clock));
+            if left == 0 {
+                return Err("экран: нет отказа SMMU на порту супервизора");
+            }
+            match port_wait(self.port, left) {
+                (0, SVC_CONTROL, ..) => {}
+                (0, k, port::DMA_FAULT, _, addr)
+                    if k == key && (base..base + size).contains(&u64::from(addr)) =>
+                {
+                    break;
+                }
+                _ => return Err("экран: неожиданный пакет при проверке отказов SMMU"),
+            }
+        }
+        let mut buf = [0; 32];
+        if !matches!(tt_recv(self.clock,driver.control,&mut buf,&mut [],5_000_000_000), Got::Msg(n) if &buf[..n]==b"dma-fault")
+            || !matches!(call1(sys::DMA_INFO,domain),[0,n,a,0] if n>0 && (base..base+size).contains(&a))
+        {
+            return Err("экран: xHCI не подтвердил второй путь доставки отказа");
+        }
+        write(self.log, "@usb-dma driver=1 supervisor=1 unmapped=1");
+        Ok(())
+    }
+
     /// Не ждать ответа устройства после отказа DMA. Обычная обработка
     /// смерти процесса снимет пару драйверов и восстановит сеанс.
     pub(super) fn dma_fault(&self, seats: &[Seat], key: u64) -> bool {
         let Some(driver) = seats
             .iter()
-            .find(|s| s.dma_key == Some(key))
+            .find(|s| s.dma_key() == Some(key))
             .and_then(|s| s.drv.as_ref())
         else {
             return false;
@@ -252,26 +298,20 @@ impl Service {
             Error::NotSupported => Failure::Missing(NO_DOMAIN),
             _ => Failure::Start,
         })?;
-        let domain = g.take(2);
-        let key = SVC_DMA | domain;
-        if domain == 0 || !ok(syscall(sys::PORT_BIND, [self.port, domain, key, 0])) {
-            close(domain);
-            return Err(Failure::Start);
-        }
-        let driver = start_driver_with(
+        let route = FaultRoute::bind(self.port, g.take(2)).map_err(|_| Failure::Start)?;
+        let mut driver = start_driver_with(
             self.log,
             self.clock,
-            DriverDma::Domain(domain),
+            DriverDma::Domain(route.domain()),
             self.pkg,
             class.program(),
             (g.take(0), g.take(1)),
             0,
             &DRIVER_QUOTA,
-        );
-        close(domain);
-        let driver = driver.ok_or(Failure::Start)?;
+        )
+        .ok_or(Failure::Start)?;
+        driver.watch = Some(route);
         seat.keyboard = Some(u64::from(g.slot));
-        seat.dma_key = Some(key);
         Ok(driver)
     }
 

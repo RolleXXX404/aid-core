@@ -832,6 +832,14 @@ pub fn faults() -> (u64, u32, u64) {
     )
 }
 
+/// Извлечь число отказов и адрес из одного состояния очереди.
+/// Единственный писатель активного домена — callback take_events
+/// под этой же блокировкой. Владелец capability удерживает домен.
+pub fn fault_pair(count: &AtomicU64, last: &AtomicU64) -> (u64, u64) {
+    let _guard = SMMU.lock();
+    (count.load(Ordering::Relaxed), last.load(Ordering::Relaxed))
+}
+
 /// Разобрать очередь событий: отказы — доменам и в сводку, первые — в журнал; затем —
 /// сигналы привязанным уведомлениям (уже без блокировки SMMU). Сколько событий разобрано.
 pub fn drain() -> usize {

@@ -536,6 +536,29 @@ pub const CASES: &[Case] = &[
         debug_only: true,
         ..BASE
     },
+    // Перед перезапуском подтверждение сброса замещается отказом.
+    // Держим буферы и снова берём тот же транспорт через devmgr.
+    Case {
+        name: "virtio-reset",
+        cpu: "max",
+        smp: 4,
+        level: Some(IsaLevel::A2),
+        gpu: true,
+        net_pair: true,
+        rng: true,
+        debug_only: true,
+        append: "aid.devmgr.test=1 aid.devmgr.stall=1",
+        expect: &[
+            ("@trusted-dma", "returned", "vrng"), ("@trusted-dma", "returned", "vnet"),
+            ("@trusted-dma", "returned", "vgpu"), ("@devmgr-inventory", "reclaims", "4"),
+            ("user", "text", "virtio-net передал 18 кадров в обе стороны через изолированный концентратор"),
+            ("user", "text", "virtio-gpu показывает контрольный кадр"),
+            ("user", "text", "virtio-rng проверен, устройство сброшено и повторно открыто"),
+            INIT_OK, CAPS_CLEAN, PAGES_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN,
+            PORTS_CLEAN, MEMOBJS_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     Case {
         name: "max-granule-4k",
         gpu: true,
@@ -868,6 +891,9 @@ pub const CASES: &[Case] = &[
         selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
         smmu: true,
         expect: &[
+            ("@dma-watch", "targets", "2"),
+            ("@dma-watch", "rebound", "1"),
+            ("@dma-watch", "fresh", "1"),
             (
                 "user",
                 "text",
@@ -1241,6 +1267,28 @@ pub const CASES: &[Case] = &[
             CAPS_CLEAN, THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, MEMOBJS_CLEAN,
             POOLS_LIVE, POOLS_MONEY, POOLS_OBJS, POOLS_FRAMES, CHANNELS_CLEAN,
             DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, PORTS_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    // Снимем с домена одно окно xHCI после готовности. Две
+    // независимые цели, старый ключ и перезапуск с новой картой.
+    Case {
+        name: "uefi-usb-dma-watch",
+        cpu: "max",
+        smp: 4,
+        uefi: true,
+        acpi: true,
+        smmu: true,
+        keyboard: Some(Keyboard::Usb),
+        pci_port: Some(PciPort::UsbMsix),
+        debug_only: true,
+        append: "aid.kbd_test=1 aid.usb_dma_probe=1",
+        expect: &[
+            ("@usb-watch", "fault", "1"), ("@usb-dma", "driver", "1"),
+            ("@usb-dma", "supervisor", "1"), ("@usb-dma", "unmapped", "1"),
+            ("@usb-irq", "mode", "msix"), ("@dma-watch", "fresh", "1"),
+            FB_ON, ("proc-spawn", "name", "usbkbd"), DMA_TESTED, INIT_OK,
+            CAPS_CLEAN, PAGES_CLEAN, PORTS_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
         ],
         ..BASE
     },
@@ -1762,6 +1810,20 @@ pub const CASES: &[Case] = &[
         append: "aid.tty=vcon,uart aid.supervisor.fail=driver",
         expect: &[("@supervisor", "fault", "after-ready"), ("@init-restart", "service", "supervisor"),
             ("@init-queue", "previous", "returned"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    // Запущенный vcon без подтверждения сброса не отдаёт очередь.
+    // Супервизор обязан обработать управляющий канал и заменить только vcon.
+    Case {
+        name: "service-vcon-reset",
+        smp: 4,
+        debug_only: true,
+        service: Some(&run::SERVICE_TWO_TTY),
+        append: "aid.tty=vcon,uart aid.vcon.reset=stall",
+        expect: &[
+            ("@driver-stop", "reason", "reset-failed"), ("@init-queue", "previous", "returned"),
+            ("power", "op", "off"), OK,
+        ],
         ..BASE
     },
     // Минимум из раздела 2.1. Помимо EL0, в 128 МиБ входят
