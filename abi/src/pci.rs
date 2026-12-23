@@ -13,6 +13,45 @@ pub const BARS: usize = 6;
 /// PCI_ATTACH, x2. Отказ после всех проверок для проверки отката в отладочном ядре.
 pub const ATTACH_FAULT: u64 = 1;
 
+/// Сообщение pcid → init (ADR 035, 075). Три слова LE без дескрипторов.
+/// В последней записи вместо индекса стоит u32::MAX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanRecord {
+    Function { index: u32, rid: u32, ids: u32 },
+    End(u32),
+}
+
+impl ScanRecord {
+    pub const BYTES: usize = 12;
+
+    pub fn to_bytes(self) -> [u8; Self::BYTES] {
+        let (index, rid, ids) = match self {
+            Self::Function { index, rid, ids } => (index, rid, ids),
+            Self::End(count) => (u32::MAX, count, 0),
+        };
+        let mut b = [0; Self::BYTES];
+        b[..4].copy_from_slice(&index.to_le_bytes());
+        b[4..8].copy_from_slice(&rid.to_le_bytes());
+        b[8..].copy_from_slice(&ids.to_le_bytes());
+        b
+    }
+
+    /// RID проверяется до вычисления смещения в ECAM относительно первой шины.
+    pub fn parse(b: &[u8], first: u64, last: u64) -> Option<Self> {
+        let b: &[u8; Self::BYTES] = b.try_into().ok()?;
+        let word = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        let (index, rid, ids) = (word(0), word(4), word(8));
+        if index == u32::MAX {
+            return (ids == 0).then_some(Self::End(rid));
+        }
+        if rid > 0xffff || !(first..=last).contains(&u64::from(rid >> 8)) || ids & 0xffff == 0xffff
+        {
+            return None;
+        }
+        Some(Self::Function { index, rid, ids })
+    }
+}
+
 /// Размер 0 у отсутствующего BAR, порта или старшего слова пары.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bar {

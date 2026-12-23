@@ -225,6 +225,7 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
             smmu: case.smmu,
             edu_pair: case.edu_pair,
             pci_bars: case.pci_bars,
+            four_pci_roots: case.four_pci_roots,
             reboot: case.esp_log,
             acpi: case.acpi,
             icount: case.icount,

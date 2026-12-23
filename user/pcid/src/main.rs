@@ -19,9 +19,11 @@
 
 use core::panic::PanicInfo;
 
-use aid_abi::pci::{BarIo, Probe, Window, Windows};
-use aid_abi::{features, obj, pci, sys};
-use aid_sys::{decimal, exit, ok, start_info, syscall, syscall8, write, write_parts};
+use aid_abi::pci::{BarIo, Probe, ScanRecord, Window, Windows};
+use aid_abi::{Error, features, obj, pci, port, sys};
+use aid_sys::{
+    call1, decimal, exit, message, ok, start_info, syscall, syscall8, write, write_parts,
+};
 
 const COMMAND: u64 = 0x04;
 const CLASS: u64 = 0x08;
@@ -30,8 +32,8 @@ const BAR0: u64 = 0x10;
 /// Биты «память» и «DMA» команды: снять можно, поставить — только ядру.
 const CMD_DECODE: u32 = 0b110;
 const CLASS_HOST_BRIDGE: u32 = 0x0600;
-/// Номер в последней записи отчёта.
-const END: u32 = u32::MAX;
+const REPORT_FAILED: u64 = 96;
+const REPORT_TIMEOUT_NS: u64 = 20_000_000_000;
 
 fn read(host: u64, off: u64) -> Option<u32> {
     let r = syscall(sys::MMIO_READ, [host, off, 4, 0]);
@@ -42,15 +44,41 @@ fn put(host: u64, off: u64, v: u32) -> bool {
     ok(syscall(sys::MMIO_WRITE, [host, off, 4, u64::from(v)]))
 }
 
-fn report(ch: u64, index: u32, rid: u32, ids: u32) {
-    let mut b = [0u8; 12];
-    b[0..4].copy_from_slice(&index.to_le_bytes());
-    b[4..8].copy_from_slice(&rid.to_le_bytes());
-    b[8..12].copy_from_slice(&ids.to_le_bytes());
-    syscall8(
-        sys::CHANNEL_WRITE,
-        [ch, b.as_ptr() as u64, b.len() as u64, 0, 0, 0, 0, 0],
-    );
+struct Report {
+    ch: u64,
+    port: u64,
+}
+
+impl Report {
+    /// После PCI_ATTACH повторять можно только отправку той же записи.
+    /// Порт нужен при первом заполнении очереди. Если init уже освободил
+    /// место, PORT_BIND сразу доставит WRITABLE (ADR 062).
+    fn send(&mut self, record: ScanRecord) {
+        let b = record.to_bytes();
+        loop {
+            match message::send(self.ch, &b, &[]) {
+                Ok(()) => return,
+                Err(Error::WouldBlock) => {}
+                Err(_) => exit(REPORT_FAILED),
+            }
+            if self.port == 0 {
+                let [0, p, _, _] = call1(sys::PORT_CREATE, 0) else {
+                    exit(REPORT_FAILED);
+                };
+                if !ok(syscall(sys::PORT_BIND, [p, self.ch, 0, 0])) {
+                    exit(REPORT_FAILED);
+                }
+                self.port = p;
+            }
+            let [0, _, info, _] = syscall(sys::PORT_WAIT, [self.port, REPORT_TIMEOUT_NS, 0, 0])
+            else {
+                exit(REPORT_FAILED);
+            };
+            if port::signals(info) & port::WRITABLE == 0 {
+                exit(REPORT_FAILED);
+            }
+        }
+    }
 }
 
 struct Config {
@@ -118,12 +146,13 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         exit(91)
     };
     let (log, host, ch) = (u64::from(log), u64::from(host), u64::from(ch));
+    let mut report = Report { ch, port: 0 };
     let (Some(low), Some(high), [0, bus, _, _]) = (
         window(host, pci::WINDOW32),
         window(host, pci::WINDOW64),
         syscall(sys::PCI_HOST_INFO, [host, pci::BUSES, 0, 0]),
     ) else {
-        report(ch, END, 0, 0);
+        report.send(ScanRecord::End(0));
         exit(92);
     };
     // До ADR 071 ядро сообщало описание WINDOW64, но PCI_ATTACH его не принимал.
@@ -174,7 +203,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                     let r = syscall(sys::PCI_ATTACH, [host, u64::from(rid), fault, 0]);
                     if ok(r) {
                         windows = after;
-                        report(ch, r[1] as u32, rid, ids);
+                        report.send(ScanRecord::Function {
+                            index: r[1] as u32,
+                            rid,
+                            ids,
+                        });
                         found += 1;
                         break;
                     }
@@ -195,12 +228,18 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             }
         }
     }
-    report(ch, END, found, 0);
+    report.send(ScanRecord::End(found));
+    if report.port != 0 {
+        write(log, "pcid: отчёт передан после WRITABLE");
+    }
+    let mut number = [0u8; 20];
     let mut buf = [0u8; 20];
     write_parts(
         log,
         &[
-            "pcid: шина обойдена, функций зарегистрировано — ",
+            "pcid: корневая шина ",
+            decimal(bus, &mut number),
+            ", функций зарегистрировано — ",
             decimal(u64::from(found), &mut buf),
         ],
     );

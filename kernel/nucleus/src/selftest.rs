@@ -382,10 +382,8 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
     let me = smmu::phandle().ok_or("SMMU не запущена")?;
     // До init: шиной ещё никто не распоряжается — окно BAR0 назначает сама самопроверка,
     // а после неё функция снова выключена (BAR назначит сервис шины).
-    let host = dev::host(0).ok_or("нет моста PCIe")?;
-    let f = host
-        .ecam
-        .find(EDU_VENDOR, EDU_DEVICE)
+    let (host, f) = dev::hosts()
+        .find_map(|h| h.ecam.find(EDU_VENDOR, EDU_DEVICE).map(|f| (h, f)))
         .ok_or("нет устройства edu (QEMU -device edu)")?;
     let (owner, sid) = host
         .host

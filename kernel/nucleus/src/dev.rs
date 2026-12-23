@@ -293,8 +293,14 @@ pub fn info(i: u32) -> Option<Entry> {
         .copied()
 }
 
-/// Мост PCIe `h` (самопроверка SMMU, MSI, регистрация функций).
-pub fn host(h: u8) -> Option<Host> {
+/// Отображённые корни для самопроверки SMMU. После отказа отображения
+/// одного ECAM в таблице возможен пустой слот перед следующим корнем.
+pub fn hosts() -> impl Iterator<Item = &'static Host> {
+    HOSTS.get().into_iter().flatten().flatten()
+}
+
+/// Мост PCIe `h` (MSI, регистрация функций).
+fn host(h: u8) -> Option<Host> {
     HOSTS.get()?.get(h as usize).copied().flatten()
 }
 

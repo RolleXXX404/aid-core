@@ -7,6 +7,59 @@ use std::vec::Vec;
 const BASE: u64 = 0x1000_0000;
 const TOP: u64 = 1 << 39;
 
+#[test]
+fn scan_records_keep_the_wire_format_and_check_the_host_range() {
+    let b = [37, 0, 0, 0, 0x11, 0x30, 0, 0, 0x34, 0x12, 0xe8, 0x11];
+    let function = ScanRecord::Function {
+        index: 37,
+        rid: 0x3011,
+        ids: 0x11e8_1234,
+    };
+    assert_eq!(function.to_bytes(), b);
+    assert_eq!(ScanRecord::parse(&b, 0x30, 0x30), Some(function));
+    assert_eq!(ScanRecord::parse(&b, 0x31, 0x4f), None);
+    assert_eq!(ScanRecord::parse(&b, 0, 0x2f), None);
+    let mut invalid = b;
+    invalid[6] = 1;
+    assert_eq!(ScanRecord::parse(&invalid, 0, 255), None);
+    invalid = b;
+    invalid[8..10].fill(0xff);
+    assert_eq!(ScanRecord::parse(&invalid, 0, 255), None);
+    assert_eq!(ScanRecord::parse(&b[..11], 0, 255), None);
+    assert_eq!(ScanRecord::parse(&[0; 13], 0, 255), None);
+    let mut end = [255, 255, 255, 255, 19, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(ScanRecord::End(19).to_bytes(), end);
+    assert_eq!(
+        ScanRecord::parse(&end, 0xc0, 0xff),
+        Some(ScanRecord::End(19))
+    );
+    end[8] = 1;
+    assert_eq!(ScanRecord::parse(&end, 0, 255), None);
+}
+
+#[test]
+fn fuzz_scan_records() {
+    let msg = ScanRecord::Function {
+        index: 63,
+        rid: 0x4fff,
+        ids: 0x0005_1b36,
+    };
+    let seeds = [
+        msg.to_bytes().to_vec(),
+        ScanRecord::End(0).to_bytes().to_vec(),
+    ];
+    aid_mutfuzz::run("pci-report", &seeds, 2400, aid_mutfuzz::as_is, |b| {
+        if let Some(record) = ScanRecord::parse(b, 0x30, 0x4f) {
+            assert_eq!(record.to_bytes().as_slice(), b);
+            if let ScanRecord::Function { index, rid, ids } = record {
+                assert_ne!(index, u32::MAX);
+                assert!((0x3000..=0x4fff).contains(&rid));
+                assert_ne!(ids & 0xffff, 0xffff);
+            }
+        }
+    });
+}
+
 fn windows() -> Windows {
     Windows {
         low: Window::new(BASE, 0x2000_0000, 0).unwrap(),

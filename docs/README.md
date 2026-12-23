@@ -34,6 +34,7 @@ AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
 | Live UART · Оболочка | `cargo aidctl console` |
 | UEFI and ACPI · Загрузка по ACPI | `cargo aidctl run --acpi --cpu max --smp 2` |
 | DMA and MSI · Доставка прерываний | `AIDCTL_CASES=smmu-edu cargo aidctl test integ` |
+| Four PCIe roots · Четыре корня PCIe | `AIDCTL_CASES=uefi-acpi-pci-roots,service-usb-pci-roots cargo aidctl test integ` |
 | Screen and USB · Экран и USB | `cargo aidctl run --usb-keyboard --smp 2` |
 | KVM on AArch64 · KVM на AArch64 | `cargo aidctl test kvm` |
 | Full TCG matrix · Полная матрица TCG | `cargo aidctl test integ` |
@@ -77,3 +78,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [072](adr/072-kvm-its.md) | ITS command queue on KVM | Очередь команд ITS на KVM |
 | [073](adr/073-uart-backpressure.md) | UART input when the channel fills | Ввод UART при заполнении канала |
 | [074](adr/074-cix-acpi.md) | CIX PCIe roots and firmware memory | Корни PCIe и память прошивки CIX |
+| [075](adr/075-pci-roots.md) | Enumerating multiple PCIe roots | Обход нескольких корней PCIe |

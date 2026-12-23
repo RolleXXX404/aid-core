@@ -33,6 +33,7 @@ pub struct Case {
     /// Две функции edu с общим StreamID и DeviceID (`Machine::edu_pair`).
     pub edu_pair: bool,
     pub pci_bars: Option<PciBars>,
+    pub four_pci_roots: bool,
     /// Журнал на ESP (`aid.log=esp`, путь UEFI): перезагрузка гостя — не конец, после
     /// прогона сверяется `AID/LOG.TXT` (`run::check_esp_log`).
     pub esp_log: bool,
@@ -157,6 +158,7 @@ const BASE: Case = Case {
     smmu: false,
     edu_pair: false,
     pci_bars: None,
+    four_pci_roots: false,
     esp_log: false,
     acpi: false,
     debug_only: false,
@@ -168,6 +170,17 @@ const BASE: Case = Case {
     order: &[],
     qr_expect: &[],
     watchdog: false,
+};
+
+/// В DSDT сначала идут дополнительные корни, а edu остаётся на шине 0.
+const FOUR_ROOTS: Case = Case {
+    cpu: "max",
+    smp: 2,
+    uefi: true,
+    acpi: true,
+    smmu: true,
+    four_pci_roots: true,
+    ..BASE
 };
 
 /// Отдельно от TCG. На KVM проверяем настоящую доставку MSI от устройства
@@ -1029,6 +1042,24 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Успешный выход init возможен и при пропуске edu. Проверяем его
+    // отдельно в ядре до запуска init и в EL0 после обхода всех корней.
+    Case {
+        name: "uefi-acpi-pci-roots",
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        append: "aid.pci_test=queue",
+        expect: &[
+            ("platform", "model", "ACPI: BOCHS BXPC"),
+            ("devices", "count", "37"),
+            ("@pci-root", "bus", "192"), ("@pci-root", "bus", "96"),
+            ("@pci-root", "bus", "48"), ("@pci-root", "bus", "0"),
+            ("@pci-root", "functions", "19"),
+            ("user", "text", "pcid: отчёт передан после WRITABLE"),
+            SMMU_TEST, DMA_TESTED, INIT_OK, CAPS_CLEAN, THREADS_CLEAN, PROCS_CLEAN,
+            PAGES_CLEAN, CHANNELS_CLEAN, PORTS_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..FOUR_ROOTS
+    },
     // Журнал на томе загрузки (`aid.log=esp`), после тёплой перезагрузки ядра
     // aid-boot сохраняет вывод в AID/LOG.TXT и выключает машину.
     Case {
@@ -1412,6 +1443,21 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     Case {
+        name: "service-usb-pci-roots",
+        keyboard: Some(Keyboard::Usb),
+        service: Some(&run::SERVICE_USB_ROOTS),
+        expect: &[
+            FB_ON, ("platform", "model", "ACPI: BOCHS BXPC"),
+            ("devices", "count", "37"), ("smmu", "two_level", "1"),
+            ("@pci-root", "bus", "192"), ("@pci-root", "bus", "96"),
+            ("@pci-root", "bus", "48"), ("@pci-root", "bus", "0"),
+            ("@pci-root", "functions", "20"),
+            ("proc-spawn", "name", "usbkbd"), ("proc-spawn", "name", "fbterm"),
+            ("power", "op", "off"), OK,
+        ],
+        ..FOUR_ROOTS
+    },
+    Case {
         name: "service-three-tty",
         smp: 2,
         uefi: true,
@@ -1638,6 +1684,9 @@ mod tests {
             if a.keyboard == Some(Keyboard::Usb) {
                 assert!(a.uefi && a.gic == 3, "USB без UEFI или ITS: {}", a.name);
                 assert_eq!(!a.smmu, a.append.contains("aid.kbd_test=no-smmu"), "{}", a.name);
+            }
+            if a.four_pci_roots {
+                assert!(a.uefi && a.acpi && a.smmu, "{}", a.name);
             }
             assert!(!a.expect.is_empty(), "{}: нет ожиданий", a.name);
         }

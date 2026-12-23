@@ -8629,26 +8629,53 @@ fn bridge_filter_test(t: &mut Checks, keep: u64) {
     );
 }
 
-fn pci_host(devs: u64) -> Option<u64> {
-    (0..64)
-        .map_while(|i| {
+/// Предел таблицы устройств ядра (dev::MAX). В отчёте одного корня
+/// может быть больше записей, чем мест в очереди канала.
+const DEVICE_SLOTS: usize = 64;
+
+struct PciRoot {
+    mmio: u64,
+    first: u64,
+    last: u64,
+}
+
+/// Номера шин в разных сегментах могут совпадать. Выбираем каждый
+/// PCI_HOST по индексу. PCI_ATTACH дописывает только конечные функции.
+fn pci_hosts(devs: u64) -> impl Iterator<Item = u64> {
+    (0..DEVICE_SLOTS as u64)
+        .map_while(move |i| {
             let r = syscall(sys::DEVICE_INFO, [devs, i, 0, 0]);
             ok(r).then_some((i, r[1]))
         })
-        .find(|&(_, kind)| kind == aid_abi::device::PCI_HOST)
-        .map(|(i, _)| i)
+        .filter_map(|(i, kind)| (kind == aid_abi::device::PCI_HOST).then_some(i))
 }
 
-/// Передаёт мост pcid. Ровно один обход до запуска драйверов PCI.
+fn claim_pci_host(devs: u64, index: u64) -> Option<PciRoot> {
+    let [0, mmio, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, index, 0, 0]) else {
+        return None;
+    };
+    close(irq);
+    let [0, first, last, _] = syscall(sys::PCI_HOST_INFO, [mmio, aid_abi::pci::BUSES, 0, 0]) else {
+        close(mmio);
+        return None;
+    };
+    Some(PciRoot { mmio, first, last })
+}
+
+/// Один процесс pcid получает ровно один корень. Канал отчёта, срок
+/// и границы свободных окон принадлежат только этому обходу.
 /// Запрос отказа при первой регистрации посылается только в проверке ADR 041.
 fn scan_pci(
     log: u64,
     clock: u64,
     pkg: u64,
-    mmio: u64,
+    root: PciRoot,
     fault: bool,
-    funcs: &mut [(u32, u32, u32); 16],
+    funcs: &mut [(u32, u32, u32); DEVICE_SLOTS],
 ) -> Option<usize> {
+    use aid_abi::pci::ScanRecord;
+
+    let PciRoot { mmio, first, last } = root;
     let [0, a, b, _] = call1(sys::CHANNEL_CREATE, 0) else {
         close(mmio);
         return None;
@@ -8668,20 +8695,33 @@ fn scan_pci(
     };
     let mut n = 0;
     let deadline = now(clock).saturating_add(DRIVER_READY_NS);
+    // В проверке длинного отчёта на PCI0 начинаем читать только после
+    // блокировки pcid. Срабатывание WRITABLE отдельно сверяет aidctl.
+    let fill = fault && first == 0 && has_arg("aid.pci_test=queue");
+    let ready = !fill || wait_blocked(clock, thread);
     let ended = loop {
-        let mut buf = [0u8; 12];
+        let mut buf = [0u8; ScanRecord::BYTES];
         let left = deadline.saturating_sub(now(clock));
-        if left == 0 || !matches!(tt_recv(clock, a, &mut buf, &mut [], left), Got::Msg(12)) {
+        if left == 0 {
             break false;
         }
-        let word = |i: usize| u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
-        if word(0) == u32::MAX {
-            break word(4) as usize == n;
+        let Got::Msg(len) = tt_recv(clock, a, &mut buf, &mut [], left) else {
+            break false;
+        };
+        let (index, rid, ids) = match ScanRecord::parse(&buf[..len], first, last) {
+            Some(ScanRecord::End(count)) => break count as usize == n,
+            Some(ScanRecord::Function { index, rid, ids }) => (index, rid, ids),
+            None => break false,
+        };
+        if index as usize >= DEVICE_SLOTS
+            || funcs[..n].iter().any(|&(i, r, _)| i == index || r == rid)
+        {
+            break false;
         }
         let Some(slot) = funcs.get_mut(n) else {
             break false;
         };
-        *slot = (word(0), word(4), word(8));
+        *slot = (index, rid, ids);
         n += 1;
     };
     close(a);
@@ -8691,7 +8731,21 @@ fn scan_pci(
     let code = process_code(clock, process, thread);
     close(thread);
     close(process);
-    (ended && code == Some(0)).then_some(n)
+    if !ready || !ended || code != Some(0) {
+        return None;
+    }
+    let mut bus = [0u8; 20];
+    let mut count = [0u8; 20];
+    write_parts(
+        log,
+        &[
+            "@pci-root bus=",
+            decimal(first, &mut bus),
+            " functions=",
+            decimal(n as u64, &mut count),
+        ],
+    );
+    Some(n)
 }
 
 /// Сервис шины PCI (12.6, ADR 035): init берёт мост PCIe и отдаёт его pcid. Тот назначает
@@ -8699,34 +8753,55 @@ fn scan_pci(
 /// конфигурацию зарегистрированной функции сервис не пишет, а биты «память» и «DMA» не
 /// ставит никому. Нет моста — пропуск.
 fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: u64) {
-    let Some(hi) = pci_host(devs) else {
-        write(log, "шина PCI: моста нет — пропуск");
-        return;
-    };
-    let [st, mmio, irq, _] = syscall(sys::DEVICE_CLAIM, [devs, hi, 0, 0]);
-    t.check("мост PCIe взят", st == 0);
-    if st != 0 {
-        return;
+    let mut found = false;
+    for i in pci_hosts(devs) {
+        found = true;
+        let host = claim_pci_host(devs, i);
+        t.check("мост PCIe взят", host.is_some());
+        if let Some(root) = host {
+            pci_root_test(t, log, clock, devs, dma, pkg, root);
+        }
     }
+    if !found {
+        write(log, "шина PCI: моста нет — пропуск");
+    }
+}
+
+fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: u64, root: PciRoot) {
     // Копия — для проверок фильтра (с правом записи: отказ обязан прийти от фильтра, а не от
     // прав); сервису уходит сама capability.
-    let keep = new_handle(dup(mmio, rights::READ | rights::WRITE | rights::MANAGE));
-    close(irq);
+    let keep = new_handle(dup(root.mmio, rights::READ | rights::WRITE | rights::MANAGE));
+    if keep == 0 {
+        t.check("копия Mmio корня для проверки конфигурации", false);
+        close(root.mmio);
+        return;
+    }
+    let bus0 = root.first;
     if has_arg("aid.pci_test=bars") {
         pci_bars::rejected(t, keep);
     }
-    let mut funcs = [(0u32, 0u32, 0u32); 16];
-    let count = scan_pci(log, clock, pkg, mmio, true, &mut funcs);
+    let mut funcs = [(0u32, 0u32, 0u32); DEVICE_SLOTS];
+    let count = scan_pci(log, clock, pkg, root, true, &mut funcs);
     t.check("pcid обошёл шину, отчитался и вышел (код 0)", count.is_some());
     let Some(n) = count else {
         close(keep);
         return;
     };
-    let listed = funcs[..n].iter().all(|&(i, _, ids)| {
+    let offset = |rid: u32| (u64::from(rid) - (bus0 << 8)) << 12;
+    let listed = funcs[..n].iter().all(|&(i, rid, ids)| {
         let w = ipc_raw(sys::DEVICE_INFO, devs, [u64::from(i), 0, 0, 0, 0, 0, 0]);
-        w.status == 0 && w.w[0] == aid_abi::device::PCI && w.w[3] >> 32 == u64::from(ids)
+        let config = syscall(sys::MMIO_READ, [keep, offset(rid), 4, 0]);
+        w.status == 0
+            && w.w[0] == aid_abi::device::PCI
+            && w.w[3] >> 32 == u64::from(ids)
+            && ok(config)
+            && config[1] == u64::from(ids)
     });
-    t.check("зарегистрированные функции — в списке устройств", listed);
+    t.check("функции pcid совпадают со списком устройств и ECAM корня", listed);
+    if !listed {
+        close(keep);
+        return;
+    }
     // Мост к хосту (00.0) не регистрируется, но память и DMA ему всё равно не включить.
     t.check(
         "биты «память» и «DMA» сервис шины не ставит",
@@ -8736,8 +8811,7 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
         ),
     );
     if let Some(&(_, rid, _)) = funcs[..n].iter().find(|f| u64::from(f.2) == EDU_IDS) {
-        let [_, bus0, _, _] = syscall(sys::PCI_HOST_INFO, [keep, aid_abi::pci::BUSES, 0, 0]);
-        let off = ((u64::from(rid >> 8) - bus0) << 20) | (u64::from(rid & 0xff) << 12);
+        let off = offset(rid);
         t.check(
             "конфигурация зарегистрированной функции: чтение — да, запись — нет",
             syscall(sys::MMIO_READ, [keep, off, 4, 0])[1] == EDU_IDS
@@ -8766,11 +8840,7 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
     // DMA функции — только явный: за запущенной SMMU — домен; за SMMU, которую ядро не ведёт,
     // функция не берётся; мимо SMMU — одна память, а DMA — по праву доверенного DMA. Свободной
     // функции не разрешено ничего.
-    let [_, bus0, _, _] = syscall(sys::PCI_HOST_INFO, [keep, aid_abi::pci::BUSES, 0, 0]);
-    let command = |rid: u32| {
-        let off = ((u64::from(rid >> 8) - bus0) << 20) | (u64::from(rid & 0xff) << 12);
-        syscall(sys::MMIO_READ, [keep, off + 0x04, 4, 0])[1] & 0b110
-    };
+    let command = |rid: u32| syscall(sys::MMIO_READ, [keep, offset(rid) + 4, 4, 0])[1] & 0b110;
     let (memory, master) = (0b010, 0b100);
     for &(i, rid, ids) in &funcs[..n] {
         let i = u64::from(i);
@@ -8785,7 +8855,7 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
         let [st, m, irq, dom] = r;
         let held = if st == 0 { command(rid) } else { u64::MAX };
         if st == 0 {
-            let off = (u64::from(rid) - (bus0 << 8)) << 12;
+            let off = offset(rid);
             match ids {
                 pci_bars::TESTDEV if has_arg("aid.pci_test=bars") => pci_bars::check(t, log, keep, off, m),
                 pci_bars::NEC_XHCI if has_arg("aid.kbd_test=1") => pci_bars::xhci(t, log, keep, off, m),
@@ -8816,14 +8886,6 @@ fn pci_bus_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg: 
         );
     }
     close(keep);
-    let mut buf = [0u8; 20];
-    write_parts(
-        log,
-        &[
-            "шина PCI: pcid зарегистрировал функций — ",
-            decimal(n as u64, &mut buf),
-        ],
-    );
 }
 
 /// Биты уведомления в проверке доменов DMA: отказ домена, прерывание устройства, сторож.
@@ -10046,7 +10108,7 @@ fn service_mode(info: &aid_abi::StartInfo, log: u64, clock: u64, topo: u64) -> !
                 let (mut seats, n) = terminals(log);
                 if core::mem::take(&mut scan_usb)
                     && seats[..n].iter().any(|seat| seat.name == "screen")
-                    && !s.scan_usb_bus()
+                    && !s.scan_usb_buses()
                 {
                     write(log, "init: не удалось обойти PCI для USB-клавиатуры");
                 }

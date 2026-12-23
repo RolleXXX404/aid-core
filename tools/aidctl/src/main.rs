@@ -207,6 +207,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         smmu: args.flag("--smmu") || edu_pair || keyboard == Some(qemu::Keyboard::Usb),
         edu_pair,
         pci_bars: None,
+        four_pci_roots: false,
         reboot: false,
         acpi: args.flag("--acpi"),
         serial_steps: &[],

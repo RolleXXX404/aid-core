@@ -91,6 +91,8 @@ pub struct Machine {
     /// одного устройства при `iommu-map-mask` (ADR 042).
     pub edu_pair: bool,
     pub pci_bars: Option<PciBars>,
+    /// Дополнительные корни ACPI перед PCI0, где находятся edu и xHCI.
+    pub four_pci_roots: bool,
     /// Перезагрузка гостя — не конец прогона (без `-no-reboot`): журнал на ESP
     /// (`aid.log=esp`) сохраняет загрузчик при следующем запуске, после тёплой перезагрузки.
     pub reboot: bool,
@@ -375,6 +377,7 @@ impl Default for Machine {
             smmu: false,
             edu_pair: false,
             pci_bars: None,
+            four_pci_roots: false,
             reboot: false,
             acpi: false,
             serial_steps: &[],
@@ -486,10 +489,13 @@ impl Machine {
             args.push("-bios".into());
             args.push(uefi.firmware.display().to_string());
             args.push("-drive".into());
-            args.push(format!(
-                "if=virtio,format=raw,file=fat:rw:{}",
-                uefi.esp.display()
-            ));
+            // С pxb-pcie автоматический выбор шины для ESP может отправить
+            // диск на дополнительный корень, где допустимы только мосты.
+            let drive = if self.four_pci_roots { "if=none,id=esp" } else { "if=virtio" };
+            args.push(format!("{drive},format=raw,file=fat:rw:{}", uefi.esp.display()));
+            if self.four_pci_roots {
+                args.extend(["-device", "virtio-blk-pci,bus=pcie.0,drive=esp,addr=7.0"].map(String::from));
+            }
         } else {
             args.push("-kernel".into());
             args.push(image.display().to_string());
@@ -595,6 +601,27 @@ impl Machine {
                 "-device", "nec-usb-xhci,id=xhci,msi=on,msix=off,intrs=1",
                 "-device", "usb-kbd,bus=xhci.0,port=1,id=bootkbd",
             ].map(String::from));
+        }
+        if self.four_pci_roots {
+            // EDK2 выделяет окна портам с pci-testdev. В DSDT эти три
+            // корня идут перед PCI0. На их корневых шинах нет конечных функций.
+            for (i, bus) in [0x30, 0x60, 0xc0].into_iter().enumerate() {
+                let id = i + 1;
+                args.extend([
+                    "-device".into(),
+                    format!("pxb-pcie,id=extra{id},bus=pcie.0,bus_nr={bus}"),
+                    "-device".into(),
+                    format!("pcie-root-port,id=rp{id},bus=extra{id},chassis={},addr=1.0,mem-reserve=2M", id + 1),
+                    "-device".into(),
+                    format!("pci-testdev,bus=rp{id}"),
+                ]);
+            }
+            // Вместе с edu и диском на PCI0 будет 19 функций, с xHCI — 20.
+            // В очереди канала помещается только 16 записей отчёта pcid.
+            for slot in 10..=26 {
+                args.push("-device".into());
+                args.push(format!("pci-testdev,bus=pcie.0,addr={slot:x}.0"));
+            }
         }
         let append = if self.smmu && self.edu_pair {
             format!("{} aid.pci_rid_mask=0xfff8", self.append)
@@ -1092,6 +1119,28 @@ mod tests {
         assert_eq!(p.get("line"), Some("7"));
         assert_eq!(Event::parse("@aid:done").unwrap().fields.len(), 0);
         assert!(Event::parse("обычная строка").is_none());
+    }
+
+    #[test]
+    fn extra_pci_roots_leave_the_boot_disk_and_endpoints_on_pci0() {
+        let mut machine = Machine {
+            uefi: Some(Uefi { firmware: "efi.fd".into(), esp: "esp".into() }),
+            acpi: true,
+            smmu: true,
+            keyboard: Some(Keyboard::Usb),
+            ..Machine::default()
+        };
+        let args = machine.args(Path::new("aid.img")).join(" ");
+        assert!(args.contains("-drive if=virtio,") && !args.contains("pxb-pcie"));
+        machine.four_pci_roots = true;
+        let args = machine.args(Path::new("aid.img"));
+        assert!(args.iter().any(|a| a.starts_with("if=none,id=esp,")));
+        assert!(args.iter().any(|a| a.starts_with("virtio-blk-pci,bus=pcie.0,drive=esp,")));
+        let first = args.iter().position(|a| a.starts_with("pxb-pcie,")).unwrap();
+        assert!(args[..first].iter().any(|a| a == "edu"));
+        assert!(args[..first].iter().any(|a| a.starts_with("nec-usb-xhci,")));
+        assert_eq!(args.iter().filter(|a| a.starts_with("pxb-pcie,")).count(), 3);
+        assert_eq!(args.iter().filter(|a| a.starts_with("pci-testdev,bus=pcie.0,")).count(), 17);
     }
 
     #[test]

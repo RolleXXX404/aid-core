@@ -257,23 +257,27 @@ impl Service {
 
     /// Обход PCI изменяет назначения BAR. Повторный запуск драйвера
     /// берёт уже зарегистрированную функцию без повторного обхода.
-    pub(super) fn scan_usb_bus(&self) -> bool {
-        let Some(i) = pci_host(self.devs) else {
-            return false;
-        };
-        let [0, mmio, irq, _] = syscall(sys::DEVICE_CLAIM, [self.devs, i, 0, 0]) else {
-            return false;
-        };
-        close(irq);
-        scan_pci(
-            self.log,
-            self.clock,
-            self.pkg,
-            mmio,
-            false,
-            &mut [(0, 0, 0); 16],
-        )
-        .is_some()
+    pub(super) fn scan_usb_buses(&self) -> bool {
+        let mut found = false;
+        let mut complete = true;
+        for i in pci_hosts(self.devs) {
+            found = true;
+            // Сбой одного корня не мешает найти xHCI на следующем.
+            let Some(root) = claim_pci_host(self.devs, i) else {
+                complete = false;
+                continue;
+            };
+            complete &= scan_pci(
+                self.log,
+                self.clock,
+                self.pkg,
+                root,
+                false,
+                &mut [(0, 0, 0); DEVICE_SLOTS],
+            )
+            .is_some();
+        }
+        found && complete
     }
 
     /// Не ждать ответа устройства после отказа DMA. Обычная обработка

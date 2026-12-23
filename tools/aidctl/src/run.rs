@@ -434,6 +434,17 @@ pub const SERVICE_USB_SCREEN: Service = Service {
     ..SERVICE_SCREEN
 };
 
+/// По одному pcid на корень до первого запуска usbkbd. При смене
+/// клавиатуры повторный обход и переназначение BAR недопустимы.
+pub const SERVICE_USB_ROOTS: Service = Service {
+    children: &[
+        ("tty", "—"), ("pcid", "0"), ("pcid", "0"), ("pcid", "0"), ("pcid", "0"),
+        ("usbkbd", "95"), ("fbterm", "0"), ("shell", "2|129 by init"),
+        ("hog", "130"), ("shell", "power"), ("usbkbd", "—"), ("fbterm", "—"),
+    ],
+    ..SERVICE_USB_SCREEN
+};
+
 /// Ввод идёт на все три терминала. SAK с клавиатуры обрывает только
 /// третью оболочку. Первые две живут вплоть до выключения с экрана.
 pub const SERVICE_THREE_TTY: Service = Service {
@@ -484,6 +495,7 @@ impl Expected {
                 Expected::Panic if machine.keyboard == Some(Keyboard::Usb) => "screen-usb-panic",
                 Expected::Panic => "screen-panic",
                 Expected::Service(s) if s == &SERVICE_USB_THREE_TTY => "screen-usb-three",
+                Expected::Service(s) if s == &SERVICE_USB_ROOTS => "screen-usb-roots",
                 Expected::Service(s) if s == &SERVICE_USB_SCREEN => "screen-usb",
                 Expected::Service(s) if s == &SERVICE_THREE_TTY => "screen-three",
                 _ => "screen",
@@ -1442,6 +1454,9 @@ pub fn service_summary(spec: &Service) -> String {
     }
     if spec == &SERVICE_THREE_TTY {
         return "UART, virtio-console и экран раздельны, SAK перезапустил только оболочку экрана".into();
+    }
+    if spec == &SERVICE_USB_ROOTS {
+        return "четыре корня PCIe обойдены по одному разу, команда дописана после замены USB-клавиатуры".into();
     }
     if spec == &SERVICE_USB_SCREEN {
         return "раскладки, журнал, KEYS и SAK проверены, команда дописана после замены USB-клавиатуры".into();
