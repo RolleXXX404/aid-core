@@ -29,6 +29,7 @@ mod pci_bars;
 mod pci_bridge;
 mod rng;
 mod sched_budget;
+mod worker_barrier;
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -94,9 +95,7 @@ const FLOOD_MAX: usize = 512;
 /// на два больше.
 const WORKERS_MAX: usize = 68;
 const WORKER_STACK: usize = 12 * 1024;
-/// Сколько рабочий ждёт барьер после запуска всех рабочих, прежде чем признать провал.
-/// Отсчёт — с запуска последнего: под TCG с десятками ЦП-ядер сам запуск небыстр.
-const BARRIER_TIMEOUT_NS: u64 = 5_000_000_000;
+const BARRIER_TIMEOUT_NS: u64 = worker_barrier::TIMEOUT_NS;
 /// Сколько рабочий работает после барьера, чтобы FP-состояние пережило вытеснения.
 const AFTER_BARRIER_NS: u64 = 20_000_000;
 
@@ -109,10 +108,8 @@ unsafe impl Sync for Stack {}
 static STACKS: [Stack; WORKERS_MAX] =
     [const { Stack(UnsafeCell::new([0; WORKER_STACK])) }; WORKERS_MAX];
 /// Рабочих у барьера и сколько их ждать.
-static ARRIVED: AtomicU32 = AtomicU32::new(0);
+static WORKERS: worker_barrier::Barrier = worker_barrier::Barrier::new();
 static EXPECTED: AtomicU32 = AtomicU32::new(u32::MAX);
-/// Когда запущен последний рабочий (0 — ещё запускаются).
-static ALL_STARTED_AT: AtomicU64 = AtomicU64::new(0);
 /// Дескриптор часов для рабочих.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
@@ -216,21 +213,8 @@ extern "C" fn worker(index: u64) -> ! {
     let dirty = fp_store(&mut first) != 0 || first.iter().any(|&r| r != 0);
     let seed = 0x100 + index;
     fp_fill(seed);
-    ARRIVED.fetch_add(1, Ordering::AcqRel);
     let expected = EXPECTED.load(Ordering::Acquire);
-    let mut spins = 0u64;
-    let mut barrier = true;
-    while ARRIVED.load(Ordering::Acquire) < expected {
-        spins += 1;
-        if spins.is_multiple_of(4096) {
-            let since = ALL_STARTED_AT.load(Ordering::Acquire);
-            if since != 0 && now(clock).saturating_sub(since) > BARRIER_TIMEOUT_NS {
-                barrier = false;
-                break;
-            }
-        }
-        core::hint::spin_loop();
-    }
+    let barrier = WORKERS.wait(expected, || now(clock));
     let t1 = now(clock);
     while now(clock).saturating_sub(t1) < AFTER_BARRIER_NS {
         core::hint::spin_loop();
@@ -273,7 +257,7 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
         .iter()
         .filter(|&&h| ok(call1(sys::THREAD_START, h)))
         .count();
-    ALL_STARTED_AT.store(now(clock).max(1), Ordering::Release);
+    WORKERS.started(now(clock));
     t.check("THREAD_START", started == workers);
     t.check(
         "повторный запуск",
@@ -305,10 +289,15 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
         min_cpu = min_cpu.min(cpu);
         max_cpu = max_cpu.max(cpu);
     }
-    t.check("барьер и FP у всех рабочих", bad == 0);
+    let missed_at = WORKERS.missed_at();
+    if missed_at != 0 {
+        let mut n = [0; 20];
+        write_parts(log, &["истёк срок барьера, успели прийти ", decimal(u64::from(missed_at), &mut n)]);
+    }
+    t.check("барьер и FP у всех рабочих", bad == 0 && missed_at == 0);
     t.check(
         "все рабочие дошли до барьера",
-        ARRIVED.load(Ordering::Acquire) == workers as u32,
+        WORKERS.count() == workers as u32,
     );
     t.check("у каждого рабочего есть время ЦП", min_cpu > 0);
     let (mut w, mut c, mut lo, mut hi) = ([0u8; 20], [0u8; 20], [0u8; 20], [0u8; 20]);
@@ -319,7 +308,7 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
             decimal(workers as u64, &mut w),
             " на ",
             decimal(online, &mut c),
-            if all_dead && bad == 0 && started == workers && ARRIVED.load(Ordering::Acquire) == workers as u32 {
+            if all_dead && bad == 0 && started == workers && WORKERS.count() == workers as u32 {
                 " ЦП-ядрах, барьер пройден, время ЦП рабочих — от "
             } else {
                 " ЦП-ядрах, проверка потоков не пройдена, время ЦП рабочих — от "
