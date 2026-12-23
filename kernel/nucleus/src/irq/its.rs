@@ -7,8 +7,8 @@
 //! таблицы LPI (настройки — общая, ожидающие — у редистрибьютора) лежат в кадрах ядра
 //! (`frames::Block`) и читаются ITS когерентно (иначе — отказ при запуске).
 //!
-//! Ограничения: LPI включены только у загрузочного ЦП-ядра — все MSI идут в коллекцию 0, к
-//! нему; LPI — первые 64 номера; у устройства одно событие (вектор MSI 0).
+//! Для каждого участвующего ЦП-ядра создаём свою коллекцию и таблицу ожидающих.
+//! Таблица свойств LPI общая. Приёмник публикуется только после MAPC и SYNC.
 #![forbid(unsafe_code)]
 
 use aid_abi::Error;
@@ -17,7 +17,9 @@ use super::{LPI_BASE, gicv3::LpiTarget, lpi_idbits, prepare_lpis};
 use crate::frames::Block;
 use crate::lock::SpinLock;
 use crate::mmio::Window;
-use crate::{arch, kprintln, timer};
+use crate::racy::InitCell;
+use crate::{arch, kprintln, percore, smp, timer};
+use core::sync::atomic::Ordering;
 
 const GITS_CTLR: usize = 0x0000;
 const GITS_TYPER: usize = 0x0008;
@@ -71,13 +73,15 @@ const PROP_BYTES: usize = (1 << (IDBITS + 1)) - LPI_BASE as usize;
 /// Таблица ожидающих: бит на номер (2 КиБ), но выровнена на 64 КиБ — берётся блок 64 КиБ.
 const PEND_BYTES: usize = 64 << 10;
 /// Из LPI выдаются первые 64.
-const LPIS: u32 = 64;
+const LPIS: u32 = super::LPI_MAX as u32;
+const _: () = assert!(LPIS == u64::BITS);
 /// Байт настройки LPI: приоритет (как у прерываний драйверов) и бит разрешения.
 const LPI_ON: u8 = 0xa0 | 1;
 /// DeviceID — не больше 2^16 (таблица устройств — 512 КиБ при записи в 8 байт).
 const DEVBITS_MAX: u32 = 16;
 /// Коллекций в памяти (если ITS не держит их сам, GITS_TYPER.HCC = 0).
-const COLLECTIONS: usize = 64;
+const COLLECTIONS: usize = smp::MAX_CORES;
+const _: () = assert!(COLLECTIONS <= u16::MAX as usize);
 const WAIT_NS: u64 = 100_000_000;
 
 struct State {
@@ -87,11 +91,11 @@ struct State {
     cwriter: usize,
     /// Таблицы ITS (устройства, коллекции) — живут, пока ITS включён.
     _tables: [Option<Block>; 2],
-    /// Таблица настроек LPI и таблица ожидающих загрузочного редистрибьютора.
     prop: Block,
-    _pend: Block,
-    /// Адрес загрузочного редистрибьютора для MAPC и SYNC (поле RDbase, уже сдвинутое).
-    rdbase: u64,
+    pta: bool,
+    collection_limit: usize,
+    ready: usize,
+    next_cpu: usize,
     itt_entry: usize,
     dev_bits: u32,
     /// Занятые LPI (бит i — LPI 8192 + i); удержанные (AUD2-02) — тоже.
@@ -101,7 +105,40 @@ struct State {
     stalled: bool,
 }
 
-static ITS: SpinLock<Option<State>> = SpinLock::new(None);
+static ITS: SpinLock<Option<State>> = SpinLock::ranked(crate::lock::rank::ITS, None);
+
+/// После включения GICR владеет таблицей до следующей загрузки.
+struct Collection {
+    _pend: Block,
+    id: u16,
+    rd: u64,
+}
+
+static TARGETS: [InitCell<Collection>; COLLECTIONS] = [const { InitCell::new() }; COLLECTIONS];
+
+fn destination(cpu: usize) -> Option<&'static Collection> {
+    if percore::get(cpu)?.online.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    TARGETS.get(cpu)?.get()
+}
+
+pub fn count() -> usize {
+    (0..COLLECTIONS).filter(|&cpu| destination(cpu).is_some()).count()
+}
+
+/// Запуск вторичного ЦП-ядра. При отказе ЦП-ядро по-прежнему может
+/// принимать обычные прерывания, но не попадает в выбор для MSI.
+pub fn join() -> Result<(), &'static str> {
+    let mut guard = ITS.lock();
+    let Some(s) = guard.as_mut() else { return Ok(()) };
+    if s.stalled {
+        return Err("очередь ITS остановлена");
+    }
+    let pend = Block::for_bytes(PEND_BYTES).ok_or("нет памяти под ожидающие LPI")?;
+    let rd = prepare_lpis(s.prop.pa(), pend.pa(), IDBITS)?;
+    s.add_collection(rd, pend)
+}
 
 /// Векторов, удержанных навсегда (AUD2-02): ITS не подтвердил снятие, его таблица трансляции
 /// и LPI не отдаются — ITS ещё мог бы писать в ITT и слать событие на этот LPI.
@@ -190,7 +227,11 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
     let itt_entry = ((typer >> 4) & 0xf) as usize + 1;
     let dev_bits = (((typer >> 13) & 0x1f) as u32 + 1).min(DEVBITS_MAX);
     let pta = typer & (1 << 19) != 0;
-    let hcc = (typer >> 24) & 0xff;
+    let hcc = ((typer >> 24) & 0xff) as usize;
+    let cid_bits = if typer & (1 << 36) == 0 { 16 } else { (typer >> 32 & 0xf) + 1 };
+    let collection_limit = (1usize << cid_bits)
+        .min(if hcc == 0 { COLLECTIONS } else { hcc })
+        .min(COLLECTIONS);
 
     let prop = Block::for_bytes(PROP_BYTES).ok_or("нет памяти под таблицы LPI")?;
     let pend = Block::for_bytes(PEND_BYTES).ok_or("нет памяти под таблицы LPI")?;
@@ -237,6 +278,9 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
         }
         tables[slot] = Some(t);
     }
+    if tables[0].is_none() || (hcc == 0 && tables[1].is_none()) {
+        return Err("ITS не предоставил таблицы устройств или коллекций");
+    }
     let cmdq = Block::for_bytes(CMDQ_BYTES).ok_or("нет памяти под очередь ITS")?;
     // Размер — в страницах по 4 КиБ минус 1. CREADR продвигается и при
     // чтении чужих нулей, поэтому сверяем CBASER до включения ITS.
@@ -251,7 +295,6 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
     }
     regs.write64(GITS_CWRITER, 0);
     let rd = prepare_lpis(prop.pa(), pend.pa(), IDBITS)?;
-    let rdbase = if pta { rd.pa & !0xffff } else { rd.processor << 16 };
     let mut s = State {
         regs,
         base,
@@ -259,14 +302,16 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
         cwriter: 0,
         _tables: tables,
         prop,
-        _pend: pend,
-        rdbase,
+        pta,
+        collection_limit,
+        ready: 0,
+        next_cpu: smp::boot_index(),
         itt_entry,
         dev_bits,
         lpis: 0,
         stalled: false,
     };
-    if let Err(e) = s.start(rd) {
+    if let Err(e) = s.add_collection(rd, pend) {
         // Редистрибьютор или ITS уже могут использовать эти кадры.
         // Удержать их, не публикуя неисправный контроллер.
         core::mem::forget(s);
@@ -281,16 +326,59 @@ pub fn init(base: Option<u64>) -> Result<Option<Info>, &'static str> {
 }
 
 impl State {
-    fn start(&mut self, rd: LpiTarget) -> Result<(), &'static str> {
-        rd.enable()?;
-        arch::dma_wmb();
-        self.regs.write32(GITS_CTLR, CTLR_ENABLED);
-        if self.regs.read32(GITS_CTLR) & CTLR_ENABLED == 0 {
-            return Err("ITS не включился");
+    fn add_collection(&mut self, rd: LpiTarget, pend: Block) -> Result<(), &'static str> {
+        let cpu = percore::current_index().ok_or("нет номера ЦП-ядра")?;
+        let target = TARGETS.get(cpu).ok_or("ЦП-ядро вне таблицы ITS")?;
+        let base = if self.pta { rd.pa } else { rd.processor << 16 };
+        if self.ready >= self.collection_limit || target.get().is_some()
+            || base & !0x0007_ffff_ffff_0000 != 0
+            || TARGETS.iter().filter_map(InitCell::get).any(|c| c.rd == base)
+        {
+            return Err("нет отдельной коллекции или редистрибьютора ITS");
         }
-        self.submit([CMD_MAPC, 0, CMD_VALID | self.rdbase, 0])?;
-        self.submit([CMD_SYNC, 0, self.rdbase, 0])?;
-        self.wait_idle()
+        let id = self.ready as u16;
+        // При любом отказе после записи EnableLPIs блок нельзя вернуть аллокатору.
+        let enable = rd.enable();
+        if let Err(reason) = enable {
+            core::mem::forget(pend);
+            return Err(reason);
+        }
+        // Номер, который ITS мог принять, повторно не назначаем.
+        self.ready += 1;
+        let result = (|| {
+            if id == 0 {
+                arch::dma_wmb();
+                self.regs.write32(GITS_CTLR, CTLR_ENABLED);
+                if self.regs.read32(GITS_CTLR) & CTLR_ENABLED == 0 {
+                    return Err("ITS не включился");
+                }
+            }
+            self.submit([CMD_MAPC, 0, CMD_VALID | base | u64::from(id), 0])?;
+            self.submit([CMD_SYNC, 0, base, 0])?;
+            self.wait_idle()
+        })();
+        if let Err(reason) = result {
+            core::mem::forget(pend);
+            return Err(reason);
+        }
+        target.set(Collection { _pend: pend, id, rd: base }).map_err(|used| {
+            core::mem::forget(used);
+            "коллекция ITS уже установлена"
+        })
+    }
+
+    fn choose(&mut self, cpu: Option<usize>) -> Result<(usize, &'static Collection), Error> {
+        if let Some(cpu) = cpu {
+            return destination(cpu).map(|d| (cpu, d)).ok_or(Error::OutOfRange);
+        }
+        for _ in 0..COLLECTIONS {
+            let cpu = self.next_cpu;
+            self.next_cpu = (cpu + 1) % COLLECTIONS;
+            if let Some(d) = destination(cpu) {
+                return Ok((cpu, d));
+            }
+        }
+        Err(Error::NotSupported)
     }
 
     /// Подать команду (32 байта).
@@ -374,16 +462,21 @@ pub fn doorbell() -> Option<u64> {
     ITS.lock().as_ref().map(|s| s.base + TRANSLATER)
 }
 
-/// Вектор MSI: событие 0 устройства → свой LPI (коллекция 0). Таблица трансляции
+/// Вектор MSI, назначенный коллекции одного ЦП-ядра. Таблица трансляции
 /// устройства живёт с вектором.
 pub struct Vector {
     pub lpi: u32,
     device: u32,
+    cpu: usize,
     itt: Block,
 }
 
 /// Завести вектор для устройства `device` (DeviceID).
 pub fn map_vector(device: u32) -> Result<Vector, Error> {
+    map_on(device, None)
+}
+
+pub fn map_on(device: u32, cpu: Option<usize>) -> Result<Vector, Error> {
     let mut g = ITS.lock();
     let s = g.as_mut().ok_or(Error::NotSupported)?;
     if device >> s.dev_bits != 0 {
@@ -393,6 +486,7 @@ pub fn map_vector(device: u32) -> Result<Vector, Error> {
     if s.stalled {
         return Err(Error::BadState);
     }
+    let (cpu, target) = s.choose(cpu)?;
     let i = (!s.lpis).trailing_zeros();
     if i >= LPIS {
         return Err(Error::NoResources);
@@ -404,14 +498,14 @@ pub fn map_vector(device: u32) -> Result<Vector, Error> {
     let (dev, lpi) = (u64::from(device) << 32, LPI_BASE + i);
     let r = s.run(&[
         [CMD_MAPD | dev, 0, CMD_VALID | (itt.pa() & ITT_ADDR), 0],
-        [CMD_MAPTI | dev, u64::from(lpi) << 32, 0, 0],
+        [CMD_MAPTI | dev, u64::from(lpi) << 32, u64::from(target.id), 0],
         [CMD_INV | dev, 0, 0, 0],
-        [CMD_SYNC, 0, s.rdbase, 0],
+        [CMD_SYNC, 0, target.rd, 0],
     ]);
     if let Err(e) = r {
         // Откат: устройство забыто ITS. Подтверждён — ITT и LPI свободны; нет — ITS ещё может
         // исполнить `MAPD`/`MAPTI` (писать в ITT, слать событие на LPI): удержать (AUD2-02).
-        let undone = s.run(&[[CMD_MAPD | dev, 0, 0, 0], [CMD_SYNC, 0, s.rdbase, 0]]);
+        let undone = s.run(&[[CMD_MAPD | dev, 0, 0, 0], [CMD_SYNC, 0, target.rd, 0]]);
         s.set_lpi(i, 0);
         if undone.is_ok() {
             s.lpis &= !(1 << i);
@@ -420,7 +514,18 @@ pub fn map_vector(device: u32) -> Result<Vector, Error> {
         }
         return Err(e);
     }
-    Ok(Vector { lpi, device, itt })
+    Ok(Vector { lpi, device, cpu, itt })
+}
+
+/// Проверка коллекции без DMA. Событие принимает обычный диспетчер LPI.
+#[cfg(debug_assertions)]
+pub fn send_test(v: &Vector) -> Result<(), Error> {
+    const CMD_INT: u64 = 3;
+    let target = destination(v.cpu).ok_or(Error::BadState)?;
+    ITS.lock().as_mut().ok_or(Error::NotSupported)?.run(&[
+        [CMD_INT | (u64::from(v.device) << 32), 0, 0, 0],
+        [CMD_SYNC, 0, target.rd, 0],
+    ])
 }
 
 /// Снять вектор: событие и устройство забыты ITS, LPI выключен и свободен. Не вышло (ITS
@@ -432,10 +537,14 @@ pub fn unmap_vector(v: Vector) {
     };
     let dev = u64::from(v.device) << 32;
     let i = v.lpi - LPI_BASE;
+    let Some(target) = destination(v.cpu) else {
+        s.hold(i, v.itt);
+        return;
+    };
     let r = s.run(&[
         [CMD_DISCARD | dev, 0, 0, 0],
         [CMD_MAPD | dev, 0, 0, 0],
-        [CMD_SYNC, 0, s.rdbase, 0],
+        [CMD_SYNC, 0, target.rd, 0],
     ]);
     s.set_lpi(i, 0);
     if r.is_ok() {

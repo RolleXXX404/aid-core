@@ -121,6 +121,13 @@ pub fn run() {
             }
         }
     }
+    #[cfg(debug_assertions)]
+    if tests & bootargs::SELFTEST_LPI != 0 {
+        match lpi_check() {
+            Ok(n) => kprintln!("@aid:selftest name=lpi result=ok delivered={n}"),
+            Err(why) => kprintln!("@aid:selftest name=lpi result=fail reason={}", Quoted(why)),
+        }
+    }
     if tests & bootargs::SELFTEST_TIMERS != 0 {
         match timers_check() {
             Ok((irqs, idle)) => {
@@ -372,6 +379,56 @@ fn its_fault_paths() -> Result<&'static str, &'static str> {
         }
     }
     Ok("held")
+}
+
+#[cfg(debug_assertions)]
+static TEST_LPI: AtomicU32 = AtomicU32::new(0);
+#[cfg(debug_assertions)]
+static LPI_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(debug_assertions)]
+pub fn on_lpi(intid: u32) -> bool {
+    if TEST_LPI.load(Ordering::Acquire) != intid {
+        return false;
+    }
+    LPI_CPU.store(percore::current_index().unwrap_or(MAX_CORES), Ordering::Release);
+    true
+}
+
+/// До запуска драйверов используем свободный DeviceID в конце таблицы.
+/// Ожидание ограничено счётчиком. На другом ЦП-ядре прерывание не будит
+/// загрузочное, поэтому ждать его в WFI здесь нельзя.
+#[cfg(debug_assertions)]
+fn lpi_check() -> Result<usize, &'static str> {
+    use irq::its;
+    let dev = its::last_device().ok_or("ITS не запущен")? - 1;
+    let before = its::held();
+    let mut total = 0;
+    for cpu in 0..MAX_CORES {
+        if !percore::get(cpu).is_some_and(|c| c.online.load(Ordering::Acquire) != 0) {
+            continue;
+        }
+        let v = its::map_on(dev, Some(cpu)).map_err(|_| "нет вектора для ЦП-ядра")?;
+        LPI_CPU.store(usize::MAX, Ordering::Relaxed);
+        TEST_LPI.store(v.lpi, Ordering::Release);
+        let sent = its::send_test(&v).is_ok();
+        let limit = arch::counter().saturating_add(arch::counter_freq().saturating_mul(2));
+        arch::irq_enable();
+        while sent && LPI_CPU.load(Ordering::Acquire) == usize::MAX && arch::counter() < limit {
+            core::hint::spin_loop();
+        }
+        arch::irq_disable();
+        TEST_LPI.store(0, Ordering::Release);
+        its::unmap_vector(v);
+        if !sent || LPI_CPU.load(Ordering::Acquire) != cpu || before != its::held() {
+            return Err("нет подтверждения доставки или снятия LPI на выбранном ЦП-ядре");
+        }
+        total += 1;
+    }
+    if total == 0 || total != its::count() {
+        return Err("не все коллекции ITS проверены");
+    }
+    Ok(total)
 }
 
 fn smmu_check() -> Result<SmmuReport, &'static str> {

@@ -307,6 +307,9 @@ extern "C" fn secondary_main(index: usize) -> ! {
         panic!("GIC ЦП-ядра {index}: {e}");
     }
     timer::init_cpu();
+    if let Err(e) = irq::its::join() {
+        kprintln!("ITS: ЦП-ядро {index} без LPI — {e}");
+    }
     if let Some(core) = percore::current() {
         core.online.store(1, core::sync::atomic::Ordering::Release);
     }
@@ -380,7 +383,7 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     match irq::its::init(state.platform.gic.and_then(|g| g.its)) {
         Ok(Some(i)) => {
             kprintln!(
-                "ITS {:#x}: DeviceID до 2^{}, запись ITT {} байт; LPI — на загрузочном ЦП-ядре",
+                "ITS {:#x}: DeviceID до 2^{}, запись ITT {} байт, первая коллекция LPI готова",
                 i.base,
                 i.dev_bits,
                 i.itt_entry
@@ -440,6 +443,9 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     let smp = smp::start_secondaries(state.mode, secondary_main);
     summary::stage("smp");
     summary::print_smp(&smp);
+    if irq::its::running() {
+        kprintln!("@aid:lpi targets={} online={} vectors={}", irq::its::count(), smp.online, irq::LPI_MAX);
+    }
     summary::print_mitigations();
     // Классы ЦП-ядер по измерениям (ADR 052): вторичные ЦП-ядра в сети и принимают просьбы.
     calib::run_all(state.platform.pmu);

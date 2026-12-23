@@ -29,6 +29,8 @@ pub mod rank {
     pub const MEMOBJ: u8 = 7;
     /// SMMU: под ней выделяются кадры таблиц (второй уровень таблицы потоков в `write_ste`).
     pub const SMMU: u8 = 8;
+    /// ITS и SMMU не вкладываются друг в друга. Оба выделяют таблицы.
+    pub const ITS: u8 = 8;
     /// Кадры — лист записанного порядка.
     pub const FRAMES: u8 = 9;
     /// `Process::life` — лист: под ней только атомики.

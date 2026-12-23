@@ -313,14 +313,18 @@ pub fn user_ack(intid: u32, owner: u32) {
 /// Первый номер LPI (GICv3): MSI устройств через ITS.
 pub const LPI_BASE: u32 = 8192;
 /// LPI драйверов: LPI → уведомление и биты.
-pub const LPI_MAX: usize = 32;
+pub const LPI_MAX: usize = 64;
 static LPIS: crate::lock::SpinLock<[Option<UserIrq>; LPI_MAX]> =
     crate::lock::SpinLock::new([None; LPI_MAX]);
 
 /// LPI: у них нет активного состояния — сигнал привязанному уведомлению и сброс приоритета.
 /// Сигнал — под блокировкой таблицы, как у SPI драйверов.
 fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
-    {
+    #[cfg(debug_assertions)]
+    let probing = crate::selftest::on_lpi(intid);
+    #[cfg(not(debug_assertions))]
+    let probing = false;
+    if !probing {
         let mut table = LPIS.lock();
         match table.iter_mut().flatten().find(|u| u.intid == intid) {
             Some(u) => {
