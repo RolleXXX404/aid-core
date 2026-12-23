@@ -494,6 +494,7 @@ impl Expected {
             let name = match self {
                 Expected::Panic if machine.keyboard == Some(Keyboard::Usb) => "screen-usb-panic",
                 Expected::Panic => "screen-panic",
+                Expected::Service(_) if machine.pci_port == Some(qemu::PciPort::Usb) => "screen-usb-port",
                 Expected::Service(s) if s == &SERVICE_USB_THREE_TTY => "screen-usb-three",
                 Expected::Service(s) if s == &SERVICE_USB_ROOTS => "screen-usb-roots",
                 Expected::Service(s) if s == &SERVICE_USB_SCREEN => "screen-usb",

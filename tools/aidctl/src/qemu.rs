@@ -49,6 +49,17 @@ pub enum PciBars {
     Low,
 }
 
+/// Устройства за корневым портом для тестов ADR 076.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciPort {
+    Edu,
+    EduAndBars,
+    EmptyFirst,
+    HighBus,
+    NoAcs,
+    Usb,
+}
+
 /// Параметры машины.
 #[derive(Clone, Debug)]
 pub struct Machine {
@@ -93,6 +104,7 @@ pub struct Machine {
     pub pci_bars: Option<PciBars>,
     /// Дополнительные корни ACPI перед PCI0, где находятся edu и xHCI.
     pub four_pci_roots: bool,
+    pub pci_port: Option<PciPort>,
     /// Перезагрузка гостя — не конец прогона (без `-no-reboot`): журнал на ESP
     /// (`aid.log=esp`) сохраняет загрузчик при следующем запуске, после тёплой перезагрузки.
     pub reboot: bool,
@@ -378,6 +390,7 @@ impl Default for Machine {
             edu_pair: false,
             pci_bars: None,
             four_pci_roots: false,
+            pci_port: None,
             reboot: false,
             acpi: false,
             serial_steps: &[],
@@ -491,9 +504,10 @@ impl Machine {
             args.push("-drive".into());
             // С pxb-pcie автоматический выбор шины для ESP может отправить
             // диск на дополнительный корень, где допустимы только мосты.
-            let drive = if self.four_pci_roots { "if=none,id=esp" } else { "if=virtio" };
+            let pxb = self.four_pci_roots || self.pci_port == Some(PciPort::HighBus);
+            let drive = if pxb { "if=none,id=esp" } else { "if=virtio" };
             args.push(format!("{drive},format=raw,file=fat:rw:{}", uefi.esp.display()));
-            if self.four_pci_roots {
+            if pxb {
                 args.extend(["-device", "virtio-blk-pci,bus=pcie.0,drive=esp,addr=7.0"].map(String::from));
             }
         } else {
@@ -579,12 +593,13 @@ impl Machine {
             args.push("-device".into());
             args.push(format!("pci-testdev,membar={size}"));
         }
+        let downstream = !matches!(self.pci_port, None | Some(PciPort::Usb));
         if self.smmu && self.edu_pair {
             args.push("-device".into());
             args.push("edu,addr=5.0,multifunction=on".into());
             args.push("-device".into());
             args.push("edu,addr=5.1".into());
-        } else if self.smmu {
+        } else if self.smmu && !downstream {
             // PCI-устройство с DMA за SMMU: самопроверка `smmu` гоняет через него домен.
             args.push("-device".into());
             args.push("edu".into());
@@ -593,18 +608,45 @@ impl Machine {
             // Мост PCI–PCI (заголовок типа 1) на корневой шине: после регистрации функций
             // фильтр конфигурации не даёт переписать его шины и окна (ADR 042, MDI-04).
             args.push("-device".into());
-            args.push("pcie-root-port,id=rp0,chassis=1,addr=6.0".into());
+            let acs = if self.pci_port == Some(PciPort::NoAcs) { ",disable-acs=on" } else { "" };
+            args.push(format!("pcie-root-port,id=rp0,chassis=1,addr=6.0{acs}"));
+        }
+        if self.pci_port == Some(PciPort::HighBus) {
+            args.extend([
+                "-device", "pxb-pcie,id=extra,bus=pcie.0,bus_nr=192",
+                "-device", "pcie-root-port,id=rp1,bus=extra,chassis=2,addr=1.0,mem-reserve=2M",
+            ].map(String::from));
+        }
+        if self.pci_port == Some(PciPort::EmptyFirst) {
+            args.extend(["-device", "pcie-root-port,id=rp1,chassis=2,addr=7.0"].map(String::from));
+        }
+        if downstream {
+            let port = if matches!(self.pci_port, Some(PciPort::HighBus | PciPort::EmptyFirst)) {
+                "rp1"
+            } else {
+                "rp0"
+            };
+            args.push("-device".into());
+            args.push(format!("edu,bus={port},addr=0.0"));
+        }
+        if self.pci_port == Some(PciPort::EduAndBars) {
+            args.extend([
+                "-device", "pcie-root-port,id=rp1,chassis=2,addr=7.0",
+                "-device", "pci-testdev,bus=rp1,addr=0.0,membar=8G",
+            ].map(String::from));
         }
         // После edu, чтобы проверка возврата первого BAR сравнивала его с началом окна.
         if self.keyboard == Some(Keyboard::Usb) {
+            let bus = if self.pci_port == Some(PciPort::Usb) { ",bus=rp0,addr=0.0" } else { "" };
+            args.push("-device".into());
+            args.push(format!("nec-usb-xhci,id=xhci,msi=on,msix=off,intrs=1{bus}"));
             args.extend([
-                "-device", "nec-usb-xhci,id=xhci,msi=on,msix=off,intrs=1",
                 "-device", "usb-kbd,bus=xhci.0,port=1,id=bootkbd",
             ].map(String::from));
         }
         if self.four_pci_roots {
             // EDK2 выделяет окна портам с pci-testdev. В DSDT эти три
-            // корня идут перед PCI0. На их корневых шинах нет конечных функций.
+            // корня идут перед PCI0. Их функции видны только за портами.
             for (i, bus) in [0x30, 0x60, 0xc0].into_iter().enumerate() {
                 let id = i + 1;
                 args.extend([
@@ -1141,6 +1183,32 @@ mod tests {
         assert!(args[..first].iter().any(|a| a.starts_with("nec-usb-xhci,")));
         assert_eq!(args.iter().filter(|a| a.starts_with("pxb-pcie,")).count(), 3);
         assert_eq!(args.iter().filter(|a| a.starts_with("pci-testdev,bus=pcie.0,")).count(), 17);
+    }
+
+    #[test]
+    fn downstream_cases_do_not_leave_a_second_edu_on_the_root_bus() {
+        for port in [PciPort::Edu, PciPort::EduAndBars, PciPort::EmptyFirst,
+            PciPort::HighBus, PciPort::NoAcs, PciPort::Usb] {
+            let args = Machine {
+                smmu: true,
+                pci_port: Some(port),
+                keyboard: (port == PciPort::Usb).then_some(Keyboard::Usb),
+                ..Machine::default()
+            }.args(Path::new("aid.img"));
+            let edu: Vec<_> = args.iter().filter(|a| a.starts_with("edu")).collect();
+            assert_eq!(edu.len(), 1);
+            let expected = match port {
+                PciPort::Usb => "edu",
+                PciPort::HighBus | PciPort::EmptyFirst => "edu,bus=rp1,addr=0.0",
+                _ => "edu,bus=rp0,addr=0.0",
+            };
+            assert_eq!(edu[0].as_str(), expected);
+            let command = args.join(" ");
+            assert_eq!(command.contains("disable-acs=on"), port == PciPort::NoAcs);
+            assert_eq!(command.contains("bus_nr=192"), port == PciPort::HighBus);
+            assert_eq!(command.contains("pci-testdev,bus=rp1"), port == PciPort::EduAndBars);
+            assert_eq!(command.contains("intrs=1,bus=rp0"), port == PciPort::Usb);
+        }
     }
 
     #[test]

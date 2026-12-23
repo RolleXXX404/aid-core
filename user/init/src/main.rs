@@ -21,6 +21,7 @@ mod gpu;
 mod net;
 mod pager;
 mod pci_bars;
+mod pci_bridge;
 mod rng;
 mod sched_budget;
 
@@ -8780,6 +8781,7 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
     if has_arg("aid.pci_test=bars") {
         pci_bars::rejected(t, keep);
     }
+    pci_bridge::before(t, log, keep);
     let mut funcs = [(0u32, 0u32, 0u32); DEVICE_SLOTS];
     let count = scan_pci(log, clock, pkg, root, true, &mut funcs);
     t.check("pcid обошёл шину, отчитался и вышел (код 0)", count.is_some());
@@ -8787,6 +8789,7 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
         close(keep);
         return;
     };
+    pci_bridge::after(t, log, keep, n);
     let offset = |rid: u32| (u64::from(rid) - (bus0 << 8)) << 12;
     let listed = funcs[..n].iter().all(|&(i, rid, ids)| {
         let w = ipc_raw(sys::DEVICE_INFO, devs, [u64::from(i), 0, 0, 0, 0, 0, 0]);
@@ -8810,7 +8813,8 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
             Error::AccessDenied,
         ),
     );
-    if let Some(&(_, rid, _)) = funcs[..n].iter().find(|f| u64::from(f.2) == EDU_IDS) {
+    let edu = funcs[..n].iter().find(|f| u64::from(f.2) == EDU_IDS).map(|f| f.1);
+    if let Some(rid) = edu {
         let off = offset(rid);
         t.check(
             "конфигурация зарегистрированной функции: чтение — да, запись — нет",
@@ -8828,15 +8832,13 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
             ),
         );
         bridge_filter_test(t, keep);
-        // edu — первая функция с BAR (1 МиБ): после отката первой регистрации она легла в
-        // начало окна, как без отказа.
-        let [_, base, _, _] = syscall(sys::PCI_HOST_INFO, [keep, aid_abi::pci::WINDOW32, 0, 0]);
-        let bar0 = syscall(sys::MMIO_READ, [keep, off + 0x10, 4, 0])[1] & !0xf;
-        t.check(
-            "отказ PCI_ATTACH: BAR и окно восстановлены — функция в начале окна",
-            bar0 == base.next_multiple_of(1 << 20),
-        );
     }
+    // Учитываем уже размещённые области. В частности, на пути EDK2
+    // корневой диск мог занять начало окна раньше edu на второй шине.
+    let [st, base, size, _] = syscall(sys::PCI_HOST_INFO, [keep, aid_abi::pci::WINDOW32, 0, 0]);
+    let end = base.saturating_add(size);
+    let mut before_edu = edu.is_some();
+    let mut cursor = (st == 0).then_some(base);
     // DMA функции — только явный: за запущенной SMMU — домен; за SMMU, которую ядро не ведёт,
     // функция не берётся; мимо SMMU — одна память, а DMA — по праву доверенного DMA. Свободной
     // функции не разрешено ничего.
@@ -8844,6 +8846,21 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
     let (memory, master) = (0b010, 0b100);
     for &(i, rid, ids) in &funcs[..n] {
         let i = u64::from(i);
+        if Some(rid) == edu {
+            let bar0 = syscall(sys::MMIO_READ, [keep, offset(rid) + 0x10, 4, 0]);
+            t.check(
+                "PCI_ATTACH: после отката edu занимает первый свободный выровненный адрес",
+                ok(bar0) && cursor.and_then(|v| v.checked_next_multiple_of(1 << 20)) == Some(bar0[1] & !15),
+            );
+            before_edu = false;
+        }
+        if u64::from(rid >> 8) != bus0 {
+            let top = pci_bridge::check(t, log, keep, devs, i, offset(rid), rid);
+            if before_edu {
+                cursor = cursor.zip(top).map(|(next, end)| next.max(end));
+            }
+            continue;
+        }
         let r = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]);
         if failed_with(r, Error::NotSupported) {
             t.check(
@@ -8856,6 +8873,9 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
         let held = if st == 0 { command(rid) } else { u64::MAX };
         if st == 0 {
             let off = offset(rid);
+            if before_edu {
+                cursor = cursor.and_then(|v| pci_bridge::advance(keep, off, m, v, end));
+            }
             match ids {
                 pci_bars::TESTDEV if has_arg("aid.pci_test=bars") => pci_bars::check(t, log, keep, off, m),
                 pci_bars::NEC_XHCI if has_arg("aid.kbd_test=1") => pci_bars::xhci(t, log, keep, off, m),
@@ -11866,6 +11886,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::MSI != 0
             && feats & features::PCI_BUS != 0
             && feats & features::PCI_BAR64 != 0
+            && feats & features::PCI_ROOT_PORTS != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0

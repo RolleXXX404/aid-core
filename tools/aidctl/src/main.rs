@@ -208,6 +208,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         edu_pair,
         pci_bars: None,
         four_pci_roots: false,
+        pci_port: None,
         reboot: false,
         acpi: args.flag("--acpi"),
         serial_steps: &[],

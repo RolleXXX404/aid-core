@@ -414,6 +414,7 @@ pub fn features() -> u64 {
         | features::PAGER
         | features::FRAMEBUFFER
         | features::PCI_BAR64
+        | features::PCI_ROOT_PORTS
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).

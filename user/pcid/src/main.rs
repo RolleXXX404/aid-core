@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! pcid — сервис шины PCI (раздел 12.6, ADR 035).
+//! pcid — сервис шины PCI (раздел 12.6, ADR 035, 071, 075, 076).
 //!
 //! От супервизора получает capability моста PCIe (`Mmio` устройства `PCI_HOST`: его
-//! конфигурация через ECAM), канал для отчёта и журнал. Обходит первую шину моста, назначает
+//! конфигурация через ECAM), канал для отчёта и журнал. Обходит корневую и вторичные шины, назначает
 //! функциям BAR памяти в окнах моста и регистрирует их в ядре (`PCI_ATTACH`) — дальше
 //! это устройства, которые супервизор раздаёт драйверам. Отчёт — в канал: на функцию — номер
 //! устройства, RID и идентификаторы (по 4 байта); последняя запись — номер `END` и число
@@ -19,6 +19,7 @@
 
 use core::panic::PanicInfo;
 
+use aid_abi::pci::bridge::{BUS_NUMBERS, BusMap, Buses, RootPort, single_endpoint};
 use aid_abi::pci::{BarIo, Probe, ScanRecord, Window, Windows};
 use aid_abi::{Error, features, obj, pci, port, sys};
 use aid_sys::{
@@ -113,19 +114,238 @@ fn restore(log: u64, cfg: &Config, saved: &Probe) {
 }
 
 /// Оба окна остаются у вызывающего неизменными до успешной регистрации.
-fn assign(log: u64, cfg: &Config, windows: Windows) -> Option<(Probe, Windows)> {
+fn assign(
+    log: u64,
+    cfg: &Config,
+    windows: Windows,
+    behind: Option<bool>,
+) -> Option<(Probe, Windows)> {
     let command = cfg.off + COMMAND;
     let cmd = read(cfg.host, command)? & 0xffff;
-    if !put(cfg.host, command, cmd & !CMD_DECODE) || read(cfg.host, command)? & CMD_DECODE != 0 {
+    let mask = if behind.is_some() { 7 } else { CMD_DECODE };
+    if !put(cfg.host, command, cmd & !mask) || read(cfg.host, command)? & mask != 0 {
         return None;
     }
     let saved = Probe::read(cfg)?;
-    let (at, after) = saved.place(windows)?;
+    let (at, after) = match behind {
+        Some(wide) => saved.place_behind(windows, wide)?,
+        None => saved.place(windows)?,
+    };
     if !saved.program(cfg, &at) {
         restore(log, cfg, &saved);
         return None;
     }
     Some((saved, after))
+}
+
+/// После первого PCI_ATTACH запись в мосты запрещена. Сначала собираем
+/// номера всех портов из прошивки, затем размечаем оставшиеся шины.
+#[derive(Clone, Copy)]
+enum Slot {
+    Empty,
+    Root(u32),
+    Port { numbers: u32, wide: bool },
+    Child { bus: u8, ids: u32, wide: bool },
+}
+
+struct Scan {
+    log: u64,
+    host: u64,
+    first: u8,
+    last: u8,
+    windows: Windows,
+    report: Report,
+    found: u32,
+    fault: bool,
+}
+
+impl Scan {
+    fn collect(&self, slots: &mut [Slot; 256], ports: bool) -> Option<BusMap> {
+        let mut used = BusMap::EMPTY;
+        for dev in 0..32usize {
+            for func in 0..8 {
+                let slot = (dev << 3) | func;
+                let off = (slot as u64) << 12;
+                let get = |reg| read(self.host, off + reg);
+                let ids = get(0)?;
+                if matches!(ids & 0xffff, 0 | 0xffff) {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let header = (get(HEADER)? >> 16) as u8;
+                let class = get(CLASS)? >> 16;
+                if header & 0x7f == 0 {
+                    if class != CLASS_HOST_BRIDGE && class >> 8 != 3 {
+                        slots[slot] = Slot::Root(ids);
+                    }
+                } else if ports && header & 0x7f == 1 {
+                    let numbers = get(BUS_NUMBERS as u64)?;
+                    if !used.insert(Buses::decode(self.first, self.last, numbers)?) {
+                        return None;
+                    }
+                    if let Some(port) = RootPort::inspect(|reg| get(reg as u64)) {
+                        slots[slot] = Slot::Port {
+                            numbers,
+                            wide: port.wide,
+                        };
+                    } else {
+                        write(
+                            self.log,
+                            "pcid: порт без подтверждённой изоляции ACS пропущен",
+                        );
+                    }
+                }
+                if func == 0 && header & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+        Some(used)
+    }
+
+    /// Локальные BAR портов занимают место с верхнего края до
+    /// регистрации первой функции. Декодирование портов пока выключено.
+    fn reserve_port(&mut self, cfg: &Config, bus: u8, wide: bool) -> Option<Slot> {
+        let off = u64::from(bus.checked_sub(self.first)?) << 20;
+        let ids = read(self.host, off)?;
+        if matches!(ids & 0xffff, 0 | 0xffff) {
+            return None;
+        }
+        if !single_endpoint(
+            ids,
+            read(self.host, off + HEADER)?,
+            read(self.host, off + CLASS)?,
+        ) {
+            write(
+                self.log,
+                "pcid: за портом нет одиночной поддерживаемой функции",
+            );
+            return None;
+        }
+        if read(self.host, cfg.off + COMMAND)? & 7 != 0 {
+            return None;
+        }
+        let saved = Probe::read_port(cfg)?;
+        let (at, free) = saved.place_port(self.windows)?;
+        if !saved.program(cfg, &at) {
+            restore(self.log, cfg, &saved);
+            return None;
+        }
+        self.windows = free;
+        Some(Slot::Child { bus, ids, wide })
+    }
+
+    fn prepare(&mut self, slots: &mut [Slot; 256], mut used: BusMap) -> Option<()> {
+        for (i, slot) in slots.iter_mut().enumerate() {
+            let Slot::Port { numbers, wide } = *slot else {
+                continue;
+            };
+            *slot = Slot::Empty;
+            let cfg = Config {
+                host: self.host,
+                off: (i as u64) << 12,
+            };
+            let reg = cfg.off + BUS_NUMBERS as u64;
+            let current = Buses::decode(self.first, self.last, numbers)?.secondary;
+            let bus = if current == 0 {
+                let Some(bus) = used.next(self.first, self.last) else {
+                    write(self.log, "pcid: нет свободного номера вторичной шины");
+                    continue;
+                };
+                let word = Buses::single(self.first, bus, numbers);
+                if !put(self.host, reg, word) || read(self.host, reg)? != word {
+                    return None;
+                }
+                bus
+            } else {
+                current
+            };
+            if let Some(child) = self.reserve_port(&cfg, bus, wide) {
+                if current == 0
+                    && !used.insert(Buses {
+                        secondary: bus,
+                        subordinate: bus,
+                    })
+                {
+                    return None;
+                }
+                *slot = child;
+            } else if current == 0 {
+                // Пустой порт не отнимает номер у следующего.
+                if !put(self.host, reg, numbers) || read(self.host, reg)? != numbers {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn register(&mut self, rid: u32, ids: u32, behind: Option<bool>) {
+        let off = u64::from(rid - (u32::from(self.first) << 8)) << 12;
+        let cfg = Config {
+            host: self.host,
+            off,
+        };
+        loop {
+            let Some((saved, after)) = assign(self.log, &cfg, self.windows, behind) else {
+                write(
+                    self.log,
+                    "pcid: ошибка конфигурации или нет места для BAR в окнах моста",
+                );
+                return;
+            };
+            let fault = if core::mem::take(&mut self.fault) {
+                pci::ATTACH_FAULT
+            } else {
+                0
+            };
+            let r = syscall(sys::PCI_ATTACH, [self.host, u64::from(rid), fault, 0]);
+            if ok(r) {
+                self.windows = after;
+                self.report.send(ScanRecord::Function {
+                    index: r[1] as u32,
+                    rid,
+                    ids,
+                });
+                if behind.is_some() {
+                    let mut b = [0; 20];
+                    write_parts(
+                        self.log,
+                        &["@pci-child rid=", decimal(u64::from(rid), &mut b)],
+                    );
+                }
+                self.found += 1;
+                return;
+            }
+            restore(self.log, &cfg, &saved);
+            write(
+                self.log,
+                "pcid: ядро не приняло функцию — BAR и окно восстановлены",
+            );
+            if fault == 0 {
+                return;
+            }
+        }
+    }
+
+    fn run(&mut self, ports: bool) -> Option<()> {
+        let mut slots = [Slot::Empty; 256];
+        let used = self.collect(&mut slots, ports)?;
+        self.prepare(&mut slots, used)?;
+        for (i, slot) in slots.iter().enumerate() {
+            if let Slot::Root(ids) = *slot {
+                self.register((u32::from(self.first) << 8) | i as u32, ids, None);
+            }
+        }
+        for slot in &slots {
+            if let Slot::Child { bus, ids, wide } = *slot {
+                self.register(u32::from(bus) << 8, ids, Some(wide));
+            }
+        }
+        Some(())
+    }
 }
 
 /// Точка входа: ядро передаёт в x0 адрес стартового сообщения.
@@ -147,7 +367,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     };
     let (log, host, ch) = (u64::from(log), u64::from(host), u64::from(ch));
     let mut report = Report { ch, port: 0 };
-    let (Some(low), Some(high), [0, bus, _, _]) = (
+    let (Some(low), Some(high), [0, bus, last, _]) = (
         window(host, pci::WINDOW32),
         window(host, pci::WINDOW64),
         syscall(sys::PCI_HOST_INFO, [host, pci::BUSES, 0, 0]),
@@ -157,77 +377,35 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     };
     // До ADR 071 ядро сообщало описание WINDOW64, но PCI_ATTACH его не принимал.
     let mut windows = Windows { low, high };
-    if syscall(sys::SYSTEM_INFO, [0; 4])[2] & features::PCI_BAR64 == 0 {
+    let features = syscall(sys::SYSTEM_INFO, [0; 4])[2];
+    if features & features::PCI_BAR64 == 0 {
         windows.high = Window::default();
     }
-    let mut found = 0u32;
+    if bus > last || last > 255 {
+        exit(92);
+    }
     // Проверочная команда супервизора — первым сообщением, если есть.
     let mut cmd = [0u8; 16];
     let r = syscall8(
         sys::CHANNEL_READ,
         [ch, cmd.as_mut_ptr() as u64, cmd.len() as u64, 0, 0, 0, 0, 0],
     );
-    let mut fault_once = ok(r) && &cmd[..r[1] as usize] == b"attach-fault";
-    for dev in 0..32u64 {
-        for func in 0..8u64 {
-            let off = (dev << 15) | (func << 12);
-            let Some(ids) = read(host, off) else {
-                exit(94);
-            };
-            if ids & 0xffff == 0xffff {
-                if func == 0 {
-                    break;
-                }
-                continue;
-            }
-            let (Some(header), Some(class)) = (read(host, off + HEADER), read(host, off + CLASS)) else {
-                exit(94);
-            };
-            let header = (header >> 16) & 0xff;
-            let class = class >> 16;
-            if header & 0x7f != 0 {
-                write(log, "pcid: мост — шины за ним пока не обходятся");
-            } else if class != CLASS_HOST_BRIDGE {
-                let rid = ((bus as u32) << 8) | ((dev as u32) << 3) | func as u32;
-                let cfg = Config { host, off };
-                loop {
-                    let Some((saved, after)) = assign(log, &cfg, windows) else {
-                        write(log, "pcid: ошибка конфигурации или нет места для BAR в окнах моста");
-                        break;
-                    };
-                    let fault = if core::mem::take(&mut fault_once) {
-                        pci::ATTACH_FAULT
-                    } else {
-                        0
-                    };
-                    let r = syscall(sys::PCI_ATTACH, [host, u64::from(rid), fault, 0]);
-                    if ok(r) {
-                        windows = after;
-                        report.send(ScanRecord::Function {
-                            index: r[1] as u32,
-                            rid,
-                            ids,
-                        });
-                        found += 1;
-                        break;
-                    }
-                    restore(log, &cfg, &saved);
-                    write(
-                        log,
-                        "pcid: ядро не приняло функцию — BAR и окно восстановлены",
-                    );
-                    // Повтор — только после заказанного отказа.
-                    if fault == 0 {
-                        break;
-                    }
-                }
-            }
-            // Однофункциональное устройство: функций 1..7 нет.
-            if func == 0 && header & 0x80 == 0 {
-                break;
-            }
-        }
+    let mut scan = Scan {
+        log,
+        host,
+        first: bus as u8,
+        last: last as u8,
+        windows,
+        report,
+        found: 0,
+        fault: ok(r) && &cmd[..r[1] as usize] == b"attach-fault",
+    };
+    if scan.run(features & features::PCI_ROOT_PORTS != 0).is_none() {
+        exit(94);
     }
+    let Scan {
+        mut report, found, ..
+    } = scan;
     report.send(ScanRecord::End(found));
     if report.port != 0 {
         write(log, "pcid: отчёт передан после WRITABLE");

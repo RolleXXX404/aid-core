@@ -3,7 +3,8 @@
 //! в EL0 (`pcid`, ADR 035): через `Mmio` моста он пишет конфигурацию (под фильтром ядра,
 //! `dev`) и регистрирует функции (`PCI_ATTACH`). Ядру ECAM нужен для регистрации — оно само
 //! меряет BAR функции, — для MSI, для включения памяти и DMA функции при её взятии и для
-//! самопроверки SMMU.
+//! самопроверки SMMU. Окнами пересылки корневых портов управляет
+//! dev::bridge под блокировкой хоста (ADR 076).
 #![forbid(unsafe_code)]
 
 use aid_abi::pci::{BarIo, Probe};
@@ -139,6 +140,32 @@ impl Ecam {
         Probe::read(&Config { ecam: self, f })
     }
 
+    pub fn probe_port(&self, f: Bdf) -> Option<Probe> {
+        Probe::read_port(&Config { ecam: self, f })
+    }
+
+    /// Декодирование портов ввода-вывода и INTx на вторичной шине не используются.
+    /// Старшее слово состояния сбрасывается записью единиц.
+    pub fn quiet(&self, f: Bdf) -> bool {
+        let cmd = self.read32(f, COMMAND) & 0xffff;
+        self.write32(f, COMMAND, (cmd & !7) | CMD_INTX_OFF);
+        self.read32(f, COMMAND) & 7 == 0
+    }
+
+    pub fn port(&self, f: Bdf) -> Option<aid_abi::pci::bridge::RootPort> {
+        aid_abi::pci::bridge::RootPort::inspect(|reg| Some(self.read32(f, reg)))
+    }
+
+    pub fn single(&self, f: Bdf) -> bool {
+        f.dev == 0
+            && f.func == 0
+            && aid_abi::pci::bridge::single_endpoint(
+                self.read32(f, 0),
+                self.read32(f, HEADER),
+                self.read32(f, CLASS),
+            )
+    }
+
     /// Самопроверка с edu, единственный BAR0 в 32-битном окне.
     pub fn assign_bar0(&self, f: Bdf) -> Option<(u64, u64)> {
         let w = self.host.mem32;
@@ -207,6 +234,26 @@ impl Ecam {
             let ctl = self.read32(f, cap);
             self.write32(f, cap, ctl & !MSI_ENABLE);
         }
+    }
+
+    /// Повторное включение памяти за портом не должно оживлять
+    /// оставленные прошивкой MSI-X, MSI или Expansion ROM.
+    pub fn quiet_endpoint(&self, f: Bdf) -> bool {
+        if !self.quiet(f) || self.read32(f, 0x30) & 1 != 0 {
+            return false;
+        }
+        for (id, enable) in [(CAP_MSI, MSI_ENABLE), (0x11, 1 << 31)] {
+            if let Some(at) = self.find_cap(f, id) {
+                let old = self.read32(f, at);
+                if old & enable != 0 {
+                    self.write32(f, at, old & !enable);
+                    if self.read32(f, at) & enable != 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Разрешить функции память (`memory`) и DMA (`master`) или запретить их.

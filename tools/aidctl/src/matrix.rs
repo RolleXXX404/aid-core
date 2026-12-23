@@ -2,7 +2,7 @@
 //! Интеграционная матрица QEMU: модели ЦП × EL входа × GIC × топология × память.
 
 use aid_hwgraph::IsaLevel;
-use crate::qemu::{Keyboard, PciBars};
+use crate::qemu::{Keyboard, PciBars, PciPort};
 use crate::run;
 
 /// Кейс: машина, параметры ядра и ожидания `(событие, ключ, значение)` по строкам `@aid:`.
@@ -34,6 +34,7 @@ pub struct Case {
     pub edu_pair: bool,
     pub pci_bars: Option<PciBars>,
     pub four_pci_roots: bool,
+    pub pci_port: Option<PciPort>,
     /// Журнал на ESP (`aid.log=esp`, путь UEFI): перезагрузка гостя — не конец, после
     /// прогона сверяется `AID/LOG.TXT` (`run::check_esp_log`).
     pub esp_log: bool,
@@ -159,6 +160,7 @@ const BASE: Case = Case {
     edu_pair: false,
     pci_bars: None,
     four_pci_roots: false,
+    pci_port: None,
     esp_log: false,
     acpi: false,
     debug_only: false,
@@ -674,6 +676,62 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // У прямой загрузки оба порта изначально без номеров. На первой
+    // вторичной шине работает edu, на второй — BAR0 и пара BAR2/3.
+    Case {
+        name: "pci-port-pair",
+        cpu: "max",
+        smp: 2,
+        smmu: true,
+        pci_port: Some(PciPort::EduAndBars),
+        append: "aid.pci_test=ports",
+        debug_only: true,
+        expect: &[
+            ("user", "text", "PCIe: конфликт отвергнут, окна и ACS восстановлены"),
+            ("@pci-child", "rid", "256"), ("@pci-child", "rid", "512"),
+            ("@pci-port", "bus", "1"), ("@pci-port", "bus", "2"),
+            ("@pci-root", "functions", "2"), DMA_TESTED, G16K, INIT_OK,
+            CAPS_CLEAN, PAGES_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "pci-port-empty-first",
+        smp: 2,
+        smmu: true,
+        pci_port: Some(PciPort::EmptyFirst),
+        append: "aid.pci_test=empty-first",
+        expect: &[
+            ("user", "text", "PCIe: номер пустого порта передан соседу"),
+            ("@pci-child", "rid", "256"), ("@pci-port", "bus", "1"),
+            DMA_TESTED, G4K, INIT_OK, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "pci-port-no-acs",
+        smp: 2,
+        smmu: true,
+        pci_port: Some(PciPort::NoAcs),
+        append: "aid.pci_test=no-acs",
+        expect: &[
+            ("user", "text", "PCIe: порт без ACS оставлен закрытым"),
+            ("@pci-root", "functions", "0"), INIT_OK, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "pci-port-smmu-off",
+        smp: 2,
+        smmu: true,
+        pci_port: Some(PciPort::Edu),
+        append: "aid.smmu=off aid.pci_test=no-domain",
+        expect: &[
+            ("user", "text", "PCIe: без SMMU функция за портом отвергнута"),
+            ("@pci-root", "functions", "0"), INIT_OK, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     // SMMUv3 (12.5): edu на PCIe делает DMA через домен ядра; init — как обычно, а DMA
     // устройств без домена заблокирован.
     Case {
@@ -980,6 +1038,24 @@ pub const CASES: &[Case] = &[
     },
     // Тот же xHCI без домена. init обязан отказаться до выдачи устройства драйверу.
     Case {
+        name: "uefi-usb-port-restart",
+        cpu: "max",
+        smp: 2,
+        uefi: true,
+        acpi: true,
+        smmu: true,
+        keyboard: Some(Keyboard::Usb),
+        pci_port: Some(PciPort::Usb),
+        append: "aid.kbd_test=1",
+        expect: &[
+            ("user", "text", "PCIe: xHCI доступен в 32-битном окне порта"),
+            ("@pci-port", "bus", "1"), FB_ON, ("proc-spawn", "name", "usbkbd"),
+            ("proc-spawn", "name", "fbterm"), DMA_TESTED, INIT_OK, CAPS_CLEAN,
+            PAGES_CLEAN, PORTS_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "uefi-usb-no-smmu",
         smp: 2,
         uefi: true,
@@ -1056,6 +1132,40 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Хост с нумерацией от EDK2 и загрузочным диском на корневой шине.
+    Case {
+        name: "uefi-acpi-pci-port",
+        cpu: "max",
+        smp: 2,
+        uefi: true,
+        acpi: true,
+        smmu: true,
+        pci_port: Some(PciPort::Edu),
+        append: "aid.granule=4k",
+        expect: &[
+            ("platform", "model", "ACPI: BOCHS BXPC"), ("@pci-root", "functions", "2"),
+            ("@pci-port", "bus", "1"), ("@pci-child", "rid", "256"),
+            FB_ON, G4K, DMA_TESTED, INIT_OK, PAGES_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    // Вся проверка DMA и MSI идёт на шине c1, RID = StreamID = 0xc100.
+    // Укороченная до 14 бит таблица SMMU этого потока не содержит.
+    Case {
+        name: "uefi-acpi-pci-high-bus",
+        cpu: "max",
+        smp: 2,
+        uefi: true,
+        acpi: true,
+        smmu: true,
+        pci_port: Some(PciPort::HighBus),
+        expect: &[
+            ("platform", "model", "ACPI: BOCHS BXPC"), ("smmu", "sid_bits", "16"),
+            ("@pci-child", "rid", "49408"), ("@pci-port", "bus", "193"),
+            DMA_TESTED, G16K, INIT_OK, PAGES_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     // Успешный выход init возможен и при пропуске edu. Проверяем его
     // отдельно в ядре до запуска init и в EL0 после обхода всех корней.
     Case {
@@ -1068,6 +1178,7 @@ pub const CASES: &[Case] = &[
             ("@pci-root", "bus", "192"), ("@pci-root", "bus", "96"),
             ("@pci-root", "bus", "48"), ("@pci-root", "bus", "0"),
             ("@pci-root", "functions", "19"),
+            ("@pci-port", "bus", "193"), ("@pci-port", "bus", "97"), ("@pci-port", "bus", "49"),
             ("user", "text", "pcid: отчёт передан после WRITABLE"),
             SMMU_TEST, DMA_TESTED, INIT_OK, CAPS_CLEAN, THREADS_CLEAN, PROCS_CLEAN,
             PAGES_CLEAN, CHANNELS_CLEAN, PORTS_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
@@ -1457,6 +1568,23 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     Case {
+        name: "service-usb-pci-port",
+        cpu: "max",
+        smp: 2,
+        uefi: true,
+        acpi: true,
+        smmu: true,
+        pci_port: Some(PciPort::Usb),
+        keyboard: Some(Keyboard::Usb),
+        service: Some(&run::SERVICE_USB_SCREEN),
+        expect: &[
+            FB_ON, ("@pci-child", "rid", "256"), ("@pci-root", "functions", "3"),
+            ("proc-spawn", "name", "usbkbd"), ("proc-spawn", "name", "fbterm"),
+            ("power", "op", "off"), OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "service-usb-pci-roots",
         keyboard: Some(Keyboard::Usb),
         service: Some(&run::SERVICE_USB_ROOTS),
@@ -1466,6 +1594,7 @@ pub const CASES: &[Case] = &[
             ("@pci-root", "bus", "192"), ("@pci-root", "bus", "96"),
             ("@pci-root", "bus", "48"), ("@pci-root", "bus", "0"),
             ("@pci-root", "functions", "20"),
+            ("@pci-child", "rid", "49408"), ("@pci-child", "rid", "24832"), ("@pci-child", "rid", "12544"),
             ("proc-spawn", "name", "usbkbd"), ("proc-spawn", "name", "fbterm"),
             ("power", "op", "off"), OK,
         ],
@@ -1701,6 +1830,10 @@ mod tests {
             }
             if a.four_pci_roots {
                 assert!(a.uefi && a.acpi && a.smmu, "{}", a.name);
+            }
+            if let Some(port) = a.pci_port {
+                assert!(a.smmu && !a.four_pci_roots && !a.edu_pair, "{}", a.name);
+                assert_eq!(port == PciPort::Usb, a.keyboard == Some(Keyboard::Usb));
             }
             assert!(!a.expect.is_empty(), "{}: нет ожиданий", a.name);
         }
