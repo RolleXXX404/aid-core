@@ -241,7 +241,18 @@ fn requests(t: &mut Checks, clock: u64, admin: &Channel, windows: [u64; 2], onli
     fenced
 }
 
+fn media_test() -> Option<bool> {
+    match super::arg_value("aid.media_test", &mut [0; 1024]) {
+        Some("fat32") => Some(false),
+        Some("exfat") => Some(true),
+        _ => None,
+    }
+}
+
 pub(super) fn test_sectors() -> u64 {
+    if media_test().is_some() {
+        return blk::TEST_SECTORS + blk::FAT_SECTORS + 2 * blk::MEDIA_GUARD;
+    }
     if super::arg_value("aid.fat_test", &mut [0; 1024]) == Some("1") {
         blk::TEST_SECTORS + blk::FAT_SECTORS
     } else {
@@ -290,7 +301,7 @@ pub(super) fn test(
     t.check("block получил геометрию устройства через канал vblk", ready);
     let passed = ready && requests(t, clock, &admin, windows, online);
     t.check("сервис разделов выполнил запросы двух клиентов", passed);
-    if passed && test_sectors() > blk::TEST_SECTORS {
+    if passed && media_test().is_none() && test_sectors() > blk::TEST_SECTORS {
         let boot = Open {
             tag: 90,
             cpu: 0,
@@ -302,6 +313,52 @@ pub(super) fn test(
             .open(boot)
             .is_ok_and(|c| super::files::fat(t, log, clock, pkg, c.end));
         t.check("файловый сервис прочитал раздел FAT32 через block", read);
+    }
+    if passed && let Some(extended) = media_test() {
+        let mut complete = true;
+        for read_only in [false, true] {
+            let part = Open {
+                tag: 91 + u32::from(read_only),
+                cpu: 0,
+                start: blk::TEST_SECTORS + blk::MEDIA_GUARD,
+                sectors: blk::FAT_SECTORS,
+                read_only,
+            };
+            let t0 = now(clock);
+            let session = loop {
+                match admin.open(part) {
+                    Ok(c) => break Some(c),
+                    Err(Error::Busy) if now(clock).saturating_sub(t0) < BLK_WAIT_NS => {
+                        sleep_ns(clock, 1_000_000)
+                    }
+                    _ => break None,
+                }
+            };
+            let ok = session
+                .is_some_and(|c| super::files::media(log, clock, pkg, c.end, extended, read_only));
+            t.check(
+                if read_only {
+                    "раздел: чтение после перезапуска, от записи защищён"
+                } else {
+                    "раздел: создание, фрагментация, переименование, удаление и SYNC"
+                },
+                ok,
+            );
+            if !ok {
+                complete = false;
+                break;
+            }
+        }
+        if complete {
+            write(
+                log,
+                if extended {
+                    "@media format=exfat bytes=4613 remount=1"
+                } else {
+                    "@media format=fat32 bytes=4613 remount=1"
+                },
+            );
+        }
     }
     drop(admin);
     let ended = process_code(clock, r[1], r[2]) == Some(0);

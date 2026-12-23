@@ -1,6 +1,6 @@
 [package]
 name = "aid-storage"
-description = "AID: разделы диска и очереди блочного сервиса"
+description = "AID: разделы диска, RAM-ФС, FAT32 и exFAT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

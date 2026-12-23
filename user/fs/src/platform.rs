@@ -8,7 +8,7 @@ use aid_abi::{
     ipc::MsgInfo,
     rights, ring, sys, vm,
 };
-use aid_storage::fs::Result;
+use aid_storage::{fat::volume::Workspace, fs::Result};
 use aid_sys::{Ring, call1, new_handle, ok, syscall, syscall8};
 
 const RING: u64 = vm::MAP_BASE;
@@ -51,11 +51,15 @@ pub struct Memory {
 
 impl Memory {
     fn map(self, va: u64) -> Result<u64> {
-        let mo = handle(syscall(sys::MEMOBJ_CREATE, [self.pool, vm::ALIGN, 0, 0]))?;
+        self.map_size(va, vm::ALIGN)
+    }
+
+    fn map_size(self, va: u64, size: u64) -> Result<u64> {
+        let mo = handle(syscall(sys::MEMOBJ_CREATE, [self.pool, size, 0, 0]))?;
         let rw = vm::PROT_READ | vm::PROT_WRITE;
         if !ok(syscall8(
             sys::ASPACE_MAP,
-            [self.owner, mo, va, 0, vm::ALIGN, rw, 0, 0],
+            [self.owner, mo, va, 0, size, rw, 0, 0],
         )) {
             close(mo);
             return Err(Status::Limit);
@@ -63,7 +67,30 @@ impl Memory {
         Ok(mo)
     }
 
+    /// Отдельный анонимный объект только для томов с индексом.
+    /// Окна 0..LEASES занимают клиенты, затем идут раздел и донор пейджера.
+    pub fn with_volume<T>(self, use_volume: impl FnOnce(&mut Workspace) -> Result<T>) -> Result<T> {
+        const AT: u64 = WINDOWS + (crate::server::LEASES as u64 + 2) * vm::ALIGN;
+        const SIZE: u64 = (size_of::<Workspace>() as u64).next_multiple_of(vm::ALIGN);
+        const _: () =
+            assert!(AT.is_multiple_of(align_of::<Workspace>() as u64) && AT + SIZE <= vm::MAP_END);
+        let object = self.map_size(AT, SIZE)?;
+        close(object);
+        // SAFETY: отображение нового MemObj эксклюзивно, нулевые страницы
+        // корректны для чисел, bool и Phase с явным значением 0 в Workspace.
+        // Дескриптор закрыт, копий не выдавали. Весь Workspace выровнен и
+        // умещается в SIZE. Замыкание не может вернуть ссылку на отображение.
+        let result = use_volume(unsafe { &mut *(AT as *mut Workspace) });
+        if !ok(syscall(sys::ASPACE_UNMAP, [self.owner, AT, SIZE, 0])) {
+            return Err(Status::Io);
+        }
+        result
+    }
+
     pub fn window(self, index: usize) -> Result<Window> {
+        if index > crate::server::LEASES + 1 {
+            return Err(Status::Range);
+        }
         let va = WINDOWS + index as u64 * vm::ALIGN;
         Ok(Window {
             va,

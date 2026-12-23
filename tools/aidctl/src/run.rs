@@ -532,6 +532,11 @@ impl Expected {
         machine.console = input.and_then(|s| console_files_with(root, s));
         let fat = machine.append.split_whitespace().any(|a| a == "aid.fat_test=1");
         machine.disk = if disk { disk_file(root, fat) } else { None };
+        if let Some(ex) = crate::fat::media::mode(&machine.append)
+            && (fat || !machine.disk.as_ref().is_some_and(|p| crate::fat::media::prepare(p,ex).is_ok()))
+        {
+            return false;
+        }
         (input.is_none() || machine.console.is_some()) && (!disk || machine.disk.is_some())
     }
 
@@ -1743,6 +1748,13 @@ pub fn check_disk(root: &Path, machine: &Machine, r: &mut Report) {
     let Some(path) = machine.disk.as_ref().filter(|_| machine.uefi.is_none()) else {
         return;
     };
+    if let Some(ex) = crate::fat::media::mode(&machine.append) {
+        if crate::fat::media::verify(path,ex).unwrap_or(false) {
+            r.ok("раздел", "проверены цепочка, данные и обе защитные полосы");
+        } else {
+            r.error("AID-TST-0005","неверное содержимое раздела или нарушены защитные полосы");
+        }
+    }
     if machine.append.split_whitespace().any(|a| a == "aid.fat_test=1") {
         if crate::fat::unchanged(path).unwrap_or(false) {
             r.ok("FAT32", "проверены все секторы раздела, содержимое не изменилось");

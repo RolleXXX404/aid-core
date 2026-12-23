@@ -832,6 +832,8 @@ pub mod blk {
     pub const TEST_SECTORS: u64 = 2048;
     /// Секторы FAT32 после основной области проверочного диска aidctl.
     pub const FAT_SECTORS: u64 = 67_064;
+    /// Длина защитной полосы с каждой стороны проверочного тома.
+    pub const MEDIA_GUARD:u64=8;
     pub const PROBE_SECTOR: u64 = 0;
     pub const PROBE_SEED: u8 = 0x5a;
     pub const WRITE_SECTOR: u64 = 64;

@@ -560,6 +560,30 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     Case {
+        name: "fat32-write",
+        smp: 2,
+        append: "aid.media_test=fat32",
+        expect: &[
+            ("@media", "format", "fat32"), ("@media", "remount", "1"),
+            G4K, INIT_OK, CAPS_CLEAN, PAGES_CLEAN, PROCS_CLEAN, MEMOBJS_CLEAN,
+            PORTS_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "exfat-write",
+        cpu: "max",
+        smp: 4,
+        level: Some(IsaLevel::A2),
+        append: "aid.media_test=exfat",
+        expect: &[
+            ("@media", "format", "exfat"), ("@media", "remount", "1"),
+            G16K, INIT_OK, CAPS_CLEAN, PAGES_CLEAN, PROCS_CLEAN, MEMOBJS_CLEAN,
+            PORTS_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "max-granule-4k",
         gpu: true,
         net_pair: true,

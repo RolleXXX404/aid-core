@@ -5,6 +5,7 @@
 //! https://www.pcjs.org/documents/papers/microsoft/MS_FAT_OVERVIEW_103-2000-12-06.pdf
 
 mod names;
+pub mod volume;
 
 use super::fs::{Entry, Info, Result, Volume};
 use aid_abi::file::{self, Kind, Status};
@@ -19,6 +20,12 @@ const RESERVED: u32 = 0x0fff_fff0;
 pub trait Disk {
     fn sectors(&self) -> u64;
     fn read_sector(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<()>;
+    fn write_sector(&mut self, _sector: u64, _data: &[u8; SECTOR]) -> Result<()> {
+        Err(Status::Denied)
+    }
+    fn flush(&mut self) -> Result<()> {
+        Err(Status::Denied)
+    }
 }
 
 fn word(b: &[u8], at: usize) -> u16 {

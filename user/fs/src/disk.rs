@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Чтение раздела через канал block. Драйверу передаётся окно сервиса,
+//! Чтение и запись раздела через канал block. Драйверу передаётся окно сервиса,
 //! права устройства и адреса DMA файловой системе не выдаются.
 
 use aid_abi::{
@@ -20,7 +20,12 @@ use aid_sys::{
 
 use super::platform::{Memory, Window, bind, close, handle};
 
-pub struct Reader {
+pub struct Partition {
+    writable: bool,
+    // С момента передачи запроса до достоверного ответа только
+    // нижний слой может пользоваться общим окном.
+    in_flight: bool,
+    cache: core::ops::Range<u64>,
     end: u64,
     port: u64,
     window: Window,
@@ -28,16 +33,27 @@ pub struct Reader {
     next: u32,
 }
 
-impl Reader {
-    pub fn new(end: u64, mem: Memory) -> Result<Self> {
-        let port = handle(call1(sys::PORT_CREATE, 0))?;
-        bind(port, end, 1)?;
+impl Partition {
+    pub fn new(end: u64, mem: Memory, writable: bool) -> Result<Self> {
+        let setup = || {
+            let window = mem.window(crate::server::LEASES)?;
+            let port = handle(call1(sys::PORT_CREATE, 0))?;
+            if let Err(e) = bind(port, end, 1) {
+                close(port);
+                return Err(e);
+            }
+            Ok((port, window))
+        };
+        let (port, window) = setup().inspect_err(|_| close(end))?;
         let mut disk = Self {
             end,
             port,
-            window: mem.window(crate::server::LEASES)?,
+            window,
+            in_flight: false,
             count: 0,
             next: 0,
+            writable,
+            cache: 0..0,
         };
         let r = disk.call(
             Request {
@@ -46,7 +62,13 @@ impl Reader {
             },
             &[],
         )?;
-        if r.a == 0 || (r.b >> 32) & blk::F_RO == 0 {
+        let flags = r.b >> 32;
+        // Не принимаем в службе чтения канал с лишним правом записи.
+        // Для изменений нужен также подтверждаемый барьер носителя.
+        if r.a == 0
+            || (flags & blk::F_RO != 0) == writable
+            || (writable && flags & blk::F_FLUSH == 0)
+        {
             return Err(Status::Denied);
         }
         disk.count = r.a;
@@ -65,12 +87,13 @@ impl Reader {
     fn call(&mut self, mut q: Request, caps: &[u32]) -> Result<Reply> {
         self.next = self.next.wrapping_add(1);
         q.tag = self.next;
-        if send(self.end, &q.to_bytes(), caps).is_err() {
+        if self.in_flight || send(self.end, &q.to_bytes(), caps).is_err() {
             for &h in caps {
                 close(u64::from(h));
             }
             return Err(Status::Io);
         }
+        self.in_flight = true;
         let mut m = Message::new();
         // Один ответ, возможен также старый пакет порта после чтения
         // без ожидания. При зависании нижнего слоя завершаем операцию.
@@ -78,10 +101,18 @@ impl Reader {
             match m.read(self.end, false) {
                 Ok(()) => {
                     let r = Reply::from_bytes(m.data()).ok_or(Status::Corrupt)?;
-                    if !m.caps().is_empty() || r.tag != q.tag || r.status != 0 {
-                        return Err(Status::Io);
+                    if !m.caps().is_empty() || r.tag != q.tag {
+                        return Err(Status::Corrupt);
                     }
-                    return Ok(r);
+                    // При таймауте или чужом ответе повторное использование
+                    // окна опасно даже для отката. При обычном ответе с
+                    // ошибкой запрос уже завершён и откат возможен.
+                    self.in_flight = false;
+                    return if r.status == 0 {
+                        Ok(r)
+                    } else {
+                        Err(Status::Io)
+                    };
                 }
                 Err(Error::WouldBlock)
                     if ok(syscall(sys::PORT_WAIT, [self.port, 3_000_000_000, 0, 0])) => {}
@@ -92,29 +123,77 @@ impl Reader {
     }
 }
 
-impl Disk for Reader {
+impl Disk for Partition {
     fn sectors(&self) -> u64 {
         self.count
     }
 
     fn read_sector(&mut self, sector: u64, out: &mut [u8; SECTOR]) -> Result<()> {
+        if self.in_flight {
+            return Err(Status::Io);
+        }
         if sector >= self.count {
             return Err(Status::Range);
         }
+        if !self.cache.contains(&sector) {
+            self.cache = 0..0;
+            let max = blk::MAX_BYTES.min(vm::ALIGN) / blk::SECTOR;
+            let count = (self.count - sector).min(max);
+            self.call(
+                Request {
+                    op: blk::READ,
+                    sector,
+                    count: count as u32,
+                    ..Request::default()
+                },
+                &[],
+            )?;
+            self.cache = sector..sector + count;
+        }
+        self.window
+            .load((sector - self.cache.start) as usize * SECTOR, out)
+    }
+
+    fn write_sector(&mut self, sector: u64, data: &[u8; SECTOR]) -> Result<()> {
+        if !self.writable {
+            return Err(Status::Denied);
+        }
+        if self.in_flight {
+            return Err(Status::Io);
+        }
+        if sector >= self.count {
+            return Err(Status::Range);
+        }
+        self.cache = 0..0;
+        self.window.store(0, data)?;
         self.call(
             Request {
-                op: blk::READ,
+                op: blk::WRITE,
                 sector,
                 count: 1,
                 ..Request::default()
             },
             &[],
-        )?;
-        self.window.load(0, out)
+        )
+        .map(|_| ())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        if !self.writable {
+            return Err(Status::Denied);
+        }
+        self.call(
+            Request {
+                op: blk::FLUSH,
+                ..Request::default()
+            },
+            &[],
+        )
+        .map(|_| ())
     }
 }
 
-impl Drop for Reader {
+impl Drop for Partition {
     fn drop(&mut self) {
         close(self.end);
         close(self.port);

@@ -60,6 +60,15 @@
   aidctl; вывод консоли — `target/aidctl/vcon.out`. На пути UEFI EDK2 сам берёт
   virtio-console в свои консоли: ввод — FIFO, сценарий в него пишет `qemu::feed_console`
   после строки проверки `AID: консоль` или приветствия `оболочка AID` в режиме службы.
+- Запись FAT32 и exFAT (ADR 082) проверяют `fat32-write` и `exfat-write`.
+  Работа ведётся в выделенном разделе `block`. Сверяются файл, повторное
+  монтирование без права записи и защитные полосы. Образы разделов после
+  QEMU — `target/aidctl/probe-fat32.img` и `probe-exfat.img`.
+  Внешняя проверка с dosfstools и exfatprogs запускается командой
+  `AID_MEDIA_CHECK=1 cargo test -p aid-storage --test media -- --nocapture`.
+  `fs::platform::Memory::with_volume` отображает нулевой MemObj только
+  на время работы с индексом. Для всех полей Workspace должно быть
+  допустимо нулевое представление.
 - Проверочный диск virtio-blk — `target/aidctl/vblk.img`, пересоздаётся перед каждым
   запуском (нули, узор в секторе `blk::PROBE_SECTOR`); после прогона aidctl сверяет секторы,
   записанные init через драйвер `vblk` (`run::check_disk`, `AID-TST-0005`). На пути UEFI

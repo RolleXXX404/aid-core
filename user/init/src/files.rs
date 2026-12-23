@@ -10,9 +10,9 @@ use aid_abi::file::{self, Kind, Status};
 use aidfs_client::{Failure, Reference};
 
 // Два объекта кольца, 16 окон и 16 отображений клиентов, окно block
-// и временный донор страниц.
+// и временный донор страниц. Для индексируемого тома ещё один MemObj.
 // Порты событий клиентов, запросов страниц и ответов раздела.
-const FS_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 36, 1, 0, 16, 0, 1, 3, 0, 1, 0];
+const FS_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 37, 1, 0, 16, 0, 1, 3, 0, 1, 0];
 const APP_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const VA: u64 = vm::MAP_BASE + (20 << 30);
 
@@ -236,6 +236,123 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64) {
     if passed && stopped {
         write(log, "RAM-ФС проверена через ссылки, каналы и окно данных");
     }
+}
+
+/// Следует сначала дождаться закрытия прежнего процесса fs. Каждая
+/// проверка получает новый канал раздела и собственный объект окна.
+pub(super) fn media(
+    log: u64,
+    clock: u64,
+    pkg: u64,
+    end: u64,
+    extended: bool,
+    read_only: bool,
+) -> bool {
+    let start = |ro| {
+        let mode = match (extended, ro) {
+            (false, true) => b"fat1",
+            (false, false) => b"fatw",
+            (true, true) => b"exf1",
+            (true, false) => b"exfw",
+        };
+        let peer = new_handle(dup(end, rights::READ | rights::WRITE | rights::TRANSFER));
+        if peer == 0 {
+            return None;
+        }
+        let started = Mount::start(log, clock, pkg, mode, &[peer as u32]);
+        if started.is_none() {
+            close(peer);
+        }
+        started
+    };
+    // Канал только для чтения не позволяет открыть том с записью.
+    // Режим чтения также отвергает лишнее право изменения раздела.
+    let Some(wrong) = start(!read_only) else {
+        return false;
+    };
+    let denied = wrong.root(clock).is_none();
+    if wrong.stop(clock) != Some(100 + Status::Denied as i64) || !denied {
+        return false;
+    }
+    let Some(mount) = start(read_only) else {
+        return false;
+    };
+    let success = mount.root(clock).is_some_and(|root| {
+        if read_only {
+            verify_persistent(&root).is_ok()
+        } else {
+            write_persistent(&root).is_ok()
+        }
+    });
+    let stopped = mount.stop(clock) == Some(0);
+    success && stopped
+}
+
+const FILE_NAME: &str = "PERSIST.BIN";
+fn write_persistent(root: &Reference) -> Result<(), Failure> {
+    let mut dir = root.open()?;
+    let initial = "Рабочая запись 📁.bin";
+    let r = dir.create(initial, Kind::File, file::ALL)?;
+    let mut f = r.open()?;
+    f.write_at(0, b"AID!")?;
+    // Занять физического соседа до расширения первого файла.
+    let other = dir.create("BLOCK.BIN", Kind::File, file::ALL)?;
+    other.open()?.write_at(0, b"other")?;
+    f.write_at(4099, b"hello unneeded")?;
+    f.resize(4104)?;
+    if f.append(b"-AID")? != 4104 {
+        return Err(Failure::BadReply);
+    }
+    dir.rename(initial, FILE_NAME)?;
+    f.resize(4613)?;
+    f.write_at(4612, b"Z")?;
+    if dir.remove(FILE_NAME) != Err(Failure::Service(Status::Busy))
+        || dir.rename(FILE_NAME, "BLOCK.BIN") != Err(Failure::Service(Status::Exists))
+        || dir.lookup(initial, file::READ_ONLY).is_ok()
+    {
+        return Err(Failure::BadReply);
+    }
+    let stale = dir.create("каталог", Kind::Directory, file::ALL)?;
+    dir.remove("каталог")?;
+    let fresh = dir.create("каталог", Kind::Directory, file::ALL)?;
+    if stale.info().is_ok() || fresh.info()?.kind != Kind::Directory {
+        return Err(Failure::BadReply);
+    }
+    dir.remove("каталог")?;
+    f.sync()?;
+    dir.sync()
+}
+
+fn verify_persistent(root: &Reference) -> Result<(), Failure> {
+    let mut f = root.resolve("persist.bin", file::READ_ONLY)?.open()?;
+    let mut b = [0xa5; 1024];
+    if f.info()?.size != 4613 || f.write_at(0, b"x") != Err(Failure::Service(Status::Denied)) {
+        return Err(Failure::BadReply);
+    }
+    let mut off = 0;
+    while off < 4613 {
+        let n = f.read_at(off, &mut b)?;
+        if n == 0 || off + n as u64 > 4613 {
+            return Err(Failure::BadReply);
+        }
+        for (i, &v) in b[..n].iter().enumerate() {
+            let at = off as usize + i;
+            let expected = match at {
+                0..=3 => b"AID!"[at],
+                4099..=4107 => b"hello-AID"[at - 4099],
+                4612 => b'Z',
+                _ => 0,
+            };
+            if v != expected {
+                return Err(Failure::BadReply);
+            }
+        }
+        off += n as u64;
+    }
+    if f.read_at(off, &mut b)? != 0 {
+        return Err(Failure::BadReply);
+    }
+    Ok(())
 }
 
 pub(super) fn fat(t: &mut Checks, log: u64, clock: u64, pkg: u64, end: u64) -> bool {

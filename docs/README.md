@@ -86,3 +86,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [079](adr/079-pci-topology.md) | PCIe switches and isolation groups | Коммутаторы PCIe и группы изоляции |
 | [080](adr/080-device-services.md) | Device manager and service supervisor | Менеджер устройств и надзор за службами |
 | [081](adr/081-dma-faults.md) | DMA fault delivery and recovery | Доставка отказов DMA и восстановление |
+| [082](adr/082-writable-fat.md) | FAT32 and exFAT read/write volumes | Чтение и запись FAT32 и exFAT |

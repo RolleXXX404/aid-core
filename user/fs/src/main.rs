@@ -11,7 +11,11 @@ mod platform;
 mod server;
 
 use aid_abi::{file, obj, rights, sys};
-use aid_storage::{fs::Result, ram::Ram};
+use aid_storage::{
+    fat::volume::{Access, Format, Mounted},
+    fs::Result,
+    ram::Ram,
+};
 use aid_sys::{call1, exit, message::Message, start_info, write};
 
 static mut RAM: Ram<64> = Ram::new();
@@ -32,9 +36,30 @@ fn serve(admin: u64, pool: u64, scratch: &mut [u8; file::WINDOW], ram: &mut Ram<
         b"ram1" if m.caps().is_empty() => server::run(ram, scratch, memory, admin, file::ALL),
         b"fat1" => {
             let end = m.take_one().ok_or(bad)?;
-            let disk = disk::Reader::new(end, memory)?;
+            let disk = disk::Partition::new(end, memory, false)?;
             let mut fat = aid_storage::fat::Fat::mount(disk)?;
             server::run(&mut fat, scratch, memory, admin, file::READ_ONLY)
+        }
+        b"fatw" | b"exf1" | b"exfw" => {
+            let extended = mode != b"fatw";
+            let writable = mode != b"exf1";
+            let access = if writable {
+                Access::ReadWrite
+            } else {
+                Access::ReadOnly
+            };
+            let rights = if writable { file::ALL } else { file::READ_ONLY };
+            let format = if extended {
+                Format::ExFat
+            } else {
+                Format::Fat32
+            };
+            let end = m.take_one().ok_or(bad)?;
+            let disk = disk::Partition::new(end, memory, writable)?;
+            memory.with_volume(|workspace| {
+                let mut fs = Mounted::mount(disk, format, access, workspace)?;
+                server::run(&mut fs, scratch, memory, admin, rights)
+            })
         }
         _ => Err(bad),
     }
@@ -61,7 +86,14 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     // Больше обращений к статическим буферам напрямую нет. Они не на стеке.
     let (ram, scratch) = unsafe { (&mut *ram, &mut *scratch) };
     if let Err(e) = serve(admin.into(), pool.into(), scratch, ram) {
-        write(log.into(), "файловый сервис остановлен по ошибке");
+        let why = match e {
+            file::Status::Denied => "fs: режим тома не соответствует правам раздела или нет FLUSH",
+            file::Status::Corrupt => "fs: повреждены метаданные или ответ раздела",
+            file::Status::Limit => "fs: превышен предел тома или исчерпаны ресурсы",
+            file::Status::Io => "fs: отказ ввода-вывода",
+            _ => "fs: не удалось обслужить том",
+        };
+        write(log.into(), why);
         exit(100 + e as u64);
     }
     exit(0)

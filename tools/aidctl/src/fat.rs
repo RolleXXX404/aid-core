@@ -2,6 +2,8 @@
 //! Разреженный тестовый раздел FAT32. Образ строится независимо от читателя
 //! EL0. Один файл фрагментирован, у второго длинное имя из двух записей VFAT.
 
+pub mod media;
+
 use aid_abi::blk;
 use std::fs::OpenOptions;
 use std::io::{Result, Seek, SeekFrom, Write};
