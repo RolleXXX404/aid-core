@@ -75,19 +75,27 @@ fn parent<'a>(root: &Reference, path: &'a str, mask: u32) -> Result<(Open, &'a s
     Ok((reference(root, base, mask)?.open()?, leaf))
 }
 
+// tty перерисовывает набираемую команду между сообщениями. Имя
+// с признаком каталога и число с единицей выводим одним сообщением.
+fn line(session: &mut Session, text: &str, suffix: &str) -> Result<()> {
+    let mut buf = [0; file::NAME + 8];
+    let len = text.len() + suffix.len() + 1;
+    let bytes = buf.get_mut(..len).ok_or(Failure::BadReply)?;
+    bytes[..text.len()].copy_from_slice(text.as_bytes());
+    bytes[text.len()..len - 1].copy_from_slice(suffix.as_bytes());
+    bytes[len - 1] = b'\n';
+    output(session, bytes)
+}
+
 fn list(session: &mut Session, root: &Reference, name: &str) -> Result<()> {
     let mut dir = reference(root, name, file::ENUMERATE)?.open()?;
     let mut buf = [0; file::NAME];
     let mut after = 0;
     while let Some((next, kind, entry)) = dir.enumerate(after, &mut buf)? {
-        output(session, entry.as_bytes())?;
-        output(
+        line(
             session,
-            if kind == Kind::Directory {
-                b"/\n"
-            } else {
-                b"\n"
-            },
+            entry,
+            if kind == Kind::Directory { "/" } else { "" },
         )?;
         after = next;
     }
@@ -95,21 +103,33 @@ fn list(session: &mut Session, root: &Reference, name: &str) -> Result<()> {
 }
 
 fn cat(session: &mut Session, root: &Reference, name: &str) -> Result<()> {
-    let mut f = reference(root, name, file::READ)?.open()?;
-    let mut bytes = [0; 1024];
-    let mut at = 0u64;
-    let mut newline = true;
-    loop {
-        let n = f.read_at(at, &mut bytes)?;
-        if n == 0 {
-            break;
-        }
-        output(session, &bytes[..n])?;
-        newline = bytes[n - 1] == b'\n';
-        at = at.checked_add(n as u64).ok_or(Status::Range)?;
+    const _: () = assert!(file::INLINE < aid_abi::term::WRITE_MAX);
+    let r = reference(root, name, file::READ | file::META_READ)?;
+    let info = r.info()?;
+    if info.kind != Kind::File {
+        return Err(Status::IsDirectory.into());
     }
-    if !newline {
-        output(session, b"\n")?;
+    let mut f = r.open()?;
+    let mut bytes = [0; file::INLINE + 1];
+    let mut at = 0;
+    while at < info.size {
+        let n = f.read_at(at, &mut bytes[..file::INLINE])?;
+        // Если граница канала прошла внутри UTF-8, неполный знак
+        // прочитаем заново в начале следующей порции.
+        let take = match core::str::from_utf8(&bytes[..n]) {
+            Err(e) if e.error_len().is_none() && (n as u64) < info.size - at => e.valid_up_to(),
+            _ => n,
+        };
+        if take == 0 || take as u64 > info.size - at {
+            return Err(Failure::BadReply);
+        }
+        at += take as u64;
+        let mut len = take;
+        if at == info.size && bytes[take - 1] != b'\n' {
+            bytes[take] = b'\n';
+            len += 1;
+        }
+        output(session, &bytes[..len])?;
     }
     Ok(())
 }
@@ -173,8 +193,7 @@ pub(super) fn command(session: &mut Session, root: &Reference, words: &Words) ->
                 output(session, "каталог\n".as_bytes())
             } else {
                 let mut buf = [0; 20];
-                output(session, decimal(info.size, &mut buf).as_bytes())?;
-                output(session, " Б\n".as_bytes())
+                line(session, decimal(info.size, &mut buf), " Б")
             }
         }
         ("mkdir", 3) => {
