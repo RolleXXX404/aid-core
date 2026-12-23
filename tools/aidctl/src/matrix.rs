@@ -695,6 +695,26 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // У вторичной шины до запуска pcid тоже номер 0. Домен edu
+    // самопроверки должен уступить место новому домену init (ADR 076).
+    Case {
+        name: "pci-port-nvme",
+        cpu: "max",
+        smp: 2,
+        smmu: true,
+        pci_port: Some(PciPort::Nvme),
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        append: "aid.pci_test=nvme",
+        expect: &[
+            SMMU_TEST, ("selftest", "sid", "8"),
+            ("@pci-child", "rid", "256"), ("@pci-port", "bus", "1"),
+            ("@pci-root", "functions", "2"),
+            ("user", "text", "PCIe: через окно порта прочитаны CAP и VS контроллера NVMe"),
+            DMA_TESTED, G16K, INIT_OK, CAPS_CLEAN, PAGES_CLEAN, MEMOBJS_CLEAN,
+            DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     Case {
         name: "pci-port-empty-first",
         smp: 2,

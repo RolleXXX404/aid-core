@@ -71,9 +71,8 @@ const BASE_ADDR: u64 = 0x000f_ffff_ffff_ffe0;
 /// Атрибут чтения (RA, у очереди событий — WA) в `*_BASE`.
 const BASE_ALLOC: u64 = 1 << 62;
 
-const CMD_CFGI_STE: u64 = 0x03;
-const CMD_CFGI_ALL: u64 = 0x04;
-const CMD_CFGI_CD: u64 = 0x05;
+const CMD_CFGI_STE_RANGE: u64 = 0x04;
+const CMD_CFGI_ALL: [u64; 2] = [CMD_CFGI_STE_RANGE, 31];
 const CMD_TLBI_NH_ASID: u64 = 0x11;
 const CMD_TLBI_EL2_ALL: u64 = 0x20;
 const CMD_TLBI_NSNH_ALL: u64 = 0x30;
@@ -339,7 +338,7 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
         overflows: 0,
     };
     // Кэши конфигурации и TLB могли остаться от прошивки.
-    s.submit(&[[CMD_CFGI_ALL, 31]])?;
+    s.submit(&[CMD_CFGI_ALL])?;
     if hyp {
         s.submit(&[[CMD_TLBI_EL2_ALL, 0]])?;
     }
@@ -485,19 +484,24 @@ impl State {
         }
     }
 
+    /// Range = 0 сбрасывает STE, промежуточные записи и CD для пары
+    /// StreamID. У соседа меняется только состояние кэша. До нумерации
+    /// портов QEMU может найти по номеру шины 0 другой мост и пропустить
+    /// адресный CFGI_STE. Диапазон проверяется по самим записям (ADR 076).
+    fn invalidate_stream(&mut self, sid: u32) -> Result<(), Error> {
+        let pair = u64::from(sid & !1) << 32;
+        self.submit(&[[CMD_CFGI_STE_RANGE | pair, 0]]).map_err(hw)?;
+        self.sync().map_err(hw)
+    }
+
     /// Записать STE потока `sid`: сперва снять (V = 0) и сбросить кэш, затем слова 1–7 и
     /// последним — слово 0. После — сброс кэшей конфигурации и ожидание.
     fn write_ste(&mut self, tables: &mut L2Tables, sid: u32, words: [u64; STE_WORDS]) -> Result<(), Error> {
         let (b, at) = self.ste(tables, sid)?;
-        let live = b.read(at) & STE_V != 0;
-        if live {
+        if b.read(at) & STE_V != 0 {
             b.write(at, 0);
-        }
-        if live {
             arch::dma_wmb();
-            self.submit(&[[CMD_CFGI_STE | (u64::from(sid) << 32), 1]])
-                .map_err(hw)?;
-            self.sync().map_err(hw)?;
+            self.invalidate_stream(sid)?;
         }
         let (b, at) = self.ste(tables, sid)?;
         for (i, &w) in words.iter().enumerate().skip(1) {
@@ -506,12 +510,7 @@ impl State {
         arch::dma_wmb();
         b.write(at, words[0]);
         arch::dma_wmb();
-        self.submit(&[
-            [CMD_CFGI_CD | (u64::from(sid) << 32), 1],
-            [CMD_CFGI_STE | (u64::from(sid) << 32), 0],
-        ])
-        .map_err(hw)?;
-        self.sync().map_err(hw)
+        self.invalidate_stream(sid)
     }
 
     fn invalidate_asid(&mut self, asid: u16) -> Result<(), Error> {

@@ -76,11 +76,30 @@ SMMUv3 и [ACS](https://github.com/qemu/qemu/blob/v10.0.0/hw/pci/pcie.c#L1080-L1
 Линейная таблица по-прежнему ограничена 10 битами. Необслуживаемый
 StreamID отклоняется до привязки, старшие биты не отбрасываются.
 
+## Смена домена до и после нумерации шин
+
+При прямой загрузке самопроверка SMMU обращается к `edu` на шине 0
+до запуска `pcid`. У вторичной шины с устройством в этот момент
+тоже номер 0. В QEMU 10.0.13 [поиск по номеру шины](https://github.com/qemu/qemu/blob/v10.0.13/hw/arm/smmu-common.c#L761-L784)
+запоминает первое совпадение. Если им оказалась вторичная шина,
+[сброс по одному SID](https://github.com/qemu/qemu/blob/v10.0.13/hw/arm/smmuv3.c#L1243-L1297)
+может пропустить конфигурацию `edu`. Даже после `CMD_SYNC` обращение
+из нового домена тогда использует контекст загрузочной самопроверки.
+
+При замене действующей STE ядро снимает бит V, выполняет барьер записи,
+подаёт [CMD_CFGI_STE_RANGE](https://documentation-service.arm.com/static/5f900e9ef86e16515cdc0907#page=114)
+и ждёт `CMD_SYNC`. После публикации новой STE оно повторяет барьер
+и обе команды. При Range = 0 сбрасываются записи конфигурации и контексты
+для пары соседних SID с чётным началом. В QEMU команда [проверяет SID
+самих записей](https://github.com/qemu/qemu/blob/v10.0.13/hw/arm/smmu-common.c#L209-L227).
+Содержимое таблиц соседнего потока остаётся прежним. При снятии отображений
+и освобождении домена по-прежнему требуется подтверждение `TLBI_NH_ASID`.
+
 ## Проверка
 
 ```sh
 cargo test -p aid-abi --lib pci::bridge
-AIDCTL_CASES=pci-port-pair,pci-port-empty-first,pci-port-no-acs,pci-port-smmu-off cargo aidctl test integ
+AIDCTL_CASES=pci-port-pair,pci-port-nvme,pci-port-empty-first,pci-port-no-acs,pci-port-smmu-off cargo aidctl test integ
 AIDCTL_CASES=uefi-acpi-pci-port,uefi-acpi-pci-high-bus,uefi-acpi-pci-roots cargo aidctl test integ
 AIDCTL_CASES=uefi-usb-port-restart,service-usb-pci-port,service-usb-pci-roots cargo aidctl test integ
 ```
@@ -88,6 +107,7 @@ AIDCTL_CASES=uefi-usb-port-restart,service-usb-pci-port,service-usb-pci-roots ca
 | Сценарий | Наблюдаемый результат |
 | --- | --- |
 | `pci-port-pair` | Два раздельных маршрута, отказ повторного номера, конфликт с BAR порта, откат окон и ACS, DMA и MSI у `edu`. У [pci-testdev](https://www.qemu.org/docs/master/specs/pci-testdev.html) читается заголовок BAR0, регистры BAR2 и порта описывают один диапазон 8 ГиБ. За BAR2 нет памяти, чтений из него нет |
+| `pci-port-nvme` | Через окно порта прочитаны [CAP и VS](https://github.com/qemu/qemu/blob/v10.0.13/hw/nvme/ctrl.c#L8327-L8337) контроллера без диска. Проверены загрузочная самопроверка SMMU и DMA с MSI из нового домена `edu` на корневой шине |
 | `pci-port-empty-first` | После опроса пустого порта его номер получает соседний порт с `edu` |
 | `pci-port-no-acs`, `pci-port-smmu-off` | Путь закрыт, регистрация функции не состоялась |
 | `uefi-acpi-pci-port` | При разметке EDK2 загрузочный диск и `edu` работают на разных шинах без пересечений |

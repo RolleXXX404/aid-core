@@ -8982,6 +8982,7 @@ fn shared_sid_test(t: &mut Checks, log: u64, devs: u64) {
 /// уведомление), память не тронута; прерывание edu приходит через MSI и ITS (окно звонка в
 /// домене); устройство свободно, только когда разобран и домен. Нет edu за SMMU — пропуск.
 fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64) {
+    let failed = t.failed;
     // Ниже 2^28: маска DMA у edu.
     const IOVA: u64 = 0x10_0000;
     const IOVA_BAD: u64 = 0x20_0000;
@@ -9199,10 +9200,12 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
         "устройство свободно, только когда разобран и домен",
         busy && again,
     );
-    write(
-        log,
-        "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI через ITS и снятие проверены",
-    );
+    if t.failed == failed {
+        write(
+            log,
+            "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI через ITS и снятие проверены",
+        );
+    }
 }
 
 /// Сколько в списке устройств virtio-mmio.

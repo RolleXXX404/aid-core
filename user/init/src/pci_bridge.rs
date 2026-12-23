@@ -17,6 +17,8 @@ use super::{Checks, EDU_IDS, close, has_arg, mmio_put, pci_bars};
 const M: u64 = 1 << 20;
 const PORT0: u64 = 6 << 15;
 const PORT1: u64 = 7 << 15;
+/// Контроллер QEMU без диска в pci-port-nvme.
+const NVME: u64 = 0x0010_1b36;
 
 fn read(host: u64, off: u64) -> Option<u64> {
     let r = syscall(sys::MMIO_READ, [host, off, 4, 0]);
@@ -266,7 +268,8 @@ pub(super) fn check(
     let base = (mem & 0xfff0) << 16;
     let limit = (mem & 0xfff0_0000) | 0xfffff;
     let usb = ids == Some(u64::from(pci_bars::NEC_XHCI)) && has_arg("aid.kbd_test=1");
-    if ids == Some(EDU_IDS) || ids == Some(u64::from(pci_bars::TESTDEV)) || usb {
+    let nvme = ids == Some(NVME) && has_arg("aid.pci_test=nvme");
+    if ids == Some(EDU_IDS) || ids == Some(u64::from(pci_bars::TESTDEV)) || usb || nvme {
         let [st, addr, size, _] = syscall(sys::MMIO_REGION, [m, 0, 0, 0]);
         live = st == 0
             && size != 0
@@ -276,12 +279,21 @@ pub(super) fn check(
         if live && ids == Some(u64::from(pci_bars::TESTDEV)) {
             live = testdev(host, p, off, m);
         }
+        if live && (usb || nvme) {
+            live = read(host, off + 0x14) == Some(0)
+                && read(host, off + 0x10).is_some_and(|v| v & 15 == 4);
+        }
+        if live && nvme {
+            // CAP.MQES и VS.MJR. Очереди не заводим, регистры не меняем.
+            live = read(m, 0).is_some_and(|v| v & 0xffff != 0)
+                && read(m, 8).is_some_and(|v| (1..=2).contains(&(v >> 16)));
+            if live {
+                write(log, "PCIe: через окно порта прочитаны CAP и VS контроллера NVMe");
+            }
+        }
         if live && usb {
             let version = syscall(sys::MMIO_READ, [m, 0, 4, 0]);
-            live = read(host, off + 0x14) == Some(0)
-                && read(host, off + 0x10).is_some_and(|v| v & 15 == 4)
-                && ok(version)
-                && (0x100..=0x12f).contains(&(version[1] >> 16));
+            live = ok(version) && (0x100..=0x12f).contains(&(version[1] >> 16));
             if live {
                 write(log, "PCIe: xHCI доступен в 32-битном окне порта");
             }

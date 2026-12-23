@@ -57,6 +57,7 @@ pub enum PciPort {
     EmptyFirst,
     HighBus,
     NoAcs,
+    Nvme,
     Usb,
 }
 
@@ -593,7 +594,7 @@ impl Machine {
             args.push("-device".into());
             args.push(format!("pci-testdev,membar={size}"));
         }
-        let downstream = !matches!(self.pci_port, None | Some(PciPort::Usb));
+        let downstream = !matches!(self.pci_port, None | Some(PciPort::Usb | PciPort::Nvme));
         if self.smmu && self.edu_pair {
             args.push("-device".into());
             args.push("edu,addr=5.0,multifunction=on".into());
@@ -628,6 +629,10 @@ impl Machine {
             };
             args.push("-device".into());
             args.push(format!("edu,bus={port},addr=0.0"));
+        }
+        if self.pci_port == Some(PciPort::Nvme) {
+            // Без пространства имён и подложки. edu остаётся на шине 0.
+            args.extend(["-device", "nvme,bus=rp0,addr=0.0,serial=AID-M3-QEMU-01"].map(String::from));
         }
         if self.pci_port == Some(PciPort::EduAndBars) {
             args.extend([
@@ -1188,7 +1193,7 @@ mod tests {
     #[test]
     fn downstream_cases_do_not_leave_a_second_edu_on_the_root_bus() {
         for port in [PciPort::Edu, PciPort::EduAndBars, PciPort::EmptyFirst,
-            PciPort::HighBus, PciPort::NoAcs, PciPort::Usb] {
+            PciPort::HighBus, PciPort::NoAcs, PciPort::Nvme, PciPort::Usb] {
             let args = Machine {
                 smmu: true,
                 pci_port: Some(port),
@@ -1198,7 +1203,7 @@ mod tests {
             let edu: Vec<_> = args.iter().filter(|a| a.starts_with("edu")).collect();
             assert_eq!(edu.len(), 1);
             let expected = match port {
-                PciPort::Usb => "edu",
+                PciPort::Usb | PciPort::Nvme => "edu",
                 PciPort::HighBus | PciPort::EmptyFirst => "edu,bus=rp1,addr=0.0",
                 _ => "edu,bus=rp0,addr=0.0",
             };
@@ -1207,6 +1212,7 @@ mod tests {
             assert_eq!(command.contains("disable-acs=on"), port == PciPort::NoAcs);
             assert_eq!(command.contains("bus_nr=192"), port == PciPort::HighBus);
             assert_eq!(command.contains("pci-testdev,bus=rp1"), port == PciPort::EduAndBars);
+            assert_eq!(command.contains("nvme,bus=rp0,addr=0.0,serial="), port == PciPort::Nvme);
             assert_eq!(command.contains("intrs=1,bus=rp0"), port == PciPort::Usb);
         }
     }
