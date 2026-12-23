@@ -1582,7 +1582,9 @@ impl Terminal {
         for &b in bytes {
             self.typed(io, t, b);
         }
-        let pending = if self.line_mode() { self.line.pending() } else { self.keys.pending() };
+        // Срок различает ESC и начало управляющей последовательности.
+        // Граница INPUT и задержка в очереди не обрывают символ UTF-8.
+        let pending = if self.line_mode() { self.line.escape_pending() } else { self.keys.escape_pending() };
         self.esc_at = if pending && self.depth != 0 { now.saturating_add(ESC_NS).max(1) } else { 0 };
     }
 

@@ -33,6 +33,8 @@ AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
 | --- | --- |
 | Live UART · Оболочка | `cargo aidctl console` |
 | UEFI and ACPI · Загрузка по ACPI | `cargo aidctl run --acpi --cpu max --smp 2` |
+| [Shell files · Файлы сеанса](adr/084-session-files.md) | `AIDCTL_CASES=service-files,service-files-sak,service-files-stop,service-files-three cargo aidctl test integ` |
+| [Rust std · Файлы из Rust](adr/083-aid-std.md) | `python3 tools/aidstd.py --test` |
 | DMA and MSI · Доставка прерываний | `AIDCTL_CASES=smmu-edu cargo aidctl test integ` |
 | Four PCIe roots · Четыре корня PCIe | `AIDCTL_CASES=uefi-acpi-pci-roots,service-usb-pci-roots cargo aidctl test integ` |
 | PCIe root ports · Устройства за корневыми портами | `AIDCTL_CASES=pci-port-pair,pci-port-nvme,uefi-acpi-pci-high-bus,service-usb-pci-port cargo aidctl test integ` |
@@ -88,3 +90,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [081](adr/081-dma-faults.md) | DMA fault delivery and recovery | Доставка отказов DMA и восстановление |
 | [082](adr/082-writable-fat.md) | FAT32 and exFAT read/write volumes | Чтение и запись FAT32 и exFAT |
 | [083](adr/083-aid-std.md) | Rust std and directory access in EL0 | Rust std и доступ к файлам из EL0 |
+| [084](adr/084-session-files.md) | Per-session RAM filesystem | Файлы сеанса оболочки |

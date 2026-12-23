@@ -207,10 +207,14 @@ graph LR
 а `block` ограничивает ввод-вывод границами выданного раздела.
 [Для записи FAT32 и exFAT](docs/adr/082-writable-fat.md) нужен раздел
 с поддержкой `FLUSH`. Изменяемый том не раздаёт отображения пейджера.
+По `aid.ramfs=uart` супервизор выдаёт только оболочке UART
+[каталог сеанса в памяти](docs/adr/084-session-files.md).
 
 ```mermaid
 flowchart LR
-    App["std::fs"] --> Client["aidfs-client"]
+    Supervisor["supervisor"] -->|ссылка на каталог сеанса| Shell["shell"]
+    Shell --> Client["aidfs-client"]
+    App["std::fs"] --> Client
     Client -->|ссылка и канал| FS["fs"]
     FS --> RAM["RAM-ФС"]
     FS --> Disk["FAT32 или exFAT"]

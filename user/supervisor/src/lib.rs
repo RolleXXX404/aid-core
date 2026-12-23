@@ -8,6 +8,7 @@ pub mod driver;
 mod framebuffer;
 mod manager;
 pub use manager::inventory;
+pub mod mount;
 pub mod runtime;
 pub mod tty;
 
@@ -59,6 +60,8 @@ const SVC_SEATS: u64 = 2;
 const SVC_DMA: u64 = 1 << 63;
 /// Уведомления о невозможности сброса по отдельному каналу каждого драйвера.
 const SVC_DRIVER_CONTROL: u64 = 1 << 62;
+/// Ключ содержит дескриптор процесса тома с поколением.
+const SVC_FILES: u64 = 1 << 61;
 
 const fn svc_driver(t: usize) -> u64 {
     SVC_SEATS + 2 * t as u64
@@ -123,6 +126,8 @@ struct Service {
     view: u64,
     fail_driver: bool,
     stall_reset: core::cell::Cell<bool>,
+    /// Однократная штатная остановка тома при работающей оболочке.
+    stop_volume: core::cell::Cell<bool>,
     log: u64,
     clock: u64,
     topo: u64,
@@ -178,12 +183,15 @@ struct Seat {
     opened: bool,
     /// Оболочка: процесс, поток и её пул с TERMINATE — дерево сеанса (ADR 062).
     shell: Option<(u64, u64, u64)>,
+    /// Собственный том только у названного терминала и только на время сеанса.
+    ramfs: bool,
+    files: Option<mount::Mount>,
     /// Оболочка вышла, а `tty` о закрытом корне ещё не сообщил: ждать не дольше этого срока.
     drained_by: u64,
     /// Оболочка потеряла канал раньше, чем tty сообщил причину обрыва.
     /// До SAK, HUNG_UP или drained_by отложена только оценка выхода.
     disconnect_at: Option<u64>,
-    /// Дерево оболочки завершает супервизор (SAK, закрытый корень): её выход — не сбой.
+    /// Дерево оболочки завершает супервизор (SAK, закрытый корень, потеря тома): её выход — не сбой.
     hung: bool,
     /// Когда был последний SAK (частота — `SAK_MIN_NS`).
     sak_at: u64,
@@ -213,6 +221,8 @@ impl Seat {
             root: 0,
             opened: false,
             shell: None,
+            ramfs: false,
+            files: None,
             drained_by: 0,
             disconnect_at: None,
             hung: false,
@@ -273,6 +283,9 @@ impl Service {
                 .nth(1)
                 .map_or_else(pool, |c| u64::from(c.handle)),
             fail_driver: cfg!(debug_assertions) && info.args() == b"fail-driver\0",
+            stop_volume: core::cell::Cell::new(
+                cfg!(debug_assertions) && has_arg("aid.ramfs.test=stop"),
+            ),
             stall_reset: core::cell::Cell::new(
                 cfg!(debug_assertions) && h(obj::CHANNEL) != 0 && has_arg("aid.vcon.reset=stall"),
             ),
@@ -330,9 +343,9 @@ impl Service {
     /// (копии она запечатывает сама), остальное — запечатанным: сеанс, `Topology`, `Power` (не
     /// передаётся никогда), `BootPackage` и её пул. Ответ — процесс, поток и пул оболочки с
     /// TERMINATE у супервизора. Запуск — целиком или никак: при отказе всё закрыто, конец сеанса тоже.
-    fn spawn_shell(&self, session: u64) -> Result<(u64, u64, u64), u64> {
+    fn spawn_shell(&self, session: u64, directory: u64) -> Result<(u64, u64, u64), u64> {
         // Бит 0 маски печати — пул (`spawn_pooled`).
-        let (mut gifts, mut n, mut seal) = ([0u32; 10], 0, 1u16);
+        let (mut gifts, mut n, mut seal) = ([0u32; 11], 0, 1u16);
         let dt = rights::DUPLICATE | rights::TRANSFER;
         // Кошелёк администратора (концепт TTY 9.2): ещё `Devices` и корневой пул — только
         // просмотр (INSPECT); `Devices` оболочка передаёт по `run +devices`, пул — нет.
@@ -376,6 +389,7 @@ impl Service {
                 new_handle(dup(self.view, rights::INSPECT | rights::TRANSFER)),
                 true,
             ),
+            (directory, true),
         ] {
             if h != 0 {
                 gifts[n] = h as u32;
@@ -510,6 +524,34 @@ impl Service {
         backoff(&mut seat.sh_at, &mut seat.sh_retry, now(self.clock));
     }
 
+    /// У супервизора остаётся управление томом, у оболочки только
+    /// запечатанный вызов. Старый корень не выдаётся новому сеансу.
+    fn session_files(&self, seat: &mut Seat) -> Option<u64> {
+        if !seat.ramfs {
+            return Some(0);
+        }
+        let m = mount::Mount::session(self.log, self.clock, self.pkg)?;
+        let m = seat.files.insert(m);
+        let root = m.root(self.clock)?;
+        if !ok(syscall(
+            sys::PORT_BIND,
+            [self.port, m.process(), SVC_FILES | m.process(), 0],
+        )) {
+            return None;
+        }
+        let dir = new_handle(dup(root.handle(), rights::WRITE | rights::TRANSFER));
+        (dir != 0).then_some(dir)
+    }
+
+    fn close_files(&self, seat: &mut Seat) {
+        if let Some(m) = seat.files.take() {
+            syscall(sys::PORT_BIND, [0, m.process(), 0, 0]);
+            if m.stop_session(self.clock) != Some(0) {
+                write(self.log, "supervisor: том сеанса завершился с ошибкой");
+            }
+        }
+    }
+
     /// `tty` подтвердил корневой сеанс терминала `t`: запустить в нём оболочку; virtio-console —
     /// принимать ввод (до того он ждёт в устройстве: читателя не было).
     fn opened(&self, t: usize, seat: &mut Seat) {
@@ -518,16 +560,29 @@ impl Service {
             return;
         }
         seat.opened = true;
-        match self.spawn_shell(session) {
+        let launch = match self.session_files(seat) {
+            Some(dir) => self.spawn_shell(session, dir),
+            None => {
+                close(session);
+                Err(Error::NoResources.status() as u64)
+            }
+        };
+        match launch {
             Ok(shell) => {
                 syscall(sys::PORT_BIND, [self.port, shell.0, svc_shell(t), 0]);
                 seat.shell = Some(shell);
+                if let Some(m) = &seat.files
+                    && self.stop_volume.replace(false)
+                {
+                    ch_write(m.control(), b"stop", &[]);
+                }
                 if let Some(drv) = seat.drv.as_ref().filter(|_| seat.name == "vcon") {
                     ch_write(drv.control, b"rx-on", &[]);
                 }
             }
             // Конец сеанса закрыт вместе с прочим: `tty` сообщит о закрытом корне.
             Err(st) => {
+                self.close_files(seat);
                 // Конец сеанса закрыт: `tty` скажет `HUNG_UP` — тогда и новый.
                 seat.drained_by = now(self.clock).saturating_add(SERVICE_DRAIN_NS);
                 if seat.sh_retry == SERVICE_RETRY_NS.0 {
@@ -707,6 +762,7 @@ impl Service {
         // выход. SAK и обрыв сеанса могут вывести оболочку раньше, чем `sak` дойдёт до пула, —
         // поддерево завершается здесь, до закрытия пула (ADR 062).
         hang_up(pool);
+        self.close_files(seat);
         for h in [process, thread, pool] {
             close(h);
         }
@@ -742,12 +798,15 @@ impl Service {
         unbind_close(&[tty.process, tty.thread]);
         for seat in seats.iter_mut() {
             if let Some((process, thread, pool)) = seat.shell.take() {
-                if !wait_dead_bounded(self.clock, &[thread], SERVICE_LEAVE_NS) {
-                    syscall(sys::PROCESS_TERMINATE, [pool, exit::HANGUP as u64, 0, 0]);
+                let done = wait_dead_bounded(self.clock, &[thread], SERVICE_LEAVE_NS);
+                // Дочерние программы могут ещё жить после выхода самой оболочки.
+                hang_up(pool);
+                if !done {
                     wait_dead_bounded(self.clock, &[thread], SERVICE_LEAVE_NS);
                 }
                 unbind_close(&[process, thread, pool]);
             }
+            self.close_files(seat);
             close(core::mem::take(&mut seat.root));
             self.close_frame(seat);
             if let Some(drv) = seat.drv.take() {
@@ -862,6 +921,23 @@ impl Service {
                         self.driver_notice(seats, k);
                     }
                 }
+                k if k & SVC_FILES != 0 => {
+                    let owner = k & !SVC_FILES;
+                    if let Some(seat) = seats
+                        .iter_mut()
+                        .find(|s| s.files.as_ref().is_some_and(|m| m.process() == owner))
+                        && let Some((_, _, pool)) = seat.shell
+                        && !seat.hung
+                        && process_dead(owner)
+                        && hang_up(pool)
+                    {
+                        // Потеря тома завершает только его сеанс. Учитываем
+                        // причину здесь, чтобы не записать второй сбой оболочке.
+                        seat.hung = true;
+                        self.fail(seat.sh_retry, "том сеанса остановился");
+                        backoff(&mut seat.sh_at, &mut seat.sh_retry, now(self.clock));
+                    }
+                }
                 k if k >= SVC_SEATS => {
                     let (t, shell) = (((k - SVC_SEATS) / 2) as usize, (k - SVC_SEATS) % 2 == 1);
                     match seats.get_mut(t) {
@@ -969,6 +1045,11 @@ pub fn serve(info: &aid_abi::StartInfo, log: u64, clock: u64, topo: u64) -> ! {
         match s.start_tty(core::mem::take(&mut stall)) {
             Some(tty) => {
                 let (mut seats, n) = terminals(log);
+                if let Some(selected) = mount::ram_terminal()
+                    && let Some(seat) = seats[..n].iter_mut().find(|s| s.name == selected)
+                {
+                    seat.ramfs = true;
+                }
                 if core::mem::take(&mut scan_usb)
                     && seats[..n].iter().any(|seat| seat.name == "screen")
                     && !s.scan_usb_buses()

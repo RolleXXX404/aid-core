@@ -39,6 +39,21 @@ cargo aidctl console
 
 На Linux AArch64 с доступом к `/dev/kvm` запустите `cargo aidctl console --kvm --smp 4`. Для сеанса через SSH выделите терминал ключом `ssh -t`. Чтобы выйти из QEMU напрямую, нажмите **Ctrl+A**, затем **x**.
 
+### Файлы сеанса
+
+Команда `cargo aidctl console --append aid.ramfs=uart` выдаёт оболочке
+[временный каталог](docs/adr/084-session-files.md). Введите в `aid>`
+
+```text
+fs mkdir записи
+fs write записи/итог Привет
+fs append записи/итог ' из AID'
+fs cat записи/итог
+```
+
+На экране появится `Привет из AID`. Список операций выводит `fs help`.
+При выходе из сеанса каталог и все его файлы удаляются.
+
 ## Экранный терминал
 
 ![Оболочка AID на экране QEMU показывает четыре виртуальных ядра, время работы и пулы памяти](docs/assets/terminal.png)

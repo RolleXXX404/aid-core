@@ -1144,6 +1144,42 @@ fn keys_go_to_the_top_even_when_the_one_below_reads_keys() {
 }
 
 #[test]
+fn utf8_survives_slow_packets_in_names_and_keys() {
+    // UART может отдать разные байты знака в разных сообщениях.
+    // Обработчик сроков вызывается и по таймеру другого терминала.
+    let mut r = Rig::booted(ANSI, 80);
+    let name = "fs cat 'комната 1/мой текст — 📁'";
+    for &byte in name.as_bytes() {
+        r.input(&[byte]);
+        r.now += 3 * ESC_NS;
+        r.s.timeout(&mut r.io, r.now);
+    }
+    r.input(b"\r");
+    assert_eq!(r.client(ROOT), [line(name)]);
+    // Ошибку завершения даёт следующий несовместимый байт.
+    r.input(b"\xd0");
+    r.now += 3 * ESC_NS;
+    r.s.timeout(&mut r.io, r.now);
+    r.input(b"x\r");
+    assert_eq!(r.client(ROOT), [line("?x")]);
+    r.cli(ROOT, FromClient::Mode { mode: session::MODE_KEYS, flags: 0 });
+    for &byte in "я—📁".as_bytes() {
+        r.input(&[byte]);
+        r.now += 3 * ESC_NS;
+        r.s.timeout(&mut r.io, r.now);
+    }
+    let ch = |c: char| msg(FromServer::Key(Key { code: key::CHAR, mods: 0, ch: c as u32 }));
+    assert_eq!(r.client(ROOT), [ch('я'), ch('—'), ch('📁')]);
+    r.input(b"\x1b\xd0");
+    r.now += 3 * ESC_NS;
+    r.s.timeout(&mut r.io, r.now);
+    r.input(b"\xaf");
+    assert_eq!(r.client(ROOT), [msg(FromServer::Key(Key {
+        code: key::CHAR, mods: key::ALT, ch: 'Я' as u32,
+    }))]);
+}
+
+#[test]
 fn keys_mode_decodes_keys_and_times_out_lone_escape() {
     let mut r = Rig::booted(ANSI, 80);
     r.cli(ROOT, FromClient::Mode { mode: session::MODE_KEYS, flags: 0 });

@@ -2,96 +2,16 @@
 //! Проверки файлового сервиса, включая отдельный процесс с одной ссылкой.
 
 use super::{
-    CHILD_LIMIT, Checks, Error, Got, SEAL_ALL, TT_WAIT_NS, aspace_map, aspace_unmap, call1,
-    ch_write, close, dup, failed_with, fill, holds, inspect, new_handle, ok, process_code, rights,
-    spawn_with_args, sys, syscall, tt_recv, vm, write,
+    CHILD_LIMIT, Checks, Error, SEAL_ALL, aspace_map, aspace_unmap, ch_write, close, dup,
+    failed_with, fill, holds, inspect, new_handle, ok, process_code, rights, spawn_with_args, sys,
+    syscall, vm, write,
 };
 use aid_abi::file::{self, Kind, Status};
+use aid_supervisor::mount::Mount;
 use aidfs_client::{Failure, Reference};
 
-// Два объекта кольца, 16 окон и 16 отображений клиентов, окно block
-// и временный донор страниц. Для индексируемого тома ещё один MemObj.
-// Порты событий клиентов, запросов страниц и ответов раздела.
-const FS_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 37, 1, 0, 16, 0, 1, 3, 0, 1, 0];
 const APP_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const VA: u64 = vm::MAP_BASE + (20 << 30);
-
-struct Mount {
-    process: u64,
-    thread: u64,
-    control: u64,
-}
-
-impl Mount {
-    fn start(log: u64, clock: u64, pkg: u64, mode: &[u8; 4], disk: &[u32]) -> Option<Self> {
-        let [st, control, peer, _] = call1(sys::CHANNEL_CREATE, 0);
-        if st != 0 {
-            return None;
-        }
-        let lg = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
-        let r = spawn_with_args(
-            pkg,
-            "fs",
-            &[lg as u32, peer as u32],
-            0,
-            0,
-            CHILD_LIMIT,
-            &FS_QUOTA,
-            0,
-            SEAL_ALL,
-        );
-        if !ok(r) {
-            for h in [control, peer, lg] {
-                close(h);
-            }
-            return None;
-        }
-        let own = new_handle(dup(
-            r[1],
-            rights::MANAGE | rights::INSPECT | rights::TRANSFER,
-        ));
-        let given = syscall(sys::HANDLE_GIVE, [r[1], own, aid_abi::seal::GIVE, 0]);
-        let mut cfg = [0; 8];
-        cfg[..4].copy_from_slice(mode);
-        cfg[4..].copy_from_slice(&(given[1] as u32).to_le_bytes());
-        if !ok(given) || !ok(ch_write(control, &cfg, disk)) {
-            if !ok(given) {
-                close(own);
-            }
-            close(control);
-            process_code(clock, r[1], r[2]);
-            close(r[1]);
-            close(r[2]);
-            return None;
-        }
-        Some(Self {
-            process: r[1],
-            thread: r[2],
-            control,
-        })
-    }
-
-    fn root(&self, clock: u64) -> Option<Reference> {
-        let mut b = [0; 16];
-        let mut cap = [0];
-        let r = tt_recv(clock, self.control, &mut b, &mut cap, TT_WAIT_NS);
-        if matches!(r, Got::Msg(5)) && &b[..5] == b"ready" && cap[0] != 0 {
-            return Some(Reference::from_handle(cap[0].into()));
-        }
-        if cap[0] != 0 {
-            close(cap[0].into());
-        }
-        None
-    }
-
-    fn stop(self, clock: u64) -> Option<i64> {
-        close(self.control);
-        let code = process_code(clock, self.process, self.thread);
-        close(self.process);
-        close(self.thread);
-        code
-    }
-}
 
 /// Проверочная программа SDK получает часы, журнал и при необходимости каталог.
 /// Объекты раздела, драйвера и сервиса ей не передаются.
@@ -210,7 +130,7 @@ fn permissions(t: &mut Checks, clock: u64, mount: &Mount, root: &Reference) -> b
         "непередаваемая ссылка пригодна только для вызова",
         local.info().is_ok()
             && failed_with(
-                ch_write(mount.control, b"x", &[sealed as u32]),
+                ch_write(mount.control(), b"x", &[sealed as u32]),
                 Error::AccessDenied,
             ),
     );
@@ -244,7 +164,7 @@ fn permissions(t: &mut Checks, clock: u64, mount: &Mount, root: &Reference) -> b
         "результат отдельного клиента прочитан через корень",
         lease.read_at(0, &mut bytes) == Ok(expected.len()) && &bytes[..expected.len()] == expected,
     );
-    if !ok(ch_write(mount.control, b"revoke", &[])) {
+    if !ok(ch_write(mount.control(), b"revoke", &[])) {
         return false;
     }
     let Some(new_root) = mount.root(clock) else {

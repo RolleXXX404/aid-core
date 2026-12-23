@@ -17,4 +17,5 @@ bench = false
 aid-abi = { path = "../../abi" }
 aid-diag = { path = "../../kernel/diag" }
 aid-sys = { path = "../sys" }
+aidfs-client = { path = "../aidfs-client" }
 aid-term = { path = "../term" }

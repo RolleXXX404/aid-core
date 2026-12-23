@@ -87,7 +87,9 @@ Start an interactive UART session with `cargo aidctl console`. The [screen termi
 
 In [service mode](docs/adr/080-device-services.md), `devmgr` selects devices and transfers their handles to `supervisor`. The supervisor starts drivers and manages terminal sessions. Init retains references to direct DMA queues while recovering the service tree.
 
-The [file service](docs/adr/067-files.md) can mount a RAM filesystem or a partition formatted with [FAT32 or exFAT](docs/adr/082-writable-fat.md). Writes require a partition that supports cache flushes. The [Rust port](docs/adr/083-aid-std.md) routes `std::fs` through `aidfs-client` using the directory granted at process start. A [user-space pager](docs/adr/068-pager.md) brings pages from read-only volumes into a process on demand. See the [board log](AID%20Labs/Запуск-на-плате.md) for the configurations tested on physical hardware.
+The [file service](docs/adr/067-files.md) can mount a RAM filesystem or a partition formatted with [FAT32 or exFAT](docs/adr/082-writable-fat.md). Writes require a partition that supports cache flushes. The [Rust port](docs/adr/083-aid-std.md) routes `std::fs` through `aidfs-client` using the directory granted at process start. A [user-space pager](docs/adr/068-pager.md) brings pages from read-only volumes into a process on demand. With `aid.ramfs=uart` the supervisor starts a [private RAM filesystem](docs/adr/084-session-files.md) for each UART shell session and removes it on exit.
+
+See the [board log](AID%20Labs/Запуск-на-плате.md) for the configurations tested on physical hardware.
 
 ## Further reading
 

@@ -1899,8 +1899,35 @@ pub const CASES: &[Case] = &[
         expect: &[("proc-terminate", "code", "129"), ("power", "op", "off"), OK],
         ..BASE
     },
+    // Том доступен только на выбранном терминале, в пределах одного сеанса.
+    Case {
+        name: "service-files-stop",
+        smp: 2,
+        debug_only: true,
+        service: Some(&run::SERVICE_FILES_STOP),
+        append: "aid.tty=uart aid.ramfs=uart aid.ramfs.test=stop",
+        expect: &[("proc-terminate", "code", "129"), ("power", "op", "off"), OK],
+        ..BASE
+    },
+    Case {
+        name: "service-files-sak",
+        smp: 2,
+        service: Some(&run::SERVICE_SAK),
+        append: "aid.tty=uart aid.ramfs=uart",
+        expect: &[("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
+        ..BASE
+    },
     // Два терминала (Э3, ADR 062; С8): UART и virtio-console, у каждого своя оболочка; ответы не
     // перепутаны. Вердикт — `run::SERVICE_TWO_TTY` (вывод второго терминала — `vcon.out`).
+    Case {
+        name: "service-files",
+        smp: 2,
+        mem_mib: 128,
+        service: Some(&run::SERVICE_FILES),
+        append: "aid.tty=uart,vcon aid.ramfs=uart",
+        expect: &[("mm", "ram_bytes", "134217728"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
+        ..BASE
+    },
     Case {
         name: "service-two-tty",
         smp: 2,
@@ -1963,6 +1990,16 @@ pub const CASES: &[Case] = &[
             ("power", "op", "off"), OK,
         ],
         ..FOUR_ROOTS
+    },
+    Case {
+        name: "service-files-three",
+        smp: 2,
+        uefi: true,
+        keyboard: Some(Keyboard::Virtio),
+        service: Some(&run::SERVICE_THREE_TTY),
+        append: "aid.tty=uart,vcon,screen aid.ramfs=uart",
+        expect: &[FB_ON, ("proc-spawn", "name", "fs"), ("proc-spawn", "name", "fbterm"), ("power", "op", "off"), OK],
+        ..BASE
     },
     Case {
         name: "service-three-tty",

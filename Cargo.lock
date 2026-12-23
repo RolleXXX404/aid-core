@@ -271,6 +271,7 @@ dependencies = [
  "aid-diag",
  "aid-sys",
  "aid-term",
+ "aidfs-client",
 ]
 
 [[package]]
@@ -297,6 +298,7 @@ dependencies = [
  "aid-devmgr",
  "aid-sys",
  "aid-usb",
+ "aidfs-client",
 ]
 
 [[package]]

@@ -89,9 +89,15 @@ impl Keys {
         }
     }
 
-    /// Разбор чего-то начат: `tty` ставит срок `ESC_NS` и по нему зовёт `timeout`.
+    /// Не завершён знак UTF-8 или управляющая последовательность.
     pub fn pending(&self) -> bool {
         self.state != State::Ground || self.utf8.pending()
+    }
+
+    /// В Ground собирается и обычный знак UTF-8, и знак после Alt.
+    /// У них нет неоднозначности с одиночным ESC.
+    pub(crate) fn escape_pending(&self) -> bool {
+        self.state != State::Ground
     }
 
     /// Забыть начатое (смена режима, SAK).

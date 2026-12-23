@@ -37,6 +37,8 @@
 #![no_std]
 #![no_main]
 
+mod files;
+
 use core::panic::PanicInfo;
 
 use aid_abi::args::{Builder, SpawnBlock};
@@ -133,6 +135,7 @@ impl Cands {
 
 struct Shell {
     sess: Session,
+    directory: Option<aidfs_client::Reference>,
     /// Строки, набранные, пока шла команда: выполнятся следом, по порядку. Записи
     /// `[длина u16][байты]` подряд, занято `ahead_len` байт.
     ahead: [u8; AHEAD_BYTES],
@@ -310,6 +313,9 @@ impl Shell {
                 for name in ["help", "echo", "cores", "caps", "exit"] {
                     c.offer(name, word);
                 }
+                if self.directory.is_some() {
+                    c.offer("fs", word);
+                }
                 if self.power != 0 {
                     c.offer("reboot", word);
                     c.offer("poweroff", word);
@@ -323,6 +329,9 @@ impl Shell {
                 } else {
                     c.offer("uptime", word);
                 }
+            }
+            (1, Some("fs")) if self.directory.is_some() => {
+                files::NAMES.iter().for_each(|name| c.offer(name, word));
             }
             (1, Some("run")) if self.launcher() => self.programs(&mut c, word),
             (_, Some("run")) if word.starts_with('+') => EXTRAS.iter().for_each(|e| c.offer(e, word)),
@@ -403,11 +412,23 @@ impl Shell {
         }
         let cmd = w.get(0).0;
         match cmd {
+            "fs" => {
+                if let Some(root) = &self.directory {
+                    if let Err(e) = files::command(&mut self.sess, root, &w) {
+                        self.say(&["fs: ", files::explain(e), "\n"]);
+                    }
+                } else {
+                    self.say(&["fs: сеансу не выдан каталог\n"]);
+                }
+            }
             "help" => {
                 self.say(&[
                     "команды: help, echo <текст>, cores, caps, exit",
                     if self.power != 0 { ", reboot, poweroff\n" } else { "\n" },
                 ]);
+                if self.directory.is_some() {
+                    self.say(&[files::HELP]);
+                }
                 if self.launcher() {
                     self.say(&[
                         "программа: run <имя> [аргументы] [+diag|+diag-full|+log|+trace|+devices] [-- аргументы]\n",
@@ -1058,6 +1079,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     };
     let mut sh = Shell {
         sess,
+        directory: info.find(obj::ENDPOINT).map(|d| aidfs_client::Reference::from_handle(u64::from(d))),
         ahead: [0; AHEAD_BYTES],
         ahead_len: 0,
         eof: false,

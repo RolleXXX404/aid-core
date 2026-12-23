@@ -39,6 +39,21 @@ Wait for `aid>`. The command names are in English and the current console messag
 
 On a Linux AArch64 host with access to `/dev/kvm`, use `cargo aidctl console --kvm --smp 4`. Over SSH, allocate a terminal with `ssh -t`. To exit QEMU directly, press **Ctrl+A**, then **x**.
 
+### Try the session filesystem
+
+Start `cargo aidctl console --append aid.ramfs=uart` to give the shell
+[a temporary directory](docs/adr/084-session-files.md). At `aid>`, enter
+
+```text
+fs mkdir notes
+fs write notes/demo Hello
+fs append notes/demo ' from AID'
+fs cat notes/demo
+```
+
+The shell prints `Hello from AID`. Run `fs help` for the command list.
+Exiting the session removes the directory and all its files.
+
 ## See the screen terminal
 
 ![AID shell showing four virtual CPUs, uptime and memory pools on the QEMU framebuffer](docs/assets/terminal.png)

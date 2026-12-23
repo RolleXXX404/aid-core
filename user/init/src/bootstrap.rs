@@ -87,12 +87,20 @@ impl Root<'_> {
         if !gifts.contains(&0) {
             // Собственный пул и канал управления запечатаны. Супервизор
             // выдаёт потомкам только дочерние пулы и копии кошелька.
+            let mut limit = SUPERVISOR_LIMIT;
+            let mut quota = SUPERVISOR_QUOTA;
+            if aid_supervisor::mount::ram_terminal().is_some() {
+                // Ещё один fs и два его открытых объекта. В бюджете
+                // трёх терминалов есть место для канала управления.
+                quota[aid_abi::pool::CHANNEL] += 2;
+                limit += DAEMON_LIMIT;
+            }
             let (r, tree) = spawn_tree(
                 self.get(obj::BOOT_PACKAGE),
                 "supervisor",
                 &gifts,
-                SUPERVISOR_LIMIT,
-                &SUPERVISOR_QUOTA,
+                limit,
+                &quota,
                 aid_abi::args::SpawnBlock::addr_or_zero(args.as_ref()),
                 3,
             );

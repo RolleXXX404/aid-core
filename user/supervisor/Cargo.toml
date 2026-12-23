@@ -20,5 +20,6 @@ bench = false
 [dependencies]
 aid-abi = { path = "../../abi" }
 aid-sys = { path = "../sys" }
+aidfs-client = { path = "../aidfs-client" }
 aid-devmgr = { path = "../devmgr" }
 aid-usb = { path = "../usb" }

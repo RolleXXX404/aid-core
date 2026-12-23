@@ -436,9 +436,54 @@ fn check_std(events: &[qemu::Event]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// У нового сеанса новый процесс fs. Учитываем только события ядра.
+/// Обычная оболочка получает 11 дескрипторов. На выбранном
+/// терминале ей добавляется ровно одна запечатанная ссылка.
+fn check_session_files(case: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
+    let (epochs, others) = match case {
+        "service-files" => (2, 1),
+        "service-files-stop" | "service-files-sak" => (2, 0),
+        "service-files-three" => (1, 3),
+        _ => return Ok(()),
+    };
+    let (mut mounts, mut clients, mut plain) = (0, 0, 0);
+    let mut active = None;
+    for e in events {
+        match e.name.as_str() {
+            "proc-create" | "proc-spawn" if active.is_some() && e.get("pid") == active => {
+                return Err("RAM-ФС: pid тома переиспользован до его завершения");
+            }
+            "proc-spawn" if e.get("name") == Some("fs") => {
+                if active.is_some() || e.get("caps") != Some("3") {
+                    return Err("RAM-ФС: одновременно два тома или неверный набор прав");
+                }
+                active = Some(e.get("pid").ok_or("RAM-ФС: нет pid процесса")?);
+                mounts += 1;
+            }
+            "proc-spawn" if e.get("name") == Some("shell") => match e.get("caps") {
+                Some("11") => plain += 1,
+                Some("12") if active.is_some() && clients + 1 == mounts => clients += 1,
+                _ => return Err("RAM-ФС: ожидалась одна оболочка со ссылкой на том"),
+            },
+            "proc-exit" if active.is_some() && e.get("pid") == active => {
+                if e.get("code") != Some("0") || e.get("leaked_pages") != Some("0") {
+                    return Err("RAM-ФС: том не освободил память или завершился с ошибкой");
+                }
+                active = None;
+            }
+            _ => {}
+        }
+    }
+    if (mounts, clients, plain) != (epochs, epochs, others) || active.is_none() {
+        return Err("RAM-ФС: число томов и сеансов не совпало со сценарием");
+    }
+    Ok(())
+}
+
 /// Учитываем начала и исходы по событиям ядра. Строки о проверке
 /// полномочий принимает только от программы, которая сделала вызов.
 fn check_services(name: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
+    check_session_files(name, events)?;
     let count = |program: &str| {
         events
             .iter()
@@ -588,6 +633,36 @@ fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ram_disk_requires_a_new_server_for_each_session() {
+        let line = |s: &str| qemu::Event::parse(s).unwrap();
+        let start = [
+            line("@aid:proc-spawn pid=6 name=fs caps=3"),
+            line("@aid:proc-spawn pid=7 name=shell caps=12"),
+            line("@aid:proc-spawn pid=8 name=shell caps=11"),
+            line("@aid:proc-exit pid=7 code=0 leaked_pages=0"),
+            line("@aid:proc-exit pid=6 code=0 leaked_pages=0"),
+            line("@aid:proc-spawn pid=6 name=fs caps=3"),
+            line("@aid:proc-spawn pid=7 name=shell caps=12"),
+        ];
+        let check = |events: &[qemu::Event]| check_session_files("service-files", events);
+        assert!(check(&start).is_ok());
+        assert!(check(&start[..5]).is_err());
+        for (i, event) in [
+            (0, "@aid:proc-spawn pid=6 name=fs caps=4"),
+            (1, "@aid:proc-spawn pid=7 name=shell caps=11"),
+            (2, "@aid:proc-spawn pid=8 name=shell caps=12"),
+            (4, "@aid:proc-exit pid=6 code=0 leaked_pages=1"),
+            (4, "@aid:proc-exit pid=6 code=1 leaked_pages=0"),
+            (4, "@aid:proc-exit pid=8 code=0 leaked_pages=0"),
+            (5, "@aid:user name=shell text=\"fs ready\""),
+        ] {
+            let mut bad = start.clone();
+            bad[i] = line(event);
+            assert!(check(&bad).is_err());
+        }
+    }
 
     #[test]
     fn std_requires_each_kernel_exit_and_a_run_without_a_root() {

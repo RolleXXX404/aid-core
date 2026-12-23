@@ -196,6 +196,80 @@ pub const SERVICE_TWO_TTY: Service = Service {
     console: Some(Console { input: "echo два\n", own: &["два"], other: &["один"] }),
 };
 
+/// Один каталог на сеанс UART. На втором терминале ссылки нет.
+/// Проверяем составленную из двух операций строку и новый том после exit.
+pub const SERVICE_FILES: Service = Service {
+    steps: &[
+        Step::shell("fs mkdir папка\nfs write 'папка/один два' AID-\nfs append 'папка/один два' файл\nfs mv 'папка/один два' папка/итог\nfs cat /папка/итог\n"),
+        Step {
+            after: qemu::Trigger::Line("AID-файл"),
+            send: qemu::Send::Text("fs stat папка/итог\nfs ls\nfs rm папка\n"),
+        },
+        Step {
+            after: qemu::Trigger::Line("fs: каталог не пуст"),
+            send: qemu::Send::Text("fs write папка/итог ок\nfs stat папка/итог\nfs cat ..\n"),
+        },
+        Step {
+            after: qemu::Trigger::Line("fs: проверьте путь"),
+            send: qemu::Send::Text("run hog emit 2 | run hog count | run hog count | run hog count\n"),
+        },
+        Step {
+            after: qemu::Trigger::Line("hog: строк 1, знаков"),
+            send: qemu::Send::Text("exit\n"),
+        },
+        Step::shell("fs cat папка/итог\n"),
+        Step {
+            after: qemu::Trigger::Line("fs: нет такого файла или каталога"),
+            send: qemu::Send::Text("fs mkdir чисто\nfs ls\nfs rm чисто\n"),
+        },
+        Step {
+            after: qemu::Trigger::Console("fs: сеансу не выдан каталог"),
+            send: qemu::Send::Text("poweroff\n"),
+        },
+    ],
+    markers: &["12 Б", "4 Б", "папка/", "чисто/", "система: poweroff"],
+    absent: &[LOST_OUTPUT, SHELL_FAILURE, "ошибка связи с томом", "лимит ресурсов тома", "том сеанса завершился с ошибкой"],
+    children: &[
+        ("fs", "0"), ("hog", "0"), ("hog", "0"), ("hog", "0"), ("hog", "0"), ("fs", "—"),
+    ],
+    console: Some(Console {
+        input: "fs ls\n",
+        own: &["fs: сеансу не выдан каталог"],
+        other: &["AID-файл", "12 Б", "4 Б", "чисто/"],
+    }),
+    ..SERVICE_TWO_TTY
+};
+
+/// Потеря отдельного процесса RAM-ФС во время сеанса. Восстановление
+/// подтверждают исход прежней оболочки и ответ новой через свежий том.
+pub const SERVICE_FILES_STOP: Service = Service {
+    steps: &[
+        Step {
+            after: qemu::Trigger::Event("proc-exit", "code", "129"),
+            send: qemu::Send::Text(""),
+        },
+        // В UART ещё может стоять приветствие убитой оболочки.
+        // К следующему приглашению переходим только после PROCESS_SPAWN.
+        Step {
+            after: qemu::Trigger::Event("proc-spawn", "name", "shell"),
+            send: qemu::Send::Text(""),
+        },
+        Step::shell("fs write note новый\nfs append note -том\nfs cat note\n"),
+        Step {
+            after: qemu::Trigger::Line("новый-том"),
+            send: qemu::Send::Text("poweroff\n"),
+        },
+    ],
+    markers: &["система: poweroff"],
+    absent: &[LOST_OUTPUT, SHELL_FAILURE, "ошибка связи с томом", "лимит ресурсов тома"],
+    children: &[
+        ("tty", "—"), ("uart", "—"), ("fs", "0"), ("shell", "129 by supervisor"),
+        ("fs", "—"), ("shell", "power"),
+    ],
+    console: None,
+    ..SERVICE_FILES
+};
+
 /// Правка строки и история (Э4, ADR 063; концепт TTY 9.1): ↑ вызывает прежнюю команду, ← ←
 /// ставят курсор внутрь строки, знак встаёт у курсора, End — в конец; оболочка получает
 /// исправленную строку. Ctrl+R — поиск по истории; Tab — дополнение оболочки (команда,
@@ -1455,6 +1529,12 @@ fn check_service(spec: &Service, out: &Outcome, r: &mut Report) {
 
 /// Итог зелёного прогона службы — для отчёта.
 pub fn service_summary(spec: &Service) -> String {
+    if spec == &SERVICE_FILES {
+        return "файлы доступны только на UART, повторный вход получил пустой каталог".into();
+    }
+    if spec == &SERVICE_FILES_STOP {
+        return "после остановки RAM-ФС запущены только новая оболочка и её том".into();
+    }
     if spec == &SERVICE_USB_THREE_TTY {
         return "UART, virtio-console и экран раздельны, после SAK и замены USB-клавиатуры команда дописана".into();
     }
@@ -2031,6 +2111,18 @@ mod tests {
         );
         assert_eq!(Expected::from_selftest("brk,undef"), Expected::Exception);
         assert_eq!(Expected::from_selftest("brk"), Expected::Clean);
+    }
+
+    #[test]
+    fn ram_disk_restart_ignores_the_previous_shell_greeting() {
+        let mut feed = qemu::Feeder::new(SERVICE_FILES_STOP.steps);
+        let mut line = |text: &str| feed.on_line(text, &qemu::Event::parse_all(text));
+        assert_eq!(line("@aid:proc-exit pid=6 code=129"), Some(vec![]));
+        assert_eq!(line("оболочка AID — help для списка команд"), None);
+        assert_eq!(line("@aid:proc-spawn pid=5 name=fs"), None);
+        assert_eq!(line("@aid:proc-spawn pid=6 name=shell"), Some(vec![]));
+        let input = line("оболочка AID — help для списка команд").unwrap();
+        assert!(input.starts_with(b"fs write note "));
     }
 
     #[test]
