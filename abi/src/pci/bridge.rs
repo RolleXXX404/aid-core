@@ -67,12 +67,25 @@ impl RootPort {
             PREF64 => true,
             _ => return None,
         };
-        // Идём до конца, чтобы второй ACS или цикл после первого
-        // не привёл к выбору одного из противоречивых описаний.
+        // Один бит на каждое 32-битное слово ECAM. Указатель может идти
+        // и назад. Регистр ACS, в который будем писать, не должен оказаться
+        // заголовком ни до, ни после ACS в цепочке.
+        let mut occupied = [0u64; 16];
+        let mut reserve = |off: usize| {
+            if !(0x100..=0xffc).contains(&off) || !off.is_multiple_of(4) {
+                return false;
+            }
+            let index = off / 4;
+            let word = &mut occupied[index / 64];
+            let bit = 1u64 << (index % 64);
+            let free = *word & bit == 0;
+            *word |= bit;
+            free
+        };
         let mut acs = None;
         at = 0x100;
         for _ in 0..48 {
-            if !(0x100..=0xffc).contains(&at) || !at.is_multiple_of(4) || acs == Some(at) {
+            if !reserve(at) {
                 return None;
             }
             let cap = read(at)?;
@@ -80,7 +93,7 @@ impl RootPort {
                 return None;
             }
             if cap & 0xffff == 0x0d {
-                if acs.is_some() || at > 0xff8 || cap >> 16 & 0xf != 1 {
+                if acs.is_some() || cap >> 16 & 0xf != 1 || !reserve(at + 4) {
                     return None;
                 }
                 let bits = read(at + 4)?;

@@ -227,15 +227,58 @@ fn requires_native_port_and_acs_and_bounded_capability_lists() {
     }
 }
 
+fn overlapping_acs() -> std::vec::Vec<u8> {
+    // Указатель из заголовка по 0x14c ведёт назад на ACS. Без проверки
+    // установка ACS переписала бы уже прочитанный заголовок.
+    let mut cfg = port_config();
+    cfg[0x100..0x104].copy_from_slice(&0x14c2_0001u32.to_le_bytes());
+    cfg[0x14c..0x150].copy_from_slice(&0x1481_001fu32.to_le_bytes());
+    cfg
+}
+
+#[test]
+fn acs_control_cannot_also_be_an_extended_capability_header() {
+    assert_eq!(identify(&overlapping_acs()), None);
+
+    // Обратная ссылка без пересечения допустима, в том числе если
+    // заголовок ACS и регистр управления попали в разные слова битовой карты.
+    let mut cfg = port_config();
+    cfg.resize(4096, 0);
+    cfg[0x100..0x104].copy_from_slice(&0x3002_0001u32.to_le_bytes());
+    cfg[0x300..0x304].copy_from_slice(&0x1fc1_001fu32.to_le_bytes());
+    cfg[0x1fc..0x200].copy_from_slice(&0x0001_000du32.to_le_bytes());
+    cfg[0x200..0x204].copy_from_slice(&0x0000_001fu32.to_le_bytes());
+    assert_eq!(identify(&cfg).unwrap().acs, 0x200);
+    cfg[0x300..0x304].copy_from_slice(&0xff81_001fu32.to_le_bytes());
+    cfg[0xff8..0xffc].copy_from_slice(&0x0001_000du32.to_le_bytes());
+    cfg[0xffc..].copy_from_slice(&0x0000_001fu32.to_le_bytes());
+    assert_eq!(identify(&cfg).unwrap().acs, 0xffc);
+}
+
 #[test]
 fn fuzz_port_config() {
     let cfg = port_config();
-    let seeds = [cfg.clone(), cfg[..0x14c].to_vec(), vec![0xff; 4096]];
+    let seeds = [
+        cfg.clone(),
+        cfg[..0x14c].to_vec(),
+        overlapping_acs(),
+        vec![0xff; 4096],
+    ];
     aid_mutfuzz::run("pci-bridge", &seeds, 4000, aid_mutfuzz::as_is, |data| {
         if let Some(port) = identify(data) {
             assert!(port.acs <= 0xffc && port.acs >= 0x104);
             let reg = u32::from_le_bytes(data[port.acs..port.acs + 4].try_into().unwrap());
             assert_eq!(reg & ACS_REQUIRED, ACS_REQUIRED);
+            let mut at = 0x100;
+            for _ in 0..48 {
+                assert_ne!(at, port.acs);
+                let cap = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+                at = (cap >> 20) as usize;
+                if at == 0 {
+                    break;
+                }
+            }
+            assert_eq!(at, 0);
         }
     });
 }
