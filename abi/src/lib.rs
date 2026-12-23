@@ -635,7 +635,7 @@ pub mod device {
     pub const fn uart_write_allowed(off: u64, width: u64) -> bool {
         width == 4 && (off == UART_IMSC || off == UART_ICR)
     }
-    /// Номер области в смещении `MMIO_READ`/`MMIO_WRITE`: биты [63:56].
+    /// Номер области занимает биты `[63:56]` смещения `MMIO_READ` и `MMIO_WRITE`.
     pub const REGION_SHIFT: u32 = 56;
     /// Областей у устройства (у функции PCIe — по числу BAR).
     pub const REGIONS: u64 = 6;
