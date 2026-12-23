@@ -395,6 +395,44 @@ pub fn on_lpi(intid: u32) -> bool {
     true
 }
 
+/// Отказ при добавлении второго события не должен уничтожить первую
+/// привязку. Затем проверяем последний индекс и исчерпание всего пула.
+#[cfg(debug_assertions)]
+fn vector_limits(id: u32) -> Result<(), &'static str> {
+    use irq::its;
+    let before = its::held();
+    let mut group = its::Device::new(id, 2048).map_err(|_| "нет ITT на 2048 событий")?;
+    let first = group.add(0, None).map_err(|_| "нет первого вектора")?;
+    its::inject_failures(1);
+    let fail = group.add(1, None);
+    its::inject_failures(0);
+    if !matches!(fail, Err(aid_abi::Error::Internal))
+        || group.failed() || group.get(1).is_some()
+        || group.get(0).is_none_or(|v| v.lpi != first.lpi)
+    {
+        return Err("откат второго события потерял первое");
+    }
+    let top = group.add(2047, None).map_err(|_| "нет последнего вектора")?;
+    if top.lpi == first.lpi || !group.discard(top) || group.get(2047).is_some()
+        || !matches!(group.add(2048, None), Err(aid_abi::Error::OutOfRange))
+        || !matches!(group.add(0, None), Err(aid_abi::Error::AlreadyExists))
+    {
+        return Err("граница ITT или снятие отдельного события");
+    }
+    let available = irq::LPI_MAX.saturating_sub(before as usize);
+    for event in 1..available {
+        group.add(event as u16, None).map_err(|_| "LPI закончились раньше предела")?;
+    }
+    if !matches!(group.add(2047, None), Err(aid_abi::Error::NoResources))
+        || group.vectors().count() != available || !group.remove()
+        || its::held() != before
+    {
+        return Err("нарушен учёт при исчерпании LPI");
+    }
+    kprintln!("@aid:its-test events=2048 allocated={available} rollback=ok");
+    Ok(())
+}
+
 /// До запуска драйверов используем свободный DeviceID в конце таблицы.
 /// Ожидание ограничено счётчиком. На другом ЦП-ядре прерывание не будит
 /// загрузочное, поэтому ждать его в WFI здесь нельзя.
@@ -403,6 +441,7 @@ fn lpi_check() -> Result<usize, &'static str> {
     use irq::its;
     let dev = its::last_device().ok_or("ITS не запущен")? - 1;
     let before = its::held();
+    vector_limits(dev)?;
     let mut total = 0;
     for cpu in 0..MAX_CORES {
         if !percore::get(cpu).is_some_and(|c| c.online.load(Ordering::Acquire) != 0) {

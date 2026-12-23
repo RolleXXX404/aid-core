@@ -256,8 +256,8 @@ pub mod sys {
     pub const MMIO_WRITE: u64 = 52;
     /// Привязать прерывание к уведомлению: x0 — `Interrupt` (MANAGE), x1 — `Notification`
     /// (SIGNAL), x2 — биты. Ядро только сбрасывает приоритет; следующее прерывание придёт
-    /// после `IRQ_ACK` (12.1). У функции PCIe это MSI через ITS (вектор 0): первая привязка
-    /// включает MSI функции; активного состояния нет — `IRQ_ACK` ничего не делает, гасить
+    /// после `IRQ_ACK` (12.1). У функции PCIe это MSI или MSI-X через ITS (вектор 0). Привязка
+    /// включает сообщения. Активного состояния нет, `IRQ_ACK` ничего не делает, гасить
     /// причину — в регистрах устройства. Нет ITS или MSI у функции — `NOT_SUPPORTED`.
     pub const IRQ_BIND: u64 = 53;
     /// Устройство обслужено — деактивировать прерывание: x0 — `Interrupt` (MANAGE).
@@ -513,6 +513,17 @@ pub mod sys {
     pub const FB_PRESENT: u64 = 100;
     /// Как FB_PRESENT, x5 — цвет заливки. До framebuffer::FILL_MAX пикселей.
     pub const FB_FILL: u64 = 101;
+    /// Событие PCIe. x0 — Interrupt (MANAGE), x1 — Notification (SIGNAL)
+    /// или Port (MANAGE), x2 — биты или ключ, x3 — номер события,
+    /// x4 — ЦП-ядро или ANY_CORE, x5 — 0 или irq::PORT. MSI-X имеет
+    /// приоритет. При обычном MSI доступно только событие 0.
+    /// Повторная привязка на том же ЦП-ядре заменяет получателя.
+    pub const IRQ_VECTOR_BIND: u64 = 102;
+    /// x0 — Interrupt (INSPECT), x1 — номер события PCIe.
+    /// Ответ x1 — размер таблицы MSI-X (0 для обычного MSI), x2 —
+    /// назначенное ЦП-ядро + 1, x3 — принявшее последнее прерывание
+    /// после привязки + 1 (0 — ещё нет), x4 — irq::MSI, MSIX или 0.
+    pub const IRQ_VECTOR_INFO: u64 = 103;
 }
 
 /// Записи загрузочного пакета (`BOOTPKG_LIST`).
@@ -644,6 +655,15 @@ pub mod device {
     /// Признак: DMA устройства когерентен с кэшами ЦП (`dma-coherent` в DT; у функции PCIe —
     /// у её моста). Без него DMA устройству не разрешается (ADR 041).
     pub const DMA_COHERENT: u64 = 1;
+}
+
+/// Выбор вектора PCIe (ADR 077).
+pub mod irq {
+    /// Флаг IRQ_VECTOR_BIND. Целью служит порт.
+    pub const PORT: u64 = 1;
+    /// Режимы IRQ_VECTOR_INFO.
+    pub const MSI: u64 = 1;
+    pub const MSIX: u64 = 2;
 }
 
 /// Домены DMA (раздел 12.5).
@@ -1169,6 +1189,8 @@ pub mod features {
     pub const PCI_BAR64: u64 = 1 << 43;
     /// Прямые конечные функции за корневыми портами PCIe (ADR 076).
     pub const PCI_ROOT_PORTS: u64 = 1 << 44;
+    /// Независимые привязки векторов MSI-X и выбор коллекции ITS.
+    pub const IRQ_VECTORS: u64 = 1 << 45;
 }
 
 /// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;

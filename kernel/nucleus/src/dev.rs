@@ -9,10 +9,10 @@
 //!   области — в старших битах смещения, у функции PCIe — номер BAR). У virtio-mmio окна
 //!   устройств по 0x200 байт делят страницу, и отображение страницы открыло бы драйверу
 //!   чужие регистры — поэтому доступ через вызовы.
-//! - `Interrupt` — прерывание, привязанное к уведомлению; деактивирует его драйвер
-//!   (`IRQ_ACK`), ядро только сбрасывает приоритет (12.1). У функции PCIe это MSI: первая
-//!   привязка заводит вектор у ITS (LPI, у него нет активного состояния — `IRQ_ACK` пуст),
-//!   окно звонка ITS в домене DMA и включает MSI функции.
+//! - `Interrupt` — прерывание, привязанное к уведомлению или порту; деактивирует его драйвер
+//!   (`IRQ_ACK`), ядро только сбрасывает приоритет (12.1). У функции PCIe это
+//!   MSI или MSI-X через ITS, с отдельной целью для каждого события (ADR 077).
+//!   У LPI нет активного состояния, `IRQ_ACK` пуст.
 //! - `DmaDomain` — у устройства за SMMU: его DMA идёт только через домен (`dma`, 12.5);
 //!   устройство снова свободно, когда ушли все три capability.
 //!
@@ -27,6 +27,8 @@
 //! этой capability входит в TCB («доверенный DMA», 12.5).
 
 mod bridge;
+mod messages;
+pub use messages::Request as IrqRequest;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -78,6 +80,8 @@ pub struct Pci {
     pub stream: Option<(u32, u32)>,
     /// DeviceID у ITS (`msi-map`); `None` — MSI функции некуда слать.
     pub devid: Option<u32>,
+    /// Проверенные при регистрации смещения MSI и защищённых областей MSI-X.
+    messages: pci::msi::Interrupts,
 }
 
 /// Устройство в списке ядра: описание (вид, первая область, линия прерывания), его области
@@ -112,11 +116,10 @@ struct Claim {
     held: bool,
     /// Домен DMA устройства (номер), пока не разобран.
     dma: Option<u32>,
-    /// Цель событий прерывания (линии SPI или вектора MSI); её ссылку держит взятие,
-    /// таблицы `irq` — копию.
+    /// Цель линии SPI. У MSI и MSI-X своей ссылкой владеет каждый LPI.
     target: Option<Target>,
-    /// Вектор MSI функции PCI — с первой привязки прерывания.
-    msi: Option<its::Vector>,
+    /// Общая ITT и векторы функции PCI с первой привязки прерывания.
+    msi: Option<messages::Group>,
     /// Кто взял (`DEVICE_CLAIM`) — для снимка (ADR 060); свободное — `None`.
     by: Option<crate::process::Ident>,
 }
@@ -366,7 +369,12 @@ fn pci_enable(i: u32, memory: bool, master: bool) -> bool {
     let f = Bdf::from_rid(pci.rid);
     let Some(port) = pci.port else {
         h.ecam.enable(f, memory, master);
-        return true;
+        let expected = (u32::from(memory) << 1) | (u32::from(master) << 2);
+        let confirmed = h.ecam.read32(f, pcie::COMMAND) & 6 == expected;
+        if !confirmed && memory {
+            h.ecam.enable(f, false, false);
+        }
+        return confirmed;
     };
     let command = |bdf| h.ecam.read32(bdf, pcie::COMMAND) & 7;
     if !memory {
@@ -449,6 +457,7 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
     if header != 0 || class == pcie::CLASS_HOST_BRIDGE || class >> 8 == 3 {
         return Err(Error::BadState);
     }
+    let messages = host.ecam.interrupts(f).ok_or(Error::InvalidArgs)?;
     // До замера: функция не декодирует, не ведёт DMA и не шлёт MSI по чужому адресу.
     if port.is_some() {
         if sriov_span(&host.ecam, f).is_some() || !host.ecam.quiet_endpoint(f) {
@@ -456,12 +465,19 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
         }
     } else {
         host.ecam.enable(f, false, false);
-        host.ecam.msi_disable(f);
+        if !host.ecam.disable_messages(f, messages) {
+            return Err(Error::BadState);
+        }
     }
     if host.ecam.read32(f, pcie::COMMAND) & (pcie::CMD_MEMORY | pcie::CMD_MASTER) != 0 {
         return Err(Error::BadState);
     }
     let probe = host.ecam.probe(f).ok_or(Error::InvalidArgs)?;
+    if messages.msix.is_some_and(|x| !x.valid(&probe.bars().map(|b| b.size)))
+        || host.ecam.interrupts(f) != Some(messages)
+    {
+        return Err(Error::InvalidArgs);
+    }
     let windows = pci::Windows {
         low: host.host.mem32.bus_window(),
         high: host.host.mem64.bus_window(),
@@ -499,6 +515,7 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
             ids,
             stream,
             devid: host.host.device_id(rid),
+            messages,
         }),
         bridge: None,
         regions,
@@ -597,12 +614,13 @@ pub fn claim(i: u32, trusted: bool, by: crate::process::Ident) -> Result<Option<
 
 /// Устройство освободилось целиком: функции PCI — запретить память и DMA, отпустить номера.
 fn on_free(i: u32, c: &mut Claim) {
-    if c.free() {
+    if c.mmio_refs == 0 && c.irq_refs == 0 && c.dma.is_none() {
         c.by = None;
-        if pci_enable(i, false, false) {
+        // Выключить декодирование и DMA нужно и у функции, чей
+        // DeviceID придётся удерживать из-за неподтверждённого снятия.
+        c.held |= !pci_enable(i, false, false);
+        if !c.held {
             drop_ids(i);
-        } else {
-            c.held = true;
         }
     }
 }
@@ -706,28 +724,27 @@ fn teardown_irq(i: u32) {
     let (Some(c), Some(e)) = (CLAIMS.get(i as usize), info(i)) else {
         return;
     };
-    let target = {
+    // Ссылка разбора остаётся до освобождения каждого вектора. Пока
+    // она жива, on_free не сможет вернуть общий DeviceID соседу.
+    let (target, messages) = {
         let mut c = c.lock();
         debug_assert_eq!(c.irq_refs, 1, "линия разбирается без ссылки разбора");
-        c.irq_refs = 0;
-        let target = c.target.take();
-        if let Some(v) = c.msi.take() {
-            if let Some(pci) = e.pci
-                && let Some(h) = host(pci.host)
-            {
-                h.ecam.msi_disable(Bdf::from_rid(pci.rid));
-            }
-            irq::lpi_unbind(v.lpi);
-            // Под блокировкой взятия, как и заведение (`irq_bind`): DeviceID может быть общим
-            // с другой функцией, и её вектор заводится, только когда номер отпущен (`on_free`).
-            its::unmap_vector(v);
-        } else if e.dev.intid >= 32 {
-            // Линии нет (INTID 0 у функции PCI и моста) — снимать нечего: 0 — это SGI.
+        (c.target.take(), c.msi.take())
+    };
+    let safe = if let Some(group) = messages {
+        group.shutdown(i, &e)
+    } else {
+        if e.dev.intid >= 32 {
             irq::user_unbind(e.dev.intid, i);
         }
-        on_free(i, &mut c);
-        target
+        true
     };
+    {
+        let mut c = c.lock();
+        c.irq_refs = 0;
+        c.held |= !safe;
+        on_free(i, &mut c);
+    }
     // Ссылку цели — уже после снятия: обработчик прерывания её больше не увидит.
     if let Some(t) = target {
         t.release();
@@ -772,6 +789,7 @@ pub fn mmio_read(i: u32, off: u64, width: u64) -> Result<u64, Error> {
         let (host, off) = config_off(&e, off, width)?;
         return Ok(u64::from(host.ecam.read_off(off)));
     }
+    messages::check_access(&e, off, width)?;
     let (m, off) = window(&e, off, width)?;
     Ok(match width {
         1 => u64::from(m.read8(off)),
@@ -791,6 +809,7 @@ pub fn mmio_write(i: u32, off: u64, width: u64, value: u64) -> Result<(), Error>
     // журнала), настройка порта — у ядра: журнал и отчёт о панике идут туда же. Проверка — после
     // окна: неверные смещение и ширина отвергаются одинаково для всех устройств.
     let full = off;
+    messages::check_access(&e, off, width)?;
     let (m, off) = window(&e, off, width)?;
     if e.dev.kind == aid_abi::device::UART_PL011
         && !aid_abi::device::uart_write_allowed(full, width)
@@ -821,13 +840,6 @@ fn config_write(e: &Entry, off: u64, width: u64, value: u64) -> Result<(), Error
         return Err(Error::AccessDenied);
     }
     let reg = off & 0xfff;
-    if reg >= 0x100
-        && let Some((lo, hi)) = sriov_span(&host.ecam, Bdf::from_rid(rid))
-        && reg < hi
-        && reg + width as usize > lo
-    {
-        return Err(Error::AccessDenied);
-    }
     let f = Bdf::from_rid(rid);
     let header = (host.ecam.read32(f, pcie::HEADER) >> 16) & 0x7f;
     if header != 0 {
@@ -837,24 +849,24 @@ fn config_write(e: &Entry, off: u64, width: u64, value: u64) -> Result<(), Error
     if class >> 8 == 3 || class == pcie::CLASS_HOST_BRIDGE {
         return Err(Error::AccessDenied);
     }
-    if fabric.parent(&host, f)?.is_some() {
-        // У дочерней функции до регистрации доступны снятие декодирования
-        // и назначение BAR. Изменять MSI, ATS, SR-IOV и ROM нельзя.
-        if reg == pcie::COMMAND {
-            if value & 7 != 0 {
-                return Err(Error::AccessDenied);
-            }
-        } else if !(0x10..0x28).contains(&reg) || host.ecam.read32(f, pcie::COMMAND) & 7 != 0 {
+    let child = fabric.parent(&host, f)?.is_some();
+    let decode = if child { 7 } else { 6 };
+    // От сервиса требуются только снятие декодирования и назначение
+    // BAR. В частности, ему нельзя включить MSI(-X) до PCI_ATTACH.
+    if reg == pcie::COMMAND {
+        if child && value & 7 != 0 {
             return Err(Error::AccessDenied);
         }
+    } else if !(0x10..0x28).contains(&reg)
+        || host.ecam.read32(f, pcie::COMMAND) & decode != 0
+    {
+        return Err(Error::AccessDenied);
     }
     host.ecam.write_off(off, value as u32);
     Ok(())
 }
 
-/// Записи в capability SR-IOV не пропускаются (F13): бит VF MSE в её управлении включает
-/// память виртуальных функций в обход фильтра `COMMAND`, а BAR виртуальных функций — там же.
-/// Сервис шины SR-IOV не использует. `None` — capability у функции нет.
+/// У функции за одиночным портом не допускается SR-IOV (F13).
 fn sriov_span(ecam: &Ecam, f: Bdf) -> Option<(usize, usize)> {
     const SRIOV: u32 = 0x0010;
     const LEN: usize = 0x40;
@@ -876,23 +888,15 @@ fn sriov_span(ecam: &Ecam, f: Bdf) -> Option<(usize, usize)> {
     None
 }
 
-/// Привязать прерывание устройства к цели (её ссылку привязка уже держит); прежняя цель —
-/// в ответе. У функции PCI — MSI: первая привязка заводит вектор (`enable_msi`).
-pub fn irq_bind(i: u32, target: Target) -> Result<Option<Target>, Error> {
+/// Привязка SPI или одного события PCI. Цель удерживает ссылку.
+pub fn irq_bind(i: u32, target: Target, request: IrqRequest) -> Result<Option<Target>, Error> {
     let e = info(i).ok_or(Error::NotFound)?;
     let mut c = CLAIMS[i as usize].lock();
-    if let Some(pci) = e.pci {
-        let lpi = match &c.msi {
-            Some(v) => v.lpi,
-            None => {
-                let v = enable_msi(&pci, c.dma)?;
-                let lpi = v.lpi;
-                c.msi = Some(v);
-                lpi
-            }
-        };
-        irq::lpi_bind(lpi, target, i).map_err(|_| Error::NoResources)?;
-        return Ok(c.target.replace(target));
+    if e.pci.is_some() {
+        return messages::bind(i, &e, &mut c, target, request);
+    }
+    if request.explicit {
+        return Err(Error::NotSupported);
     }
     // Без линии — нечего привязывать.
     if e.dev.intid < 32 {
@@ -904,22 +908,10 @@ pub fn irq_bind(i: u32, target: Target) -> Result<Option<Target>, Error> {
     Ok(c.target.replace(target))
 }
 
-/// MSI функции: вектор у ITS (событие 0 → LPI), адрес звонка — окно в домене DMA, если
-/// функция за SMMU (иначе — сам `GITS_TRANSLATER`), и MSI в конфигурации функции.
-fn enable_msi(pci: &Pci, domain: Option<u32>) -> Result<its::Vector, Error> {
-    let devid = pci.devid.ok_or(Error::NotSupported)?;
-    let h = host(pci.host).ok_or(Error::NotSupported)?;
-    let bell = its::doorbell().ok_or(Error::NotSupported)?;
-    let addr = match domain {
-        Some(d) => dma::msi_doorbell(d, bell)?,
-        None => bell,
-    };
-    let v = its::map_vector(devid)?;
-    if !h.ecam.msi_enable(Bdf::from_rid(pci.rid), addr, 0) {
-        its::unmap_vector(v);
-        return Err(Error::NotSupported);
-    }
-    Ok(v)
+pub fn irq_vector_info(i: u32, event: u16) -> Result<[u64; 4], Error> {
+    let e = info(i).ok_or(Error::NotFound)?;
+    let c = CLAIMS[i as usize].lock();
+    messages::info(i, &e, &c, event)
 }
 
 /// Устройство обслужено: линия SPI снова может сработать. У MSI (LPI) активного состояния

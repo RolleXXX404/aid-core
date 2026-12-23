@@ -58,7 +58,9 @@ pub enum PciPort {
     HighBus,
     NoAcs,
     Nvme,
+    Msix,
     Usb,
+    UsbMsix,
 }
 
 /// Параметры машины.
@@ -594,7 +596,7 @@ impl Machine {
             args.push("-device".into());
             args.push(format!("pci-testdev,membar={size}"));
         }
-        let downstream = !matches!(self.pci_port, None | Some(PciPort::Usb | PciPort::Nvme));
+        let downstream = !matches!(self.pci_port, None | Some(PciPort::Usb | PciPort::UsbMsix | PciPort::Nvme | PciPort::Msix));
         if self.smmu && self.edu_pair {
             args.push("-device".into());
             args.push("edu,addr=5.0,multifunction=on".into());
@@ -630,6 +632,13 @@ impl Machine {
             args.push("-device".into());
             args.push(format!("edu,bus={port},addr=0.0"));
         }
+        if self.pci_port == Some(PciPort::Msix) {
+            // Отдельный концентратор без доступа к сети хоста.
+            args.extend([
+                "-netdev", "hubport,id=isolated,hubid=7",
+                "-device", "e1000e,bus=rp0,addr=0.0,netdev=isolated,romfile=",
+            ].map(String::from));
+        }
         if self.pci_port == Some(PciPort::Nvme) {
             // Без пространства имён и подложки. edu остаётся на шине 0.
             args.extend(["-device", "nvme,bus=rp0,addr=0.0,serial=AID-M3-QEMU-01"].map(String::from));
@@ -642,9 +651,10 @@ impl Machine {
         }
         // После edu, чтобы проверка возврата первого BAR сравнивала его с началом окна.
         if self.keyboard == Some(Keyboard::Usb) {
-            let bus = if self.pci_port == Some(PciPort::Usb) { ",bus=rp0,addr=0.0" } else { "" };
+            let bus = if matches!(self.pci_port, Some(PciPort::Usb | PciPort::UsbMsix)) { ",bus=rp0,addr=0.0" } else { "" };
+            let mode = if self.pci_port == Some(PciPort::UsbMsix) { "msi=off,msix=on" } else { "msi=on,msix=off" };
             args.push("-device".into());
-            args.push(format!("nec-usb-xhci,id=xhci,msi=on,msix=off,intrs=1{bus}"));
+            args.push(format!("nec-usb-xhci,id=xhci,{mode},intrs=1{bus}"));
             args.extend([
                 "-device", "usb-kbd,bus=xhci.0,port=1,id=bootkbd",
             ].map(String::from));
@@ -1193,17 +1203,17 @@ mod tests {
     #[test]
     fn downstream_cases_do_not_leave_a_second_edu_on_the_root_bus() {
         for port in [PciPort::Edu, PciPort::EduAndBars, PciPort::EmptyFirst,
-            PciPort::HighBus, PciPort::NoAcs, PciPort::Nvme, PciPort::Usb] {
+            PciPort::HighBus, PciPort::NoAcs, PciPort::Nvme, PciPort::Msix, PciPort::Usb, PciPort::UsbMsix] {
             let args = Machine {
                 smmu: true,
                 pci_port: Some(port),
-                keyboard: (port == PciPort::Usb).then_some(Keyboard::Usb),
+                keyboard: matches!(port, PciPort::Usb | PciPort::UsbMsix).then_some(Keyboard::Usb),
                 ..Machine::default()
             }.args(Path::new("aid.img"));
             let edu: Vec<_> = args.iter().filter(|a| a.starts_with("edu")).collect();
             assert_eq!(edu.len(), 1);
             let expected = match port {
-                PciPort::Usb | PciPort::Nvme => "edu",
+                PciPort::Usb | PciPort::UsbMsix | PciPort::Nvme | PciPort::Msix => "edu",
                 PciPort::HighBus | PciPort::EmptyFirst => "edu,bus=rp1,addr=0.0",
                 _ => "edu,bus=rp0,addr=0.0",
             };
@@ -1213,7 +1223,10 @@ mod tests {
             assert_eq!(command.contains("bus_nr=192"), port == PciPort::HighBus);
             assert_eq!(command.contains("pci-testdev,bus=rp1"), port == PciPort::EduAndBars);
             assert_eq!(command.contains("nvme,bus=rp0,addr=0.0,serial="), port == PciPort::Nvme);
-            assert_eq!(command.contains("intrs=1,bus=rp0"), port == PciPort::Usb);
+            assert_eq!(command.contains("intrs=1,bus=rp0"), matches!(port, PciPort::Usb | PciPort::UsbMsix));
+            assert_eq!(command.contains("msi=off,msix=on"), port == PciPort::UsbMsix);
+            assert_eq!(command.contains("e1000e,bus=rp0"), port == PciPort::Msix);
+            assert_eq!(command.contains("hubport,id=isolated"), port == PciPort::Msix);
         }
     }
 

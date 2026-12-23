@@ -415,6 +415,7 @@ pub fn features() -> u64 {
         | features::FRAMEBUFFER
         | features::PCI_BAR64
         | features::PCI_ROOT_PORTS
+        | features::IRQ_VECTORS
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -948,6 +949,12 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|c| crate::dev::mmio_write(c.obj.id, a[1], a[2], a[3]))
             .map(|_| [0; 4]),
         sys::IRQ_BIND => irq_bind(pid, a[0], a[1], a[2]),
+        sys::IRQ_VECTOR_BIND => irq_vector_bind(pid, a),
+        sys::IRQ_VECTOR_INFO => {
+            let irq = lookup(pid, a[0], ObjKind::Interrupt, Rights::INSPECT)?;
+            let event = u16::try_from(a[1]).map_err(|_| Error::OutOfRange)?;
+            crate::dev::irq_vector_info(irq.obj.id, event)
+        }
         sys::IRQ_ACK => lookup(pid, a[0], ObjKind::Interrupt, Rights::MANAGE)
             .and_then(|c| crate::dev::irq_ack(c.obj.id))
             .map(|_| [0; 4]),
@@ -2030,7 +2037,7 @@ fn port_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     let old = match kind {
         ObjKind::Channel => return bind_channel(id, to),
         ObjKind::DmaDomain => return bind_dma(id, to),
-        ObjKind::Interrupt => return bind_irq(id, to.ok_or(Error::Internal)?),
+        ObjKind::Interrupt => return bind_irq(id, to.ok_or(Error::Internal)?, crate::dev::IrqRequest::default()),
         ObjKind::Timer => crate::ktimer::rebind(id, to),
         ObjKind::Thread => crate::thread::watch_exit(id, to),
         ObjKind::Pool => crate::pool::watch(id, to),
@@ -3129,13 +3136,35 @@ fn dma_map(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
 fn irq_bind(pid: u32, irq_h: u64, notif_h: u64, bits: u64) -> Result<[u64; 4], Error> {
     let dev = lookup(pid, irq_h, ObjKind::Interrupt, Rights::MANAGE)?;
     let notif = lookup(pid, notif_h, ObjKind::Notification, Rights::SIGNAL)?;
-    bind_irq(dev.obj.id, notify_target(notif.obj.id, bits))
+    bind_irq(dev.obj.id, notify_target(notif.obj.id, bits), crate::dev::IrqRequest::default())
+}
+
+fn irq_vector_bind(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    let irq = lookup(pid, a[0], ObjKind::Interrupt, Rights::MANAGE)?;
+    let event = u16::try_from(a[3]).map_err(|_| Error::OutOfRange)?;
+    let cpu = if a[4] == aid_abi::ANY_CORE {
+        None
+    } else {
+        Some(crate::arch::index_nospec(a[4], smp::MAX_CORES).ok_or(Error::OutOfRange)?)
+    };
+    let to = match a[5] {
+        0 => {
+            let n = lookup(pid, a[1], ObjKind::Notification, Rights::SIGNAL)?;
+            notify_target(n.obj.id, a[2])
+        }
+        aid_abi::irq::PORT => {
+            let p = lookup(pid, a[1], ObjKind::Port, Rights::MANAGE)?;
+            Target::Port(port::attach(p.obj.id, a[2])?)
+        }
+        _ => return Err(Error::InvalidArgs),
+    };
+    bind_irq(irq.obj.id, to, crate::dev::IrqRequest { event, cpu, explicit: true })
 }
 
 /// Прерывание устройства `dev` — к цели `to` (её ссылку вызывающий уже взял); прежняя
 /// отпускается.
-fn bind_irq(dev: u32, to: Target) -> Result<[u64; 4], Error> {
-    match crate::dev::irq_bind(dev, to) {
+fn bind_irq(dev: u32, to: Target, request: crate::dev::IrqRequest) -> Result<[u64; 4], Error> {
+    match crate::dev::irq_bind(dev, to, request) {
         Ok(old) => {
             if let Some(t) = old {
                 t.release();

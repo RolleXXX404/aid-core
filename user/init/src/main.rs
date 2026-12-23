@@ -18,6 +18,7 @@ mod block;
 mod files;
 mod framebuffer;
 mod gpu;
+mod msix;
 mod net;
 mod pager;
 mod pci_bars;
@@ -377,7 +378,11 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
             decimal(workers as u64, &mut w),
             " на ",
             decimal(online, &mut c),
-            " ЦП-ядрах, барьер пройден; время ЦП рабочих — от ",
+            if all_dead && bad == 0 && started == workers && ARRIVED.load(Ordering::Acquire) == workers as u32 {
+                " ЦП-ядрах, барьер пройден, время ЦП рабочих — от "
+            } else {
+                " ЦП-ядрах, проверка потоков не пройдена, время ЦП рабочих — от "
+            },
             decimal(min_cpu / 1_000_000, &mut lo),
             " до ",
             decimal(max_cpu / 1_000_000, &mut hi),
@@ -11890,6 +11895,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::PCI_BUS != 0
             && feats & features::PCI_BAR64 != 0
             && feats & features::PCI_ROOT_PORTS != 0
+            && feats & features::IRQ_VECTORS != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0
@@ -12167,6 +12173,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     log_budget_test(&mut t, log, clock, ctl_h, pkg_h, main_core);
     pci_bus_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     dma_domain_test(&mut t, log, clock, proc_h, devs_h);
+    msix::check(&mut t, log, devs_h);
     shared_sid_test(&mut t, log, devs_h);
     tty_test(&mut t, log, clock, pkg_h, power, devs_h);
     if has_arg("aid.kbd_test=1") || has_arg("aid.kbd_test=no-smmu") {

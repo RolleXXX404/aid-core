@@ -7,7 +7,10 @@
 //! dev::bridge под блокировкой хоста (ADR 076).
 #![forbid(unsafe_code)]
 
-use aid_abi::pci::{BarIo, Probe};
+use aid_abi::pci::{
+    BarIo, Probe,
+    msi::{self, Interrupts},
+};
 
 use crate::mmio::Window;
 use crate::platform::PciHost;
@@ -17,9 +20,6 @@ pub const CMD_MEMORY: u32 = 1 << 1;
 pub const CMD_MASTER: u32 = 1 << 2;
 /// Запрет INTx: у функции с MSI линия не нужна.
 const CMD_INTX_OFF: u32 = 1 << 10;
-/// Слово COMMAND/STATUS: у функции есть список capability (бит 4 состояния).
-const STATUS_CAPS: u32 = 1 << (16 + 4);
-const CAPS_PTR: usize = 0x34;
 const CAP_MSI: u32 = 0x05;
 /// Message Control MSI (старшие 16 бит первого слова capability).
 const MSI_ENABLE: u32 = 1 << 16;
@@ -183,77 +183,92 @@ impl Ecam {
         Some((w.cpu.checked_add(pci - w.pci)?, bar.size))
     }
 
-    /// Смещение capability `id` в конфигурации функции. Список строит устройство
-    /// (недоверенное): шагов не больше, чем помещается capability в 256 байт.
-    fn find_cap(&self, f: Bdf, id: u32) -> Option<usize> {
-        if self.read32(f, COMMAND) & STATUS_CAPS == 0 {
-            return None;
-        }
-        let mut ptr = (self.read32(f, CAPS_PTR) & 0xfc) as usize;
-        for _ in 0..48 {
-            if ptr < 0x40 {
-                return None;
-            }
-            let v = self.read32(f, ptr);
-            if v & 0xff == id {
-                return Some(ptr);
-            }
-            ptr = ((v >> 8) & 0xfc) as usize;
-        }
-        None
+    /// Не доверяем ссылкам и длинам capability устройства. Смещения
+    /// проверяются в общем разборщике перед обращением к ECAM.
+    pub fn interrupts(&self, f: Bdf) -> Option<Interrupts> {
+        Interrupts::read(|reg| Some(self.read32(f, reg)))
     }
 
-    /// Включить MSI функции: одно сообщение — `data` по адресу `addr`; INTx запрещён.
-    /// `false` — у функции нет MSI или адрес не помещается (MSI только 32-битный).
-    pub fn msi_enable(&self, f: Bdf, addr: u64, data: u16) -> bool {
-        let Some(cap) = self.find_cap(f, CAP_MSI) else {
-            return false;
-        };
-        let ctl = self.read32(f, cap);
-        let wide = ctl & MSI_64BIT != 0;
-        if !wide && addr >> 32 != 0 {
-            return false;
+    /// Отключить старое состояние функции до включения декодирования
+    /// или выдачи DeviceID следующему владельцу.
+    pub fn disable_messages(&self, f: Bdf, caps: Interrupts) -> bool {
+        let mut ok = true;
+        if let Some(x) = caps.msix {
+            let at = usize::from(x.cap);
+            let word = self.read32(f, at);
+            if word & msi::ENABLE != 0 {
+                self.write32(f, at, word | msi::FUNCTION_MASK);
+                self.write32(f, at, (word | msi::FUNCTION_MASK) & !msi::ENABLE);
+            }
+            ok &= self.read32(f, at) & msi::ENABLE == 0;
         }
-        self.write32(f, cap + 4, addr as u32);
-        if wide {
-            self.write32(f, cap + 8, (addr >> 32) as u32);
-            self.write32(f, cap + 0xc, u32::from(data));
-        } else {
-            self.write32(f, cap + 8, u32::from(data));
+        if let Some(m) = caps.msi {
+            let at = usize::from(m.cap);
+            let word = self.read32(f, at);
+            if word & MSI_ENABLE != 0 {
+                self.write32(f, at, word & !MSI_ENABLE);
+            }
+            ok &= self.read32(f, at) & MSI_ENABLE == 0;
         }
-        // Одно сообщение (MME = 0) и разрешение — последним.
-        self.write32(f, cap, (ctl & !MSI_MME) | MSI_ENABLE);
+        ok
+    }
+
+    fn disable_intx(&self, f: Bdf) {
         let cmd = self.read32(f, COMMAND) & 0xffff;
         self.write32(f, COMMAND, cmd | CMD_INTX_OFF);
-        true
     }
 
-    /// Выключить MSI функции.
-    pub fn msi_disable(&self, f: Bdf) {
-        if let Some(cap) = self.find_cap(f, CAP_MSI) {
-            let ctl = self.read32(f, cap);
-            self.write32(f, cap, ctl & !MSI_ENABLE);
-        }
-    }
-
-    /// Повторное включение памяти за портом не должно оживлять
-    /// оставленные прошивкой MSI-X, MSI или Expansion ROM.
-    pub fn quiet_endpoint(&self, f: Bdf) -> bool {
-        if !self.quiet(f) || self.read32(f, 0x30) & 1 != 0 {
+    /// Первое включение MSI-X всегда под общей маской.
+    pub fn msix_enable(&self, f: Bdf, x: msi::Msix, mask: bool) -> bool {
+        let at = usize::from(x.cap);
+        let old = self.read32(f, at);
+        if old & 0xff != 0x11 || ((old >> 16) & 0x7ff) + 1 != u32::from(x.count) {
             return false;
         }
-        for (id, enable) in [(CAP_MSI, MSI_ENABLE), (0x11, 1 << 31)] {
-            if let Some(at) = self.find_cap(f, id) {
-                let old = self.read32(f, at);
-                if old & enable != 0 {
-                    self.write32(f, at, old & !enable);
-                    if self.read32(f, at) & enable != 0 {
-                        return false;
-                    }
-                }
-            }
+        self.disable_intx(f);
+        let bits = msi::ENABLE | if mask { msi::FUNCTION_MASK } else { 0 };
+        self.write32(f, at, (old & !msi::FUNCTION_MASK) | bits);
+        self.read32(f, at) & (msi::ENABLE | msi::FUNCTION_MASK) == bits
+    }
+
+    /// Одно сообщение MSI (MME = 0). Сначала регистры и привязка
+    /// вектору, затем разрешение доставки.
+    pub fn msi_enable(&self, f: Bdf, m: msi::Msi, addr: u64) -> bool {
+        let cap = usize::from(m.cap);
+        let ctl = self.read32(f, cap);
+        if ctl & 0xff != CAP_MSI || (ctl & MSI_64BIT != 0) != m.wide || (!m.wide && addr >> 32 != 0)
+        {
+            return false;
         }
-        true
+        self.disable_intx(f);
+        let data = if m.wide { cap + 12 } else { cap + 8 };
+        self.write32(f, cap + 4, addr as u32);
+        if m.wide {
+            self.write32(f, cap + 8, (addr >> 32) as u32);
+        }
+        self.write32(f, data, 0);
+        if m.masking {
+            let mask = self.read32(f, data + 4);
+            self.write32(f, data + 4, mask & !1);
+        }
+        if self.read32(f, cap + 4) != addr as u32
+            || (m.wide && self.read32(f, cap + 8) != (addr >> 32) as u32)
+            || self.read32(f, data) & 0xffff != 0
+            || (m.masking && self.read32(f, data + 4) & 1 != 0)
+        {
+            return false;
+        }
+        self.write32(f, cap, (ctl & !MSI_MME) | MSI_ENABLE);
+        self.read32(f, cap) & (MSI_ENABLE | MSI_MME) == MSI_ENABLE
+    }
+
+    /// За портом также оставляем выключенными I/O и Expansion ROM.
+    pub fn quiet_endpoint(&self, f: Bdf) -> bool {
+        self.quiet(f)
+            && self.read32(f, 0x30) & 1 == 0
+            && self
+                .interrupts(f)
+                .is_some_and(|caps| self.disable_messages(f, caps))
     }
 
     /// Разрешить функции память (`memory`) и DMA (`master`) или запретить их.

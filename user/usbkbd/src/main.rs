@@ -25,6 +25,7 @@ struct Host {
     port: u64,
     client: u64,
     closed: bool,
+    irq_log: Option<u64>,
 }
 
 impl Host {
@@ -121,6 +122,16 @@ impl Bus for Host {
             return Err(Fault::System);
         }
         if r[1] == IRQ {
+            // До первого пакета прерывания контроллер мог закончить
+            // инициализацию опросом. Сверяем уже доставленное событие.
+            if let Some(log) = self.irq_log.take() {
+                let route = aid_sys::ipc_raw(sys::IRQ_VECTOR_INFO, self.irq, [0; 7]);
+                if route.status == 0 && route.w[3] == aid_abi::irq::MSIX
+                    && route.w[1] != 0 && route.w[1] == route.w[2]
+                {
+                    write(log, "@usb-irq mode=msix delivered=1");
+                }
+            }
             if !ok(call1(sys::IRQ_ACK, self.irq)) {
                 return Err(Fault::System);
             }
@@ -224,6 +235,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         port,
         client,
         closed: false,
+        irq_log: Some(log),
     };
     let mut hc = Controller::new(&bus, size).unwrap_or_else(|e| {
         write(log, describe(e));

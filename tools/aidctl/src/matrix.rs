@@ -695,6 +695,37 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // События 0 и 4 e1000e через одну ITT на два разных ЦП-ядра.
+    Case {
+        name: "pci-msix",
+        cpu: "max",
+        smp: 4,
+        smmu: true,
+        pci_port: Some(PciPort::Msix),
+        append: "aid.pci_test=msix",
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        expect: &[
+            ("lpi", "targets", "4"), ("@pci-child", "rid", "256"),
+            ("@pci-port", "bus", "1"), ("@msix", "events", "2"),
+            ("@msix", "cpus", "2"), ("@msix", "reclaims", "1"),
+            SMMU_TEST, DMA_TESTED, INIT_OK, CAPS_CLEAN, PORTS_CLEAN, DMA_CLEAN,
+            DMA_HELD_CLEAN, DEVICES_CLEAN, MEMOBJS_CLEAN, PAGES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "lpi-64",
+        smp: 64,
+        debug_only: true,
+        selftest: "irq,lpi",
+        service: Some(&run::SERVICE),
+        expect: &[
+            ("lpi", "targets", "64"), ("selftest", "delivered", "64"),
+            ("its-test", "allocated", "63"), ("its-test", "rollback", "ok"),
+            ("smp", "online", "64"), ("power", "op", "off"), OK,
+        ],
+        ..BASE
+    },
     // У вторичной шины до запуска pcid тоже номер 0. Домен edu
     // самопроверки должен уступить место новому домену init (ADR 076).
     Case {
@@ -1056,7 +1087,26 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
-    // Тот же xHCI без домена. init обязан отказаться до выдачи устройства драйверу.
+    // Обычный драйвер xHCI с MSI и с единственным механизмом MSI-X.
+    Case {
+        name: "uefi-usb-msix",
+        cpu: "max",
+        smp: 2,
+        uefi: true,
+        acpi: true,
+        smmu: true,
+        keyboard: Some(Keyboard::Usb),
+        pci_port: Some(PciPort::UsbMsix),
+        append: "aid.kbd_test=1",
+        expect: &[
+            ("@usb-irq", "mode", "msix"), ("@usb-irq", "delivered", "1"),
+            ("user", "text", "PCIe: xHCI доступен в 32-битном окне порта"),
+            ("@pci-port", "bus", "1"), FB_ON, ("proc-spawn", "name", "usbkbd"),
+            ("proc-spawn", "name", "fbterm"), DMA_TESTED, INIT_OK, CAPS_CLEAN,
+            PAGES_CLEAN, PORTS_CLEAN, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     Case {
         name: "uefi-usb-port-restart",
         cpu: "max",
@@ -1853,7 +1903,7 @@ mod tests {
             }
             if let Some(port) = a.pci_port {
                 assert!(a.smmu && !a.four_pci_roots && !a.edu_pair, "{}", a.name);
-                assert_eq!(port == PciPort::Usb, a.keyboard == Some(Keyboard::Usb));
+                assert_eq!(matches!(port, PciPort::Usb | PciPort::UsbMsix), a.keyboard == Some(Keyboard::Usb));
             }
             assert!(!a.expect.is_empty(), "{}: нет ожиданий", a.name);
         }

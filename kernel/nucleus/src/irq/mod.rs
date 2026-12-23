@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Прерывания (разделы 12.1–12.3, веха M1.3): GICv3 или GICv2 за общим фасадом,
 //! диспетчер IRQ из вектора исключений, обработчики ядра по INTID. Прерывания
-//! драйверов пространства пользователя (сигнал уведомления, деактивация по
-//! `irq_ack`) появятся вместе с объектами ядра.
+//! драйверов пространства пользователя доставляются в уведомления и порты.
+//! У SPI деактивацию откладывает драйвер, у LPI достаточно EOIR.
 
 mod gicv2;
 mod gicv3;
@@ -143,7 +143,7 @@ pub fn register_spi(
 static CONFIG: crate::lock::SpinLock<()> = crate::lock::SpinLock::new(());
 
 /// Прерывания драйверов EL0 (12.1): линия → цель событий (уведомление или порт). Ссылку на
-/// цель держит взятие устройства (`dev`), таблица — копию.
+/// цель SPI держит взятие устройства (`dev`). У LPI ссылка в самой таблице.
 pub const USER_MAX: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -154,6 +154,8 @@ struct UserIrq {
     owner: u32,
     /// Срабатываний с привязки (под блокировкой таблицы, которую разбор и так держит).
     fired: u64,
+    /// У LPI — номер последнего принявшего ЦП-ядра плюс один.
+    last_cpu: usize,
 }
 
 /// Линия драйвера для снимка (ADR 060): INTID, устройство, срабатываний.
@@ -245,7 +247,7 @@ pub fn user_bind(
             Some(_) => return Err(Error::Busy),
             None => {
                 let e = t.iter_mut().find(|e| e.is_none()).ok_or(Error::NoResources)?;
-                *e = Some(UserIrq { intid, target, owner, fired: 0 });
+                *e = Some(UserIrq { intid, target, owner, fired: 0, last_cpu: 0 });
             }
         }
     }
@@ -326,10 +328,12 @@ fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
     let probing = false;
     if !probing {
         let mut table = LPIS.lock();
-        match table.iter_mut().flatten().find(|u| u.intid == intid) {
+        let slot = (intid - LPI_BASE) as usize;
+        match table.get_mut(slot).and_then(Option::as_mut) {
             Some(u) => {
                 USER_FIRED.fetch_add(1, Ordering::Relaxed);
                 u.fired += 1;
+                u.last_cpu = crate::percore::current_index().map_or(0, |cpu| cpu + 1);
                 u.target.fire(aid_abi::port::IRQ, 0);
             }
             None => {
@@ -343,31 +347,39 @@ fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
     HANDLED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Привязать LPI устройства `owner` к цели (её ссылку держит взятие устройства).
-pub fn lpi_bind(lpi: u32, target: crate::port::Target, owner: u32) -> Result<(), &'static str> {
-    if lpi < LPI_BASE {
-        return Err("не LPI");
-    }
+/// У каждого LPI своё место. Привязка владеет ссылкой на цель до
+/// замены или снятия. Прежняя ссылка возвращается для освобождения.
+pub fn lpi_bind(lpi: u32, target: crate::port::Target, owner: u32) -> Result<Option<crate::port::Target>, Error> {
+    let i = lpi.checked_sub(LPI_BASE).ok_or(Error::OutOfRange)? as usize;
     let mut t = LPIS.lock();
-    if let Some(e) = t.iter_mut().flatten().find(|u| u.intid == lpi) {
-        e.target = target;
-        return Ok(());
+    let entry = t.get_mut(i).ok_or(Error::OutOfRange)?;
+    if let Some(u) = entry {
+        if u.owner != owner {
+            return Err(Error::Busy);
+        }
+        let old = core::mem::replace(&mut u.target, target);
+        u.last_cpu = 0;
+        return Ok(Some(old));
     }
-    let e = t
-        .iter_mut()
-        .find(|e| e.is_none())
-        .ok_or("таблица LPI драйверов заполнена")?;
-    // Вектор LPI — свой у каждого взятия (ITS): владелец не сверяется, он — для снимка.
-    *e = Some(UserIrq { intid: lpi, target, owner, fired: 0 });
-    Ok(())
+    *entry = Some(UserIrq { intid: lpi, target, owner, fired: 0, last_cpu: 0 });
+    Ok(None)
 }
 
-/// Снять привязку LPI.
-pub fn lpi_unbind(lpi: u32) {
+pub fn lpi_cpu(lpi: u32, owner: u32) -> Option<usize> {
+    let i = lpi.checked_sub(LPI_BASE)? as usize;
+    let table = LPIS.lock();
+    let u = table.get(i)?.as_ref()?;
+    (u.owner == owner).then_some(u.last_cpu)
+}
+
+pub fn lpi_unbind(lpi: u32, owner: u32) -> Option<crate::port::Target> {
+    let i = lpi.checked_sub(LPI_BASE)? as usize;
     let mut t = LPIS.lock();
-    if let Some(e) = t.iter_mut().find(|e| e.is_some_and(|u| u.intid == lpi)) {
-        *e = None;
+    let slot = t.get_mut(i)?;
+    if slot.as_ref()?.owner != owner {
+        return None;
     }
+    slot.take().map(|u| u.target)
 }
 
 /// Бит номера прерывания минус 1, если GIC поддерживает LPI.

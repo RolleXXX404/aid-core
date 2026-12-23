@@ -78,7 +78,7 @@ const USAGE: &str = "\
   --kvm (Linux arm64 с /dev/kvm, ЦП host, вход в EL1, несовместим с --icount)
   --numa N (N равных узлов NUMA, число ЦП-ядер и МиБ делится на N)
   --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
-  --release   --selftest brk,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (150)
+  --release   --selftest brk,irq,lpi,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (150)
   --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
   --acpi (путь UEFI, прошивка в режиме ACPI: дерево строит aid-boot из таблиц, ADR 044)
   --service (aid.init=service: без проверок init, оболочка на UART; сценарий — в порт)
