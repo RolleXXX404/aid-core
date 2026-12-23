@@ -61,7 +61,7 @@ use aid_hwgraph::{BootMode, FeatureSet, IdRegs, IsaLevel};
 
 use crate::arch::psci;
 use crate::platform::Platform;
-use crate::racy::RacyCell;
+use crate::racy::{InitCell, RacyCell};
 use crate::smp::MAX_CORES;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -81,8 +81,9 @@ const fn level_from_env(value: Option<&str>) -> IsaLevel {
     }
 }
 
-/// Итог ранней загрузки — общий для пути через EL2 и через EL1.
-pub struct BootState {
+/// Только загрузочное ЦП-ядро, от входа по физическим адресам до
+/// перехода на TTBR1. Строки в platform ещё адресованы через TTBR0.
+struct EarlyBoot {
     pub dtb: usize,
     /// Блок BootInfo (путь UEFI): физический диапазон — резерв.
     pub handoff: Option<(u64, u64)>,
@@ -97,7 +98,21 @@ pub struct BootState {
     pub platform: Platform,
 }
 
-static STATE: RacyCell<Option<BootState>> = RacyCell::new(None);
+// До MMU недопустима даже попытка CAS в InitCell::set.
+static BSP_EARLY: RacyCell<Option<EarlyBoot>> = RacyCell::new(None);
+
+/// Общая часть загрузки. В ней нет физических ссылок на строки DTB
+/// или BootInfo и нет зерна KASLR. После публикации запись невозможна.
+pub struct BootState {
+    pub mode: BootMode,
+    pub platform: Platform,
+}
+
+static BOOT: InitCell<BootState> = InitCell::new();
+
+fn boot_state() -> &'static BootState {
+    BOOT.get().expect("состояние загрузки ещё не опубликовано")
+}
 
 /// Первая функция на Rust; зовётся из boot.S в EL входа. В `x0` — DTB (протокол arm64
 /// Image) или блок BootInfo от `aid-boot` (путь UEFI, раздел 5.3).
@@ -201,7 +216,7 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
     }
     // SAFETY: единственная запись, до любого чтения; работает одно ЦП-ядро.
     unsafe {
-        *STATE.get() = Some(BootState {
+        *BSP_EARLY.get() = Some(EarlyBoot {
             dtb,
             handoff: handoff.range(x0),
             loader_seed: handoff
@@ -270,24 +285,24 @@ fn memlog_room(size: u64) -> u32 {
     u32::try_from(size.saturating_sub(aid_bootinfo::memlog::HEADER as u64)).unwrap_or(0)
 }
 
-fn boot_state() -> &'static mut BootState {
-    // SAFETY: STATE записан в aid_boot_main до перехода сюда; дальше его правит
-    // только загрузочное ЦП-ядро.
-    match unsafe { (*STATE.get()).as_mut() } {
-        Some(state) => state,
-        None => panic!("BootState не заполнен"),
-    }
+/// Только путь BSP. Замыкание не может вернуть ссылку на раннее
+/// состояние. Последнее чтение — до повторной релокации образа.
+fn with_early<R>(read: impl FnOnce(&EarlyBoot) -> R) -> R {
+    // SAFETY: aid_boot_main единожды заполнил ячейку до входа в kmain.
+    // Оба вызова на том же ЦП-ядре при доступной тождественной карте.
+    let state = unsafe { (*BSP_EARLY.get()).as_ref() };
+    read(state.expect("раннее состояние загрузки не задано"))
 }
 
 /// Ядро в своём EL, MMU выключен: сводка, таблицы страниц, включение MMU.
 fn kmain() -> ! {
-    let state = boot_state();
-    // MMU — сразу, тождественной картой (ADR 050): сводка и таблицы ядра — уже с кэшами.
-    mm::early_on(state);
-    summary::stage("early-mmu");
-    summary::print(state);
-    summary::stage("summary");
-    mm::switch(state, kmain_va)
+    with_early(|state| {
+        mm::early_on(state);
+        summary::stage("early-mmu");
+        summary::print(state);
+        summary::stage("summary");
+        mm::switch(state, kmain_va)
+    })
 }
 
 /// Вторичное ЦП-ядро по VA (из `aid_secondary_entry` через `aid_mmu_on`).
@@ -296,6 +311,7 @@ extern "C" fn secondary_main(index: usize) -> ! {
     if !smp::arrive(index) {
         smp::park_late(index);
     }
+    // InitCell::get (Acquire) видит завершённую публикацию BSP до CPU_ON.
     let state = boot_state();
     arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe, index));
     arch::disable_ttbr0();
@@ -316,12 +332,51 @@ extern "C" fn secondary_main(index: usize) -> ! {
     sched::idle()
 }
 
+/// Временные копии Platform и результат InitCell::set должны покинуть
+/// загрузочный стек до запуска аллокатора, вторичных ЦП-ядер и init.
+#[inline(never)]
+fn publish_platform(mode: BootMode, dtb: usize, handoff: Option<(u64, u64)>) -> platform::Io {
+    // Старые ссылки в DTB были физическими — перечитать через линейное отображение.
+    // SAFETY: DTB лежит в ОЗУ, а ОЗУ отображено линейно; содержимое не менялось.
+    match unsafe { Fdt::from_raw(mm::phys_to_virt(dtb) as *const u8) } {
+        Ok(fdt) => {
+            let mut platform = platform::discover(&fdt);
+            // Путь UEFI: память, пакет и параметры — снова из BootInfo, а не из DT.
+            let info = handoff.and_then(|(start, size)| {
+                handoff::at(mm::phys_to_virt(start as usize), size as usize)
+            });
+            if let Some(info) = info {
+                platform.apply_boot_info(&info);
+            }
+            bootargs::set_cmdline(platform.bootargs);
+            kprintln!("@aid:cmdline text={}", console::Quoted(platform.bootargs));
+            // Память Normal, TTBR0 выключен. InitCell публикует полностью
+            // собранное значение (Release). До запуска вторичных ещё далеко.
+            if BOOT.set(BootState { mode, platform }).is_err() {
+                panic!("повторная публикация состояния загрузки");
+            }
+            summary::print_numa(&fdt);
+            platform::discover_io(&fdt)
+        }
+        Err(e) => panic!("DTB по линейному адресу: {e}"),
+    }
+}
+
 /// Ядро по виртуальным адресам (верхняя половина, TTBR1).
 extern "C" fn kmain_va(_arg: usize) -> ! {
     let mm = mm::state();
     // Консоль — первой: UART больше не доступен по физическому адресу.
     console::init_pl011(mm.uart_va);
-    let room = boot_state().platform.memlog.map_or(0, |(_, size)| memlog_room(size));
+    // Через смену карты переносим только числа и режим. Ни одной
+    // ссылки на раннюю Platform в опубликованном состоянии нет.
+    let (mode, dtb, handoff, room) = with_early(|b| {
+        (
+            b.mode,
+            b.dtb,
+            b.handoff,
+            b.platform.memlog.map_or(0, |(_, size)| memlog_room(size)),
+        )
+    });
     console::init_memlog(mm.memlog_va, room);
     console::move_fb(mm.fb_va);
     // Указатели в данных (vtable, GOT) пока физические: их видно через TTBR0.
@@ -339,31 +394,12 @@ extern "C" fn kmain_va(_arg: usize) -> ! {
     console::enable_lock();
     percore::set_current(smp::boot_index(), arch::boot_stack());
     percore::paint_own_stack();
-    let state = boot_state();
-    arch::set_vbar(arch::vectors(state.mode == BootMode::Vhe, smp::boot_index()));
+    arch::set_vbar(arch::vectors(mode == BootMode::Vhe, smp::boot_index()));
     mm::finish_switch();
-    // Старые ссылки в DTB были физическими — перечитать через линейное отображение.
-    // SAFETY: DTB лежит в ОЗУ, а ОЗУ отображено линейно; содержимое не менялось.
-    let io = match unsafe { Fdt::from_raw(mm::phys_to_virt(state.dtb) as *const u8) } {
-        Ok(fdt) => {
-            let mut platform = platform::discover(&fdt);
-            // Путь UEFI: память, пакет и параметры — снова из BootInfo, а не из DT.
-            let info = state.handoff.and_then(|(start, size)| {
-                handoff::at(mm::phys_to_virt(start as usize), size as usize)
-            });
-            if let Some(info) = info {
-                platform.apply_boot_info(&info);
-            }
-            bootargs::set_cmdline(platform.bootargs);
-            kprintln!("@aid:cmdline text={}", console::Quoted(platform.bootargs));
-            state.platform = platform;
-            summary::print_numa(&fdt);
-            platform::discover_io(&fdt)
-        }
-        Err(e) => panic!("DTB по линейному адресу: {e}"),
-    };
+    let io = publish_platform(mode, dtb, handoff);
     summary::stage("mmu");
-    summary::print_mm(state);
+    let state = boot_state();
+    summary::print_mm();
     frames::init();
     if let Err(e) = percore::attach_data(smp::boot_index()) {
         panic!("данные ядра: {e}");

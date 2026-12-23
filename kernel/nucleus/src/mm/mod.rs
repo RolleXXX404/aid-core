@@ -21,8 +21,9 @@ pub(crate) use store::FrameStore;
 use store::PhysStore;
 
 use crate::arch::{self, MmuRegs};
+use crate::lock::SpinLock;
 use crate::racy::RacyCell;
-use crate::{BootState, bootargs, kprintln};
+use crate::{EarlyBoot, bootargs, kprintln};
 
 /// Состояние памяти ядра.
 pub struct MmState {
@@ -33,7 +34,7 @@ pub struct MmState {
     /// Тождественные таблицы для включения MMU (понадобятся вторичным ЦП-ядрам).
     pub idmap: Mapper,
     pub ram: RangeSet,
-    pub free: RangeSet,
+    setup: SpinLock<Setup>,
     /// VA = PA + linear_offset в линейном отображении.
     pub linear_offset: u64,
     pub kva_base: usize,
@@ -49,34 +50,42 @@ pub struct MmState {
     pub memlog_va: usize,
     /// Кадровый буфер (ADR 046) в окне ядра; 0 — нет.
     pub fb_va: usize,
-    pub mmio_next: u64,
-    pub tables: usize,
-    /// MMU включался рано, тождественной картой (`early_on`, ADR 050).
+    /// MMU включался рано, тождественной картой (ADR 050).
     pub early: bool,
+}
+
+/// Только данные построения карты меняются после switch. IRQ-маскирующая
+/// блокировка впервые берётся уже при работающей MMU. Владельцам корней
+/// таблиц на других ЦП-ядрах не требуется доступ к этим полям.
+struct Setup {
+    free: RangeSet,
+    mmio_next: u64,
+    tables: usize,
 }
 
 static MM: RacyCell<Option<MmState>> = RacyCell::new(None);
 
 pub fn state() -> &'static MmState {
-    // SAFETY: MM пишет switch до включения MMU, дальше его правит только
-    // загрузочное ЦП-ядро (finish_switch), остальные — читают.
-    match unsafe { (*MM.get()).as_ref() } {
-        Some(mm) => mm,
-        None => panic!("память ещё не настроена"),
-    }
+    try_state().expect("память ещё не настроена")
 }
 
 /// Состояние памяти, если уже настроено (аварийная сводка — и до этого).
 pub fn try_state() -> Option<&'static MmState> {
-    // SAFETY: см. state().
+    // SAFETY: switch однократно устанавливает MM на BSP до запуска
+    // остальных ЦП-ядер. Затем доступны только общие ссылки и setup.lock().
     unsafe { (*MM.get()).as_ref() }
 }
 
-pub fn state_mut() -> &'static mut MmState {
-    // SAFETY: см. state(); зовётся только на загрузочном ЦП-ядре.
-    match unsafe { (*MM.get()).as_mut() } {
-        Some(mm) => mm,
-        None => panic!("память ещё не настроена"),
+impl MmState {
+    /// Снимок для сводки. Печать идёт после освобождения блокировки.
+    pub fn setup_stats(&self) -> (u64, usize, u64) {
+        let s = self.setup.lock();
+        (s.free.total(), s.tables, s.mmio_next)
+    }
+
+    /// Передача свободных диапазонов аллокатору после защиты .rodata.
+    pub fn take_free(&self) -> RangeSet {
+        core::mem::take(&mut self.setup.lock().free)
     }
 }
 
@@ -165,7 +174,7 @@ fn tcr_value(g: Granule, va_bits: u32, boot: &IdRegs, system: FeatureSet) -> u64
 
 /// Физическая карта: ОЗУ (выровненная внутрь до гранулы, не выше предела PA ЦП-ядра) и свободное
 /// — минус образ, DTB, резервы прошивки, пакет, BootInfo, журнал и кадровый буфер.
-fn phys_layout(boot: &BootState, fdt: &Fdt<'_>, gsize: u64) -> (RangeSet, RangeSet) {
+fn phys_layout(boot: &EarlyBoot, fdt: &Fdt<'_>, gsize: u64) -> (RangeSet, RangeSet) {
     // ОЗУ выше предела PA ЦП-ядра отбрасывается: адрес обрезался бы маской дескриптора до чужой
     // памяти (MDI-09).
     let limit = pa_limit(arch::read_id_regs().mmfr0);
@@ -241,7 +250,7 @@ fn phys_layout(boot: &BootState, fdt: &Fdt<'_>, gsize: u64) -> (RangeSet, RangeS
 /// чтение): по ней ранний этап идёт с кэшами. UART не отобразился — печать в него выключается,
 /// кадровый буфер — консоль без экрана.
 fn identity_map(
-    boot: &BootState,
+    boot: &EarlyBoot,
     fdt: &Fdt<'_>,
     idmap: &Mapper,
     store: &mut PhysStore<'_>,
@@ -353,7 +362,7 @@ const TCR_EPD1: u64 = 1 << 23;
 /// экран. Дальше сводка и построение таблиц ядра идут с кэшами (на Orange Pi 6 Plus без них —
 /// минута), а `switch` достраивает TTBR1 и переходит на него, не выключая MMU. Карта не
 /// сложилась — MMU не включается, `switch` работает по-старому.
-pub fn early_on(boot: &BootState) {
+pub fn early_on(boot: &EarlyBoot) {
     let granule = choose_granule(boot.system);
     let va_bits = granule.default_va_bits();
     // SAFETY: DTB разобран при входе и не менялся; MMU выключен — адрес физический.
@@ -398,7 +407,7 @@ pub fn early_on(boot: &BootState) {
 
 /// Построить карту и таблицы, включить MMU и перейти в `cont` по VA. После `early_on` MMU уже
 /// включён тождественной картой: таблицы строятся с кэшами, и остаётся подключить TTBR1.
-pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
+pub fn switch(boot: &EarlyBoot, cont: extern "C" fn(usize) -> !) -> ! {
     let granule = choose_granule(boot.system);
     let gsize = granule.size();
     let va_bits = granule.default_va_bits();
@@ -574,7 +583,7 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             kernel,
             idmap,
             ram,
-            free,
+            setup: SpinLock::ranked(crate::lock::rank::KERNEL_MAP, Setup { free, mmio_next, tables }),
             linear_offset,
             kva_base,
             phys_base: text,
@@ -585,8 +594,6 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
             uart_va,
             memlog_va,
             fb_va,
-            mmio_next,
-            tables,
             early: early_on,
         })
     };
@@ -611,19 +618,20 @@ pub fn switch(boot: &BootState, cont: extern "C" fn(usize) -> !) -> ! {
 /// Отобразить регистры устройства в окно MMIO (Device-nGnRE, XN); VA адреса `pa`.
 /// Новые таблицы берутся из аллокатора кадров — звать после `frames::init`.
 pub fn ioremap(pa: u64, size: u64) -> Option<usize> {
-    let mm = state_mut();
+    let mm = state();
+    let mut setup = mm.setup.lock();
     let (va, phys) = layout::mmio_range(
         mm.granule,
-        mm.mmio_next,
+        setup.mmio_next,
         pa,
         size,
         pa_limit((mm.tcr >> 32) & 7),
     )?;
     // При нехватке кадров часть записей уже могла появиться. Повторно этот VA не выдаём.
-    mm.mmio_next = va + phys.size();
+    setup.mmio_next = va + phys.size();
     let mut store = FrameStore::new(mm.granule, mm.linear_offset);
     let mapped = mm.kernel.map(&mut store, va, phys.start, phys.size(), Attrs::DEVICE);
-    mm.tables += store.count;
+    setup.tables += store.count;
     mapped.ok()?;
     // Запись было «пусто → отображено»: TLB чистить не нужно, нужна видимость для обхода таблиц.
     arch::mapping_barrier();
@@ -632,9 +640,11 @@ pub fn ioremap(pa: u64, size: u64) -> Option<usize> {
 
 /// Отобразить стек ЦП-ядра `index` (кадры с `pa`, `STACK_SIZE` байт) в его слот окна стеков:
 /// под ним — неотображённая защитная половина (ADR 039). Границы стека — в ответе. Звать
-/// на загрузочном ЦП-ядре до запуска вторичных: таблицы ядра меняются без блокировки.
+/// на загрузочном ЦП-ядре до CPU_ON именно этого ядра. Ранее запущенные
+/// ЦП-ядра уже читают MmState, поэтому меняется только защищённый учёт.
 pub fn map_stack(index: usize, pa: u64) -> Option<(usize, usize)> {
-    let mm = state_mut();
+    let mm = state();
+    let mut setup = mm.setup.lock();
     let (lo, hi) = layout::stack_slot(index as u64);
     if hi > layout::STACKS_BASE + layout::STACKS_SIZE {
         return None;
@@ -643,7 +653,7 @@ pub fn map_stack(index: usize, pa: u64) -> Option<(usize, usize)> {
     let mapped = mm
         .kernel
         .map(&mut store, lo, pa, layout::STACK_SIZE, Attrs::DATA);
-    mm.tables += store.count;
+    setup.tables += store.count;
     mapped.ok()?;
     // Запись было «пусто → отображено»: TLB чистить не нужно, нужна видимость для обхода таблиц.
     arch::mapping_barrier();
@@ -653,16 +663,17 @@ pub fn map_stack(index: usize, pa: u64) -> Option<(usize, usize)> {
 /// Продолжение по VA после повторной релокации: .rodata — только чтение,
 /// тождественное отображение загрузочному ЦП-ядру больше не нужно.
 pub fn finish_switch() {
-    let mm = state_mut();
+    let mm = state();
+    let mut setup = mm.setup.lock();
     let [_, (rodata, data), _] = arch::image_sections();
-    let mut store = PhysStore::new(&mut mm.free, mm.granule, mm.linear_offset, 0);
+    let mut store = PhysStore::new(&mut setup.free, mm.granule, mm.linear_offset, 0);
     let size = (data - rodata) as u64;
     check(
         mm.kernel
             .protect(&mut store, rodata as u64, size, Attrs::RODATA),
         ".rodata",
     );
-    mm.tables += store.count;
+    setup.tables += store.count;
     arch::tlb_flush_all();
     arch::disable_ttbr0();
 }

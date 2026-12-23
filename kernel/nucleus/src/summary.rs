@@ -11,7 +11,7 @@ use aid_hwgraph::{Feature, FeatureSet, IdRegs, IsaLevel, Midr, cache};
 use crate::arch::psci;
 use crate::console::{Hz, Quoted, Size};
 use crate::smp::{self, ProbeState};
-use crate::{BootState, IMAGE_LEVEL, VERSION, arch, kprint, kprintln};
+use crate::{EarlyBoot, IMAGE_LEVEL, VERSION, arch, kprint, kprintln};
 
 /// Привязка ЦП-ядер и участков памяти к узлам NUMA. Размеры из DT описывают
 /// топологию. Сколько памяти ядро вправе использовать, определяет BootInfo.
@@ -75,7 +75,7 @@ impl fmt::Display for Missing {
     }
 }
 
-pub fn print(s: &BootState) {
+pub fn print(s: &EarlyBoot) {
     let el = arch::current_el();
     kprintln!(
         "@aid:boot ver={VERSION} image={} entry_el={} mode={} el={el} base={:#x} link={:#x} dtb={:#x}",
@@ -96,7 +96,7 @@ pub fn print(s: &BootState) {
     print_system(s);
 }
 
-fn print_platform(s: &BootState) {
+fn print_platform(s: &EarlyBoot) {
     let p = &s.platform;
     kprintln!("Платформа: {}", p.model);
     for (base, size) in p.memory() {
@@ -184,7 +184,7 @@ fn mixed_clusters(t: &smp::CpuTable) -> usize {
     aid_hwgraph::calib::mixed_groups(probed.map(|c| (c.cluster, c.class)))
 }
 
-fn print_cpus(s: &BootState) {
+fn print_cpus(s: &EarlyBoot) {
     let t = smp::table();
     let probed = t.cpus().iter().filter(|c| c.state.ok()).count();
     let topo = match t.scheme {
@@ -284,7 +284,7 @@ fn print_cpus(s: &BootState) {
     }
 }
 
-fn print_system(s: &BootState) {
+fn print_system(s: &EarlyBoot) {
     kprintln!("Функции, общие для всех ЦП-ядер ({}):", s.system.len());
     let mut col = 0usize;
     kprint!(" ");
@@ -366,8 +366,9 @@ fn print_idregs(class: usize, r: &IdRegs) {
 }
 
 /// Память после включения MMU: гранула, KASLR, раскладка, W^X.
-pub fn print_mm(_s: &BootState) {
+pub fn print_mm() {
     let mm = crate::mm::state();
+    let (free, tables, next) = mm.setup_stats();
     let el = arch::current_el();
     let kaslr = if mm.kaslr == crate::mm::KaslrSource::Off {
         "off"
@@ -386,9 +387,9 @@ pub fn print_mm(_s: &BootState) {
     kprintln!(
         "  ОЗУ {}, свободно {}, таблиц страниц {} ({}); линейное отображение {:#x}, MMIO {:#x}",
         Size(mm.ram.total()),
-        Size(mm.free.total()),
-        mm.tables,
-        Size(mm.tables as u64 * mm.granule.size()),
+        Size(free),
+        tables,
+        Size(tables as u64 * mm.granule.size()),
         aid_mm::layout::LINEAR_BASE,
         aid_mm::layout::MMIO_BASE
     );
@@ -402,11 +403,11 @@ pub fn print_mm(_s: &BootState) {
         mm.kaslr_offset,
         aid_mm::layout::LINEAR_BASE,
         mm.ram.total(),
-        mm.free.total(),
-        mm.tables,
+        free,
+        tables,
         mm.kernel.root,
         mm.idmap.root,
-        mm.mmio_next - aid_mm::layout::MMIO_BASE,
+        next - aid_mm::layout::MMIO_BASE,
         early = u8::from(mm.early)
     );
 }

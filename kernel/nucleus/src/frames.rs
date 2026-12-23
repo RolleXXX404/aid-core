@@ -128,7 +128,8 @@ fn split_point(free: &RangeSet, shift: u32, kernel: u64) -> u64 {
 
 /// Забрать свободную карту у `mm` и построить оба buddy (после включения MMU).
 pub fn init() {
-    let mm = mm::state_mut();
+    let mm = mm::state();
+    let mut free = mm.take_free();
     let shift = mm.granule.shift();
     let gsize = mm.granule.size();
     let (Some(first), Some(last)) = (mm.ram.as_slice().first(), mm.ram.as_slice().last()) else {
@@ -136,7 +137,7 @@ pub fn init() {
     };
     let (base_pfn, frames) = (first.start >> shift, (last.end - first.start) >> shift);
     let meta_bytes = frames * size_of::<FrameMeta>() as u64;
-    let Some(meta_pa) = mm.free.take(align_up(meta_bytes, gsize), gsize, 0) else {
+    let Some(meta_pa) = free.take(align_up(meta_bytes, gsize), gsize, 0) else {
         panic!("нет места под метаданные кадров ({meta_bytes} байт)");
     };
     let meta_va = mm::phys_to_virt(meta_pa as usize) as *mut FrameMeta;
@@ -144,17 +145,17 @@ pub fn init() {
     // линейно (RW); FrameMeta — простые поля, Buddy::new заполнит их целиком.
     let meta: &'static mut [FrameMeta] =
         unsafe { core::slice::from_raw_parts_mut(meta_va, frames as usize) };
-    let total: u64 = mm.free.as_slice().iter().map(|r| r.size() >> shift).sum();
+    let total: u64 = free.as_slice().iter().map(|r| r.size() >> shift).sum();
     let kernel = (total / KERNEL_SHARE)
         .clamp(KERNEL_MIN >> shift, KERNEL_MAX >> shift)
         .min(total / 2);
-    let split = split_point(&mm.free, shift, kernel).clamp(base_pfn, base_pfn + frames);
+    let split = split_point(&free, shift, kernel).clamp(base_pfn, base_pfn + frames);
     let (kmeta, umeta) = meta.split_at_mut((split - base_pfn) as usize);
     // Крупнейший блок — 1 ГиБ.
     let max_order = (30 - shift as usize + 1).min(MAX_ORDER);
     let mut kbuddy = Buddy::new(kmeta, base_pfn, max_order);
     let mut ubuddy = Buddy::new(umeta, split, max_order);
-    for r in mm.free.as_slice() {
+    for r in free.as_slice() {
         let (start, end) = (r.start >> shift, r.end >> shift);
         if start < split {
             kbuddy.add_free(start, end.min(split) - start);
@@ -164,8 +165,6 @@ pub fn init() {
             ubuddy.add_free(s, end - s);
         }
     }
-    // Источник памяти теперь только buddy.
-    mm.free = RangeSet::new();
     let (kernel_frames, user_frames) = (kbuddy.free_frames(), ubuddy.free_frames());
     *STATE.lock() = Some(State {
         kernel: kbuddy,
