@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Шина PCI (12.6, ADR 035, 041, 071). Сервис выбирает адреса, ядро повторяет
+//! Шина PCI (12.6, ADR 035, 041, 071, 076). Сервис выбирает адреса, ядро повторяет
 //! замер через собственный ECAM и проверяет каждую область перед регистрацией.
+
+pub mod bridge;
 
 /// Окна памяти моста и диапазон шин для PCI_HOST_INFO.
 pub const WINDOW32: u64 = 0;
@@ -130,6 +132,7 @@ pub trait BarIo {
 pub struct Probe {
     saved: [u32; BARS],
     bars: [Bar; BARS],
+    count: usize,
 }
 
 /// Порт занимает одно слово. Из BAR памяти поддерживаются типы 00 и 10.
@@ -145,14 +148,27 @@ impl Probe {
     /// Замер пары идёт сразу с двумя выставленными масками. Восстановление
     /// обоих слов обязательно и при отказе записи или чтения второго.
     pub fn read(io: &impl BarIo) -> Option<Self> {
+        Self::read_words(io, BARS)
+    }
+
+    /// У заголовка типа 1 после двух слов BAR идёт регистр номеров шин.
+    /// Даже неверный тип второго слова не должен привести к его записи.
+    pub fn read_port(io: &impl BarIo) -> Option<Self> {
+        Self::read_words(io, 2)
+    }
+
+    fn read_words(io: &impl BarIo, count: usize) -> Option<Self> {
         let mut saved = [0; BARS];
-        for (i, v) in saved.iter_mut().enumerate() {
+        for (i, v) in saved.iter_mut().enumerate().take(count) {
             *v = io.read(i)?;
         }
         let mut masks = [0; BARS];
         let mut i = 0;
-        while i < BARS {
+        while i < count {
             let n = words(i, saved[i])?;
+            if i + n > count {
+                return None;
+            }
             if saved[i] & 1 == 0 {
                 let mut ok = (i..i + n).all(|j| io.write(j, u32::MAX));
                 if ok {
@@ -172,7 +188,9 @@ impl Probe {
             }
             i += n;
         }
-        Self::decode(saved, masks)
+        let mut probe = Self::decode(saved, masks)?;
+        probe.count = count;
+        Some(probe)
     }
 
     fn decode(saved: [u32; BARS], masks: [u32; BARS]) -> Option<Self> {
@@ -195,7 +213,11 @@ impl Probe {
             }
             i += n;
         }
-        Some(Self { saved, bars })
+        Some(Self {
+            saved,
+            bars,
+            count: BARS,
+        })
     }
 
     pub fn bars(&self) -> &[Bar; BARS] {
@@ -259,7 +281,7 @@ impl Probe {
             }
             ok &= io.write(i, self.saved[i]);
         }
-        ok && (0..BARS).all(|i| io.read(i) == Some(self.saved[i]))
+        ok && (0..self.count).all(|i| io.read(i) == Some(self.saved[i]))
     }
 }
 
@@ -268,6 +290,7 @@ pub fn place_bars(bars: &[Bar; BARS], next: u64, end: u64) -> Option<([u64; BARS
     let probe = Probe {
         saved: [0; BARS],
         bars: *bars,
+        count: BARS,
     };
     let (at, windows) = probe.place(Windows {
         low: Window::new(next, end.checked_sub(next)?, 0)?,
