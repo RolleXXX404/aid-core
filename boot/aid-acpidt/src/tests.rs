@@ -121,6 +121,12 @@ fn fadt(arch: u16) -> Vec<u8> {
 /// RSDP, XSDT и таблицы — в одном буфере.
 fn firmware(tables: &[Vec<u8>]) -> Mem {
     let mut mem = vec![0u8; 0x100];
+    // У сохранённой XSDT меняются адреса таблиц, но OEM ID и OEM Table ID
+    // нужны исходные. По ним real_board_tables выбирает проверки платы.
+    let (oem, tables) = match tables.split_first() {
+        Some((x, rest)) if x.starts_with(b"XSDT") => (x.get(10..24), rest),
+        _ => (None, tables),
+    };
     // В дампе физические адреса уже не действуют. DSDT лежит отдельно, по ссылке из FADT.
     let dsdt = tables.iter().find(|t| t.starts_with(b"DSDT"));
     let entries = tables.iter().filter(|t| !t.starts_with(b"DSDT"));
@@ -145,7 +151,11 @@ fn firmware(tables: &[Vec<u8>]) -> Mem {
         blob.push((at, t));
         at = (at + len as u64).next_multiple_of(16);
     }
-    let xsdt = sdt(b"XSDT", &addrs);
+    let mut xsdt = sdt(b"XSDT", &addrs);
+    if let Some(oem) = oem {
+        xsdt[10..24].copy_from_slice(oem);
+        fix_sum(&mut xsdt, 9);
+    }
     mem[..8].copy_from_slice(b"RSD PTR ");
     mem[15] = 2;
     mem[20..24].copy_from_slice(&36u32.to_le_bytes());
@@ -605,6 +615,35 @@ fn hostile_pptt_falls_back_without_panic() {
     }
 }
 
+/// Для реального дампа требуем целые таблицы до конца файла.
+/// Фаззер отдельно работает с произвольными префиксами через split.
+fn board_firmware(blob: &[u8]) -> Mem {
+    let tables = split(blob);
+    assert!(tables.first().is_some_and(|x| x.starts_with(b"XSDT")));
+    assert_eq!(tables.iter().map(Vec::len).sum::<usize>(), blob.len());
+    for t in &tables {
+        assert_eq!(t.iter().fold(0u8, |s, &b| s.wrapping_add(b)), 0, "ACPI {:?}", &t[..4]);
+    }
+    firmware(&tables)
+}
+
+#[test]
+fn replay_preserves_the_xsdt_oem_used_for_board_checks() {
+    let mem = firmware(&cix_like(cix_pptt()));
+    let mut blob: Vec<u8> = raw_tables(&mem.phys(), RSDP_AT)
+        .unwrap()
+        .flatten()
+        .copied()
+        .collect();
+    let len = u32_at(&blob, 4) as usize;
+    blob[10..24].copy_from_slice(b"CIXTEKSKY1EDK2");
+    fix_sum(&mut blob[..len], 9);
+    let replay = board_firmware(&blob);
+    let a = parse(&replay.phys(), RSDP_AT).unwrap();
+    assert_eq!(&a.oem, b"CIXTEKSKY1EDK2");
+    assert!(a.has_topology());
+}
+
 /// Мост на настоящих таблицах платы: `AID_ACPI_BIN=<ACPI.BIN>` (сохраняет `aid-boot` в режиме
 /// журнала) и `cargo test -p aid-acpidt -- --ignored real_board`. Печатает итог; для Orange Pi 6
 /// Plus сверяет пять кластеров и ITS.
@@ -615,21 +654,9 @@ fn real_board_tables() {
         return;
     };
     let blob = std::fs::read(path).expect("ACPI.BIN");
-    let mut tables = Vec::new();
-    let mut off = 0;
-    while off + HEADER <= blob.len() {
-        let len = u32_at(&blob, off + 4) as usize;
-        if len < HEADER || off + len > blob.len() {
-            break;
-        }
-        // XSDT и ссылку на DSDT восстанавливает `firmware`.
-        if &blob[off..off + 4] != b"XSDT" {
-            tables.push(blob[off..off + len].to_vec());
-        }
-        off += len;
-    }
-    let mem = firmware(&tables);
+    let mem = board_firmware(&blob);
     let a = parse(&mem.phys(), RSDP_AT).expect("таблицы платы");
+    println!("OEM {}", String::from_utf8_lossy(&a.oem));
     let dtb = dt(&mem);
     let fdt = Fdt::new(&dtb).unwrap();
     let clusters = clusters_of(&fdt);
@@ -673,19 +700,16 @@ fn pptt_matches_cpus_by_madt_uid_not_by_order() {
     assert!(!parse(&mem.phys(), RSDP_AT).unwrap().has_topology());
 }
 
-/// Таблицы подряд (как `ACPI.BIN`) — по длинам из заголовков (недоверенным); XSDT строит
-/// `firmware`, она же восстанавливает ссылку из FADT на DSDT.
+/// Таблицы подряд, включая заголовок XSDT. Предел взят из save_acpi загрузчика.
 fn split(blob: &[u8]) -> Vec<Vec<u8>> {
     let mut tables = Vec::new();
     let mut off = 0;
-    while off + HEADER <= blob.len() && tables.len() < 32 {
+    while off + HEADER <= blob.len() && tables.len() < 64 {
         let len = u32_at(blob, off + 4) as usize;
         if len < HEADER || off + len > blob.len() {
             break;
         }
-        if &blob[off..off + 4] != b"XSDT" {
-            tables.push(blob[off..off + len].to_vec());
-        }
+        tables.push(blob[off..off + len].to_vec());
         off += len;
     }
     tables

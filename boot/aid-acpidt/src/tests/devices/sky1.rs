@@ -75,8 +75,7 @@ fn real_board_sky1_linux_status() {
         return;
     };
     let blob = std::fs::read(std::env::var("AID_ACPI_BIN").expect("AID_ACPI_BIN")).unwrap();
-    let tables = split(&blob);
-    let mem = firmware(&tables);
+    let mem = board_firmware(&blob);
     let plain = dt(&mem);
     let fdt = Fdt::new(&plain).unwrap();
     let rmr = [(0x8480_0000, 0x80_0000)];
