@@ -19,7 +19,7 @@
 //! него известны и курсор, и защита (`mismatched` — счёт, драйвер пишет о нём в журнал).
 
 mod rx;
-pub use rx::UartInput;
+pub use rx::{RX_BURST, UartInput, read_uart_burst};
 
 use aid_abi::console::WRITE_MAX;
 

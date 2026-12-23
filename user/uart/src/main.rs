@@ -40,7 +40,7 @@ use aid_abi::term::INPUT_MAX;
 use aid_abi::term::device::{self, FromDriver, Info, ToDriver};
 use aid_abi::{Error, channel, console, obj, sys};
 use aid_sys::{call1, decimal, exit, new_handle, ok, start_info, syscall, syscall8, write, write_parts};
-use aid_term::port::{Port, Shield, UartInput, Wrote};
+use aid_term::port::{Port, RX_BURST, Shield, UartInput, Wrote, read_uart_burst};
 
 const DR: u64 = 0x000;
 /// `DR`: ошибка кадра, чётности, BREAK линии, переполнение FIFO (PL011 TRM, 3.3.1).
@@ -63,9 +63,6 @@ const KEY_IRQ: u64 = 0;
 const KEY_TTY: u64 = 1;
 const KEY_CTL: u64 = 2;
 
-/// Байт приёма за один проход: устройство, вечно сообщающее «FIFO не пуст», не вешает драйвер;
-/// остаток поднимет прерывание снова.
-const RX_BURST: usize = 64;
 /// Данных в одном `OUTPUT` (`INFO.chunk`): сообщение `tty` — один кусок `CONSOLE_WRITE`, с
 /// запасом под `\` щита.
 const CHUNK: u16 = 480;
@@ -203,38 +200,43 @@ impl Dev {
         }
     }
 
-    /// Приём: не больше `RX_BURST` байт за проход.
-    fn receive(&mut self) {
+    /// Не более `RX_BURST` чтений. При полном проходе возвращаемся
+    /// к FIFO после обслуживания каналов, даже если IRQ больше нет.
+    fn receive(&mut self) -> bool {
         let mut bytes = [0u8; RX_BURST];
         let mut n = 0;
-        for _ in 0..RX_BURST {
-            if r32(self.wire.mmio, FR) & FR_RXFE != 0 {
-                break;
-            }
-            let dr = r32(self.wire.mmio, DR);
-            if dr & DR_BE != 0 {
-                // BREAK линии (байт данных при нём — ноль, не ввод): принятое до него — раньше.
-                self.input(&bytes[..n]);
-                n = 0;
-                self.dropped = self.dropped.saturating_add(self.rx.break_line() as u32);
-                self.flush();
-                continue;
-            }
-            if dr & DR_OE != 0 {
-                // Сам байт верен: потеряны следующие за ним.
-                self.overruns = self.overruns.saturating_add(1);
-            }
-            if dr & (DR_FE | DR_PE) != 0 {
-                self.errors = self.errors.saturating_add(1);
-                continue;
-            }
-            bytes[n] = dr as u8;
-            n += 1;
-        }
+        let mmio = self.wire.mmio;
+        let more = read_uart_burst(
+            || (r32(mmio, FR) & FR_RXFE == 0).then(|| r32(mmio, DR)),
+            |dr| {
+                if dr & DR_BE != 0 {
+                    // BREAK линии (байт данных при нём — ноль, не ввод): принятое до него — раньше.
+                    self.input(&bytes[..n]);
+                    n = 0;
+                    self.dropped = self.dropped.saturating_add(self.rx.break_line() as u32);
+                    self.flush();
+                    return;
+                }
+                if dr & DR_OE != 0 {
+                    // Сам байт верен: потеряны следующие за ним.
+                    self.overruns = self.overruns.saturating_add(1);
+                }
+                if dr & (DR_FE | DR_PE) != 0 {
+                    self.errors = self.errors.saturating_add(1);
+                    return;
+                }
+                bytes[n] = dr as u8;
+                n += 1;
+            },
+        );
         self.input(&bytes[..n]);
         if self.errors != 0 || self.overruns != 0 {
-            self.tell_once(TOLD_ERRORS, "uart: ошибки приёма (кадр, чётность или переполнение FIFO) — дальше счётом");
+            self.tell_once(
+                TOLD_ERRORS,
+                "uart: ошибки приёма (кадр, чётность или переполнение FIFO) — дальше счётом",
+            );
         }
+        more
     }
 
     /// Вывод `tty` — в порт через щит.
@@ -349,8 +351,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let mut caps = [0u32; channel::CAPS_MAX];
     // В канале `tty` могут быть сообщения: читать по одному, между ними — только забирать пакеты.
     let mut more = true;
+    // Начальное чтение подбирает ввод, накопившийся до привязки IRQ.
+    let mut rx_more = true;
     loop {
-        let [st, key, _, _] = syscall(sys::PORT_WAIT, [port, u64::from(more), 0, 0]);
+        let [st, key, _, _] = syscall(sys::PORT_WAIT, [port, u64::from(more || rx_more), 0, 0]);
+        let irq = st == 0 && key == KEY_IRQ;
         if st == 0 {
             match key {
                 KEY_IRQ => {
@@ -358,8 +363,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                     // последнего чтения, поднимет тайм-аут приёма снова, а не застрянет до
                     // следующего нажатия.
                     w32(d.wire.mmio, ICR, RX_IRQS);
-                    d.receive();
-                    syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
+                    rx_more = true;
                 }
                 // Сообщения, место в очереди к `tty` или закрытие — покажет чтение.
                 KEY_TTY => more = true,
@@ -377,6 +381,13 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
                 }
                 _ => {}
             }
+        }
+        if rx_more {
+            rx_more = d.receive();
+        }
+        // Программная проверка остатка не подтверждает чужое прерывание.
+        if irq {
+            syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
         }
         if more {
             let r = syscall8(

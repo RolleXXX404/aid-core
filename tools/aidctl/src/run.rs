@@ -240,6 +240,38 @@ pub const SERVICE_FILES: Service = Service {
     ..SERVICE_TWO_TTY
 };
 
+/// Непрерывная вставка в PL011 с включённой прошивкой FIFO.
+/// Результат собирается из двух команд и не встречается в их эхо.
+pub const SERVICE_FILES_UEFI: Service = Service {
+    steps: &[
+        Step::shell(concat!(
+            "fs mkdir данные\n",
+            "fs write данные/файл загрузка\n",
+            "fs append данные/файл '-FAT32'\n",
+            "fs cat данные/файл\n",
+        )),
+        Step {
+            after: qemu::Trigger::Line("загрузка-FAT32"),
+            send: qemu::Send::Text("exit\n"),
+        },
+        Step::shell("fs cat данные/файл\n"),
+        Step {
+            after: qemu::Trigger::Line("fs: нет такого файла или каталога"),
+            send: qemu::Send::Text("poweroff\n"),
+        },
+    ],
+    markers: &["загрузка-FAT32", "система: poweroff"],
+    absent: &[
+        LOST_OUTPUT, SHELL_FAILURE, "uart: ввод отброшен", "uart: ошибки приёма",
+        "ошибка связи с томом", "лимит ресурсов тома",
+    ],
+    children: &[
+        ("tty", "—"), ("uart", "—"), ("fs", "0"), ("shell", "0"), ("fs", "—"), ("shell", "power"),
+    ],
+    console: None,
+    ..SERVICE_FILES
+};
+
 /// Потеря отдельного процесса RAM-ФС во время сеанса. Восстановление
 /// подтверждают исход прежней оболочки и ответ новой через свежий том.
 pub const SERVICE_FILES_STOP: Service = Service {
@@ -1531,6 +1563,9 @@ fn check_service(spec: &Service, out: &Outcome, r: &mut Report) {
 pub fn service_summary(spec: &Service) -> String {
     if spec == &SERVICE_FILES {
         return "файлы доступны только на UART, повторный вход получил пустой каталог".into();
+    }
+    if spec == &SERVICE_FILES_UEFI {
+        return "UEFI и PL011, непрерывная вставка файловых команд, повторный вход с пустым томом".into();
     }
     if spec == &SERVICE_FILES_STOP {
         return "после остановки RAM-ФС запущены только новая оболочка и её том".into();

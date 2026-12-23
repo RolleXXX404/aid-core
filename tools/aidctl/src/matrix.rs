@@ -1899,6 +1899,19 @@ pub const CASES: &[Case] = &[
         expect: &[("proc-terminate", "code", "129"), ("power", "op", "off"), OK],
         ..BASE
     },
+    // Прошивка включает FIFO PL011. Одно прерывание может охватывать
+    // несколько порций ввода драйвера даже после сброса причины IRQ.
+    Case {
+        name: "service-files-uefi",
+        cpu: "max",
+        smp: 2,
+        level: Some(IsaLevel::A2),
+        uefi: true,
+        service: Some(&run::SERVICE_FILES_UEFI),
+        append: "aid.tty=uart aid.ramfs=uart",
+        expect: &[("handoff", "kind", "uefi"), ("power", "op", "off"), OK],
+        ..BASE
+    },
     // Том доступен только на выбранном терминале, в пределах одного сеанса.
     Case {
         name: "service-files-stop",

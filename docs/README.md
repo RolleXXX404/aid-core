@@ -33,7 +33,7 @@ AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
 | --- | --- |
 | Live UART · Оболочка | `cargo aidctl console` |
 | UEFI and ACPI · Загрузка по ACPI | `cargo aidctl run --acpi --cpu max --smp 2` |
-| [Shell files · Файлы сеанса](adr/084-session-files.md) | `AIDCTL_CASES=service-files,service-files-sak,service-files-stop,service-files-three cargo aidctl test integ` |
+| [Shell files · Файлы сеанса](adr/084-session-files.md) | `AIDCTL_CASES=service-files,service-files-uefi,service-files-sak,service-files-stop,service-files-three cargo aidctl test integ` |
 | [Rust std · Файлы из Rust](adr/083-aid-std.md) | `python3 tools/aidstd.py --test` |
 | DMA and MSI · Доставка прерываний | `AIDCTL_CASES=smmu-edu cargo aidctl test integ` |
 | Four PCIe roots · Четыре корня PCIe | `AIDCTL_CASES=uefi-acpi-pci-roots,service-usb-pci-roots cargo aidctl test integ` |
@@ -92,3 +92,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [083](adr/083-aid-std.md) | Rust std and directory access in EL0 | Rust std и доступ к файлам из EL0 |
 | [084](adr/084-session-files.md) | Per-session RAM filesystem | Файлы сеанса оболочки |
 | [085](adr/085-file-aliases.md) | File references and rights by node | Учёт ссылок и прав по узлам тома |
+| [086](adr/086-uart-rx-burst.md) | UART input across multiple FIFO reads | Повторное чтение FIFO после полной порции ввода PL011 |

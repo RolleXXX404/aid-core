@@ -3,6 +3,22 @@
 
 use aid_abi::term::{INPUT_MAX, device::FromDriver};
 
+/// За один проход обслуживаем и приём PL011, и другие события порта.
+pub const RX_BURST: usize = 64;
+
+/// Возвращает true, если достигли лимита раньше, чем увидели пустую
+/// FIFO. Следующий проход тогда обязателен и без нового IRQ. Считаем
+/// все чтения DR, включая BREAK и байты с ошибкой кадра.
+pub fn read_uart_burst(mut pop: impl FnMut() -> Option<u64>, mut deliver: impl FnMut(u64)) -> bool {
+    for _ in 0..RX_BURST {
+        let Some(word) = pop() else {
+            return false;
+        };
+        deliver(word);
+    }
+    true
+}
+
 /// Канал ограничен числом сообщений. Одно сообщение в запасе позволяет
 /// собрать малые чтения FIFO, пока tty освобождает место. Ждать на записи
 /// нельзя — тот же поток обслуживает вывод и должен заметить BREAK.
@@ -89,6 +105,41 @@ impl Default for UartInput {
 mod tests {
     use super::*;
     use FromDriver::{Barrier, Break, Input, Klines};
+
+    #[test]
+    fn one_irq_can_cover_more_than_one_burst() {
+        // PL011 продолжала принимать байты, пока драйвер читал FIFO.
+        // Когда после 64 чтений оставалось 16 байт, нового IRQ не было.
+        for n in [
+            0,
+            1,
+            RX_BURST - 1,
+            RX_BURST,
+            RX_BURST + 16,
+            3 * RX_BURST + 1,
+        ] {
+            let mut fifo = 0..n as u64;
+            let mut got = Vec::new();
+            let mut rounds = 0;
+            let mut more = true;
+            while more {
+                let before = got.len();
+                more = read_uart_burst(|| fifo.next(), |word| got.push(word));
+                assert!(got.len() - before <= RX_BURST);
+                rounds += 1;
+                assert!(rounds <= n / RX_BURST + 1);
+            }
+            assert_eq!(rounds, n / RX_BURST + 1);
+            assert_eq!(got, (0..n as u64).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn always_ready_fifo_cannot_monopolize_a_pass() {
+        let mut count = 0;
+        assert!(read_uart_burst(|| Some(0x400), |_| count += 1));
+        assert_eq!(count, RX_BURST);
+    }
 
     #[test]
     fn short_reads_survive_a_full_device_channel() {

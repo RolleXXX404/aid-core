@@ -442,7 +442,7 @@ fn check_std(events: &[qemu::Event]) -> Result<(), &'static str> {
 fn check_session_files(case: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
     let (epochs, others) = match case {
         "service-files" => (2, 1),
-        "service-files-stop" | "service-files-sak" => (2, 0),
+        "service-files-stop" | "service-files-sak" | "service-files-uefi" => (2, 0),
         "service-files-three" => (1, 3),
         _ => return Ok(()),
     };
