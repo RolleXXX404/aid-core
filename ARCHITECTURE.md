@@ -202,14 +202,16 @@ graph LR
 
 ## Файловые сервисы
 
-Клиент начинает со ссылки на каталог. Сервис `fs` проверяет права,
+Клиент начинает со ссылки на каталог. [Порт Rust std](docs/adr/083-aid-std.md)
+передаёт операции `std::fs` через `aidfs-client`. Сервис `fs` проверяет права,
 а `block` ограничивает ввод-вывод границами выданного раздела.
 [Для записи FAT32 и exFAT](docs/adr/082-writable-fat.md) нужен раздел
 с поддержкой `FLUSH`. Изменяемый том не раздаёт отображения пейджера.
 
 ```mermaid
 flowchart LR
-    Client["aidfs-client"] -->|ссылка и канал| FS["fs"]
+    App["std::fs"] --> Client["aidfs-client"]
+    Client -->|ссылка и канал| FS["fs"]
     FS --> RAM["RAM-ФС"]
     FS --> Disk["FAT32 или exFAT"]
     Disk -->|канал раздела| Block["block"]

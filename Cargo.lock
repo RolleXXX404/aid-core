@@ -433,6 +433,7 @@ dependencies = [
  "aid-abi",
  "aid-bootpkg",
  "aid-diag",
+ "aid-elf",
  "aid-fbcon",
  "aid-hwgraph",
  "aid-mutfuzz",

@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+aid-elf = { path = "../../kernel/elf" }
 aid-abi = { path = "../../abi" }
 aid-bootpkg = { path = "../../kernel/bootpkg", features = ["std"] }
 aid-hwgraph = { path = "../../kernel/hwgraph" }

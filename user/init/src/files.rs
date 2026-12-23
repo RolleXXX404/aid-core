@@ -93,6 +93,56 @@ impl Mount {
     }
 }
 
+/// Проверочная программа SDK получает часы, журнал и при необходимости каталог.
+/// Объекты раздела, драйвера и сервиса ей не передаются.
+fn sdk(log: u64, clock: u64, pkg: u64, root: Option<&Reference>, mode: &str) -> bool {
+    if !super::has_arg("aid.std_test=1") {
+        return true;
+    }
+    let mut args = aid_abi::args::Builder::new();
+    if !args.push("stdcheck") || !args.push(mode) {
+        return false;
+    }
+    let Some(block) = aid_abi::args::SpawnBlock::new(args.as_bytes()) else {
+        return false;
+    };
+    let handles = [
+        root.map_or(0, |r| {
+            new_handle(dup(r.handle(), rights::WRITE | rights::TRANSFER))
+        }),
+        new_handle(dup(clock, rights::READ | rights::TRANSFER)),
+        new_handle(dup(log, rights::WRITE | rights::TRANSFER)),
+    ]
+    .map(|h| h as u32);
+    let gifts = if root.is_some() {
+        &handles[..]
+    } else {
+        &handles[1..]
+    };
+    if !gifts.contains(&0)
+        && let [0, p, th, _] = spawn_with_args(
+            pkg,
+            "stdcheck",
+            gifts,
+            0,
+            0,
+            CHILD_LIMIT,
+            &APP_QUOTA,
+            block.addr(),
+            SEAL_ALL,
+        )
+    {
+        let ok = process_code(clock, p, th) == Some(0);
+        close(th);
+        close(p);
+        return ok;
+    }
+    for h in gifts.iter().copied().filter(|h| *h != 0) {
+        close(u64::from(h));
+    }
+    false
+}
+
 fn app(log: u64, clock: u64, pkg: u64, root: &Reference) -> Option<i64> {
     let child = new_handle(dup(root.handle(), rights::WRITE | rights::TRANSFER));
     let lg = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
@@ -224,6 +274,20 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64) {
     let mut passed = false;
     if let Some(root) = ready {
         let child = app(log, clock, pkg, &root) == Some(0);
+        if super::has_arg("aid.std_test=1") {
+            t.check(
+                "std::fs через ссылку на RAM-ФС",
+                sdk(log, clock, pkg, Some(&root), "ram")
+                    && matches!(
+                        root.resolve("Rust", file::META_READ),
+                        Err(Failure::Service(Status::Missing))
+                    ),
+            );
+            t.check(
+                "std::fs без каталога возвращает PermissionDenied",
+                sdk(log, clock, pkg, None, "unbound"),
+            );
+        }
         t.check("клиент RAM-ФС с одной ссылкой завершён успешно", child);
         let mapped = window(t, owner, &root);
         t.check("RAM-ФС записала и вернула через окно 65533 байта", mapped);
@@ -280,12 +344,30 @@ pub(super) fn media(
     let success = mount.root(clock).is_some_and(|root| {
         if read_only {
             verify_persistent(&root).is_ok()
+                && (!super::has_arg("aid.std_test=1") || verify_std(&root).is_ok())
+                && sdk(log, clock, pkg, Some(&root), "read")
         } else {
-            write_persistent(&root).is_ok()
+            write_persistent(&root).is_ok() && sdk(log, clock, pkg, Some(&root), "write")
         }
     });
     let stopped = mount.stop(clock) == Some(0);
     success && stopped
+}
+
+/// После повторного монтирования читаем результат std::fs независимо
+/// от клиента SDK, по исходному протоколу ссылок.
+fn verify_std(root: &Reference) -> Result<(), Failure> {
+    let mut f = root.resolve("Rust/данные.txt", file::READ_ONLY)?.open()?;
+    let mut buf = [0xa5; 32];
+    if f.info()?.size != 32
+        || f.read_at(0, &mut buf)? != 32
+        || buf[..11] != [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        || buf[11..20] != [0; 9]
+        || &buf[20..] != "Запись".as_bytes()
+    {
+        return Err(Failure::BadReply);
+    }
+    Ok(())
 }
 
 const FILE_NAME: &str = "PERSIST.BIN";

@@ -239,6 +239,11 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         } else {
             Expected::from_selftest(case.selftest)
         };
+        let std_files =
+            kbuild::std_probe().is_some() && matches!(case.name, "fat32-write" | "exfat-write");
+        if std_files {
+            machine.append.push_str(" aid.std_test=1");
+        }
         if !expected.setup_virtio(root, &mut machine, case.uefi) {
             r.error(
                 "AID-ENV-0011",
@@ -337,6 +342,9 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
                 failures.push(format!("ожидалось {event}.{key}={want}, получено {got}"));
             }
         }
+        if std_files && let Err(why) = check_std(&outcome.events) {
+            failures.push(why.into());
+        }
         if let Some(symbol) = case.crash_symbol {
             let found = matches!(data.get("backtrace"), Some(Json::Arr(frames))
                 if frames.iter().any(|f| matches!(f, Json::Str(s) if s.contains(symbol))));
@@ -394,6 +402,38 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         .with("qemu", format!("{}.{}.{}", ver.0, ver.1, ver.2))
         .with("cases", results);
     r
+}
+
+/// Три запуска с каталогом и один без него. Информационные строки
+/// программы не подтверждают ни передачу прав, ни её завершение.
+fn check_std(events: &[qemu::Event]) -> Result<(), &'static str> {
+    let mut gifts = ["4", "4", "4", "3"].into_iter();
+    let mut active = None;
+    for e in events {
+        match e.name.as_str() {
+            "proc-spawn" | "proc-create" if active.is_some() && e.get("pid") == active => {
+                return Err("std::fs: повторное использование pid без завершения клиента");
+            }
+            "proc-spawn" if e.get("name") == Some("stdcheck") => {
+                let caps = gifts.next().ok_or("std::fs: лишний запуск клиента")?;
+                if active.is_some() || e.get("caps") != Some(caps) {
+                    return Err("std::fs: неверный порядок или набор прав клиента");
+                }
+                active = Some(e.get("pid").ok_or("std::fs: нет pid клиента")?);
+            }
+            "proc-exit" if active.is_some() && e.get("pid") == active => {
+                if e.get("code") != Some("0") || e.get("leaked_pages") != Some("0") {
+                    return Err("std::fs: ошибка или утечка страниц в клиенте");
+                }
+                active = None;
+            }
+            _ => {}
+        }
+    }
+    if active.is_some() || gifts.next().is_some() {
+        return Err("std::fs: нет полного цикла записи, чтения, RAM-ФС и отказа без каталога");
+    }
+    Ok(())
 }
 
 /// Учитываем начала и исходы по событиям ядра. Строки о проверке
@@ -548,6 +588,30 @@ fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn std_requires_each_kernel_exit_and_a_run_without_a_root() {
+        let line = |s: &str| qemu::Event::parse(s).unwrap();
+        let mut events = Vec::new();
+        for n in [4, 4, 4, 3] {
+            events.push(line(&format!("@aid:proc-spawn pid=2 name=stdcheck caps={n}")));
+            events.push(line("@aid:proc-exit pid=2 code=0 leaked_pages=0"));
+        }
+        assert_eq!(check_std(&events), Ok(()));
+        assert!(check_std(&events[..6]).is_err());
+        assert!(check_std(&events[..7]).is_err());
+        for (i, event) in [
+            (0, "@aid:user name=stdcheck text=\"@aid-std mode=write bytes=32\""),
+            (1, "@aid:proc-exit pid=2 code=1 leaked_pages=0"),
+            (3, "@aid:proc-exit pid=2 code=0 leaked_pages=1"),
+            (5, "@aid:proc-exit pid=3 code=0 leaked_pages=0"),
+            (6, "@aid:proc-spawn pid=2 name=stdcheck caps=4"),
+        ] {
+            let mut bad = events.clone();
+            bad[i] = line(event);
+            assert!(check_std(&bad).is_err());
+        }
+    }
 
     #[test]
     fn separate_services_require_kernel_events_and_attributed_checks() {

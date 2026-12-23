@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Собирает программу EL0 с Rust std из локального rust-src в отдельном sysroot."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PORT = ROOT / "user" / "aid-std"
+EXAMPLE = PORT / "examples" / "files.rs"
+TARGET = "aarch64-unknown-aid"
+LIBRARY = Path("lib/rustlib/src/rust/library")
+
+
+def run_text(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def link_rest(src, dst, skip):
+    for path in src.iterdir():
+        if path.name not in skip:
+            (dst / path.name).symlink_to(path)
+
+
+def sysroot(work, toolchain):
+    """Только std и манифесты требуют частной копии. rustup остаётся без изменений."""
+    root = work / "sysroot"
+    source, lib = toolchain / LIBRARY, root / LIBRARY
+    if not (source / "std/src/sys").is_dir() or not (source / "vendor").is_dir():
+        raise ValueError("понадобится rust-src с локальными зависимостями library/vendor")
+    lib.mkdir(parents=True)
+    link_rest(toolchain, root, {"lib"})
+    link_rest(toolchain / "lib", root / "lib", {"rustlib"})
+    link_rest(toolchain / "lib/rustlib", root / "lib/rustlib", {"src"})
+    link_rest(source, lib, {"std", "Cargo.toml", "Cargo.lock"})
+    for manifest in ("Cargo.toml", "Cargo.lock"):
+        shutil.copyfile(source / manifest, lib / manifest)
+    shutil.copytree(source / "std", lib / "std", copy_function=shutil.copyfile)
+
+    # Cargo узнаёт расположение исходников по rustc --print sysroot.
+    wrapper = work / "rustc"
+    wrapper.write_text(
+        '#!/bin/sh\nroot=$(dirname "$0")/sysroot\n'
+        'exec "$root/bin/rustc" --sysroot "$root" "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    return lib
+
+
+def dependencies(lib):
+    # При сборке самой std нет готового sysroot для её no_std-зависимостей.
+    # Даём им тот же core и compiler_builtins, что и у std.
+    crates = [
+        ("aid-abi", "abi", []),
+        ("aid-sys", "user/sys", ["aid-abi"]),
+        ("aidfs-client", "user/aidfs-client", ["aid-abi", "aid-sys"]),
+    ]
+    for name, path, deps in crates:
+        dst = lib / name
+        dst.mkdir()
+        (dst / "src").symlink_to(ROOT / path / "src")
+        (dst / "Cargo.toml").write_text(
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
+            '[dependencies]\ncore = { path = "../core" }\n'
+            'compiler_builtins = { path = "../compiler-builtins/compiler-builtins", '
+            'features = ["compiler-builtins"] }\n'
+            + "".join(f'{dep} = {{ path = "../{dep}" }}\n' for dep in deps)
+        )
+    with (lib / "std/Cargo.toml").open("a") as f:
+        f.write("\n[target.'cfg(target_os = \"aid\")'.dependencies]\n")
+        for name, _, _ in crates:
+            f.write(f'{name} = {{ path = "../{name}" }}\n')
+        f.write('dlmalloc = { version = "0.2.14", features = ["rustc-dep-of-std"] }\n')
+
+
+def replace(path, needle, replacement, count=1):
+    content = path.read_text()
+    if content.count(needle) != count:
+        raise ValueError(f"неподдерживаемая версия rust-src, проверьте {path.name} ({needle!r})")
+    path.write_text(content.replace(needle, replacement))
+
+
+def platform(lib):
+    """Регистрируем реализации в копии std, проверяя каждую точку подключения."""
+    std = lib / "std"
+    pal = std / "src/sys"
+    for src, dst in [("aid.rs", "aid.rs"), ("fs.rs", "fs/aid.rs"), ("alloc.rs", "alloc/aid.rs")]:
+        shutil.copyfile(PORT / "sys" / src, pal / dst)
+    before = '|| target_os == "uefi"'
+    replace(std / "build.rs", before, before + '\n        || target_os == "aid"')
+    replace(pal / "mod.rs", "pub mod alloc;",
+            'pub mod alloc;\n#[cfg(target_os = "aid")]\npub(crate) mod aid;')
+    before = '#[cfg(target_os = "uefi")]'
+    replace(pal / "env_consts.rs", before, '''#[cfg(target_os = "aid")]
+pub mod os {
+    pub const FAMILY: &str = "";
+    pub const OS: &str = "aid";
+    pub const DLL_PREFIX: &str = "";
+    pub const DLL_SUFFIX: &str = "";
+    pub const DLL_EXTENSION: &str = "";
+    pub const EXE_SUFFIX: &str = "";
+    pub const EXE_EXTENSION: &str = "";
+}
+''' + before)
+    for service in ("alloc", "fs"):
+        before = '    target_os = "uefi" => {'
+        replace(pal / service / "mod.rs", before,
+                '    target_os = "aid" => { mod aid; use aid as imp; }\n' + before)
+    replace(pal / "io/error/mod.rs", 'any(target_os = "vexos", target_family = "wasm"',
+            'any(target_os = "aid", target_os = "vexos", target_family = "wasm"')
+    replace(pal / "thread_local/mod.rs", 'target_os = "uefi",',
+            'target_os = "aid", target_os = "uefi",', 2)
+    replace(pal / "random/mod.rs", 'target_os = "vexos",',
+            'target_os = "vexos", target_os = "aid",', 2)
+    before = '        target_os = "hermit" => unsafe { hermit_abi::exit(code) },'
+    replace(pal / "exit.rs", before,
+            '        target_os = "aid" => aid_sys::exit(code as u64),\n' + before)
+    replace(pal / "pal/unsupported/common.rs", "core::intrinsics::abort_immediate();",
+            "aid_sys::exit(101);")
+    replace(pal / "time/unsupported.rs", 'panic!("time not implemented on this platform")\n}',
+            'crate::sys::aid::now()\n}')
+    thread = pal / "thread/unsupported.rs"
+    replace(thread, "pub fn yield_now() {\n    // do nothing",
+            "pub fn yield_now() {\n    aid_sys::call1(aid_abi::sys::THREAD_YIELD, 0);")
+    replace(thread, 'panic!("can\'t sleep");', "crate::sys::aid::sleep(_dur);")
+    replace(thread, "Err(io::Error::UNKNOWN_THREAD_COUNT)", "Ok(NonZero::new(1).unwrap())")
+    (pal / "args/unsupported.rs").write_text(
+        "pub type Args = crate::vec::IntoIter<crate::ffi::OsString>;\n"
+        "pub fn args() -> Args { crate::sys::aid::args() }\n"
+    )
+    out = pal / "stdio/unsupported.rs"
+    replace(out, "IoSlice, IoSliceMut", "IoSliceMut")
+    text = out.read_text()
+    start = text.index("impl io::Write for Stdout {")
+    end = text.index("pub const STDIN_BUF_SIZE", start)
+    out.write_text(text[:start] + '''impl io::Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { crate::sys::aid::write(buf) }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+''' + text[end:])
+
+
+def target_spec(work, rustc):
+    # EL0 сохраняет FP/SIMD. Берём аппаратный ABI AArch64 и обе поправки A53.
+    spec = json.loads(run_text(
+        rustc, "-Zunstable-options", "--print=target-spec-json", "--target=aarch64-unknown-none"
+    ))
+    for key in ("metadata", "supported-sanitizers", "supports-xray"):
+        spec.pop(key, None)
+    spec["features"] += ",+fix-cortex-a53-835769"
+    spec.update({
+        "os": "aid",
+        "relocation-model": "pie",
+        "position-independent-executables": True,
+        "static-position-independent-executables": True,
+        "singlethread": True,
+    })
+    path = work / (TARGET + ".json")
+    path.write_text(json.dumps(spec, indent=2) + "\n")
+    return path
+
+
+def project(work, toolchain, src):
+    # Все абсолютные пути в диагностике std получают стабильные имена.
+    # rustc выбирает последнюю подходящую замену.
+    paths = {
+        Path.home(): "/user",
+        ROOT: "/aid",
+        src.parent: "/app",
+        toolchain: "/rust",
+        work: "/aid-build",
+    }
+    flags = [
+        "-Cforce-frame-pointers=yes",
+        "-Clink-arg=--undefined=_start",
+        "-Clink-arg=-pie",
+        "-Clink-arg=--no-dynamic-linker",
+        "-Clink-arg=-znotext",
+        "-Clink-arg=-znorelro",
+        "-Clink-arg=-zmax-page-size=65536",
+    ]
+    for old in sorted(paths, key=lambda p: len(p.parts)):
+        if len(old.parts) > 1:
+            flags.append(f"--remap-path-prefix={old}={paths[old]}")
+    (work / ".cargo").mkdir()
+    (work / ".cargo/config.toml").write_text(
+        f'[build]\nrustc = {json.dumps(str(work / "rustc"), ensure_ascii=False)}\n'
+        '[source.crates-io]\nreplace-with = "preinstalled"\n'
+        '[source.preinstalled]\n'
+        f'directory = {json.dumps(str(toolchain / LIBRARY / "vendor"), ensure_ascii=False)}\n'
+        f'[target.{TARGET}]\nrustflags = {json.dumps(flags, ensure_ascii=False)}\n'
+    )
+    (work / "Cargo.toml").write_text(
+        '[workspace]\n[package]\nname = "aidstd"\nedition = "2024"\nversion = "0.1.0"\n'
+        '[[bin]]\nname = "aidstd"\n'
+        f'path = {json.dumps(str(src), ensure_ascii=False)}\n'
+        '[profile.dev]\npanic = "abort"\ndebug = 0\nincremental = false\nopt-level = 1\n'
+    )
+    return paths
+
+
+def build(work, toolchain, src):
+    lib = sysroot(work, toolchain)
+    dependencies(lib)
+    platform(lib)
+    spec = target_spec(work, toolchain / "bin/rustc")
+    paths = project(work, toolchain, src)
+    env = os.environ.copy()
+    for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS",
+                "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"):
+        env.pop(key, None)
+    subprocess.run([
+        toolchain / "bin/cargo", "build", "--offline", "--target", spec,
+        "-Zjson-target-spec", "-Zbuild-std=std,panic_abort",
+        "-Zbuild-std-features=compiler-builtins-mem",
+    ], cwd=work, env=env, check=True)
+    elf = work / "target" / TARGET / "debug/aidstd"
+    data = elf.read_bytes()
+    for path in paths:
+        if len(path.parts) > 1 and os.fsencode(path) in data:
+            raise ValueError(f"локальный путь остался в ELF ({path})")
+    return elf
+
+
+def test(elf):
+    required = ["fat32-write", "exfat-write"]
+    env = dict(os.environ, AID_STD_PROBE=str(elf), AIDCTL_CASES=",".join(required))
+    subprocess.run(["cargo", "aidctl", "test", "integ"], cwd=ROOT, env=env, check=True)
+    # Отсутствие модели CPU в обычной матрице даёт предупреждение и пропуск.
+    # Для подтверждения порта нужны обе загрузки.
+    report = json.loads((ROOT / "target/aidctl/last-report.json").read_text())
+    cases = report.get("data", {}).get("cases", [])
+    if [c.get("case") for c in cases if c.get("ok") is True] != required:
+        raise ValueError("QEMU не подтвердил обе проверки std::fs")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", nargs="?", type=Path, help="исходник fn main() без внешних крейтов")
+    parser.add_argument("--toolchain", default="nightly", help="установленный nightly с rust-src")
+    parser.add_argument("--test", action="store_true", help="проверить пример files.rs в QEMU")
+    args = parser.parse_args()
+    if args.test and args.source is not None:
+        parser.error("--test запускает только встроенный пример files.rs")
+    src = args.source.resolve() if args.source is not None else EXAMPLE
+    if not src.is_file():
+        parser.error(f"нет исходника {src}")
+    rustc = run_text("rustup", "which", "--toolchain", args.toolchain, "rustc")
+    toolchain = Path(run_text(rustc, "--print", "sysroot"))
+    version = run_text(rustc, "--version")
+    if "nightly" not in version:
+        parser.error("для сборки std нужен nightly с установленным rust-src")
+    print(f"{TARGET} · {version}", flush=True)
+    dest = ROOT / "target/aid-std"
+    dest.mkdir(parents=True, exist_ok=True)
+    output = dest / ("program.elf" if args.source is not None else "files.elf")
+    with tempfile.TemporaryDirectory(prefix="build-", dir=dest) as tmp:
+        elf = build(Path(tmp), toolchain, src)
+        if args.test:
+            test(elf)
+        elf.replace(output)
+    print(output.relative_to(ROOT))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"aid-std: {error}")

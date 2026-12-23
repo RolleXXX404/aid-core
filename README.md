@@ -57,7 +57,9 @@ On a Linux AArch64 host with access to `/dev/kvm`, use `cargo aidctl console --k
 | [Keyboard input](user/kbd/) | [Terminal sessions](user/term/src/session.rs), [shell](user/shell/) and [monitor](user/mon/) |
 | [File service](user/fs/) | [Block service](user/block/), [virtio-blk](user/vblk/) and [demand paging](docs/adr/068-pager.md) |
 
-The [design reference](AID-Kernel-Design.md) tracks the milestones. **M3** is the current focus. The file service reads and writes RAM files, [FAT32 and exFAT](docs/adr/082-writable-fat.md). In QEMU, [PCIe switches and multifunction devices](docs/adr/079-pci-topology.md) work behind root ports with ACS and SMMUv3. Each isolation group allows one active claim. [Device management and process supervision](docs/adr/080-device-services.md) run in separate EL0 processes.
+The [design reference](AID-Kernel-Design.md) tracks the milestones. **M3** is the current focus. The file service reads and writes RAM files, [FAT32 and exFAT](docs/adr/082-writable-fat.md). The [Rust standard library port](docs/adr/083-aid-std.md) lets single-threaded programs use `std::fs` within a directory granted at launch.
+
+In QEMU, [PCIe switches and multifunction devices](docs/adr/079-pci-topology.md) work behind root ports with ACS and SMMUv3. Each isolation group allows one active claim. [Device management and process supervision](docs/adr/080-device-services.md) run in separate EL0 processes.
 
 ### On hardware
 

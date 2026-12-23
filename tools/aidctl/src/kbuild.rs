@@ -138,6 +138,11 @@ pub const PROGRAMS: [(&str, &str); 26] = [
     ("aid-tty", "tty"),
 ];
 
+/// При явной проверке SDK добавляем к обычным программам клиент Rust std.
+pub fn std_probe() -> Option<PathBuf> {
+    std::env::var_os("AID_STD_PROBE").map(PathBuf::from)
+}
+
 /// Строка TOML в кавычках.
 fn toml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -180,7 +185,7 @@ fn rustflags_config(root: &Path, target: &str, codegen: &[&str]) -> String {
 
 /// Локальные пути в собранном (`AID-BLD-0007`): образ с ними невоспроизводим из другого
 /// каталога и выдаёт раскладку машины сборки.
-fn local_paths(root: &Path, what: &str, data: &[u8], r: &mut Report) {
+fn local_paths(root: &Path, what: &str, data: &[u8], r: &mut Report) -> bool {
     let mut needles = vec![root.display().to_string()];
     if let Ok(home) = std::env::var("HOME") {
         needles.push(home);
@@ -195,7 +200,9 @@ fn local_paths(root: &Path, what: &str, data: &[u8], r: &mut Report) {
         .collect();
     if !found.is_empty() {
         r.error("AID-BLD-0007", format!("{what}: локальные пути в собранном")).details = found;
+        return true;
     }
+    false
 }
 
 /// Собрать программы пространства пользователя (без флагов уровня ISA) и уложить их в
@@ -254,6 +261,22 @@ pub fn build_package(root: &Path, release: bool, r: &mut Report) -> Option<(Path
                 return None;
             }
         }
+    }
+    if let Some(path) = std_probe() {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) if aid_elf::Program::parse(&bytes).is_ok() => bytes,
+            _ => {
+                r.error(
+                    "AID-BLD-0002",
+                    "AID_STD_PROBE: требуется ELF программы AID для AArch64",
+                );
+                return None;
+            }
+        };
+        if local_paths(root, "stdcheck", &bytes, r) {
+            return None;
+        }
+        blobs.push(("stdcheck", bytes));
     }
     let entries: Vec<(&str, aid_bootpkg::Kind, &[u8])> = blobs
         .iter()
@@ -446,12 +469,12 @@ pub fn build(root: &Path, level: IsaLevel, release: bool, r: &mut Report) -> Opt
     r.ok(
         &format!("сборка {}", level.name()),
         format!(
-            "{} — {} КиБ, image_size {:#x}, релокаций {total}; пакет {} — {} программы, {} КиБ; {:.1} с",
+            "{} — {} КиБ, image_size {:#x}, релокаций {total}; пакет {} — программ {}, {} КиБ; {:.1} с",
             util::rel(root, &image),
             flat.len().div_ceil(1024),
             header.image_size,
             util::rel(root, &package),
-            PROGRAMS.len(),
+            PROGRAMS.len() + usize::from(std_probe().is_some()),
             package_bytes.div_ceil(1024),
             started.elapsed().as_secs_f32()
         ),

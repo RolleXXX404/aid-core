@@ -87,3 +87,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [080](adr/080-device-services.md) | Device manager and service supervisor | Менеджер устройств и надзор за службами |
 | [081](adr/081-dma-faults.md) | DMA fault delivery and recovery | Доставка отказов DMA и восстановление |
 | [082](adr/082-writable-fat.md) | FAT32 and exFAT read/write volumes | Чтение и запись FAT32 и exFAT |
+| [083](adr/083-aid-std.md) | Rust std and directory access in EL0 | Rust std и доступ к файлам из EL0 |
