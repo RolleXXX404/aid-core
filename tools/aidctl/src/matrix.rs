@@ -237,6 +237,20 @@ const STACK_FAILURE: Case = Case {
 };
 
 pub const CASES: &[Case] = &[
+    // Снятие echo, уже ждущего в IPC_RECV на другом ЦП-ядре.
+    // После публикации смерти задержан только завершающий путь ядра.
+    Case {
+        name: "terminate-blocked",
+        smp: 4,
+        debug_only: true,
+        append: "aid.terminate_test=wait aid.exit_pause=20000",
+        expect: &[
+            ("@terminate-reuse", "blocked", "4"), ("@terminate-reuse", "used", "0"),
+            INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN,
+            MEMOBJS_CLEAN, POOLS_LIVE, OK,
+        ],
+        ..BASE
+    },
     Case {
         name: "a53-el2-classic",
         expect: &[

@@ -1496,7 +1496,7 @@ fn seal_test(t: &mut Checks, log: u64, clock: u64, pkg: u64) {
 /// `TERMINATED` приходит один раз — и у потока, крутящегося в EL0 на другом ЦП-ядре, и у ждущего в
 /// ядре; не запущенный разбирается сразу; свой процесс завершить можно; отказы (права, вид, код,
 /// резерв, повтор) — без последствий; слот и квота свободны к событию.
-fn terminate_test(t: &mut Checks, log: u64, ctl_h: u64, pkg: u64, online: u64, main_core: u64) {
+fn terminate_test(t: &mut Checks, log: u64, clock: u64, ctl_h: u64, pkg: u64, online: u64, main_core: u64) {
     const MS: u64 = 1_000_000;
     const LABEL_SPIN: u32 = 0xffff_000c;
     const LABEL_TERMINATE_SELF: u32 = 0xffff_000d;
@@ -1628,30 +1628,42 @@ fn terminate_test(t: &mut Checks, log: u64, ctl_h: u64, pkg: u64, online: u64, m
     const PARENT: [u32; aid_abi::pool::KINDS] = [1, 2, 4, 1, 2, 2, 2, 1, 1, 1, 1, 1];
     const CHILD: [u32; aid_abi::pool::KINDS] = [1, 2, 4, 1, 2, 2, 2, 1, 1, 1, 1, 0];
     let parent = new_handle(pool_create(pool(), 8 << 20, 0, &PARENT));
+    let blocked = has_arg("aid.terminate_test=wait");
     let mut rounds = 0;
     for i in 0..4u64 {
         let c = pool_create(parent, 4 << 20, 0, &CHILD);
         if !ok(c) {
+            let mut r = [0; 20];
+            let mut e = [0; 20];
+            write_parts(log, &["@terminate-reuse failed_after=", decimal(rounds, &mut r),
+                " error=", decimal((c[0] as i64).unsigned_abs(), &mut e)]);
             break;
         }
         let Some((p, th, ep, sc)) = start(c[1], (online > 1).then_some(far)) else {
             close(c[1]);
             break;
         };
+        // Растягиваем только путь до снятия. После TERMINATED нет
+        // ни паузы, ни повторной попытки получить квоту.
+        let waiting = !blocked || (online > 1 && sc != 0 && wait_blocked(clock, th));
         let bound = ok(syscall(sys::PORT_BIND, [port, p, 10 + i, 0]));
-        let done = bound && ok(terminate(p, 5, 0)) && event(10 + i, 5_000 * MS).0;
+        let done = bound && ok(terminate(p, 5, 0)) && event(10 + i, 5_000 * MS) == (true, 5);
         for h in [p, th, ep, sc] {
             close(h);
         }
-        if !done {
+        if !done || !waiting {
             break;
         }
         rounds += 1;
     }
+    let returned = matches!(pool_info(parent, 1 + aid_abi::pool::POOL as u64), [0, 1, 0, _]);
+    if blocked && rounds == 4 && returned {
+        write(log, "@terminate-reuse blocked=4 quota=1 used=0");
+    }
     close(parent);
     t.check(
         "PROCESS_TERMINATE: слот и квота свободны к событию — 4 пула подряд из пула с квотой пулов 1",
-        rounds == 4,
+        rounds == 4 && returned,
     );
 
     // Т11: пул — всё поддерево: echo в пуле и во внуке, не запущенный в пуле.
@@ -12154,7 +12166,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     bootpkg_list_test(&mut t, pkg_h);
     seal_test(&mut t, log, clock, pkg_h);
     exit_release_test(&mut t, log, clock, ctl_h, pkg_h, online, main_core);
-    terminate_test(&mut t, log, ctl_h, pkg_h, online, main_core);
+    terminate_test(&mut t, log, clock, ctl_h, pkg_h, online, main_core);
     channel_flow_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
     exception_test(&mut t, log, clock, pkg_h);
     exc_handler_leak_test(&mut t, proc_h);

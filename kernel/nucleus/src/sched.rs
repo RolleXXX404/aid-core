@@ -557,11 +557,15 @@ fn kill_local(id: u32) {
     let claimed = ipc::cancel_wait(id);
     wait::cancel_timeout(id);
     let now = arch::counter_relaxed();
-    if with(|cs| retire(cs, id, KILLED, now)) {
-        finish_thread(id, KILLED);
-    }
+    let retired = with(|cs| retire(cs, id, KILLED, now));
+    // claim_any держит поток, а через него процесс и квоту пула.
+    // После снятия ожидания этот токен больше не нужен. При успехе
+    // retire собственная ссылка потока жива вплоть до finish_thread.
     if let Some(c) = claimed {
         wait::abandon(c);
+    }
+    if retired {
+        finish_thread(id, KILLED);
     }
 }
 
