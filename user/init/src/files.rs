@@ -184,6 +184,40 @@ fn permissions(t: &mut Checks, clock: u64, mount: &Mount, root: &Reference) -> b
         .is_ok_and(|info| info.size == expected.len() as u64)
 }
 
+/// Ещё до обычного клиента на пустом томе проверяем крайние слоты.
+/// Пары «узел, права» с одним узлом не занимают места следующего файла.
+fn capacity(root: &Reference) -> Result<(), Failure> {
+    let mut dir = root.open()?;
+    let name = |i: u8| [b'f', b'0' + i / 10, b'0' + i % 10];
+    for i in 1..64 {
+        let item = dir.create(file::name(&name(i))?, Kind::File, file::ALL)?;
+        for mask in [
+            file::WRITE | file::RESIZE | file::META_READ,
+            file::APPEND,
+            file::READ,
+            file::META_READ,
+        ] {
+            item.restrict(mask)?;
+        }
+    }
+    if !matches!(
+        dir.create("overflow", Kind::File, file::ALL),
+        Err(Failure::Service(Status::Limit))
+    ) {
+        return Err(Failure::BadReply);
+    }
+    let previous = dir.lookup("f63", file::META_READ)?;
+    dir.remove("f63")?;
+    let new = dir.create("f63", Kind::File, file::META_READ)?;
+    if new.info()?.size != 0 || previous.info() != Err(Failure::Service(Status::Missing)) {
+        return Err(Failure::BadReply);
+    }
+    for i in 1..64 {
+        dir.remove(file::name(&name(i))?)?;
+    }
+    Ok(())
+}
+
 pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64) {
     let Some(mount) = Mount::start(log, clock, pkg, b"ram1", &[]) else {
         t.check("сервис RAM-ФС запущен", false);
@@ -193,6 +227,12 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64) {
     t.check("сервис RAM-ФС выдал ссылку на корень", ready.is_some());
     let mut passed = false;
     if let Some(root) = ready {
+        if super::has_arg("aid.media_test=fat32") || super::has_arg("aid.media_test=exfat") {
+            t.check(
+                "63 файла RAM-ФС с разными наборами прав и повторным созданием",
+                capacity(&root).is_ok(),
+            );
+        }
         let child = app(log, clock, pkg, &root) == Some(0);
         if super::has_arg("aid.std_test=1") {
             t.check(

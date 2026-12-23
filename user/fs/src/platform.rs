@@ -8,8 +8,13 @@ use aid_abi::{
     ipc::MsgInfo,
     rights, ring, sys, vm,
 };
-use aid_storage::{fat::volume::Workspace, fs::Result};
+use aid_storage::{
+    fat::volume::{self, Workspace},
+    fs::{Aliases, Result},
+};
 use aid_sys::{Ring, call1, new_handle, ok, syscall, syscall8};
+
+type DiskAliases = Aliases<{ volume::NODES }>;
 
 const RING: u64 = vm::MAP_BASE;
 const BUFS: u64 = RING + vm::ALIGN;
@@ -67,21 +72,36 @@ impl Memory {
         Ok(mo)
     }
 
-    /// Отдельный анонимный объект только для томов с индексом.
-    /// Окна 0..LEASES занимают клиенты, затем идут раздел и донор пейджера.
-    pub fn with_volume<T>(self, use_volume: impl FnOnce(&mut Workspace) -> Result<T>) -> Result<T> {
+    /// Таблица ссылок дискового тома и, только для режимов с индексом,
+    /// его рабочая область в том же MemObj. Окна 0..LEASES занимают
+    /// клиенты, затем идут раздел и донор пейджера.
+    pub fn with_volume<T>(
+        self,
+        indexed: bool,
+        use_volume: impl FnOnce(&mut DiskAliases, Option<&mut Workspace>) -> Result<T>,
+    ) -> Result<T> {
         const AT: u64 = WINDOWS + (crate::server::LEASES as u64 + 2) * vm::ALIGN;
-        const SIZE: u64 = (size_of::<Workspace>() as u64).next_multiple_of(vm::ALIGN);
-        const _: () =
-            assert!(AT.is_multiple_of(align_of::<Workspace>() as u64) && AT + SIZE <= vm::MAP_END);
-        let object = self.map_size(AT, SIZE)?;
+        const TABLE: u64 = (size_of::<DiskAliases>() as u64).next_multiple_of(vm::ALIGN);
+        const INDEX: u64 = (size_of::<Workspace>() as u64).next_multiple_of(vm::ALIGN);
+        const _: () = assert!(
+            AT.is_multiple_of(align_of::<DiskAliases>() as u64)
+                && (AT + TABLE).is_multiple_of(align_of::<Workspace>() as u64)
+                && AT + TABLE + INDEX <= vm::MAP_END
+        );
+        let size = if indexed { TABLE + INDEX } else { TABLE };
+        let object = self.map_size(AT, size)?;
         close(object);
-        // SAFETY: отображение нового MemObj эксклюзивно, нулевые страницы
-        // корректны для чисел, bool и Phase с явным значением 0 в Workspace.
-        // Дескриптор закрыт, копий не выдавали. Весь Workspace выровнен и
-        // умещается в SIZE. Замыкание не может вернуть ссылку на отображение.
-        let result = use_volume(unsafe { &mut *(AT as *mut Workspace) });
-        if !ok(syscall(sys::ASPACE_UNMAP, [self.owner, AT, SIZE, 0])) {
+        // SAFETY: новый MemObj отображён только здесь, копий не выдавали,
+        // дескриптор закрыт. В первой выровненной области TABLE только числа.
+        // Вторая создана только при indexed, расположена за первой, в пределах
+        // size. Нули допустимы для чисел, bool и Phase в Workspace.
+        // Замыкание не может вернуть ссылки на эти области.
+        let result = unsafe {
+            let aliases = &mut *(AT as *mut DiskAliases);
+            let work = indexed.then(|| &mut *((AT + TABLE) as *mut Workspace));
+            use_volume(aliases, work)
+        };
+        if !ok(syscall(sys::ASPACE_UNMAP, [self.owner, AT, size, 0])) {
             return Err(Status::Io);
         }
         result

@@ -30,7 +30,7 @@ struct Lease {
     view: Option<crate::pages::Mapping>,
 }
 
-struct Server<'a, V> {
+struct Server<'a, V, const N: usize> {
     volume: &'a mut V,
     scratch: &'a mut [u8; file::WINDOW],
     memory: Memory,
@@ -38,7 +38,7 @@ struct Server<'a, V> {
     revoker: u64,
     port: u64,
     pages: Option<u64>,
-    aliases: Aliases<128>,
+    aliases: &'a mut Aliases<N>,
     leases: [Option<Lease>; LEASES],
 }
 
@@ -51,7 +51,7 @@ struct Answer {
     cap: u64,
 }
 
-impl<V: Volume> Server<'_, V> {
+impl<V: Volume, const N: usize> Server<'_, V, N> {
     fn reference(&mut self, g: Grant) -> Result<u64> {
         let badge = self.aliases.insert(g)?;
         let mask = rights::WRITE | rights::INSPECT | rights::DUPLICATE | rights::TRANSFER;
@@ -383,8 +383,9 @@ impl<V: Volume> Server<'_, V> {
     }
 }
 
-pub fn run<V: Volume>(
+pub fn run<V: Volume, const N: usize>(
     volume: &mut V,
+    aliases: &mut Aliases<N>,
     scratch: &mut [u8; file::WINDOW],
     memory: Memory,
     admin: u64,
@@ -402,7 +403,7 @@ pub fn run<V: Volume>(
         } else {
             None
         },
-        aliases: Aliases::default(),
+        aliases,
         leases: [const { None }; LEASES],
     };
     let result = server.listen(admin, root_rights);

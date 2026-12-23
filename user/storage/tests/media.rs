@@ -62,6 +62,50 @@ fn cmd(binary: &str, options: &[&str], path: &Path) {
     assert!(out.status.success());
 }
 
+const LARGE_FILES: [(&str, usize); 2] = [
+    ("SYSTEM.IMG", 20 * file::WINDOW + 113),
+    ("BOOT.PKG", 7 * file::WINDOW + 8001),
+];
+
+// Границы окна записи и чтения различаются. Соседние порции двух
+// файлов чередуются, чтобы при росте появились разрывы в цепочках.
+fn multi_window_files(v: &mut Mounted<'_, Image>, root: u64) {
+    let ids = LARGE_FILES.map(|(name, size)| (v.create(root, name, Kind::File).unwrap(), size));
+    let longest = ids.iter().map(|&(_, size)| size).max().unwrap();
+    for start in (0..longest).step_by(file::WINDOW) {
+        for (index, &(id, size)) in ids.iter().enumerate() {
+            let len = size.saturating_sub(start).min(file::WINDOW);
+            if len == 0 {
+                continue;
+            }
+            let data: Vec<_> = (start..start + len).map(|p| sample(index, p)).collect();
+            v.write(id, start as u64, &data).unwrap();
+        }
+    }
+}
+
+fn sample(index: usize, at: usize) -> u8 {
+    ((at + (at / file::WINDOW) * 11 + index * 127) % 251) as u8
+}
+
+fn verify_multi_window_files(v: &mut Mounted<'_, Image>, root: u64) {
+    let mut buffer = vec![0; file::WINDOW - 3];
+    for (index, (name, size)) in LARGE_FILES.into_iter().enumerate() {
+        let id = v.lookup(root, &name.to_ascii_lowercase()).unwrap();
+        assert_eq!(v.info(id).unwrap().size, size as u64);
+        let mut at = 0;
+        while at < size {
+            let count = v.read(id, at as u64, &mut buffer).unwrap();
+            assert_eq!(count, (size - at).min(buffer.len()));
+            for (i, &byte) in buffer[..count].iter().enumerate() {
+                assert_eq!(byte, sample(index, at + i), "{name} @ {}", at + i);
+            }
+            at += count;
+        }
+        assert_eq!(v.read(id, at as u64, &mut buffer), Ok(0));
+    }
+}
+
 fn roundtrip(path: &Path, format: Format, sector: &str, w: &mut Workspace) {
     // Оставляем FAT32 не менее 65 525 кластеров и при больших секторах.
     let len = if format == Format::Fat32 {
@@ -109,6 +153,9 @@ fn roundtrip(path: &Path, format: Format, sector: &str, w: &mut Workspace) {
             v.create(d, &format!("item-{i:03}-un autre nom"), Kind::File)
                 .unwrap();
         }
+        if sector == "512" {
+            multi_window_files(&mut v, file::ROOT);
+        }
         v.sync(a).unwrap();
     }
     cmd(checker, &["-n"], path);
@@ -143,6 +190,9 @@ fn roundtrip(path: &Path, format: Format, sector: &str, w: &mut Workspace) {
         let mut v = Mounted::mount(Image::new(path), format, Access::ReadOnly, w).unwrap();
         let d = v.lookup(file::ROOT, "Журнал").unwrap();
         let a = v.lookup(d, moved).unwrap();
+        if sector == "512" {
+            verify_multi_window_files(&mut v, file::ROOT);
+        }
         assert_eq!(v.write(a, 10, b"bad"), Err(Status::Denied));
         assert_eq!(v.info(a).unwrap().size, 3000);
     }

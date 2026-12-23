@@ -22,7 +22,8 @@ type Row = [u8; 32];
 const CLUSTERS: usize = 1 << 20;
 const BITMAP: usize = CLUSTERS / 8;
 const BITMAP_SECTORS: usize = BITMAP / SECTOR;
-const NODES: usize = 2048;
+/// Узлы индексируемого тома, включая корень.
+pub const NODES: usize = 2048;
 const DIR: u8 = 0x10;
 const ARCHIVE: u8 = 0x20;
 const READONLY: u8 = 1;

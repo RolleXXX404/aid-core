@@ -91,3 +91,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [082](adr/082-writable-fat.md) | FAT32 and exFAT read/write volumes | Чтение и запись FAT32 и exFAT |
 | [083](adr/083-aid-std.md) | Rust std and directory access in EL0 | Rust std и доступ к файлам из EL0 |
 | [084](adr/084-session-files.md) | Per-session RAM filesystem | Файлы сеанса оболочки |
+| [085](adr/085-file-aliases.md) | File references and rights by node | Учёт ссылок и прав по узлам тома |

@@ -8,7 +8,8 @@ use aid_abi::file::{self, Kind, Status};
 
 const PAGE: usize = 4096;
 const MAX_SIZE: u64 = 1 << 40;
-const NODES: usize = 64;
+/// Узлы RAM-ФС, включая корень.
+pub const NODES: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Node {

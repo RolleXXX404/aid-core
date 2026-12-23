@@ -13,15 +13,29 @@ mod server;
 use aid_abi::{file, obj, rights, sys};
 use aid_storage::{
     fat::volume::{Access, Format, Mounted},
-    fs::Result,
-    ram::Ram,
+    fs::{Aliases, Result},
+    ram::{self, Ram},
 };
 use aid_sys::{call1, exit, message::Message, start_info, write};
 
-static mut RAM: Ram<64> = Ram::new();
-static mut SCRATCH: [u8; file::WINDOW] = [0; file::WINDOW];
+struct Buffers {
+    ram: Ram<64>,
+    aliases: Aliases<{ ram::NODES }>,
+    scratch: [u8; file::WINDOW],
+}
 
-fn serve(admin: u64, pool: u64, scratch: &mut [u8; file::WINDOW], ram: &mut Ram<64>) -> Result<()> {
+static mut BUFFERS: Buffers = Buffers {
+    ram: Ram::new(),
+    aliases: Aliases::new(),
+    scratch: [0; file::WINDOW],
+};
+
+fn serve(admin: u64, pool: u64, buffers: &mut Buffers) -> Result<()> {
+    let Buffers {
+        ram,
+        aliases,
+        scratch,
+    } = buffers;
     let bad = file::Status::Invalid;
     let mut m = Message::new();
     m.read(admin, true).map_err(|_| bad)?;
@@ -33,12 +47,16 @@ fn serve(admin: u64, pool: u64, scratch: &mut [u8; file::WINDOW], ram: &mut Ram<
     }
     let memory = platform::Memory { owner, pool };
     match mode {
-        b"ram1" if m.caps().is_empty() => server::run(ram, scratch, memory, admin, file::ALL),
+        b"ram1" if m.caps().is_empty() => {
+            server::run(ram, aliases, scratch, memory, admin, file::ALL)
+        }
         b"fat1" => {
             let end = m.take_one().ok_or(bad)?;
             let disk = disk::Partition::new(end, memory, false)?;
             let mut fat = aid_storage::fat::Fat::mount(disk)?;
-            server::run(&mut fat, scratch, memory, admin, file::READ_ONLY)
+            memory.with_volume(false, |labels, _| {
+                server::run(&mut fat, labels, scratch, memory, admin, file::READ_ONLY)
+            })
         }
         b"fatw" | b"exf1" | b"exfw" => {
             let extended = mode != b"fatw";
@@ -56,9 +74,10 @@ fn serve(admin: u64, pool: u64, scratch: &mut [u8; file::WINDOW], ram: &mut Ram<
             };
             let end = m.take_one().ok_or(bad)?;
             let disk = disk::Partition::new(end, memory, writable)?;
-            memory.with_volume(|workspace| {
+            memory.with_volume(true, |labels, workspace| {
+                let workspace = workspace.ok_or(bad)?;
                 let mut fs = Mounted::mount(disk, format, access, workspace)?;
-                server::run(&mut fs, scratch, memory, admin, rights)
+                server::run(&mut fs, labels, scratch, memory, admin, rights)
             })
         }
         _ => Err(bad),
@@ -80,12 +99,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ) else {
         exit(91)
     };
-    let ram = &raw mut RAM;
-    let scratch = &raw mut SCRATCH;
+    let data = &raw mut BUFFERS;
     // SAFETY: единственный вход и один поток на весь срок жизни тома.
-    // Больше обращений к статическим буферам напрямую нет. Они не на стеке.
-    let (ram, scratch) = unsafe { (&mut *ram, &mut *scratch) };
-    if let Err(e) = serve(admin.into(), pool.into(), scratch, ram) {
+    // Дальше доступ только через эту ссылку. Буферы не занимают стек.
+    let buffers = unsafe { &mut *data };
+    if let Err(e) = serve(admin.into(), pool.into(), buffers) {
         let why = match e {
             file::Status::Denied => "fs: режим тома не соответствует правам раздела или нет FLUSH",
             file::Status::Corrupt => "fs: повреждены метаданные или ответ раздела",
