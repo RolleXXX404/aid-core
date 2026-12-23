@@ -71,7 +71,7 @@ pub struct Pci {
     /// Номер моста и RID функции.
     pub host: u8,
     pub rid: u32,
-    /// Корневой порт единственной функции на вторичной шине.
+    /// Корневой порт всей ветви, включая внутренние порты коммутаторов.
     pub port: Option<Bdf>,
     /// Идентификаторы: `vendor | device << 16`.
     pub ids: u32,
@@ -151,20 +151,23 @@ static CLAIMS: [SpinLock<Claim>; MAX] = [const {
         },
     )
 }; MAX];
-/// Взятые функции PCI, занявшие свои StreamID и DeviceID (ADR 042). У разных функций номера
-/// бывают общими (`iommu-map-mask`, `msi-map-mask`), а STE у SMMU и таблица трансляции у ITS
-/// — одни на номер: функция с номером, занятым другой взятой, не берётся (`BUSY`). Номера
-/// заняты от взятия до освобождения целиком (`on_free`), блокировка — внутри `CLAIMS[i]`.
-static ID_OWNERS: SpinLock<[bool; MAX]> = SpinLock::new([false; MAX]);
+/// Общий с соседями путь DMA, StreamID или DeviceID связывают
+/// устройства транзитивно. Занятие снимается только после разбора.
+static GROUPS: SpinLock<pci::topology::Groups> = SpinLock::ranked(
+    crate::lock::rank::PCI_GROUPS, pci::topology::Groups::EMPTY,
+);
 static HOSTS: InitCell<[Option<Host>; MAX_PCI_HOSTS]> = InitCell::new();
 /// Блокировки мостов: регистрация функций и запись конфигурации сервисом шины.
 static HOST_LOCKS: [SpinLock<bridge::Fabric>; MAX_PCI_HOSTS] =
-    [const { SpinLock::new(bridge::Fabric::new()) }; MAX_PCI_HOSTS];
+    [const { SpinLock::ranked(crate::lock::rank::PCI_HOST, bridge::Fabric::new()) }; MAX_PCI_HOSTS];
 
 /// Внести запись; её номер. Номер занимается после всех проверок: дыр в списке нет.
 fn publish(e: Entry) -> Option<u32> {
-    let i = NEXT.fetch_add(1, Ordering::AcqRel);
+    // До init пишет только BSP. Все последующие записи идут через
+    // publish_pci под GROUPS. Читатель не увидит незаполненный слот.
+    let i = NEXT.load(Ordering::Acquire);
     ENTRIES.get(i)?.set(e).ok()?;
+    NEXT.store(i + 1, Ordering::Release);
     Some(i as u32)
 }
 
@@ -381,7 +384,7 @@ fn pci_enable(i: u32, memory: bool, master: bool) -> bool {
         return false;
     };
     let f = Bdf::from_rid(pci.rid);
-    let Some(port) = pci.port else {
+    if pci.port.is_none() {
         h.ecam.enable(f, memory, master);
         let expected = (u32::from(memory) << 1) | (u32::from(master) << 2);
         let confirmed = h.ecam.read32(f, pcie::COMMAND) & 6 == expected;
@@ -389,37 +392,8 @@ fn pci_enable(i: u32, memory: bool, master: bool) -> bool {
             h.ecam.enable(f, false, false);
         }
         return confirmed;
-    };
-    let command = |bdf| h.ecam.read32(bdf, pcie::COMMAND) & 7;
-    if !memory {
-        h.ecam.enable(f, false, false);
-        h.ecam.enable(port, false, false);
-        return command(f) == 0 && command(port) == 0;
     }
-    let Some(caps) = h.ecam.port(port) else {
-        return false;
-    };
-    let buses = h.ecam.read32(port, pci::bridge::BUS_NUMBERS);
-    if !master
-        || h.ecam.read32(port, caps.acs) >> 16 != pci::bridge::ACS_REQUIRED
-        || buses & 0xffff != (u32::from(port.bus) | (u32::from(f.bus) << 8))
-        || h.ecam.read32(f, 0) != pci.ids
-        || !h.ecam.single(f)
-        || command(f) != 0
-        || command(port) != 0
-    {
-        return false;
-    }
-    h.ecam.enable(port, true, true);
-    if command(port) == 6 {
-        h.ecam.enable(f, true, true);
-        if command(f) == 6 {
-            return true;
-        }
-        h.ecam.enable(f, false, false);
-    }
-    h.ecam.enable(port, false, false);
-    false
+    HOST_LOCKS[pci.host as usize].lock().enable(&h, pci, memory, master)
 }
 
 /// Окна моста (`PCI_HOST_INFO`): что — `pci::WINDOW32`, `WINDOW64` или `BUSES`.
@@ -474,7 +448,7 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
     let messages = host.ecam.interrupts(f).ok_or(Error::InvalidArgs)?;
     // До замера: функция не декодирует, не ведёт DMA и не шлёт MSI по чужому адресу.
     if port.is_some() {
-        if sriov_span(&host.ecam, f).is_some() || !host.ecam.quiet_endpoint(f) {
+        if !host.ecam.quiet_endpoint(f) {
             return Err(Error::NotSupported);
         }
     } else {
@@ -644,33 +618,57 @@ fn on_free(i: u32, c: &mut Claim) {
     }
 }
 
-/// Номера функции `e` (StreamID, DeviceID) — общие с функцией `other`.
-fn shares_ids(e: &Entry, other: &Entry) -> bool {
-    let (Some(a), Some(b)) = (e.pci, other.pci) else {
-        return false;
+/// Устройства за одним корневым портом рассматриваются как одна
+/// группа. Отсутствие ACS у коммутатора не даёт оснований разделить
+/// владение. Многофункциональный слот на самом корне тоже неделим.
+fn related(a: Pci, b: Pci) -> bool {
+    let common_path = a.host == b.host && match (a.port, b.port) {
+        (Some(p), Some(q)) => p == q,
+        (None, None) => a.rid >> 3 == b.rid >> 3,
+        _ => false,
     };
-    (a.stream.is_some() && a.stream == b.stream) || (a.devid.is_some() && a.devid == b.devid)
+    common_path || (a.stream.is_some() && a.stream == b.stream)
+        || (a.devid.is_some() && a.devid == b.devid)
 }
 
-/// Занять номера функции `i` (`e`) под блокировкой её взятия; занятые другой взятой — `BUSY`.
+fn publish_pci(e: Entry) -> Result<u32, Error> {
+    let pci = e.pci.ok_or(Error::Internal)?;
+    let mut groups = GROUPS.lock();
+    let next = count();
+    if next == MAX { return Err(Error::NoResources); }
+    let mut neighbours = 0u64;
+    for j in 0..next {
+        if let Some(other) = info(j as u32).and_then(|e| e.pci)
+            && related(pci, other)
+        {
+            neighbours |= 1u64 << j;
+        }
+    }
+    groups.insert(next, neighbours, || {
+        publish(e).map(|_| ()).ok_or(Error::NoResources)
+    })?;
+    Ok(next as u32)
+}
+
+/// Маршрут и маска группы в номерах DEVICE_INFO. При регистрации
+/// следующих функций маска может расшириться только у свободной группы.
+pub fn route(i: u32) -> Result<[u64; 4], Error> {
+    let pci = info(i).ok_or(Error::NotFound)?.pci.ok_or(Error::NotSupported)?;
+    let depth = HOST_LOCKS[pci.host as usize].lock().depth((pci.rid >> 8) as u8);
+    let members = GROUPS.lock().members(i as usize).ok_or(Error::BadState)?;
+    Ok([u64::from(pci.rid), pci.port.map_or(0, |p| u64::from(p.rid()) + 1),
+        depth as u64, members])
+}
+
 fn take_ids(i: u32, e: &Entry) -> Result<(), Error> {
-    if e.pci.is_none() {
-        return Ok(());
-    }
-    let mut owners = ID_OWNERS.lock();
-    let busy = (0..count() as u32)
-        .filter(|&j| j != i && owners[j as usize])
-        .filter_map(info)
-        .any(|other| shares_ids(e, &other));
-    if busy {
-        return Err(Error::Busy);
-    }
-    owners[i as usize] = true;
-    Ok(())
+    if e.pci.is_none() { return Ok(()); }
+    GROUPS.lock().take(i as usize)
 }
 
 fn drop_ids(i: u32) {
-    ID_OWNERS.lock()[i as usize] = false;
+    if info(i).is_some_and(|e|e.pci.is_some()) {
+        GROUPS.lock().release(i as usize);
+    }
 }
 
 pub fn retain_mmio(i: u32) {
@@ -885,28 +883,6 @@ fn config_write(e: &Entry, off: u64, width: u64, value: u64) -> Result<(), Error
     Ok(())
 }
 
-/// У функции за одиночным портом не допускается SR-IOV (F13).
-fn sriov_span(ecam: &Ecam, f: Bdf) -> Option<(usize, usize)> {
-    const SRIOV: u32 = 0x0010;
-    const LEN: usize = 0x40;
-    let mut at = 0x100usize;
-    for _ in 0..48 {
-        let head = ecam.read32(f, at);
-        if head == 0 || head == u32::MAX {
-            return None;
-        }
-        if head & 0xffff == SRIOV {
-            return Some((at, at + LEN));
-        }
-        let next = (head >> 20) as usize & !3;
-        if next < 0x100 {
-            return None;
-        }
-        at = next;
-    }
-    None
-}
-
 /// Привязка SPI или одного события PCI. Цель удерживает ссылку.
 pub fn irq_bind(i: u32, target: Target, request: IrqRequest) -> Result<Option<Target>, Error> {
     let e = info(i).ok_or(Error::NotFound)?;
@@ -927,10 +903,10 @@ pub fn irq_bind(i: u32, target: Target, request: IrqRequest) -> Result<Option<Ta
     Ok(c.target.replace(target))
 }
 
-pub fn irq_vector_info(i: u32, event: u16) -> Result<[u64; 4], Error> {
+pub fn irq_vector_info(i: u32, event: u16, count: bool) -> Result<[u64; 4], Error> {
     let e = info(i).ok_or(Error::NotFound)?;
     let c = CLAIMS[i as usize].lock();
-    messages::info(i, &e, &c, event)
+    messages::info(i, &e, &c, event, count)
 }
 
 /// Устройство обслужено: линия SPI снова может сработать. У MSI (LPI) активного состояния

@@ -225,7 +225,7 @@ pub mod sys {
     /// `INVALID_ARGS`), x3 — допуск, нс (объединение срабатываний).
     pub const TIMER_SET: u64 = 48;
     /// Устройство из HwGraph (12.7): x0 — `Devices` (INSPECT), x1 — номер, x2 — что
-    /// (0 — описание, `device::INFO_FLAGS` — признаки). Описание: x1 ← вид (`device::*`), x2 —
+    /// (0 — описание, `device::INFO_FLAGS` — признаки, `device::INFO_PCI_ROUTE` — маршрут). Описание: x1 ← вид (`device::*`), x2 —
     /// база регистров, x3 — размер, x4 — INTID (младшие 32 бита; у `device::PCI` в старших —
     /// производитель и устройство: `vendor | device << 16`). Признаки: x1 ← `device::DMA_*`.
     /// Нет такого — `NOT_FOUND`.
@@ -355,6 +355,8 @@ pub mod sys {
     /// При `features::PCI_ROOT_PORTS` допустима одиночная функция 00.0
     /// непосредственно за корневым портом с ACS и доступным доменом SMMU.
     /// Для неё резервируются окна пересылки целиком и локальные BAR порта.
+    /// При `features::PCI_TREE` допустимы вложенные коммутаторы и
+    /// многофункциональные слоты, одно взятие на группу изоляции.
     pub const PCI_ATTACH: u64 = 69;
     /// Область регистров устройства: x0 — `Mmio` (INSPECT), x1 — номер области. x1 ← база
     /// (физический адрес), x2 ← размер (0 — области нет).
@@ -523,6 +525,8 @@ pub mod sys {
     /// Ответ x1 — размер таблицы MSI-X (0 для обычного MSI), x2 —
     /// назначенное ЦП-ядро + 1, x3 — принявшее последнее прерывание
     /// после привязки + 1 (0 — ещё нет), x4 — irq::MSI, MSIX или 0.
+    /// При x2 = irq::INFO_COUNT в x4 возвращается число доставок
+    /// этого вектора с момента назначения, включая прежних получателей.
     pub const IRQ_VECTOR_INFO: u64 = 103;
 }
 
@@ -652,6 +656,10 @@ pub mod device {
     pub const REGIONS: u64 = 6;
     /// `DEVICE_INFO`, x2: признаки устройства.
     pub const INFO_FLAGS: u64 = 1;
+    /// DEVICE_INFO, x2. x1 — RID, x2 — RID корневого порта + 1 (0 для
+    /// самой корневой шины), x3 — число мостов, x4 — биты устройств
+    /// группы изоляции. Одновременно доступно одно взятие на группу.
+    pub const INFO_PCI_ROUTE: u64 = 2;
     /// Признак: DMA устройства когерентен с кэшами ЦП (`dma-coherent` в DT; у функции PCIe —
     /// у её моста). Без него DMA устройству не разрешается (ADR 041).
     pub const DMA_COHERENT: u64 = 1;
@@ -661,6 +669,8 @@ pub mod device {
 pub mod irq {
     /// Флаг IRQ_VECTOR_BIND. Целью служит порт.
     pub const PORT: u64 = 1;
+    /// x2 для IRQ_VECTOR_INFO, если поддержана IRQ_DELIVERIES.
+    pub const INFO_COUNT: u64 = 1;
     /// Режимы IRQ_VECTOR_INFO.
     pub const MSI: u64 = 1;
     pub const MSIX: u64 = 2;
@@ -1191,6 +1201,10 @@ pub mod features {
     pub const PCI_ROOT_PORTS: u64 = 1 << 44;
     /// Независимые привязки векторов MSI-X и выбор коллекции ITS.
     pub const IRQ_VECTORS: u64 = 1 << 45;
+    /// Коммутаторы PCI Express, группы функций и INFO_PCI_ROUTE.
+    pub const PCI_TREE: u64 = 1 << 46;
+    /// Число доставок отдельного вектора в IRQ_VECTOR_INFO.
+    pub const IRQ_DELIVERIES: u64 = 1 << 47;
 }
 
 /// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;

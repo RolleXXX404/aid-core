@@ -56,6 +56,51 @@ fn reset(m: u64) -> bool {
         && matches!(syscall(sys::MMIO_READ, [m, 0, 4, 0]), [0, v, _, _] if v & CTRL_RST == 0)
 }
 
+/// Повтор сообщения по таймеру EITR может пересечься со сменой
+/// получателя даже после сброса MAC. Счётчик идёт по самому вектору.
+/// Прерывание с другого ЦП-ядра никогда не считается допустимым.
+fn deliveries(h: u64, event: u64, cpu: u64) -> Option<u64> {
+    let v = ipc_raw(
+        sys::IRQ_VECTOR_INFO,
+        h,
+        [event, irq::INFO_COUNT, 0, 0, 0, 0, 0],
+    );
+    (v.status == 0 && v.w[0] == 5 && v.w[1] == cpu && (v.w[2] == 0 || v.w[2] == cpu))
+        .then_some(v.w[3])
+}
+
+struct Signal {
+    event: u64,
+    cpu: u64,
+    cause: u64,
+    target: (u64, u64),
+    bits: u64,
+}
+
+impl Signal {
+    /// Биты уведомления объединяются. Одно уже накопленное значение
+    /// может предшествовать снимку. Требуем и точную маску, и новую
+    /// доставку после снимка в подтверждённую коллекцию.
+    fn trigger(&self, m: u64, h: u64) -> bool {
+        let Some(before) = deliveries(h, self.event, self.cpu) else {
+            return false;
+        };
+        if !ok(mmio_put(m, ICS, 4, self.cause)) {
+            return false;
+        }
+        for _ in 0..2 {
+            if wait_bits(self.target.0, self.target.1, self.bits) != self.bits {
+                return false;
+            }
+            if deliveries(h, self.event, self.cpu).is_some_and(|count| count > before) {
+                return vector(h, self.event, self.cpu, self.cpu)
+                    && ok(mmio_put(m, ICR, 4, self.cause));
+            }
+        }
+        false
+    }
+}
+
 fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64) {
     let set = |off, value| ok(mmio_put(m, off, 4, value));
     let bind = |h, to, bits, event, cpu, flags| {
@@ -75,6 +120,10 @@ fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64) {
             && failed_with(
                 syscall(sys::IRQ_VECTOR_INFO, [h, 5, 0, 0]),
                 Error::OutOfRange,
+            )
+            && failed_with(
+                syscall(sys::IRQ_VECTOR_INFO, [h, 0, 2, 0]),
+                Error::InvalidArgs,
             )
             && vector(h, 0, 0, 0),
     );
@@ -119,32 +168,44 @@ fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64) {
     // ему. Для каждого нового адресата проверяем точную маску отдельно.
     let (a, ta) = notification();
     let (b, tb) = notification();
+    t.check(
+        "MSI-X: зарегистрированы доставки обоих событий",
+        deliveries(h, 0, 1).is_some_and(|n| n > 0) && deliveries(h, 4, 2).is_some_and(|n| n > 0),
+    );
     let switched = rx
         && tx
         && reset(m)
         && [a, ta, b, tb].iter().all(|&x| x != 0)
         && ok(syscall(sys::IRQ_BIND, [h, a, 2, 0]))
-        && vector(h, 0, 1, 0)
+        && deliveries(h, 0, 1).is_some_and(|n| n > 0)
         && vector(h, 4, 2, 2)
         && ok(bind(h, b, 4, 4, ANY_CORE, 0))
-        && vector(h, 4, 2, 0)
+        && deliveries(h, 4, 2).is_some_and(|n| n > 0)
         && set(IVAR, 0x0c08)
         && set(IMS, RX | TX);
     t.check("MSI-X: смена целей сохраняет оба маршрута", switched);
-    let next_rx = switched
-        && set(ICS, RX)
-        && wait_bits(a, ta, 2) == 2
-        && vector(h, 0, 1, 1)
-        && vector(h, 4, 2, 0)
-        && set(ICR, RX);
-    t.check("MSI-X: повторное событие 0 у нового получателя", next_rx);
-    let next_tx = switched
-        && set(ICS, TX)
-        && wait_bits(b, tb, 4) == 4
-        && vector(h, 4, 2, 2)
-        && ok(call1(sys::IRQ_ACK, h))
-        && set(ICR, TX);
-    t.check("MSI-X: повторное событие 4 у нового получателя", next_tx);
+    let next_rx = Signal {
+        event: 0,
+        cpu: 1,
+        cause: RX,
+        target: (a, ta),
+        bits: 2,
+    };
+    let next_tx = Signal {
+        event: 4,
+        cpu: 2,
+        cause: TX,
+        target: (b, tb),
+        bits: 4,
+    };
+    t.check(
+        "MSI-X: повторное событие 0 у нового получателя",
+        switched && next_rx.trigger(m, h),
+    );
+    t.check(
+        "MSI-X: повторное событие 4 у нового получателя",
+        switched && next_tx.trigger(m, h) && ok(call1(sys::IRQ_ACK, h)),
+    );
     t.check("MSI-X: MAC остановлен перед возвратом устройства", reset(m));
     for cap in [ta, tb, a, b].into_iter().filter(|&x| x != 0) {
         close(cap);

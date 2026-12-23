@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! pcid — сервис шины PCI (раздел 12.6, ADR 035, 071, 075, 076).
+//! pcid — сервис шины PCI (раздел 12.6, ADR 035, 071, 075, 076, 079).
 //!
 //! От супервизора получает capability моста PCIe (`Mmio` устройства `PCI_HOST`: его
 //! конфигурация через ECAM), канал для отчёта и журнал. Обходит корневую и вторичные шины, назначает
@@ -16,6 +16,8 @@
 //! функция регистрируется заново и ложится туда же, куда легла бы без отказа.
 #![no_std]
 #![no_main]
+
+mod tree;
 
 use core::panic::PanicInfo;
 
@@ -143,6 +145,7 @@ fn assign(
 #[derive(Clone, Copy)]
 enum Slot {
     Empty,
+    Reserved,
     Root(u32),
     Port { numbers: u32, wide: bool },
     Child { bus: u8, ids: u32, wide: bool },
@@ -191,6 +194,7 @@ impl Scan {
                             wide: port.wide,
                         };
                     } else {
+                        slots[slot] = Slot::Reserved;
                         write(
                             self.log,
                             "pcid: порт без подтверждённой изоляции ACS пропущен",
@@ -330,9 +334,12 @@ impl Scan {
         }
     }
 
-    fn run(&mut self, ports: bool) -> Option<()> {
+    fn run(&mut self, ports: bool, tree: bool) -> Option<()> {
         let mut slots = [Slot::Empty; 256];
         let used = self.collect(&mut slots, ports)?;
+        if ports && tree {
+            return tree::scan(self, &slots);
+        }
         self.prepare(&mut slots, used)?;
         for (i, slot) in slots.iter().enumerate() {
             if let Slot::Root(ids) = *slot {
@@ -400,7 +407,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         found: 0,
         fault: ok(r) && &cmd[..r[1] as usize] == b"attach-fault",
     };
-    if scan.run(features & features::PCI_ROOT_PORTS != 0).is_none() {
+    if scan.run(features & features::PCI_ROOT_PORTS != 0, features & features::PCI_TREE != 0).is_none() {
         exit(94);
     }
     let Scan {

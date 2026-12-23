@@ -227,6 +227,102 @@ fn requires_native_port_and_acs_and_bounded_capability_lists() {
     }
 }
 
+fn cfg_word(cfg: &[u8], at: usize) -> Option<u32> {
+    assert!(at <= 0xffc && at.is_multiple_of(4));
+    Some(u32::from_le_bytes(cfg.get(at..at + 4)?.try_into().ok()?))
+}
+
+#[test]
+fn rejects_ari_forwarding_before_numbering_the_bus() {
+    for role in [4u32, 6] {
+        let mut cfg = port_config();
+        cfg[0x54..0x58].copy_from_slice(&((role << 20) | 0x0002_4810).to_le_bytes());
+        assert!(Port::inspect(|at| cfg_word(&cfg, at)).is_some());
+        cfg[0x7c] = 0x20;
+        assert!(Port::inspect(|at| cfg_word(&cfg, at)).is_none());
+        cfg[0x34] = 0xf0;
+        cfg[0xf0..0xf4].copy_from_slice(&((role << 20) | 0x0002_0010).to_le_bytes());
+        assert!(Port::inspect(|at| cfg_word(&cfg, at)).is_none());
+    }
+}
+
+#[test]
+fn legacy_config_end_differs_from_an_incomplete_pcie_list() {
+    let run = |cfg: &[u8]| conventional_rids(|at| cfg_word(cfg, at));
+    let mut cfg = port_config();
+    assert!(run(&cfg));
+    assert!(!run(&cfg[..0x14b]));
+    for next in [0x102, 0x80, 0x100, 0x14c] {
+        cfg[0x100..0x104].copy_from_slice(&((next << 20) | 0x0002_0001u32).to_le_bytes());
+        assert!(!run(&cfg));
+    }
+    let mut cfg = port_config();
+    for head in [0u32, u32::MAX, 0x0001_000e, 0x0001_0010, 0x0000_0001] {
+        cfg[0x148..0x14c].copy_from_slice(&head.to_le_bytes());
+        assert!(!run(&cfg));
+    }
+    cfg[0x100..0x104].fill(0);
+    assert!(run(&cfg));
+    cfg[0x100..0x104].fill(0xff);
+    assert!(!run(&cfg));
+    cfg[0x34] = 0x48;
+    assert!(run(&cfg));
+    cfg[0x41] = 0x48;
+    assert!(!run(&cfg));
+    cfg[6] = 0;
+    assert!(run(&cfg));
+}
+
+#[test]
+fn fuzz_rid_list() {
+    let valid = port_config();
+    let mut vf = valid.clone();
+    vf[0x148] = 0x10;
+    let mut partial = valid.clone();
+    partial[0x102] = 0x90;
+    let mut legacy = valid.clone();
+    legacy[0x100..0x104].fill(0xff);
+    legacy[0x34] = 0x48;
+    aid_mutfuzz::run(
+        "pci-rids",
+        &[valid, vf, partial, legacy],
+        2500,
+        aid_mutfuzz::as_is,
+        |data| {
+            if !conventional_rids(|at| cfg_word(data, at)) {
+                return;
+            }
+            let first = cfg_word(data, 0x100).unwrap();
+            if first == 0 {
+                return;
+            }
+            let legacy = first == u32::MAX;
+            if legacy && cfg_word(data, 4).unwrap() & (1 << 20) == 0 {
+                return;
+            }
+            let mut at = if legacy {
+                (cfg_word(data, 0x34).unwrap() & 255) as usize
+            } else {
+                0x100
+            };
+            let mut seen = [false; 1024];
+            while at != 0 {
+                assert!(!seen[at / 4]);
+                seen[at / 4] = true;
+                let cap = cfg_word(data, at).unwrap();
+                if legacy {
+                    assert!((0x40..=0xfc).contains(&at) && cap & 255 != 0x10);
+                    at = (cap >> 8 & 255) as usize;
+                } else {
+                    assert!(at >= 256 && cap >> 16 & 15 != 0);
+                    assert!(![14, 16, 65535].contains(&(cap & 65535)));
+                    at = (cap >> 20) as usize;
+                }
+            }
+        },
+    );
+}
+
 fn overlapping_acs() -> std::vec::Vec<u8> {
     // Указатель из заголовка по 0x14c ведёт назад на ACS. Без проверки
     // установка ACS переписала бы уже прочитанный заголовок.
@@ -451,4 +547,75 @@ fn allocation_preserves_window_edges_and_checked_rounding() {
             }
         }
     }
+}
+
+/// Индекс и роль порта не дают разрешения на ACS там, где устройства
+/// его не реализуют. Соседи переключаются как единая группа.
+#[test]
+fn switches_without_acs_use_only_window_registers() {
+    use crate::pci::topology::Kind;
+    for (role, kind) in [(5u32, Kind::Upstream), (6, Kind::Downstream)] {
+        let mut cfg = port_config();
+        cfg[0x54..0x58].copy_from_slice(&((role << 20) | 0x0002_4810).to_le_bytes());
+        cfg[0x100..0x104].copy_from_slice(&0x0002_0001u32.to_le_bytes());
+        let read = |at: usize| Some(u32::from_le_bytes(cfg.get(at..at + 4)?.try_into().ok()?));
+        let p = Port::inspect(read).unwrap();
+        assert_eq!(p.kind, kind);
+        assert!(p.acs.is_none() && RootPort::inspect(read).is_none());
+        let regs = Cell::new([0u32; 4]);
+        let offsets = [MEMORY, PREFETCH, PREFETCH_BASE_HI, PREFETCH_LIMIT_HI];
+        let index = |r| {
+            offsets
+                .iter()
+                .position(|v| *v == r)
+                .expect("access outside forwarding windows")
+        };
+        let desired = p.desired([0x1000_1000, 0x0001_fff1, 0, 0]);
+        assert!(p.apply(
+            |off| if off == 4 { 0 } else { regs.get()[index(off)] },
+            |off, word| {
+                let mut v = regs.get();
+                v[index(off)] = word;
+                regs.set(v);
+            },
+            desired,
+        ));
+    }
+}
+
+#[test]
+fn parent_reserves_the_whole_subtree_including_child_port_bars() {
+    let root = port(L + 8 * M - 4096);
+    let internal = port(L + 4 * M);
+    let leaf = one(L + M, 4096, 0);
+    let lower = Forward::checked(host(), &leaf, &internal, true).unwrap();
+    let top = Forward::extend(host(), None, lower.resources, &root, true).unwrap();
+    assert_eq!(top.registers[0], 0x1040_1010);
+    // В просвете нет ни BAR, ни дочернего окна, но он уже принадлежит ветви.
+    let gap = Resources::bars(&one(L + 2 * M, 4096, 0), host()).unwrap();
+    assert!(top.resources.overlaps(&gap));
+    let sibling = Resources::child(&one(L + 6 * M, 4096, 0), host()).unwrap();
+    let joined = Forward::extend(host(), Some(&top), sibling, &root, true).unwrap();
+    assert_eq!(joined.registers[0], 0x1060_1010);
+    assert_eq!(
+        Forward::extend(host(), Some(&top), sibling, &port(L + 7 * M), true),
+        Err(Error::BadState)
+    );
+    let high = Resources::child(&one(H, 8 << 30, 12), host()).unwrap();
+    assert_eq!(
+        Forward::extend(host(), Some(&top), high, &root, false),
+        Err(Error::OutOfRange)
+    );
+    let over = Forward::extend(host(), Some(&top), high, &root, true).unwrap();
+    assert_eq!(over.registers[0], top.registers[0]);
+    assert_eq!(over.registers[2..], [0x80, 0x81]);
+}
+
+#[test]
+fn multi_function_slot_is_distinct_from_single_endpoint() {
+    assert!(endpoint(0x10d3_8086, 1 << 23, 0x0200_0000));
+    assert!(!single_endpoint(0x10d3_8086, 1 << 23, 0x0200_0000));
+    assert!(!endpoint(0x10d3_8086, 1 << 23, 0x0300_0000));
+    assert!(!endpoint(0x10d3_8086, 1 << 23, 0x0604_0000));
+    assert!(!endpoint(0x10d3_8086, 0x0081_0000, 0x0200_0000));
 }

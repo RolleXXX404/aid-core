@@ -4,6 +4,7 @@
 
 pub mod bridge;
 pub mod msi;
+pub mod topology;
 
 /// Окна памяти моста и диапазон шин для PCI_HOST_INFO.
 pub const WINDOW32: u64 = 0;

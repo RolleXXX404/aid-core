@@ -704,6 +704,56 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    Case {
+        name: "pci-switch",
+        cpu: "max",
+        smp: 4,
+        smmu: true,
+        pci_port: Some(PciPort::Switch),
+        debug_only: true,
+        append: "aid.pci_tree_test=1 aid.pci_test=msix",
+        expect: &[
+            ("@pci-rollback","levels","5"), ("@pci-groups","branches","2"),
+            ("@pci-groups","depth","5"), ("@pci-root","functions","5"),
+            ("@pci-child","rid","1280"), ("@pci-child","rid","1536"),
+            ("@pci-child","rid","1792"), ("@pci-child","rid","2048"),
+            ("@pci-child","rid","2049"), ("@msix","events","2"),
+            DMA_TESTED, G16K, INIT_OK, CAPS_CLEAN, PORTS_CLEAN, DMA_CLEAN,
+            DMA_HELD_CLEAN, DEVICES_CLEAN, MEMOBJS_CLEAN, PAGES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "pci-switch-smmu-off",
+        smp: 2,
+        smmu: true,
+        pci_port: Some(PciPort::Switch),
+        append: "aid.smmu=off aid.pci_tree_test=off",
+        expect: &[
+            ("@pci-tree","isolated","1"), ("@pci-root","functions","0"),
+            G4K, INIT_OK, CAPS_CLEAN, PORTS_CLEAN, DMA_CLEAN,
+            DMA_HELD_CLEAN, DEVICES_CLEAN, MEMOBJS_CLEAN, PAGES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "uefi-pci-switch",
+        cpu: "max",
+        smp: 2,
+        smmu: true,
+        uefi: true,
+        acpi: true,
+        pci_port: Some(PciPort::Switch),
+        append: "aid.pci_tree_test=firmware aid.pci_test=msix",
+        expect: &[
+            ("@pci-groups","branches","2"), ("@pci-groups","depth","5"),
+            ("@pci-root","functions","6"), ("@pci-child","rid","1280"),
+            ("@pci-child","rid","2049"), ("@msix","events","2"),
+            DMA_TESTED, G16K, INIT_OK, CAPS_CLEAN, PORTS_CLEAN, DMA_CLEAN,
+            DMA_HELD_CLEAN, DEVICES_CLEAN, MEMOBJS_CLEAN, PAGES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     // События 0 и 4 e1000e через одну ITT на два разных ЦП-ядра.
     Case {
         name: "pci-msix",

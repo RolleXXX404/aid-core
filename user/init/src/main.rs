@@ -8795,6 +8795,7 @@ fn pci_root_test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pkg:
         return;
     };
     pci_bridge::after(t, log, keep, n);
+    pci_bridge::group_test(t, log, devs, &funcs[..n]);
     let offset = |rid: u32| (u64::from(rid) - (bus0 << 8)) << 12;
     let listed = funcs[..n].iter().all(|&(i, rid, ids)| {
         let w = ipc_raw(sys::DEVICE_INFO, devs, [u64::from(i), 0, 0, 0, 0, 0, 0]);
@@ -11916,6 +11917,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::PCI_BAR64 != 0
             && feats & features::PCI_ROOT_PORTS != 0
             && feats & features::IRQ_VECTORS != 0
+            && feats & features::PCI_TREE != 0
+            && feats & features::IRQ_DELIVERIES != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0

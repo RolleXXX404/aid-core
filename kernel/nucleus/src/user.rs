@@ -416,6 +416,8 @@ pub fn features() -> u64 {
         | features::PCI_BAR64
         | features::PCI_ROOT_PORTS
         | features::IRQ_VECTORS
+        | features::PCI_TREE
+        | features::IRQ_DELIVERIES
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -913,6 +915,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             let i = u32::try_from(a[1]).map_err(|_| Error::NotFound)?;
             match a[2] {
                 0 => {}
+                aid_abi::device::INFO_PCI_ROUTE => return crate::dev::route(i),
                 aid_abi::device::INFO_FLAGS => {
                     let f = crate::dev::flags(i).ok_or(Error::NotFound)?;
                     return Ok([f, 0, 0, 0]);
@@ -953,7 +956,12 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::IRQ_VECTOR_INFO => {
             let irq = lookup(pid, a[0], ObjKind::Interrupt, Rights::INSPECT)?;
             let event = u16::try_from(a[1]).map_err(|_| Error::OutOfRange)?;
-            crate::dev::irq_vector_info(irq.obj.id, event)
+            let count=match a[2] {
+                0=>false,
+                aid_abi::irq::INFO_COUNT=>true,
+                _=>return Err(Error::InvalidArgs),
+            };
+            crate::dev::irq_vector_info(irq.obj.id, event, count)
         }
         sys::IRQ_ACK => lookup(pid, a[0], ObjKind::Interrupt, Rights::MANAGE)
             .and_then(|c| crate::dev::irq_ack(c.obj.id))

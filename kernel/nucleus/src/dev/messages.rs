@@ -220,7 +220,13 @@ pub(super) fn bind(
     bound
 }
 
-pub(super) fn info(i: u32, e: &Entry, c: &Claim, event: u16) -> Result<[u64; 4], Error> {
+pub(super) fn info(
+    i: u32,
+    e: &Entry,
+    c: &Claim,
+    event: u16,
+    deliveries: bool,
+) -> Result<[u64; 4], Error> {
     let caps = e.pci.ok_or(Error::NotSupported)?.messages;
     let count = caps.msix.map_or(0, |x| x.count);
     if count == 0 && caps.msi.is_none() {
@@ -233,10 +239,12 @@ pub(super) fn info(i: u32, e: &Entry, c: &Claim, event: u16) -> Result<[u64; 4],
     if let Some(g) = &c.msi
         && let Some(v) = g.vectors.get(event)
     {
-        let last = irq::lpi_cpu(v.lpi, i).ok_or(Error::BadState)?;
+        let (last, fired) = irq::lpi_stats(v.lpi, i).ok_or(Error::BadState)?;
         result[1] = v.cpu as u64 + 1;
         result[2] = last as u64;
-        result[3] = if g.table.is_some() {
+        result[3] = if deliveries {
+            fired
+        } else if g.table.is_some() {
             aid_abi::irq::MSIX
         } else {
             aid_abi::irq::MSI

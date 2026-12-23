@@ -58,6 +58,7 @@ pub enum PciPort {
     HighBus,
     NoAcs,
     Nvme,
+    Switch,
     Msix,
     Usb,
     UsbMsix,
@@ -623,7 +624,7 @@ impl Machine {
         if self.pci_port == Some(PciPort::EmptyFirst) {
             args.extend(["-device", "pcie-root-port,id=rp1,chassis=2,addr=7.0"].map(String::from));
         }
-        if downstream {
+        if downstream && self.pci_port != Some(PciPort::Switch) {
             let port = if matches!(self.pci_port, Some(PciPort::HighBus | PciPort::EmptyFirst)) {
                 "rp1"
             } else {
@@ -631,6 +632,25 @@ impl Machine {
             };
             args.push("-device".into());
             args.push(format!("edu,bus={port},addr=0.0"));
+        }
+        if self.pci_port == Some(PciPort::Switch) {
+            // Два коммутатора без ACS за одним изолированным корневым
+            // портом и независимый многофункциональный слот за вторым.
+            args.extend([
+                "-device","x3130-upstream,id=up1,bus=rp0,addr=0.0",
+                "-device","xio3130-downstream,id=ds1,bus=up1,addr=1.0,chassis=2,slot=1,hotplug=off",
+                "-device","xio3130-downstream,id=ds2,bus=up1,addr=2.0,chassis=3,slot=2,hotplug=off",
+                "-device","x3130-upstream,id=up2,bus=ds1,addr=0.0",
+                "-device","xio3130-downstream,id=ds3,bus=up2,addr=1.0,chassis=4,slot=3,hotplug=off",
+                "-device","xio3130-downstream,id=ds4,bus=up2,addr=2.0,chassis=5,slot=4,hotplug=off",
+                "-device","edu,bus=ds3,addr=0.0",
+                "-device","pci-testdev,bus=ds4,addr=0.0,membar=8G",
+                "-device","pci-testdev,bus=ds2,addr=0.0",
+                "-device","pcie-root-port,id=rp1,chassis=6,addr=7.0",
+                "-device","pci-testdev,bus=rp1,addr=0.0,multifunction=on",
+                "-netdev","hubport,id=isolated,hubid=7",
+                "-device","e1000e,bus=rp1,addr=0.1,netdev=isolated,romfile=",
+            ].map(String::from));
         }
         if self.pci_port == Some(PciPort::Msix) {
             // Отдельный концентратор без доступа к сети хоста.
@@ -1203,7 +1223,7 @@ mod tests {
     #[test]
     fn downstream_cases_do_not_leave_a_second_edu_on_the_root_bus() {
         for port in [PciPort::Edu, PciPort::EduAndBars, PciPort::EmptyFirst,
-            PciPort::HighBus, PciPort::NoAcs, PciPort::Nvme, PciPort::Msix, PciPort::Usb, PciPort::UsbMsix] {
+            PciPort::HighBus, PciPort::NoAcs, PciPort::Nvme, PciPort::Msix, PciPort::Usb, PciPort::UsbMsix, PciPort::Switch] {
             let args = Machine {
                 smmu: true,
                 pci_port: Some(port),
@@ -1214,6 +1234,7 @@ mod tests {
             assert_eq!(edu.len(), 1);
             let expected = match port {
                 PciPort::Usb | PciPort::UsbMsix | PciPort::Nvme | PciPort::Msix => "edu",
+                PciPort::Switch => "edu,bus=ds3,addr=0.0",
                 PciPort::HighBus | PciPort::EmptyFirst => "edu,bus=rp1,addr=0.0",
                 _ => "edu,bus=rp0,addr=0.0",
             };
@@ -1221,12 +1242,14 @@ mod tests {
             let command = args.join(" ");
             assert_eq!(command.contains("disable-acs=on"), port == PciPort::NoAcs);
             assert_eq!(command.contains("bus_nr=192"), port == PciPort::HighBus);
-            assert_eq!(command.contains("pci-testdev,bus=rp1"), port == PciPort::EduAndBars);
+            assert_eq!(command.contains("pci-testdev,bus=rp1"), matches!(port,PciPort::EduAndBars|PciPort::Switch));
             assert_eq!(command.contains("nvme,bus=rp0,addr=0.0,serial="), port == PciPort::Nvme);
             assert_eq!(command.contains("intrs=1,bus=rp0"), matches!(port, PciPort::Usb | PciPort::UsbMsix));
             assert_eq!(command.contains("msi=off,msix=on"), port == PciPort::UsbMsix);
             assert_eq!(command.contains("e1000e,bus=rp0"), port == PciPort::Msix);
-            assert_eq!(command.contains("hubport,id=isolated"), port == PciPort::Msix);
+            assert_eq!(command.contains("hubport,id=isolated"), matches!(port,PciPort::Msix|PciPort::Switch));
+            assert_eq!(command.contains("e1000e,bus=rp1,addr=0.1"),port==PciPort::Switch);
+            assert_eq!(command.matches("x3130-upstream,").count(),if port==PciPort::Switch {2}else{0});
         }
     }
 

@@ -56,7 +56,7 @@ On a Linux AArch64 host with access to `/dev/kvm`, use `cargo aidctl console --k
 | [Keyboard input](user/kbd/) | [Terminal sessions](user/term/src/session.rs), [shell](user/shell/) and [monitor](user/mon/) |
 | [File service](user/fs/) | [Block service](user/block/), [virtio-blk](user/vblk/) and [demand paging](docs/adr/068-pager.md) |
 
-The [design reference](AID-Kernel-Design.md) tracks the milestones. **M3** is the current focus. The file service supports a writable RAM filesystem and read-only FAT32. In QEMU, [PCIe root ports](docs/adr/076-pci-ports.md) support a single function behind each port with ACS and SMMUv3. PCIe switches, device supervision and persistent writes are still in progress.
+The [design reference](AID-Kernel-Design.md) tracks the milestones. **M3** is the current focus. The file service supports a writable RAM filesystem and read-only FAT32. In QEMU, [PCIe switches and multifunction devices](docs/adr/079-pci-topology.md) work behind root ports with ACS and SMMUv3. Each isolation group allows one active claim. Device supervision and persistent writes are in progress.
 
 ### On hardware
 

@@ -365,11 +365,11 @@ pub fn lpi_bind(lpi: u32, target: crate::port::Target, owner: u32) -> Result<Opt
     Ok(None)
 }
 
-pub fn lpi_cpu(lpi: u32, owner: u32) -> Option<usize> {
+pub fn lpi_stats(lpi: u32, owner: u32) -> Option<(usize, u64)> {
     let i = lpi.checked_sub(LPI_BASE)? as usize;
     let table = LPIS.lock();
     let u = table.get(i)?.as_ref()?;
-    (u.owner == owner).then_some(u.last_cpu)
+    (u.owner == owner).then_some((u.last_cpu, u.fired))
 }
 
 pub fn lpi_unbind(lpi: u32, owner: u32) -> Option<crate::port::Target> {

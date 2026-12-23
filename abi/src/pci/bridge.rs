@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Корневой порт PCIe с одной конечной функцией. Номера шин и адреса
+//! Корневые порты и коммутаторы PCIe. Номера шин и адреса
 //! выбирает pcid. Для проверки границ ядро заново читает ECAM (ADR 076).
 #![forbid(unsafe_code)]
 
+use super::topology::Kind;
 use super::{BARS, Bar, Probe, Window, Windows};
 use crate::Error;
 
@@ -27,6 +28,28 @@ pub struct RootPort {
 }
 
 impl RootPort {
+    pub fn inspect(read: impl FnMut(usize) -> Option<u32>) -> Option<Self> {
+        let port = Port::inspect(read)?;
+        if port.kind != Kind::Root {
+            return None;
+        }
+        Some(Self {
+            acs: port.acs?,
+            wide: port.wide,
+        })
+    }
+}
+
+/// Описание порта, сверенное с типом PCI Express. На корневом порту
+/// полный ACS обязателен. За коммутатором учёт ведётся на всю ветвь.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Port {
+    pub kind: Kind,
+    pub acs: Option<usize>,
+    pub wide: bool,
+}
+
+impl Port {
     /// Обе цепочки capability задаёт устройство. Адреса проверяются до
     /// каждого чтения. Повреждённая или зацикленная цепочка не даёт порт.
     pub fn inspect(mut read: impl FnMut(usize) -> Option<u32>) -> Option<Self> {
@@ -39,7 +62,7 @@ impl RootPort {
             return None;
         }
         let mut at = (read(0x34)? & 0xff) as usize;
-        let mut root = false;
+        let mut kind = None;
         for _ in 0..48 {
             if at == 0 {
                 break;
@@ -49,8 +72,22 @@ impl RootPort {
             }
             let cap = read(at)?;
             match cap & 0xff {
-                // Express Capabilities Register, Device/Port Type = Root Port.
-                0x10 if !root && (cap >> 20) & 15 == 4 && (cap >> 16) & 15 != 0 => root = true,
+                0x10 if kind.is_none() && (cap >> 16) & 15 != 0 => {
+                    kind = Some(match (cap >> 20) & 15 {
+                        4 => Kind::Root,
+                        5 => Kind::Upstream,
+                        6 => Kind::Downstream,
+                        _ => return None,
+                    });
+                    // ARI Forwarding Enable меняет толкование Device/Function.
+                    // Проверяем до обхода дочерней шины.
+                    if kind.is_some_and(Kind::point_to_point)
+                        && cap >> 16 & 15 >= 2
+                        && (at + 0x28 > 0xfc || read(at + 0x28)? & (1 << 5) != 0)
+                    {
+                        return None;
+                    }
+                }
                 0x10 => return None,
                 // До передачи порта прерывания самого моста должны быть выключены.
                 0x05 if cap & (1 << 16) != 0 => return None,
@@ -59,7 +96,8 @@ impl RootPort {
             }
             at = ((cap >> 8) & 0xff) as usize;
         }
-        if !root || at != 0 {
+        let kind = kind?;
+        if at != 0 || (kind != Kind::Root && read(0x0c)? & (1 << 23) != 0) {
             return None;
         }
         let wide = match read(PREFETCH)? & 0x000f_000f {
@@ -83,28 +121,40 @@ impl RootPort {
             free
         };
         let mut acs = None;
+        let mut found = false;
         at = 0x100;
         for _ in 0..48 {
             if !reserve(at) {
                 return None;
             }
             let cap = read(at)?;
+            if cap == 0 && at == 0x100 && kind != Kind::Root {
+                return Some(Self {
+                    kind,
+                    acs: None,
+                    wide,
+                });
+            }
             if cap == 0 || cap == u32::MAX {
                 return None;
             }
             if cap & 0xffff == 0x0d {
-                if acs.is_some() || cap >> 16 & 0xf != 1 || !reserve(at + 4) {
+                if found || cap >> 16 & 0xf != 1 || !reserve(at + 4) {
                     return None;
                 }
+                found = true;
                 let bits = read(at + 4)?;
-                if bits == u32::MAX || bits & ACS_REQUIRED != ACS_REQUIRED {
+                if bits == u32::MAX {
                     return None;
                 }
-                acs = Some(at + 4);
+                acs = (bits & ACS_REQUIRED == ACS_REQUIRED).then_some(at + 4);
             }
             at = (cap >> 20) as usize;
             if at == 0 {
-                return Some(Self { acs: acs?, wide });
+                if kind == Kind::Root && acs.is_none() {
+                    return None;
+                }
+                return Some(Self { kind, acs, wide });
             }
         }
         None
@@ -175,11 +225,68 @@ impl BusMap {
     }
 }
 
+/// Устройства PCI без расширенного пространства конфигурации могут
+/// вернуть все единицы по первому адресу за 256 байтами. Для функции
+/// PCI Express такой ответ не подтверждает отсутствие возможностей.
+fn conventional(read: &mut impl FnMut(usize) -> Option<u32>) -> Option<bool> {
+    if read(4)? & (1 << 20) == 0 {
+        return Some(true);
+    }
+    let mut at = (read(0x34)? & 0xff) as usize;
+    for _ in 0..48 {
+        if at == 0 {
+            return Some(true);
+        }
+        if !(0x40..=0xfc).contains(&at) || !at.is_multiple_of(4) {
+            return None;
+        }
+        let cap = read(at)?;
+        if cap & 0xff == 0x10 {
+            return Some(false);
+        }
+        at = ((cap >> 8) & 0xff) as usize;
+    }
+    Some(at == 0)
+}
+
+/// За портом поддерживаем только обычные номера функций. ARI, SR-IOV
+/// и незавершённая цепочка не дают основания считать свой RID
+/// единственным. Не округляем смещение и не выходим за страницу ECAM.
+pub fn conventional_rids(mut read: impl FnMut(usize) -> Option<u32>) -> bool {
+    let mut at = 0x100usize;
+    for step in 0..48 {
+        if !(0x100..=0xffc).contains(&at) || !at.is_multiple_of(4) {
+            return false;
+        }
+        let Some(head) = read(at) else { return false };
+        if step == 0 && head == u32::MAX {
+            return conventional(&mut read) == Some(true);
+        }
+        if head == 0 {
+            return step == 0;
+        }
+        if matches!(head & 0xffff, 0x000e | 0x0010 | 0xffff) || head >> 16 & 15 == 0 {
+            return false;
+        }
+        at = (head >> 20) as usize;
+        if at == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Только шина непосредственно за Root Port, без ARI, коммутаторов
 /// и многофункциональных устройств с общим путём DMA.
 pub fn single_endpoint(ids: u32, header: u32, class: u32) -> bool {
+    header & (1 << 23) == 0 && endpoint(ids, header, class)
+}
+
+/// Поддержанная функция устройства. Многофункциональный слот
+/// допускается целиком только при подтверждённой функции 0.
+pub fn endpoint(ids: u32, header: u32, class: u32) -> bool {
     !matches!(ids & 0xffff, 0 | 0xffff)
-        && header >> 16 & 0xff == 0
+        && header >> 16 & 0x7f == 0
         && class != u32::MAX
         && !matches!(class >> 24, 0x03 | 0x06)
 }
@@ -335,17 +442,32 @@ impl Forward {
         if port.count != 2 || endpoint.count != BARS {
             return Err(Error::InvalidArgs);
         }
+        Self::extend(host, None, Resources::child(endpoint, host)?, port, wide)
+    }
+
+    /// Объединение ранее принятых дочерних ветвей с новой. Окно
+    /// родителя должно покрывать и локальные BAR дочерних мостов.
+    pub fn extend(
+        host: Windows,
+        old: Option<&Self>,
+        child: Resources,
+        port: &Probe,
+        wide: bool,
+    ) -> Result<Self, Error> {
+        if port.count != 2 {
+            return Err(Error::InvalidArgs);
+        }
         let local = Resources::bars(port, host)?;
-        let bars = Resources::bars(endpoint, host)?;
         let mut resources = Resources::EMPTY;
-        for (i, &span) in bars
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| **s != Span::EMPTY)
-        {
+        if let Some(old) = old {
+            if old.resources.0[2..4] != local.0[..2] {
+                return Err(Error::BadState);
+            }
+            resources.0[..2].copy_from_slice(&old.resources.0[..2]);
+        }
+        for span in child.0.iter().copied().filter(|s| *s != Span::EMPTY) {
             let high = !span.within(host.low);
-            if high && (!wide || !endpoint.prefetch(i)) {
+            if high && (!wide || !span.within(host.high)) {
                 return Err(Error::OutOfRange);
             }
             resources.0[usize::from(high)].cover(span)?;
@@ -374,6 +496,20 @@ impl Forward {
     }
 }
 
+impl Resources {
+    /// И локальный BAR внутреннего порта, и BAR устройства выше 4 ГиБ
+    /// проходят через предвыбираемое окно своего родителя.
+    pub fn child(probe: &Probe, host: Windows) -> Result<Self, Error> {
+        let r = Self::bars(probe, host)?;
+        for (i, s) in r.0.iter().enumerate() {
+            if !s.within(host.low) && !probe.prefetch(i) {
+                return Err(Error::OutOfRange);
+            }
+        }
+        Ok(r)
+    }
+}
+
 /// Результат настройки при выключенном COMMAND. Если восстановление
 /// не подтвердилось, нельзя выдавать новые области из окон этого хоста.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,43 +533,78 @@ impl RootPort {
         if read(4) & 7 != 0 {
             return Err(Rejected(Error::BadState));
         }
-        let offsets = [
-            self.acs,
-            MEMORY,
-            PREFETCH,
-            PREFETCH_BASE_HI,
-            PREFETCH_LIMIT_HI,
-        ];
-        let count = if self.wide { 5 } else { 3 };
-        let snapshot = || {
-            let mut values = [0; 5];
-            for i in 0..count {
-                values[i] = read(offsets[i]);
-            }
-            // Младшее слово ACS — только для чтения.
-            values[0] &= 0xffff_0000;
-            values
+        let port = Port {
+            kind: Kind::Root,
+            acs: Some(self.acs),
+            wide: self.wide,
         };
-        let apply = |values: [u32; 5]| {
-            for i in 0..count {
-                write(offsets[i], values[i]);
-            }
-            snapshot() == values
-        };
-        let old = snapshot();
-        let mut next = [0; 5];
-        next[0] = ACS_REQUIRED << 16;
-        next[1..count].copy_from_slice(&windows[..count - 1]);
-        let result = if apply(next) {
+        let old = port.snapshot(&read);
+        let result = if port.apply(&read, &write, port.desired(windows)) {
             publish()
         } else {
             Err(Error::BadState)
         };
         match result {
             Ok(value) => Ok(value),
-            Err(reason) if apply(old) => Err(Rejected(reason)),
+            Err(reason) if port.apply(read, write, old) => Err(Rejected(reason)),
             Err(_) => Err(Unconfirmed),
         }
+    }
+}
+
+/// Снимок хранит только управляемые поля. Для порта без ACS
+/// доступа к регистру ACS нет ни при установке, ни при откате.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Registers([u32; 5]);
+
+impl Port {
+    fn offsets(self) -> impl Iterator<Item = (usize, usize)> {
+        [
+            self.acs,
+            Some(MEMORY),
+            Some(PREFETCH),
+            self.wide.then_some(PREFETCH_BASE_HI),
+            self.wide.then_some(PREFETCH_LIMIT_HI),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((i, r?)))
+    }
+
+    pub fn snapshot(self, read: impl Fn(usize) -> u32) -> Registers {
+        let mut regs = Registers::default();
+        for (index, off) in self.offsets() {
+            regs.0[index] = read(off)
+        }
+        regs.0[0] &= 0xffff_0000;
+        regs
+    }
+
+    pub fn desired(self, windows: [u32; 4]) -> Registers {
+        let mut regs = Registers::default();
+        for (index, _) in self.offsets() {
+            regs.0[index] = if index == 0 {
+                ACS_REQUIRED << 16
+            } else {
+                windows[index - 1]
+            };
+        }
+        regs
+    }
+
+    pub fn apply(
+        self,
+        read: impl Fn(usize) -> u32,
+        write: impl Fn(usize, u32),
+        regs: Registers,
+    ) -> bool {
+        if read(4) & 7 != 0 {
+            return false;
+        }
+        for (index, off) in self.offsets() {
+            write(off, regs.0[index]);
+        }
+        self.snapshot(read) == regs
     }
 }
 

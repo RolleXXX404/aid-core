@@ -152,18 +152,8 @@ impl Ecam {
         self.read32(f, COMMAND) & 7 == 0
     }
 
-    pub fn port(&self, f: Bdf) -> Option<aid_abi::pci::bridge::RootPort> {
-        aid_abi::pci::bridge::RootPort::inspect(|reg| Some(self.read32(f, reg)))
-    }
-
-    pub fn single(&self, f: Bdf) -> bool {
-        f.dev == 0
-            && f.func == 0
-            && aid_abi::pci::bridge::single_endpoint(
-                self.read32(f, 0),
-                self.read32(f, HEADER),
-                self.read32(f, CLASS),
-            )
+    pub fn port(&self, f: Bdf) -> Option<aid_abi::pci::bridge::Port> {
+        aid_abi::pci::bridge::Port::inspect(|reg| Some(self.read32(f, reg)))
     }
 
     /// Самопроверка с edu, единственный BAR0 в 32-битном окне.

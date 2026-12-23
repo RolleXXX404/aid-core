@@ -26,6 +26,9 @@ pub mod rank {
     pub const CLAIM: u8 = 5;
     /// Домен DMA.
     pub const DOMAIN: u8 = 6;
+    /// Управление хостом PCIe, затем реестр групп изоляции.
+    pub const PCI_HOST: u8 = 6;
+    pub const PCI_GROUPS: u8 = 7;
     pub const MEMOBJ: u8 = 7;
     /// SMMU: под ней выделяются кадры таблиц (второй уровень таблицы потоков в `write_ste`).
     pub const SMMU: u8 = 8;

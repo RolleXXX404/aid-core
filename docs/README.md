@@ -83,3 +83,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [076](adr/076-pci-ports.md) | PCIe root ports and forwarding windows | Корневые порты PCIe и окна пересылки |
 | [077](adr/077-msix-lpi.md) | MSI-X and per-CPU ITS collections | MSI-X и коллекции ITS для отдельных ЦП-ядер |
 | [078](adr/078-smp-publication.md) | Boot state publication and two-phase CPU bring-up | Публикация состояния и две фазы запуска ЦП-ядер |
+| [079](adr/079-pci-topology.md) | PCIe switches and isolation groups | Коммутаторы PCIe и группы изоляции |
