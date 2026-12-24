@@ -1042,6 +1042,59 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // После включения CMDQ потеря подтверждения останова удерживает
+    // все три блока. В обоих случаях функция остаётся недоступна.
+    Case {
+        name: "smmu-init-abort",
+        smp: 2,
+        smmu: true,
+        debug_only: true,
+        append: "aid.smmu_test=init-abort",
+        expect: &[
+            ("smmu-init", "held", "0"),
+            ("smmu-init", "frames", "0"),
+            ("smmu-init", "exact", "1"),
+            (
+                "user",
+                "text",
+                "домены DMA: SMMU не запущена — функция за ней не взята",
+            ),
+            INIT_OK,
+            PAGES_CLEAN,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            POOLS_FRAMES,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "smmu-init-hold",
+        cpu: "max",
+        smp: 2,
+        smmu: true,
+        debug_only: true,
+        append: "aid.smmu_test=init-hold",
+        expect: &[
+            ("smmu-init", "held", "1"),
+            ("smmu-init", "exact", "1"),
+            G16K,
+            (
+                "user",
+                "text",
+                "домены DMA: SMMU не запущена — функция за ней не взята",
+            ),
+            INIT_OK,
+            PAGES_CLEAN,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            POOLS_FRAMES,
+            OK,
+        ],
+        ..BASE
+    },
     // SMMU есть, но ядро её не ведёт (aid.smmu=off — как неудачный запуск): она в глобальном
     // «abort», а функцию за ней ядро не отдаёт — ни памяти, ни DMA.
     Case {

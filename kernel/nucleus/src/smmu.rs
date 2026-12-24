@@ -168,6 +168,8 @@ type L2Tables = [Option<Block>; L1_MAX];
 
 struct Controller {
     state: Option<State>,
+    /// После отказа запуска оборудование ещё может использовать очереди.
+    held: Option<State>,
     l2: L2Tables,
 }
 
@@ -175,6 +177,7 @@ static SMMU: SpinLock<Controller> = SpinLock::ranked(
     crate::lock::rank::SMMU,
     Controller {
         state: None,
+        held: None,
         l2: [const { None }; L1_MAX],
     },
 );
@@ -214,8 +217,12 @@ fn write_cr0(regs: &Window, v: u32) -> Result<(), &'static str> {
 }
 
 fn set_gbpa_abort(regs: &Window) -> Result<(), &'static str> {
-    regs.write32(GBPA, GBPA_UPDATE | GBPA_ABORT);
-    if wait(|| regs.read32(GBPA) & GBPA_UPDATE == 0) {
+    if !wait(|| regs.read32(GBPA) & GBPA_UPDATE == 0) {
+        return Err("предыдущее обновление GBPA не завершено");
+    }
+    let current = regs.read32(GBPA);
+    regs.write32(GBPA, current | GBPA_UPDATE | GBPA_ABORT);
+    if wait(|| regs.read32(GBPA) & (GBPA_UPDATE | GBPA_ABORT) == GBPA_ABORT) {
         Ok(())
     } else {
         Err("SMMU не приняла GBPA")
@@ -228,6 +235,12 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
     let Some(desc) = io.smmus().first().copied() else {
         return Ok(None);
     };
+    {
+        let c = SMMU.lock();
+        if c.state.is_some() || c.held.is_some() {
+            return Err("повторная инициализация SMMU");
+        }
+    }
     if desc.size < REGS_SIZE {
         return Err("окно регистров SMMU меньше двух страниц");
     }
@@ -291,12 +304,21 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
         let log2 = sid_size.min(LINEAR_LOG2_MAX);
         ((1 << log2) * STE_WORDS * 8, log2, log2)
     };
+    let free_before = frames::free_frames();
     let strtab = Strtab {
         base: Block::for_bytes(bytes).ok_or("нет памяти под SMMU")?,
         two_level,
     };
+    if strtab.base.pa() & !STE_S1CTXPTR != 0 {
+        return Err("недопустимый адрес таблицы потоков SMMU");
+    }
     regs.write64(STRTAB_BASE, BASE_ALLOC | (strtab.base.pa() & STE_S1CTXPTR));
     regs.write32(STRTAB_BASE_CFG, cfg);
+    if regs.read64(STRTAB_BASE) & STE_S1CTXPTR != strtab.base.pa()
+        || regs.read32(STRTAB_BASE_CFG) != cfg
+    {
+        return Err("SMMU не приняла таблицу потоков");
+    }
 
     let clog2 = ((idr1 >> 21) & 0x1f).min(8);
     let cmdq = Queue {
@@ -322,9 +344,15 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
     );
     regs.write32(EVTQ_PROD, 0);
     regs.write32(EVTQ_CONS, 0);
+    for (offset, q) in [(CMDQ_BASE, &cmdq), (EVTQ_BASE, &evtq)] {
+        if q.mem.pa() & !BASE_ADDR != 0
+            || regs.read64(offset) & (BASE_ADDR | 31) != (q.mem.pa() | u64::from(q.log2))
+        {
+            return Err("SMMU не приняла адрес или размер очереди");
+        }
+    }
     arch::dma_wmb();
 
-    write_cr0(&regs, CR0_CMDQEN)?;
     let mut s = State {
         regs,
         cmdq,
@@ -337,32 +365,82 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
         asids: [1, 0, 0, 0],
         overflows: 0,
     };
-    // Кэши конфигурации и TLB могли остаться от прошивки.
-    s.submit(&[CMD_CFGI_ALL])?;
-    if hyp {
-        s.submit(&[[CMD_TLBI_EL2_ALL, 0]])?;
-    }
-    s.submit(&[[CMD_TLBI_NSNH_ALL, 0]])?;
-    s.sync()
-        .map_err(|_| "SMMU не исполнила начальные команды")?;
-    write_cr0(&s.regs, CR0_CMDQEN | CR0_EVTQEN)?;
-    // Прерывания (фронт): событие и глобальная ошибка. Нет линии — события разбирают по
-    // требованию (`drain`), команды — всегда опрос.
-    let mut irqs = 0;
-    for (intid, bit, handler) in [
-        (desc.eventq, IRQ_EVTQ, on_eventq as fn(u32)),
-        (desc.gerror, IRQ_GERROR, on_gerror as fn(u32)),
-    ] {
-        if intid != 0 && irq::register_spi(intid, true, handler, IRQ_PRIORITY).is_ok() {
-            irqs |= bit;
+    // С момента первой записи CR0 ресурсы принадлежат контроллеру
+    // вплоть до подтверждённого останова. В том числе при тайм-ауте.
+    let mut begin = || -> Result<(), &'static str> {
+        write_cr0(&s.regs, CR0_CMDQEN)?;
+        #[cfg(debug_assertions)]
+        if crate::bootargs::cmdline()
+            .split_ascii_whitespace()
+            .any(|a| a == "aid.smmu_test=init-abort")
+        {
+            return Err("контрольный отказ после включения очереди команд");
         }
+        // Кэши конфигурации и TLB могли остаться от прошивки.
+        s.submit(&[CMD_CFGI_ALL])?;
+        if hyp {
+            s.submit(&[[CMD_TLBI_EL2_ALL, 0]])?;
+        }
+        s.submit(&[[CMD_TLBI_NSNH_ALL, 0]])?;
+        s.sync()
+            .map_err(|_| "SMMU не исполнила начальные команды")?;
+        write_cr0(&s.regs, CR0_CMDQEN | CR0_EVTQEN)?;
+        // Прерывания (фронт): событие и глобальная ошибка. Нет линии — события разбирают по
+        // требованию (`drain`), команды — всегда опрос.
+        let mut irqs = 0;
+        for (intid, bit, handler) in [
+            (desc.eventq, IRQ_EVTQ, on_eventq as fn(u32)),
+            (desc.gerror, IRQ_GERROR, on_gerror as fn(u32)),
+        ] {
+            if intid != 0 && irq::register_spi(intid, true, handler, IRQ_PRIORITY).is_ok() {
+                irqs |= bit;
+            }
+        }
+        s.regs.write32(IRQ_CTRL, irqs);
+        let regs = s.regs;
+        if !wait(|| regs.read32(IRQ_CTRLACK) == irqs) {
+            return Err("SMMU не подтвердила IRQ_CTRL");
+        }
+        write_cr0(&s.regs, CR0_CMDQEN | CR0_EVTQEN | CR0_SMMUEN)?;
+        #[cfg(debug_assertions)]
+        if crate::bootargs::cmdline()
+            .split_ascii_whitespace()
+            .any(|a| a == "aid.smmu_test=init-hold")
+        {
+            return Err("контрольный отказ после включения SMMU");
+        }
+        Ok(())
+    };
+    if let Err(why) = begin() {
+        let regs = s.regs;
+        let settled = regs.read32(CR0ACK) == regs.read32(CR0);
+        regs.write32(IRQ_CTRL, 0);
+        let masked = wait(|| regs.read32(IRQ_CTRLACK) == 0);
+        let stopped = write_cr0(&regs, 0).is_ok();
+        let injection = cfg!(debug_assertions)
+            && crate::bootargs::cmdline()
+                .split_ascii_whitespace()
+                .any(|a| a == "aid.smmu_test=init-hold");
+        let retained = !settled || !masked || !stopped || injection;
+        let blocks = (s.cmdq.mem.bytes() + s.evtq.mem.bytes() + s.strtab.base.bytes()) as u64
+            / mm::state().granule.size();
+        if retained {
+            SMMU.lock().held = Some(s);
+        } else {
+            arch::dsb_sy();
+            drop(s);
+        }
+        let cost = free_before
+            .checked_sub(frames::free_frames())
+            .unwrap_or(u64::MAX);
+        let exact = blocks != 0 && cost == if retained { blocks } else { 0 };
+        kprintln!(
+            "@aid:smmu-init held={} frames={cost} allocated={blocks} exact={}",
+            u8::from(retained),
+            u8::from(exact)
+        );
+        return Err(why);
     }
-    s.regs.write32(IRQ_CTRL, irqs);
-    let regs = s.regs;
-    if !wait(|| regs.read32(IRQ_CTRLACK) == irqs) {
-        return Err("SMMU не подтвердила IRQ_CTRL");
-    }
-    write_cr0(&s.regs, CR0_CMDQEN | CR0_EVTQEN | CR0_SMMUEN)?;
     let info = Info {
         base: desc.base,
         sid_bits,
@@ -529,7 +607,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
 
 fn write_ste(sid: u32, words: [u64; STE_WORDS]) -> Result<(), Error> {
     let mut guard = SMMU.lock();
-    let Controller { state, l2 } = &mut *guard;
+    let Controller { state, l2, .. } = &mut *guard;
     state.as_mut().ok_or(Error::NotSupported)?.write_ste(l2, sid, words)
 }
 
