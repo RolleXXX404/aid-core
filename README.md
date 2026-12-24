@@ -72,13 +72,15 @@ Exiting the session removes the directory and all its files.
 | [Keyboard input](user/kbd/) | [Terminal sessions](user/term/src/session.rs), [shell](user/shell/) and [monitor](user/mon/) |
 | [File service](user/fs/) | [Block service](user/block/), [virtio-blk](user/vblk/) and [demand paging](docs/adr/068-pager.md) |
 
-The [design reference](AID-Kernel-Design.md) tracks the milestones. **M3** is the current focus. The file service reads and writes RAM files, [FAT32 and exFAT](docs/adr/082-writable-fat.md). The [Rust standard library port](docs/adr/083-aid-std.md) lets single-threaded programs use `std::fs` within a directory granted at launch.
+The [M0–M3 roadmap](AID-Kernel-Design.md#22-дорожная-карта) tracks the tested configurations. The file service reads and writes RAM files, [FAT32 and exFAT](docs/adr/082-writable-fat.md). [Read-only mappings](docs/adr/118-file-views.md) reflect completed writes and truncation. The Rust port supports [`std::fs` within a granted directory](docs/adr/083-aid-std.md), [threads and TLS](docs/adr/088-std-threads.md), and [standard streams](docs/adr/089-std-io.md).
 
 In QEMU, [PCIe switches and multifunction devices](docs/adr/079-pci-topology.md) work behind root ports with ACS and SMMUv3. Each isolation group allows one active claim. [Device management and process supervision](docs/adr/080-device-services.md) run in separate EL0 processes.
 
 ### On hardware
 
 The [Orange Pi 6 Plus boot log](AID%20Labs/Запуск-на-плате.md#восьмой-запуск-2026-11-09-образ-a2-release-параллелизм-загрузок-подтверждён) records all 12 CPUs online and a 437 ns IPC round trip on a Cortex-A720 at 1.5 GHz in the A2 release build. These numbers belong to that board run. Screen input over USB has been tested in QEMU. See [AID Labs](AID%20Labs/AID_kernel_research_program.md) for the measurement methods.
+
+See the [board checklist](AID%20Labs/Запуск-на-плате.md#6-памятка-пользователю) for the A2 release profile, USB media and HDMI recording instructions. The [preflight review](AID%20Labs/Сверка-M0-M3-2026-12-24.md) separates QEMU coverage from observations still needed on Sky1.
 
 ## Verify a change
 

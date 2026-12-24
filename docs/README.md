@@ -15,6 +15,8 @@ The [design reference](../AID-Kernel-Design.md) is maintained in Russian. It cov
 
 [Программа исследований](../AID%20Labs/AID_kernel_research_program.md) описывает методику измерений. [Журнал запуска на плате](../AID%20Labs/Запуск-на-плате.md) содержит результаты на Orange Pi 6 Plus. [Концепция терминала](../AID%20Labs/Концепт-TTY-и-монитора.md) описывает протоколы устройств и сеансов.
 
+[M0–M3 preflight review · Сверка перед запуском](../AID%20Labs/Сверка-M0-M3-2026-12-24.md) · [Orange Pi 6 Plus · Инструкция](../AID%20Labs/Запуск-на-плате.md#6-памятка-пользователю)
+
 ## Testing
 
 Run commands from the repository root. `console` gives you a live UART. `run --service` supplies a script and checks its output. Use `test integ` for TCG and `test kvm` for a separate set of AArch64 host tests.
@@ -34,7 +36,10 @@ AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
 | Live UART · Оболочка | `cargo aidctl console` |
 | UEFI and ACPI · Загрузка по ACPI | `cargo aidctl run --acpi --cpu max --smp 2` |
 | [Shell files · Файлы сеанса](adr/084-session-files.md) | `AIDCTL_CASES=service-files,service-files-uefi,service-files-sak,service-files-stop,service-files-three cargo aidctl test integ` |
-| [Rust std · Файлы из Rust](adr/083-aid-std.md) | `python3 tools/aidstd.py --test` |
+| [Rust std · Файлы, потоки и терминал](adr/089-std-io.md) | `python3 tools/aidstd.py --test` |
+| [File views · Отображения файлов](adr/118-file-views.md) | `AID_MEDIA_CHECK=1 AIDCTL_CASES=fat32-write,exfat-write cargo aidctl test integ` |
+| [VM and process exit · Память и завершение процессов](adr/112-process-reclaim.md) | `AIDCTL_CASES=vm-steps-4k,vm-steps-16k,terminate-blocked cargo aidctl test integ` |
+| [IRQ routing · Перенос векторов](adr/114-irq-vector-route.md) | `AIDCTL_CASES=pci-msix,its-second,gicv2m-edu-4k,gicv2m-msix-16k,gicv2m-blocked cargo aidctl test integ` |
 | DMA and MSI · Доставка прерываний | `AIDCTL_CASES=smmu-edu cargo aidctl test integ` |
 | Four PCIe roots · Четыре корня PCIe | `AIDCTL_CASES=uefi-acpi-pci-roots,service-usb-pci-roots cargo aidctl test integ` |
 | PCIe root ports · Устройства за корневыми портами | `AIDCTL_CASES=pci-port-pair,pci-port-nvme,uefi-acpi-pci-high-bus,service-usb-pci-port cargo aidctl test integ` |
@@ -53,12 +58,16 @@ The [CI setup](../.github/workflows/ci.yml) uses Pillow and zxing-cpp for the QR
 Для декодирования журнала из снимков в Debian установите зависимости в отдельное окружение.
 
 ```sh
-sudo apt install python3-pil python3-venv
+sudo apt install python3-pil python3-venv ffmpeg
 python3 -m venv --system-site-packages target/qr-env
 target/qr-env/bin/python -m pip install zxing-cpp==3.1.1
 export AIDCTL_PYTHON="$PWD/target/qr-env/bin/python"
 cargo aidctl doctor
 ```
+
+For a video, use `cargo aidctl qr boot.mp4 --out LOG-QR.TXT`. If the recording contains more than one complete run, select the hexadecimal session number from the display with `--session`. Keep the recovered files together for `cargo aidctl board path/to/AID --log LOG-QR.TXT`.
+
+Для видео нужен ffmpeg. Команда `cargo aidctl qr boot.mp4 --out LOG-QR.TXT` собирает страницы без каталога временных кадров. Если найдены два полных журнала, укажите номер с экрана через `--session`. Сопоставьте файлы той же загрузки командой `cargo aidctl board путь/к/AID --log LOG-QR.TXT`.
 
 Each test run replaces `target/aidctl/last-report.json`. Save a copy before the next command. Check for skipped cases and warnings before reporting a result.
 

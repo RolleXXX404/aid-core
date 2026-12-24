@@ -218,8 +218,10 @@
   (ADR 049): `aid.qr=1` → `qrlog::show` в конце работы (после `@aid:done`): копия буфера журнала,
   `aid_qr::deflate`, страницы `aid_qr::page_header`, символы `aid_qr::qr` (версия по экрану —
   `pick_version`, модуль ≥ 6 пикселей) через `console::fb_show_qr`. Разбор — `cargo aidctl qr
-  <видео|снимки>` (`tools/qrlog.py`: zxing-cpp, Pillow, ffmpeg; интерпретатор — `AIDCTL_PYTHON`);
-  кейс `uefi-qr` снимает экран монитором QEMU и сверяет журнал с выводом в порт (`AID-TST-0012`);
+  <видео|снимки> [--session 0xномер]` (ADR 111). Для `tools/qrlog.py` нужны
+  zxing-cpp и Pillow, для видео ещё и ffmpeg. Интерпретатор задаёт
+  `AIDCTL_PYTHON`. Коды возврата `init` и сборки журнала проверяются отдельно.
+  Кейс `uefi-qr` снимает экран монитором QEMU и сверяет журнал с выводом в порт (`AID-TST-0012`);
   сокет монитора — в каталоге снимков, а если путь длиннее `sun_path` (108 байт: глубокий
   worktree) — во временном каталоге (`run::monitor_socket`), иначе QEMU не запускается.
   Крейт `kernel/qr` без `unsafe`; изменения кодировщика — с прогоном эталона `segno` (160 матриц).
