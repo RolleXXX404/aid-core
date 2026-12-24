@@ -321,6 +321,110 @@ fn acpi_pci_joins_segment_buses_windows_and_id_mappings() {
 }
 
 #[test]
+fn pci_route_follows_its_group_instead_of_madt_order() {
+    let mut t = pci_tables();
+    let m = t.iter_mut().find(|t| t.starts_with(b"APIC")).unwrap();
+    *m = madt(&[
+        gicd(0x800_0000, 3),
+        gicr(0x80a_0000, 0xf6_0000),
+        gicc(0, 0, 0),
+        its(0x806_0000, 41),
+        its(0x808_0000, 42),
+    ]);
+    let out = dt(&firmware(&t));
+    let tree = Fdt::new(&out).unwrap();
+    let p = tree.find_compatible("pci-host-ecam-generic").unwrap();
+    let map: Vec<_> = p.property("msi-map").unwrap().cells().collect();
+    assert_eq!(
+        map,
+        [
+            0x200,
+            ITS_PHANDLE + 1,
+            0x500,
+            0x100,
+            0x300,
+            ITS_PHANDLE + 1,
+            0x300,
+            0x100
+        ]
+    );
+    let i = t.iter_mut().find(|t| t.starts_with(b"IORT")).unwrap();
+    // Вторая группа ITS отдельным узлом в конце таблицы.
+    let off = i.len() as u32;
+    for v in [0x0100_1800u32, 3, 0, 0, 1, 41] {
+        i.extend(v.to_le_bytes());
+    }
+    i[36..40].copy_from_slice(&4u32.to_le_bytes());
+    i[228..232].copy_from_slice(&off.to_le_bytes());
+    let len = i.len() as u32;
+    i[4..8].copy_from_slice(&len.to_le_bytes());
+    fix_sum(i, 9);
+    let out = dt(&firmware(&t));
+    let tree = Fdt::new(&out).unwrap();
+    let p = tree.find_compatible("pci-host-ecam-generic").unwrap();
+    let map: Vec<_> = p.property("msi-map").unwrap().cells().collect();
+    assert_eq!(
+        map,
+        [
+            0x200,
+            ITS_PHANDLE + 1,
+            0x500,
+            0x100,
+            0x300,
+            ITS_PHANDLE,
+            0x300,
+            0x100
+        ]
+    );
+    // У второй группы два участника. Порядок задаёт IORT. Неизвестный
+    // или повторный идентификатор делает группу неоднозначной.
+    for (second, valid) in [(42u32, true), (41, false), (99, false)] {
+        let mut extra = t.clone();
+        let i = extra.iter_mut().find(|t| t.starts_with(b"IORT")).unwrap();
+        i[off as usize + 1] = 28;
+        i[off as usize + 16] = 2;
+        i.extend(second.to_le_bytes());
+        let len = i.len() as u32;
+        i[4..8].copy_from_slice(&len.to_le_bytes());
+        fix_sum(i, 9);
+        let out = dt(&firmware(&extra));
+        let tree = Fdt::new(&out).unwrap();
+        let host = tree.find_compatible("pci-host-ecam-generic");
+        assert_eq!(host.is_some(), valid);
+        if let Some(h) = host {
+            assert_eq!(
+                h.property("msi-map").unwrap().cells().collect::<Vec<_>>(),
+                map
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_madt_id_or_overlap_keeps_the_gic_without_pci_routes() {
+    for duplicate in [
+        its(0x806_0000, 42),
+        its(0x807_0000, 41),
+        its(0x808_0000, 41),
+    ] {
+        let mut t = pci_tables();
+        let m = t.iter_mut().find(|t| t.starts_with(b"APIC")).unwrap();
+        *m = madt(&[
+            gicd(0x800_0000, 3),
+            gicr(0x80a_0000, 0xf6_0000),
+            gicc(0, 0, 0),
+            its(0x808_0000, 42),
+            duplicate,
+        ]);
+        let out = dt(&firmware(&t));
+        let tree = Fdt::new(&out).unwrap();
+        assert!(tree.find_compatible("arm,gic-v3").is_some());
+        assert!(tree.find_compatible("arm,gic-v3-its").is_none());
+        assert!(tree.find_compatible("pci-host-ecam-generic").is_none());
+    }
+}
+
+#[test]
 fn no_pci_when_resources_or_dma_routes_are_ambiguous() {
     // Два сегмента не смешиваются. Повреждение сведений о DMA не превращает
     // устройство за SMMU в устройство с прямым доступом к памяти.

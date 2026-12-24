@@ -426,7 +426,8 @@ fn kmain_va() -> ! {
         panic!("почтовые ящики: {e}");
     }
     // ITS — до устройств: MSI функций PCI идут через него (ADR 034).
-    match irq::its::init(state.platform.gic.and_then(|g| g.its)) {
+    let controllers = state.platform.gic.map(|g| g.its).unwrap_or_default();
+    match irq::its::init(&controllers) {
         Ok(Some(i)) => {
             kprintln!(
                 "ITS {:#x}: DeviceID до 2^{}, запись ITT {} байт, первая коллекция LPI готова",
@@ -435,10 +436,12 @@ fn kmain_va() -> ! {
                 i.itt_entry
             );
             kprintln!(
-                "@aid:its base={:#x} dev_bits={} itt_entry={}",
+                "@aid:its base={:#x} dev_bits={} itt_entry={} first={} count={}",
                 i.base,
                 i.dev_bits,
-                i.itt_entry
+                i.itt_entry,
+                i.unit,
+                i.count
             );
         }
         Ok(None) => {}

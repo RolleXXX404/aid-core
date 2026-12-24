@@ -78,8 +78,8 @@ pub struct Pci {
     /// SMMU функции и StreamID у неё (`iommu-map`: phandle и номер) — как в описании, даже
     /// если та SMMU не запущена; `None` — функция мимо SMMU.
     pub stream: Option<(u32, u32)>,
-    /// DeviceID у ITS (`msi-map`); `None` — MSI функции некуда слать.
-    pub devid: Option<u32>,
+    /// Пара (phandle ITS, DeviceID) из `msi-map`.
+    pub devid: Option<(u32, u32)>,
     /// Проверенные при регистрации смещения MSI и защищённых областей MSI-X.
     messages: pci::msi::Interrupts,
 }
@@ -194,7 +194,10 @@ fn reserved(p: &Platform, io: &Io, base: u64, size: u64) -> bool {
         || p.gic.is_some_and(|g| {
             clash(g.dist, g.dist_size)
                 || clash(g.cpu_or_redist, g.cpu_or_redist_size)
-                || g.its.is_some_and(|its| clash(its, 0x2_0000))
+                || !g.its.valid()
+                || g.its
+                    .iter()
+                    .any(|its| clash(its.base, aid_hwgraph::msi::SIZE))
         })
 }
 

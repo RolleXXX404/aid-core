@@ -16,6 +16,7 @@ pub mod irqlines;
 pub mod level;
 pub mod midr;
 pub mod mitigations;
+pub mod msi;
 pub mod topology;
 
 pub use cache::{CacheInfo, CacheKind};

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 use aid_fdt::Fdt;
+use aid_hwgraph::msi::{Controllers, Mapping};
 
 use crate::arch::psci::Conduit;
 
@@ -19,7 +20,7 @@ pub struct Gic {
     pub cpu_or_redist_size: u64,
     /// Шаг редистрибьюторов (`redistributor-stride`); 0 — по GICR_TYPER.
     pub redist_stride: u64,
-    pub its: Option<u64>,
+    pub its: Controllers,
 }
 
 /// Прерывания Generic Timer (INTID): защищённый и обычный физические EL1,
@@ -74,16 +75,6 @@ impl PciWindow {
     }
 }
 
-/// Запись `iommu-map`: RID `rid_base..rid_base + len` → StreamID `sid_base..` у SMMU с
-/// `phandle` = `smmu`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct IommuMap {
-    pub rid_base: u32,
-    pub smmu: u32,
-    pub sid_base: u32,
-    pub len: u32,
-}
-
 pub const MAX_IOMMU_MAP: usize = 4;
 
 /// Мост PCIe с ECAM (`pci-host-ecam-generic`, раздел 12.6).
@@ -97,11 +88,11 @@ pub struct PciHost {
     pub mem64: PciWindow,
     /// `iommu-map-mask`: биты RID, по которым ищется запись.
     pub iommu_mask: u32,
-    pub iommu_map: [IommuMap; MAX_IOMMU_MAP],
+    pub iommu_map: [Mapping; MAX_IOMMU_MAP],
     pub iommu_count: usize,
     /// `msi-map` (та же раскладка: RID → DeviceID у ITS с `phandle`) и его маска.
     pub msi_mask: u32,
-    pub msi_map: [IommuMap; MAX_IOMMU_MAP],
+    pub msi_map: [Mapping; MAX_IOMMU_MAP],
     pub msi_count: usize,
     /// `dma-coherent`: DMA функций за мостом когерентен с кэшами ЦП.
     pub coherent: bool,
@@ -109,15 +100,9 @@ pub struct PciHost {
 
 /// Запись карты RID (`iommu-map`, `msi-map`) для `rid`: (`phandle` контроллера, номер).
 /// Поверх маски из DT — `aid.pci_rid_mask` отладочного ядра.
-fn map_rid(map: &[IommuMap], mask: u32, rid: u32) -> Option<(u32, u32)> {
+fn map_rid(map: &[Mapping], mask: u32, rid: u32) -> Option<(u32, u32)> {
     let rid = rid & mask & crate::bootargs::pci_rid_mask().unwrap_or(u32::MAX);
-    // Номер ниже базы записи не её (как `of_map_id` в Linux), и вычитание не уходит ниже нуля
-    // при огромной длине из DT.
-    map.iter().find_map(|m| {
-        rid.checked_sub(m.rid_base)
-            .filter(|&d| d < m.len)
-            .map(|d| (m.smmu, m.sid_base.wrapping_add(d)))
-    })
+    map.iter().find_map(|m| m.target(rid))
 }
 
 impl PciHost {
@@ -126,34 +111,38 @@ impl PciHost {
         map_rid(&self.iommu_map[..self.iommu_count], self.iommu_mask, rid)
     }
 
-    /// DeviceID функции у ITS (`msi-map`); `None` — MSI функции некуда слать.
-    pub fn device_id(&self, rid: u32) -> Option<u32> {
-        map_rid(&self.msi_map[..self.msi_count], self.msi_mask, rid).map(|(_, id)| id)
+    /// Контроллер ITS и DeviceID функции из одной записи `msi-map`.
+    pub fn device_id(&self, rid: u32) -> Option<(u32, u32)> {
+        map_rid(&self.msi_map[..self.msi_count], self.msi_mask, rid)
     }
 }
 
 /// Карта RID из свойства (четвёрки ячеек: RID, `phandle`, номер — одна ячейка, длина).
-fn read_rid_map(node: &aid_fdt::Node<'static>, name: &str, out: &mut [IommuMap]) -> usize {
+fn read_rid_map(node: &aid_fdt::Node<'static>, name: &str, out: &mut [Mapping]) -> Option<usize> {
     let Some(map) = node.property(name) else {
-        return 0;
+        return Some(0);
     };
-    let mut c = map.cells();
-    let mut n = 0;
-    while n < out.len() {
-        let (Some(rid_base), Some(smmu), Some(sid_base), Some(len)) =
-            (c.next(), c.next(), c.next(), c.next())
-        else {
-            break;
-        };
-        out[n] = IommuMap {
-            rid_base,
-            smmu,
-            sid_base,
-            len,
-        };
-        n += 1;
+    if map.value.is_empty() || !map.value.len().is_multiple_of(16) {
+        return None;
     }
-    n
+    let mut c = map.cells();
+    let n = map.value.len() / 16;
+    if n > out.len() {
+        return None;
+    }
+    for i in 0..n {
+        let entry = Mapping {
+            rid: c.next()?,
+            phandle: c.next()?,
+            id: c.next()?,
+            len: c.next()?,
+        };
+        if !entry.valid_after(&out[..i]) {
+            return None;
+        };
+        out[i] = entry;
+    }
+    Some(n)
 }
 
 pub const MAX_PCI_HOSTS: usize = 4;
@@ -485,8 +474,14 @@ fn find_pci_hosts(fdt: &Fdt<'static>) -> ([PciHost; MAX_PCI_HOSTS], usize) {
             h.msi_mask = mask;
         }
         // (RID, phandle SMMU или ITS, StreamID или DeviceID — #iommu-cells = 1, длина).
-        h.iommu_count = read_rid_map(&node, "iommu-map", &mut h.iommu_map);
-        h.msi_count = read_rid_map(&node, "msi-map", &mut h.msi_map);
+        let Some(iommu) = read_rid_map(&node, "iommu-map", &mut h.iommu_map) else {
+            continue;
+        };
+        let Some(msi) = read_rid_map(&node, "msi-map", &mut h.msi_map) else {
+            continue;
+        };
+        h.iommu_count = iommu;
+        h.msi_count = msi;
         out[n] = h;
         n += 1;
     }
@@ -557,11 +552,13 @@ fn find_gic(fdt: &Fdt<'static>) -> Option<Gic> {
             .property("redistributor-stride")
             .and_then(|p| p.as_u64())
             .unwrap_or(0);
-        let its = node
+        let mut its = Controllers::default();
+        for c in node
             .children()
-            .find(|c| c.is_compatible("arm,gic-v3-its"))
-            .and_then(|c| c.reg().next())
-            .map(|r| r.0);
+            .filter(|c| c.is_enabled() && c.is_compatible("arm,gic-v3-its"))
+        {
+            its.insert(c.reg().next(), c.phandle());
+        }
         return Some(Gic {
             version: 3,
             dist,
@@ -589,7 +586,7 @@ fn find_gic(fdt: &Fdt<'static>) -> Option<Gic> {
         cpu_or_redist: cpu,
         cpu_or_redist_size: cpu_size,
         redist_stride: 0,
-        its: None,
+        its: Controllers::default(),
     })
 }
 

@@ -69,7 +69,7 @@ fn prepare(e: &Entry, table: Msix, event: u16, addr: u64) -> Result<(), Error> {
 
 impl Group {
     fn new(pci: Pci, c: &Claim, request: Request) -> Result<Self, Error> {
-        let dev = pci.devid.ok_or(Error::NotSupported)?;
+        let (controller, dev) = pci.devid.ok_or(Error::NotSupported)?;
         let caps = pci.messages;
         let table = if request.explicit || caps.msi.is_none() {
             caps.msix
@@ -80,10 +80,14 @@ impl Group {
             return Err(Error::NotSupported);
         }
         let count = table.map_or(1, |x| x.count);
-        if request.event >= count || request.cpu.is_some_and(|cpu| !its::available(cpu)) {
+        if request.event >= count
+            || request
+                .cpu
+                .is_some_and(|cpu| !its::available(controller, cpu))
+        {
             return Err(Error::OutOfRange);
         }
-        let bell = its::doorbell().ok_or(Error::NotSupported)?;
+        let bell = its::doorbell(controller).ok_or(Error::NotSupported)?;
         let address = match (c.dma, pci.stream) {
             (Some(d), _) => dma::msi_doorbell(d, bell)?,
             (None, None) if c.trusted_dma => bell,
@@ -91,7 +95,7 @@ impl Group {
             (None, Some(_)) => return Err(Error::BadState),
         };
         Ok(Self {
-            vectors: its::Device::new(dev, count)?,
+            vectors: its::Device::at(controller, dev, count)?,
             table,
             address,
         })

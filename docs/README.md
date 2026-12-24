@@ -100,3 +100,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [091](adr/091-platform.md) | UEFI platform snapshot and offline replay | Снимок UEFI и разбор на хосте |
 | [092](adr/092-early-watchdog.md) | Early SBSA watchdog on Sky1 | Ранний сторож SBSA на Sky1 |
 | [093](adr/093-uart-output.md) | Deferred PL011 transmission | Очередь передачи PL011 |
+| [094](adr/094-its-routing.md) | Multiple GICv3 ITS controllers | Выбор контроллера ITS по маршруту |

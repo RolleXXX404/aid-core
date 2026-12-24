@@ -110,7 +110,7 @@ fn print_platform(s: &EarlyBoot) {
                 g.dist,
                 g.cpu_or_redist
             );
-            match g.its {
+            match g.its.first() {
                 Some(its) => kprintln!(", ITS {its:#x}"),
                 None => kprintln!(", без ITS"),
             }
@@ -144,7 +144,7 @@ fn print_platform(s: &EarlyBoot) {
         Quoted(p.model),
         p.memory_total(),
         p.gic.map_or(0, |g| g.version),
-        p.gic.and_then(|g| g.its).unwrap_or(0),
+        p.gic.and_then(|g| g.its.first()).unwrap_or(0),
         p.uart.unwrap_or(0),
         p.psci.map_or("none", |c| c.name())
     );

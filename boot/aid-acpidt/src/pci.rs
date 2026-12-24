@@ -510,13 +510,29 @@ impl<'a> Iort<'a> {
     }
 
     fn add_msi(&self, out: &mut Map, m: Mapping, its_ids: &[u32]) -> Option<()> {
-        let d = self.target(m.reference)?.data.get(..24)?;
-        // Ядро обслуживает первый ITS из MADT. Маршрут к другому контроллеру
-        // подменять им нельзя, как и выбирать один из нескольких ITS группы.
-        if d[0] != 0 || u32_at(d, 16) != 1 || u32_at(d, 20) != *its_ids.first()? {
+        let d = self.target(m.reference)?.data;
+        if d.len() < 24 || d[0] != 0 || u32_at(d, 8) != 0 {
             return None;
         }
-        out.push(m, ITS_PHANDLE)
+        // Выбираем первый ITS, названный именно этой группой IORT.
+        // Все члены группы должны однозначно находиться в MADT.
+        let count = u32_at(d, 16) as usize;
+        if !(1..=its_ids.len()).contains(&count) || d.len() != 20 + 4 * count {
+            return None;
+        }
+        let mut seen = 0u32;
+        let mut first = None;
+        for id in d[20..].as_chunks::<4>().0 {
+            let id = u32::from_le_bytes(*id);
+            let mut candidates = its_ids.iter().enumerate().filter(|(_, v)| **v == id);
+            let i = candidates.next()?.0;
+            if candidates.next().is_some() || seen & (1 << i) != 0 {
+                return None;
+            }
+            first.get_or_insert(i);
+            seen |= 1 << i;
+        }
+        out.push(m, ITS_PHANDLE + first? as u32)
     }
 
     fn routes(&self, root: &Root, its_ids: &[u32]) -> Option<Routes> {

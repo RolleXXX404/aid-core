@@ -388,6 +388,7 @@ impl Acpi<'_> {
     }
 
     fn madt(&mut self, t: &[u8]) {
+        let mut bad_its = false;
         let mut off = 44;
         while off + 2 <= t.len() {
             let (kind, len) = (t[off], usize::from(t[off + 1]));
@@ -426,14 +427,25 @@ impl Acpi<'_> {
                     self.gic_version = e[20];
                 }
                 // GIC ITS: ID, базовый адрес (кадры управления и трансляции — 128 КиБ).
-                0x0f if len >= 20 && u64_at(e, 8) != 0 => {
+                0x0f if len >= 20 => {
                     let base = u64_at(e, 8);
-                    if self.nits < MAX_ITS && !self.its[..self.nits].contains(&base) {
+                    if self.nits < MAX_ITS
+                        && base != 0
+                        && base.is_multiple_of(0x1_0000)
+                        && base.checked_add(0x2_0000).is_some()
+                        && self.its[..self.nits]
+                            .iter()
+                            .all(|b| b.abs_diff(base) >= 0x2_0000)
+                        && !self.its_ids[..self.nits].contains(&u32_at(e, 4))
+                    {
                         self.its[self.nits] = base;
                         self.its_ids[self.nits] = u32_at(e, 4);
                         self.nits += 1;
+                    } else {
+                        bad_its = true;
                     }
                 }
+                0x0f => bad_its = true,
                 // GICR: первый участок; смежные с ним сливаются. Ядро обходит одно окно до
                 // `GICR_TYPER.Last` — несмежный участок оно бы не нашло всё равно.
                 0x0e if len >= 16 && u32_at(e, 12) != 0 => {
@@ -449,6 +461,11 @@ impl Acpi<'_> {
                 _ => {}
             }
             off += len;
+        }
+        // Неоднозначные адреса или идентификаторы не дают выбрать
+        // контроллер по IORT. Обычные линии GIC остаются доступны.
+        if bad_its {
+            self.nits = 0;
         }
         // Версия 0 — «по регистрам»: есть редистрибьюторы — значит, GICv3.
         if self.gic_version == 0 {

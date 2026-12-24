@@ -848,6 +848,41 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     Case {
+        // На virt один ITS. Оставляем первый слот пустым и проводим
+        // через следующий все пути от MAPC до снятия MSI-X.
+        name: "its-second",
+        cpu: "max",
+        smp: 4,
+        smmu: true,
+        debug_only: true,
+        pci_port: Some(PciPort::Msix),
+        append: "aid.pci_test=msix aid.its_test=second",
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu,lpi",
+        expect: &[
+            ("its", "first", "1"),
+            ("its", "count", "1"),
+            ("lpi", "targets", "4"),
+            ("selftest", "delivered", "4"),
+            ("its-test", "allocated", "63"),
+            ("its-test", "rollback", "ok"),
+            ("@msix", "events", "2"),
+            ("@msix", "cpus", "2"),
+            ("@msix", "reclaims", "1"),
+            SMMU_TEST,
+            DMA_TESTED,
+            INIT_OK,
+            CAPS_CLEAN,
+            PORTS_CLEAN,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            MEMOBJS_CLEAN,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "lpi-64",
         smp: 64,
         debug_only: true,
