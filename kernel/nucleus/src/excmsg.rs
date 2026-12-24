@@ -122,7 +122,11 @@ pub fn deliver(tid: u32, pid: u32, regs: Regs, ec: u64) -> bool {
     if let Some(t) = thread::get(tid) {
         t.in_exception.store(true, Ordering::Release);
     }
-    let msg = Msg { info, words };
+    let msg = Msg {
+        info,
+        words,
+        extra: 0,
+    };
     let sent = ipc::send_from_kernel(ep, badge, tid, msg);
     // Поток уже в очереди точки входа (или нет): дальше её закрытие само его отпустит.
     ipc::release(ep);
@@ -145,6 +149,7 @@ pub fn stored_msg(c: &wait::Claimed) -> Msg {
     Msg {
         info: MsgInfo::decode(m[7]).unwrap_or_default(),
         words,
+        extra: 0,
     }
 }
 

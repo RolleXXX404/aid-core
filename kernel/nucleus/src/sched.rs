@@ -530,6 +530,9 @@ pub fn finish_thread(id: u32) {
     ipc::server_died(id);
     crate::excmsg::forget_thread(id);
     let pid = t.process.load(Ordering::Relaxed);
+    if t.ucb_va.load(Ordering::Relaxed) != 0 {
+        ipc::release_thread(id);
+    }
     crate::vm::ucb::release(t, pid);
     thread::exited(id, code);
     // Время ЦП ушедшего потока — процессу (слот потока скоро достанется другому).

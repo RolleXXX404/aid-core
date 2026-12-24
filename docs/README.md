@@ -111,3 +111,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [102](adr/102-standalone.md) | Standalone boot and init failure reporting | Загрузка с внешнего носителя и результат init |
 | [103](adr/103-firmware-streams.md) | Firmware-owned stream and memory reservations | Потоки SMMU и память прошивки |
 | [104](adr/104-user-control-block.md) | Per-thread user control block | Страница управления потока |
+| [105](adr/105-extended-ipc.md) | Extended IPC messages and ring buffers | Длинные сообщения IPC в UCB и кольцах |

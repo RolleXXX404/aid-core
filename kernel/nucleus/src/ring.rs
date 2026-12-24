@@ -2267,7 +2267,7 @@ pub fn arm_send(
     pid: u32,
     ep: u32,
     badge: u64,
-    msg: &crate::ipc::Msg,
+    msg: crate::ipc::RingMsg,
     reply: Option<u64>,
 ) -> Result<(), Error> {
     let o = add(base, Wait::Endpoint, ep, NO_GROUP, false)?;

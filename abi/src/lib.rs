@@ -960,6 +960,11 @@ pub mod ipc {
     /// не больше `WORDS_MAX`).
     pub const CAPS_MAX: u8 = 4;
 
+    /// Расширение в UCB или после фиксированной части сообщения кольца.
+    /// Биты 23–30 кодируют число дополнительных слов минус один.
+    pub const EXTENDED: u64 = 1 << 31;
+    const EXTRA_MASK: u64 = 0xff << 23;
+
     /// Метка (операция), число слов данных и capabilities сообщения — старшие биты x8:
     /// `[метка : 32 | 0 : 9 | caps : 3 | слова : 4 | номер вызова : 16]`.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -970,6 +975,45 @@ pub mod ipc {
     }
 
     impl MsgInfo {
+        /// Обычный заголовок при нулевой длине. Расширение не отнимает
+        /// регистров у данных и номеров capabilities.
+        pub const fn encode_extended(self, extra: usize) -> Option<u64> {
+            if self.words > WORDS_MAX
+                || self.caps > CAPS_MAX
+                || self.words + self.caps > WORDS_MAX
+                || extra > super::ucb::IPC_WORDS
+            {
+                return None;
+            }
+            Some(if extra == 0 {
+                self.encode()
+            } else {
+                self.encode() | EXTENDED | ((extra as u64 - 1) << 23)
+            })
+        }
+
+        /// Обычный decode сохраняет строгую проверку старого формата.
+        pub const fn decode_extended(x8: u64) -> Option<(Self, u16)> {
+            let (base, extra) = if x8 & EXTENDED != 0 {
+                (
+                    x8 & !(EXTENDED | EXTRA_MASK),
+                    (((x8 & EXTRA_MASK) >> 23) + 1) as u16,
+                )
+            } else {
+                (x8, 0)
+            };
+            let Some(info) = Self::decode(base) else {
+                return None;
+            };
+            if info.caps > CAPS_MAX
+                || info.words + info.caps > WORDS_MAX
+                || extra as usize > super::ucb::IPC_WORDS
+            {
+                return None;
+            }
+            Some((info, extra))
+        }
+
         pub const fn new(label: u32, words: u8) -> MsgInfo {
             MsgInfo {
                 label,
@@ -1244,6 +1288,8 @@ pub mod features {
     pub const PROCESS_IDENTITY: u64 = 1 << 50;
     /// Закреплённая страница потока, доступная через TPIDRRO_EL0.
     pub const THREAD_UCB: u64 = 1 << 51;
+    /// Дополнительные 1…256 слов после регистров синхронного IPC и в кольцах.
+    pub const IPC_EXTENDED: u64 = 1 << 52;
 }
 
 /// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;
@@ -1359,6 +1405,8 @@ pub mod ring {
     /// `values[0]` — метка, число слов и capabilities, `values[1]` — номер буфера. Буфер
     /// меньше — `BUFFER_TOO_SMALL`.
     pub const MSG_BUF_BYTES: u64 = BUF_DATA + 56;
+    /// Полный размер ответа с максимальным расширением IPC.
+    pub const MSG_BUF_MAX: u64 = MSG_BUF_BYTES + 8 * super::ucb::IPC_WORDS as u64;
 
     /// Дескриптор из результата звена `link` (0 — первое звено цепочки): `value` — 0 или 1
     /// (`values[0]` или `values[1]` его завершения).
@@ -2128,6 +2176,32 @@ mod tests {
         assert_eq!(ipc::MsgInfo::decode(8 << 16), None, "восемь слов");
         assert_eq!(ipc::MsgInfo::decode(1 << 25), None, "резервный бит");
         assert_eq!(ipc::MsgInfo::decode(0), Some(ipc::MsgInfo::default()));
+    }
+
+    #[test]
+    fn extended_ipc_preserves_register_and_capability_counts() {
+        for words in 0..=7 {
+            for caps in 0..=4 {
+                let info = ipc::MsgInfo {
+                    label: 0xfe12_ab32,
+                    words,
+                    caps,
+                };
+                for extra in 0..=ucb::IPC_WORDS + 1 {
+                    if words + caps > 7 || extra > ucb::IPC_WORDS {
+                        assert_eq!(info.encode_extended(extra), None);
+                        continue;
+                    }
+                    let h = info.encode_extended(extra).unwrap() | sys::IPC_CALL;
+                    assert_eq!(ipc::syscall_nr(h), sys::IPC_CALL);
+                    assert_eq!(ipc::MsgInfo::decode_extended(h), Some((info, extra as u16)));
+                    assert_eq!(ipc::MsgInfo::decode(h), (extra == 0).then_some(info));
+                }
+            }
+        }
+        assert!(ipc::MsgInfo::decode_extended(1 << 25).is_none());
+        assert!(ipc::MsgInfo::decode_extended(ipc::EXTENDED | (7 << 20)).is_none());
+        assert!(ipc::MsgInfo::decode_extended(ipc::EXTENDED | (7 << 16) | (1 << 20)).is_none());
     }
 
     #[test]

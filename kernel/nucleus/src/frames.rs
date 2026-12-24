@@ -409,6 +409,27 @@ impl Drop for Block {
     }
 }
 
+/// Кадр только для данных ядра. Не публикует физический адрес,
+/// поэтому устройству или процессу его передать нельзя.
+pub struct PrivatePage(Block);
+
+impl PrivatePage {
+    pub fn new() -> Option<Self> {
+        let pa = alloc(0, KERNEL).ok()?;
+        zero(pa);
+        Some(Self(Block { pa, order: 0 }))
+    }
+
+    pub fn data(&mut self) -> &mut [u8] {
+        let start = mm::phys_to_virt(self.0.pa as usize);
+        let len = self.0.bytes();
+        // SAFETY: единственный владелец обнулённого кадра — PrivatePage.
+        // Кадр целиком в линейной карте. Его адрес наружу не выдаётся,
+        // а время жизни среза ограничено исключительным заёмом владельца.
+        unsafe { core::slice::from_raw_parts_mut(start as *mut u8, len) }
+    }
+}
+
 /// Вечный блок ядра из нулей под `len` элементов `T` (числа — допустим любой набор бит): кольцо
 /// журнала ядра (ADR 060). Блок не возвращается, ссылок на него, кроме ответа, нет. Нет
 /// памяти — `None`.

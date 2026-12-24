@@ -73,17 +73,31 @@ pub struct IpcRet {
 
 impl IpcRet {
     pub fn label(&self) -> u32 {
-        MsgInfo::decode(self.x8).unwrap_or_default().label
+        MsgInfo::decode_extended(self.x8)
+            .unwrap_or_default()
+            .0
+            .label
     }
 
     /// Слов данных в сообщении.
     pub fn words(&self) -> u8 {
-        MsgInfo::decode(self.x8).unwrap_or_default().words
+        MsgInfo::decode_extended(self.x8)
+            .unwrap_or_default()
+            .0
+            .words
     }
 
     /// Capabilities в сообщении: их номера — в словах сразу за данными.
     pub fn caps(&self) -> u8 {
-        MsgInfo::decode(self.x8).unwrap_or_default().caps
+        MsgInfo::decode_extended(self.x8).unwrap_or_default().0.caps
+    }
+
+    /// Число дополнительных слов в UCB получателя.
+    pub fn extra_words(&self) -> usize {
+        if self.status != 0 {
+            return 0;
+        }
+        usize::from(MsgInfo::decode_extended(self.x8).unwrap_or_default().1)
     }
 }
 
@@ -145,6 +159,19 @@ pub fn ipc(nr: u64, h: u64, label: u32, words: u8, w: [u64; 7]) -> IpcRet {
 /// данными, и они перемещаются получателю (ADR 036).
 pub fn ipc_caps(nr: u64, h: u64, label: u32, words: u8, caps: u8, w: [u64; 7]) -> IpcRet {
     ipc_raw(MsgInfo { label, words, caps }.encode() | nr, h, w)
+}
+
+/// Дополнительные слова берутся из UCB текущего потока (`ucb::store`).
+pub fn ipc_extended(nr: u64, h: u64, info: MsgInfo, w: [u64; 7], extra: usize) -> IpcRet {
+    let Some(header) = info.encode_extended(extra) else {
+        return IpcRet {
+            status: Error::InvalidArgs.status(),
+            x8: 0,
+            badge: 0,
+            w: [0; 7],
+        };
+    };
+    ipc_raw(header | nr, h, w)
 }
 
 /// Строка в журнал (`DEBUG_WRITE`, ADR 059): кусками до `DEBUG_WRITE_MAX` по границам знаков;

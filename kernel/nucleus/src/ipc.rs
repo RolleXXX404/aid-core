@@ -44,6 +44,11 @@ use crate::ring::{self, NoBuffer, Origin, Outcome};
 use crate::wait::{self, Link, WaitList};
 use crate::{percore, process, sched, thread};
 
+mod payload;
+pub use payload::RingMsg;
+pub use payload::{leased, pages, reap_payloads, release_thread};
+use payload::Source;
+
 pub const MAX_ENDPOINTS: usize = 128;
 /// Отправителей-заявок колец, ждущих получателя, — на все точки входа: копии их сообщений
 /// лежат в запасе ядра (`SENDS`).
@@ -99,7 +104,6 @@ impl Endpoint {
 
 /// Отправитель — заявка кольца: копия сообщения (при подаче), бэдж capability, ждёт ли
 /// ответа и номер в общей очереди отправителей точки входа `ep`.
-#[derive(Clone, Copy)]
 struct RingSend {
     used: bool,
     ep: u32,
@@ -109,7 +113,7 @@ struct RingSend {
     owner: Ident,
     badge: u64,
     call: bool,
-    msg: Msg,
+    msg: RingMsg,
 }
 
 impl RingSend {
@@ -121,13 +125,13 @@ impl RingSend {
         owner: Ident::NONE,
         badge: 0,
         call: false,
-        msg: Msg::EMPTY,
+        msg: RingMsg::EMPTY,
     };
 }
 
 /// Запас отправителей-заявок всех точек входа.
 static SENDS: SpinLock<[RingSend; RING_SENDS]> =
-    SpinLock::ranked(crate::lock::rank::SENDS, [RingSend::FREE; RING_SENDS]);
+    SpinLock::ranked(crate::lock::rank::SENDS, [const { RingSend::FREE }; RING_SENDS]);
 
 /// Получатель — заявка кольца: сообщения кладёт в буферы группы своего кольца.
 #[derive(Clone, Copy)]
@@ -265,6 +269,9 @@ pub fn release(id: u32) {
             crate::excmsg::abandoned(w);
             continue;
         }
+        if w.frame().x[8] & aid_abi::ipc::EXTENDED != 0 {
+            release_thread(w.tid());
+        }
         w.set_result(Error::PeerClosed.status(), &[]);
         wait::finish(w);
     }
@@ -284,21 +291,31 @@ fn in_exception(id: u32) -> bool {
 pub struct Msg {
     pub info: MsgInfo,
     pub words: [u64; 7],
+    pub extra: u16,
 }
 
 impl Msg {
     const EMPTY: Msg = Msg {
         info: MsgInfo::new(0, 0),
         words: [0; 7],
+        extra: 0,
     };
 
     /// Из регистров потока (x1–x7, метка — старшие биты x8).
     fn from_frame(f: &TrapFrame) -> Msg {
-        let info = MsgInfo::decode(f.x[8]).unwrap_or_default();
+        let (info, extra) = MsgInfo::decode_extended(f.x[8]).unwrap_or_default();
         Msg {
             info,
             words: message_words(f),
+            extra,
         }
+    }
+
+    pub fn snapshot(&self, tid: u32) -> Result<(), Error> {
+        if self.extra != 0 {
+            payload::save_thread(tid, self.extra)?;
+        }
+        Ok(())
     }
 }
 
@@ -530,7 +547,7 @@ fn deliver(f: &mut TrapFrame, msg: &Msg, badge: u64) {
         6 => f.x[7] = 0,
         _ => {}
     }
-    f.x[8] = msg.info.encode();
+    f.x[8] = info_word(msg);
     f.x[9] = badge;
 }
 
@@ -630,6 +647,9 @@ fn send_ex(
             if let Some(rr) = take_ring_recv(&mut q) {
                 drop(q);
                 if thread_to_ring(ep_id, rr, me, &msg, badge, reply) {
+                    if reply && msg.extra!=0 {
+                        release_thread(me);
+                    }
                     return Ok(if reply { Flow::Blocked } else { Flow::OK });
                 }
                 continue;
@@ -651,6 +671,11 @@ fn send_ex(
         };
         drop(q);
         let rid = r.tid();
+        if let Err(e) = Source::Thread(me).receive(rid, msg.extra) {
+            r.set_result(e.status(), &[]);
+            wait::finish(r);
+            continue;
+        }
         let (from, to) = (thread_ident(me), thread_ident(rid));
         let mut out = msg;
         give(from, to, &mut out);
@@ -676,6 +701,9 @@ fn send_ex(
                 }
             };
             commit(from, &msg, &out);
+            if msg.extra!=0 {
+                release_thread(me);
+            }
             if local && donate {
                 // Быстрый путь: сервер исполняется вместо клиента, на его контексте.
                 sched::handoff(me, rid, Some(link));
@@ -716,7 +744,7 @@ fn reply_part(me: u32, msg: &Msg, then_recv: bool) -> Result<(), Error> {
         Some(Client::Thread(link)) => link,
         // Клиент — заявка кольца: ответ — в её буфер; контекста она не одалживала.
         Some(Client::Ring(o)) => {
-            reply_to_ring(from, o, msg);
+            reply_to_ring(from, o, msg, Source::Thread(me));
             return Ok(());
         }
     };
@@ -737,8 +765,15 @@ fn reply_part(me: u32, msg: &Msg, then_recv: bool) -> Result<(), Error> {
     }
     let to = thread_ident(client);
     let mut out = *msg;
-    give(from, to, &mut out);
-    deliver(c.frame(), &out, 0);
+    if let Err(e) = Source::Thread(me).receive(client, msg.extra) {
+        // Право ответа уже использовано. Клиенту — ошибка, все
+        // дескрипторы остаются у сервера, контекст вернётся как обычно.
+        out.strip();
+        c.set_result(e.status(), &[]);
+    } else {
+        give(from, to, &mut out);
+        deliver(c.frame(), &out, 0);
+    }
     let woken = match wait::ready(c) {
         Ok(w) => w,
         Err(c) => {
@@ -798,9 +833,13 @@ pub fn recv(ep_id: u32, me: u32, reply: Option<Msg>) -> Result<Flow, Error> {
                 if !ring::begin(rs.origin) {
                     continue;
                 }
-                let mut out = rs.msg;
+                let mut out = rs.msg.head;
+                if let Err(e) = rs.msg.source().receive(me, out.extra) {
+                    requeue_ring(ep_id, rs);
+                    return recv_error(me, e);
+                }
                 give(rs.owner, thread_ident(me), &mut out);
-                commit(rs.owner, &rs.msg, &out);
+                commit(rs.owner, &rs.msg.head, &out);
                 if let Some(t) = thread::get(me) {
                     let to = if rs.call {
                         Client::Ring(rs.origin).encode()
@@ -824,11 +863,18 @@ pub fn recv(ep_id: u32, me: u32, reply: Option<Msg>) -> Result<Flow, Error> {
     } else {
         Msg::from_frame(s.frame())
     };
+    if let Err(e) = Source::Thread(sid).receive(me, msg.extra) {
+        requeue_thread(ep_id, s, kind);
+        return recv_error(me, e);
+    }
     // В регистры `me` сообщение кладёт диспетчер вызова — доставка уже не сорвётся.
     let from = thread_ident(sid);
     let mut out = msg;
     give(from, thread_ident(me), &mut out);
     commit(from, &msg, &out);
+    if msg.extra!=0 {
+        release_thread(sid);
+    }
     if kind == wait::CALL {
         // Теперь отправитель ждёт ответа `me` — в том же ожидании, с тем же номером.
         if let Some(t) = thread::get(me) {
@@ -847,6 +893,13 @@ pub fn recv(ep_id: u32, me: u32, reply: Option<Msg>) -> Result<Flow, Error> {
     }
     // Само сообщение кладёт в регистры `me` диспетчер вызова.
     Ok(Flow::Message(out, badge))
+}
+
+fn recv_error(me: u32, e: Error) -> Result<Flow, Error> {
+    if !runnable_queued(me) {
+        sched::enqueue_local(me);
+    }
+    Err(e)
 }
 
 fn runnable_queued(id: u32) -> bool {
@@ -899,7 +952,15 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<*mut TrapFram
     // Получатель наш — дальше без отказов.
     crate::trace::trace!(here => ipc::call { client: me, endpoint: obj.id, fast: 1u8 });
     let words = message_words(frame);
-    deliver(rc.frame(), &Msg { info, words }, badge);
+    deliver(
+        rc.frame(),
+        &Msg {
+            info,
+            words,
+            extra: 0,
+        },
+        badge,
+    );
     let link = Link::new(me, wait::prepare(me, wait::REPLY, obj.id));
     rt.reply_to.store(link.0, Ordering::Release);
     Some(sw.switch(wait::ready_local(rc), Some(link)))
@@ -945,7 +1006,15 @@ pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<*mut Tr
     t.reply_to.store(Link::NONE.0, Ordering::Release);
     crate::trace::trace!(here => ipc::reply { server: me, client, fast: 1u8 });
     let words = message_words(frame);
-    deliver(cc.frame(), &Msg { info, words }, 0);
+    deliver(
+        cc.frame(),
+        &Msg {
+            info,
+            words,
+            extra: 0,
+        },
+        0,
+    );
     wait::prepare(me, wait::RECV, obj.id);
     q.receivers.push_front(me);
     drop(q);
@@ -1137,15 +1206,27 @@ fn sent(o: Origin, call: bool) {
 
 /// Метка, число слов и capabilities сообщения — как старшие биты x8.
 fn info_word(msg: &Msg) -> u64 {
-    msg.info.encode()
+    if msg.extra == 0 {
+        msg.info.encode()
+    } else {
+        msg.info
+            .encode_extended(usize::from(msg.extra))
+            .expect("проверенная длина IPC")
+    }
 }
 
 /// Положить сообщение в буфер `b` (память процесса `b.owner`, раскладка
 /// `ring::MSG_BUF_BYTES`): метка, число слов и capabilities, бэдж, право ответа, слова
 /// данных и номера capabilities (дальше — нули).
-fn write_msg(b: ring::Buffer, msg: &Msg, badge: u64, token: u64) -> Result<(), Error> {
+fn write_msg(
+    b: ring::Buffer,
+    msg: &Msg,
+    badge: u64,
+    token: u64,
+    source: Source<'_>,
+) -> Result<(), Error> {
     use aid_abi::ring::{BUF_DATA, MSG_BUF_BYTES};
-    if b.size < MSG_BUF_BYTES {
+    if b.size < MSG_BUF_BYTES + u64::from(msg.extra) * 8 {
         return Err(Error::BufferTooSmall);
     }
     let mut bytes = [0u8; MSG_BUF_BYTES as usize];
@@ -1162,7 +1243,11 @@ fn write_msg(b: ring::Buffer, msg: &Msg, badge: u64, token: u64) -> Result<(), E
     if !b.owner.pin_aspace() {
         return Err(Error::BadState);
     }
-    let r = crate::user::write_user(b.owner.pid, b.va, &bytes);
+    let r =
+        b.va.checked_add(MSG_BUF_BYTES)
+            .ok_or(Error::OutOfRange)
+            .and_then(|at| source.write(b.owner.pid, at, msg.extra))
+            .and_then(|()| crate::user::write_user(b.owner.pid, b.va, &bytes));
     process::unpin_aspace(b.owner.pid);
     r
 }
@@ -1194,6 +1279,7 @@ fn place(
     from: Ident,
     msg: &Msg,
     badge: u64,
+    source: Source<'_>,
 ) -> Option<Placed> {
     let o = rr.origin;
     let token = match client.map(|c| ring::grant_reply(o, c)) {
@@ -1226,7 +1312,7 @@ fn place(
     // убираются, и сообщение с capabilities остаётся за отправителем.
     let mut out = *msg;
     give(from, b.owner, &mut out);
-    if let Err(e) = write_msg(b, &out, badge, token) {
+    if let Err(e) = write_msg(b, &out, badge, token, source) {
         abort(from, b.owner, msg, &out);
         revoke();
         ring::fail_buffer(o, b.slot, e, [0, 0]);
@@ -1254,8 +1340,9 @@ fn to_ring_receiver(
     from: Ident,
     msg: &Msg,
     badge: u64,
+    source: Source<'_>,
 ) -> Taken {
-    match place(rr, client, from, msg, badge) {
+    match place(rr, client, from, msg, badge, source) {
         Some(p) => Taken::Delivered { rearm: announce(p) },
         None => Taken::NotTaken,
     }
@@ -1266,7 +1353,7 @@ fn to_ring_receiver(
 /// доставлено.
 fn thread_to_ring(ep_id: u32, rr: RingRecv, me: u32, msg: &Msg, badge: u64, call: bool) -> bool {
     let client = call.then(|| Client::Thread(Link::new(me, wait::prepare(me, wait::REPLY, ep_id))));
-    match to_ring_receiver(rr, client, thread_ident(me), msg, badge) {
+    match to_ring_receiver(rr, client, thread_ident(me), msg, badge, Source::Thread(me)) {
         Taken::Delivered { rearm } => {
             if call {
                 sched::block_current(me);
@@ -1325,11 +1412,21 @@ fn deliver_sender(ep_id: u32, rr: RingRecv, sender: Sender) {
             // Ожидание отправителя то же: ответ заберёт его по этому номеру.
             let client =
                 (kind == wait::CALL).then(|| Client::Thread(Link::new(sid, wait::seq_of(sid))));
-            let Some(p) = place(rr, client, thread_ident(sid), &msg, badge) else {
+            let Some(p) = place(
+                rr,
+                client,
+                thread_ident(sid),
+                &msg,
+                badge,
+                Source::Thread(sid),
+            ) else {
                 requeue_thread(ep_id, s, kind);
                 return;
             };
             // Отправитель ждёт ответа до объявления: сервер-кольцо может ответить сразу.
+            if msg.extra!=0 {
+                release_thread(sid);
+            }
             if kind == wait::CALL {
                 wait::rewait(s, wait::REPLY);
             } else {
@@ -1347,7 +1444,14 @@ fn deliver_sender(ep_id: u32, rr: RingRecv, sender: Sender) {
                 return;
             }
             let client = rs.call.then_some(Client::Ring(rs.origin));
-            match to_ring_receiver(rr, client, rs.owner, &rs.msg, rs.badge) {
+            match to_ring_receiver(
+                rr,
+                client,
+                rs.owner,
+                &rs.msg.head,
+                rs.badge,
+                rs.msg.source(),
+            ) {
                 Taken::Delivered { rearm } => {
                     sent(rs.origin, rs.call);
                     if rearm {
@@ -1378,6 +1482,9 @@ fn requeue_thread(ep_id: u32, s: wait::Claimed, kind: u32) {
         return;
     }
     let mut s = s;
+    if s.frame().x[8] & aid_abi::ipc::EXTENDED != 0 {
+        release_thread(sid);
+    }
     s.set_result(Error::PeerClosed.status(), &[]);
     wait::finish(s);
 }
@@ -1385,13 +1492,14 @@ fn requeue_thread(ep_id: u32, s: wait::Claimed, kind: u32) {
 /// Вернуть отправителя-заявку в очередь (доставить не вышло); отменённую тем временем —
 /// снять. Вернуть некуда — её последнее завершение `PEER_CLOSED`.
 fn requeue_ring(ep_id: u32, rs: RingSend) {
+    let origin = rs.origin;
     let back = ep(ep_id).is_some_and(|e| push_ring_send(&mut e.q.lock(), rs).is_ok());
     if !back {
-        ring::end(rs.origin, Error::PeerClosed);
+        ring::end(origin, Error::PeerClosed);
         return;
     }
-    if ring::unbusy(rs.origin) {
-        cancel_req(ep_id, rs.origin);
+    if ring::unbusy(origin) {
+        cancel_req(ep_id, origin);
     }
 }
 
@@ -1405,9 +1513,10 @@ pub fn ring_send(
     badge: u64,
     o: Origin,
     pid: u32,
-    msg: &Msg,
+    packet: RingMsg,
     call: bool,
 ) -> Result<(), Error> {
+    let msg = &packet.head;
     let e = ep(ep_id).ok_or(Error::PeerClosed)?;
     // Заявку успели отменить — сообщения нет (`CANCELLED` уже положено).
     if !ring::begin(o) {
@@ -1418,6 +1527,11 @@ pub fn ring_send(
         let mut q = e.q.lock();
         if let Some(mut r) = take_receiver(&mut q) {
             drop(q);
+            if let Err(e) = packet.source().receive(r.tid(), msg.extra) {
+                r.set_result(e.status(), &[]);
+                wait::finish(r);
+                continue;
+            }
             let mut out = *msg;
             give(from, thread_ident(r.tid()), &mut out);
             deliver(r.frame(), &out, badge);
@@ -1436,7 +1550,14 @@ pub fn ring_send(
         }
         if let Some(rr) = take_ring_recv(&mut q) {
             drop(q);
-            match to_ring_receiver(rr, call.then_some(Client::Ring(o)), from, msg, badge) {
+            match to_ring_receiver(
+                rr,
+                call.then_some(Client::Ring(o)),
+                from,
+                msg,
+                badge,
+                packet.source(),
+            ) {
                 Taken::Delivered { rearm } => {
                     sent(o, call);
                     if rearm {
@@ -1460,7 +1581,7 @@ pub fn ring_send(
                 owner: from,
                 badge,
                 call,
-                msg: *msg,
+                msg: packet,
             },
         );
         drop(q);
@@ -1474,13 +1595,19 @@ pub fn ring_send(
 
 /// `IPC_TRY_SEND` из кольца (процесс `pid`): только получателю, который уже ждёт; иначе
 /// `WOULD_BLOCK`.
-pub fn ring_try_send(ep_id: u32, badge: u64, pid: u32, msg: &Msg) -> Result<(), Error> {
+pub fn ring_try_send(ep_id: u32, badge: u64, pid: u32, packet: &RingMsg) -> Result<(), Error> {
+    let msg = &packet.head;
     let e = ep(ep_id).ok_or(Error::PeerClosed)?;
     let from = Ident::of(pid);
     loop {
         let mut q = e.q.lock();
         if let Some(mut r) = take_receiver(&mut q) {
             drop(q);
+            if let Err(e) = packet.source().receive(r.tid(), msg.extra) {
+                r.set_result(e.status(), &[]);
+                wait::finish(r);
+                continue;
+            }
             let mut out = *msg;
             give(from, thread_ident(r.tid()), &mut out);
             deliver(r.frame(), &out, badge);
@@ -1495,7 +1622,9 @@ pub fn ring_try_send(ep_id: u32, badge: u64, pid: u32, msg: &Msg) -> Result<(), 
             return Err(Error::WouldBlock);
         };
         drop(q);
-        if let Taken::Delivered { rearm } = to_ring_receiver(rr, None, from, msg, badge) {
+        if let Taken::Delivered { rearm } =
+            to_ring_receiver(rr, None, from, msg, badge, packet.source())
+        {
             if rearm {
                 put_ring_recv(ep_id, rr);
                 pump(ep_id);
@@ -1527,7 +1656,8 @@ pub fn arm_ring_recv(ep_id: u32, o: Origin) -> Result<(), Error> {
 
 /// `IPC_REPLY` из кольца процесса `pid`: ответ по праву с меткой `token` (из принятого
 /// сообщения). Устаревшая или чужая метка — `BAD_STATE`, как ответ без клиента у вызова.
-pub fn ring_reply(token: u64, pid: u32, msg: &Msg) -> Result<(), Error> {
+pub fn ring_reply(token: u64, pid: u32, packet: &RingMsg) -> Result<(), Error> {
+    let msg = &packet.head;
     let from = Ident::of(pid);
     match ring::take_reply(token)? {
         Client::Thread(link) => {
@@ -1540,20 +1670,25 @@ pub fn ring_reply(token: u64, pid: u32, msg: &Msg) -> Result<(), Error> {
                 crate::excmsg::on_reply(c, msg);
                 return Ok(());
             }
+            if let Err(e) = packet.source().receive(c.tid(), msg.extra) {
+                c.set_result(e.status(), &[]);
+                wait::finish(c);
+                return Ok(());
+            }
             let mut out = *msg;
             give(from, thread_ident(c.tid()), &mut out);
             deliver(c.frame(), &out, 0);
             wait::finish(c);
             commit(from, msg, &out);
         }
-        Client::Ring(o) => reply_to_ring(from, o, msg),
+        Client::Ring(o) => reply_to_ring(from, o, msg, packet.source()),
     }
     Ok(())
 }
 
 /// Ответ отправителя `from` клиенту-заявке `o` (`IPC_CALL`) — в буфер, взятый при подаче;
 /// заявки уже нет (отменили, кольцо разобрано) — ответ некуда класть.
-fn reply_to_ring(from: Ident, o: Origin, msg: &Msg) {
+fn reply_to_ring(from: Ident, o: Origin, msg: &Msg, source: Source<'_>) {
     let b = match ring::msg_buffer(o) {
         Ok(b) => b,
         Err(NoBuffer::Gone) => return,
@@ -1564,7 +1699,7 @@ fn reply_to_ring(from: Ident, o: Origin, msg: &Msg) {
     };
     let mut out = *msg;
     give(from, b.owner, &mut out);
-    if let Err(e) = write_msg(b, &out, 0, 0) {
+    if let Err(e) = write_msg(b, &out, 0, 0, source) {
         abort(from, b.owner, msg, &out);
         ring::fail_buffer(o, b.slot, e, [0, 0]);
         return;

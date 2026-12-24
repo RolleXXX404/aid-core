@@ -19,6 +19,7 @@ use aid_supervisor::{driver::*, runtime::*, tty::*};
 mod block;
 mod bootstrap;
 mod dma_watch;
+mod extended;
 mod files;
 mod framebuffer;
 mod gpu;
@@ -10453,6 +10454,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::THREAD_POINTER != 0
             && feats & features::PROCESS_IDENTITY != 0
             && feats & features::THREAD_UCB != 0
+            && feats & features::IPC_EXTENDED != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0
@@ -10719,6 +10721,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ring_chain_test(&mut t, clock, proc_h);
     ring_wait_test(&mut t, clock, proc_h);
     ring_ipc_test(&mut t, log, clock, proc_h, ctl_h, main_core, pkg_h);
+    extended::test(&mut t, log, clock, proc_h, ctl_h, main_core);
     ringcheck_test(&mut t, log, clock, pkg_h);
     ring_poll_owner_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, online, main_core);
     ring_poll_teardown_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, online, main_core);

@@ -58,6 +58,7 @@ const LABEL_TERMINATE_SELF: u32 = 0xffff_000d;
 /// (`role::with` по порядку записей), x3 — виды первых четырёх записей по 16 бит.
 const LABEL_ROLES: u32 = 0xffff_000e;
 const LABEL_UCB: u32 = 0xffff_000f;
+const LABEL_EXTENDED: u32 = 0xffff_0010;
 /// Попыток после первого отказа (повтор без пополнения бюджета не возвращает).
 const FLOOD_REFUSALS: u64 = 8;
 /// Вызовов не больше: без бюджета флуд кончится здесь.
@@ -149,6 +150,23 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             });
         }
         match r.label() {
+            LABEL_EXTENDED => {
+                let extra = r.extra_words();
+                for i in 0..extra {
+                    let Some(v) = aid_sys::ucb::load(i) else {
+                        exit(93);
+                    };
+                    if !aid_sys::ucb::store(i, !v) {
+                        exit(94);
+                    }
+                }
+                let head = aid_abi::ipc::MsgInfo {
+                    label: LABEL_EXTENDED + 1,
+                    words: r.words(),
+                    caps: r.caps(),
+                };
+                r = aid_sys::ipc_extended(sys::IPC_REPLY_RECV, ep, head, r.w, extra);
+            }
             LABEL_UCB => {
                 let old = aid_sys::ucb_address();
                 let [status, va, size, _] = aid_sys::call1(sys::THREAD_UCB, 0);

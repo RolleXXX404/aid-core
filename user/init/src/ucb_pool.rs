@@ -75,6 +75,9 @@ pub(super) fn check(t: &mut Checks, log: u64, clock: u64, pkg: u64, g: u64) {
         "UCB — повтор одного потока после отказа без двойного списания",
         stable,
     );
+    if stable {
+        extended::cross(t, ep, clock, log);
+    }
     let end = ipc(sys::IPC_CALL, ep, LABEL_STOP, 0, [0; 7]);
     let clean = end.status == 0 && process_code(clock, proc_h, th) == Some(0) && pool_used(p) == 0;
     t.check("UCB — чистый выход с возвратом всех средств пула", clean);

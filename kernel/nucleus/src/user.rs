@@ -423,6 +423,7 @@ pub fn features() -> u64 {
         | features::THREAD_POINTER
         | features::PROCESS_IDENTITY
         | features::THREAD_UCB
+        | features::IPC_EXTENDED
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -558,6 +559,7 @@ fn deferred_slow() {
 /// Отложенный разбор доменов DMA и векторов прерываний (MDI-12) — без блокировок.
 pub fn run_teardowns() {
     cap::TEARDOWN_ACTIVE.fetch_add(1, Ordering::SeqCst);
+    ipc::reap_payloads();
     if cap::take_teardown() {
         crate::dma::teardown();
         crate::dev::teardown_irqs();
@@ -776,9 +778,11 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
     let (peak, size, core) = percore::stack_peaks();
     kprintln!("@aid:stack peak={peak} size={size} core={core}");
     kprintln!(
-        "@aid:ipc fast={} slow={}",
+        "@aid:ipc fast={} slow={} leased={} payload_pages={}",
         percore::total(|c| &c.ipc_fast),
-        percore::total(|c| &c.ipc_slow)
+        percore::total(|c| &c.ipc_slow),
+        ipc::leased(),
+        ipc::pages()
     );
     kprintln!(
         "@aid:objs channels={} timers={} rings={} sleeps={} polls={} dma_domains={} dma_held={} ports={} its_held={}",
@@ -844,6 +848,13 @@ fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
 #[inline(never)]
 fn waiting_syscall(frame: *mut TrapFrame, tid: u32, pid: u32, nr: u64, x8: u64, a: [u64; 8]) {
     let flow = waiting(tid, pid, nr, x8, a);
+    // Заблокированные SEND и CALL передают снимок очереди до принятия
+    // запроса. У REPLY_RECV ожидание относится уже к следующему запросу.
+    if x8 & aid_abi::ipc::EXTENDED != 0
+        && (!matches!(flow, Ok(Flow::Blocked)) || nr == sys::IPC_REPLY_RECV)
+    {
+        ipc::release_thread(tid);
+    }
     if matches!(flow, Ok(Flow::Blocked)) {
         return;
     }
@@ -1273,7 +1284,7 @@ pub fn ring_op(
                 return done(ipc::ring_try_send(ep.obj.id, ep.badge, pid, &msg).map(|()| [0; 4]));
             }
             let reply = call.then_some(a[2]);
-            match crate::ring::arm_send(origin, pid, ep.obj.id, ep.badge, &msg, reply) {
+            match crate::ring::arm_send(origin, pid, ep.obj.id, ep.badge, msg, reply) {
                 Ok(()) => Op::Wait(0),
                 Err(e) => Op::fail(e),
             }
@@ -1343,7 +1354,7 @@ pub fn ring_op(
 /// слово 0 — метка, число слов и capabilities, как старшие биты x8 у вызова (биты номера
 /// вызова — нули), затем слова данных и номера capabilities. Capabilities проверяются сразу
 /// (`ipc::check`), забирает их доставка.
-fn ring_msg(pid: u32, va: u64) -> Result<ipc::Msg, Error> {
+fn ring_msg(pid: u32, va: u64) -> Result<ipc::RingMsg, Error> {
     // Метка и слова — одним обходом таблиц: из страницы `va` берётся сразу весь блок, сколько
     // его в ней (лишние байты той же страницы безвредны — она отображена); остаток блока за
     // границей страницы — как прежде, только нужный (AID Labs, H21).
@@ -1355,7 +1366,7 @@ fn ring_msg(pid: u32, va: u64) -> Result<ipc::Msg, Error> {
         got = 8;
     }
     let head = u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]);
-    let info = MsgInfo::decode(head)
+    let (info,extra) = MsgInfo::decode_extended(head)
         .filter(|_| head & 0xffff == 0)
         .ok_or(Error::InvalidArgs)?;
     let mut words = [0u64; 7];
@@ -1371,9 +1382,9 @@ fn ring_msg(pid: u32, va: u64) -> Result<ipc::Msg, Error> {
     for (w, b) in words.iter_mut().zip(raw[8..].as_chunks::<8>().0).take(n) {
         *w = u64::from_le_bytes(*b);
     }
-    let msg = ipc::Msg { info, words };
+    let msg = ipc::Msg { info, words, extra };
     ipc::check(pid, &msg)?;
-    Ok(msg)
+    ipc::RingMsg::capture(pid, va, msg)
 }
 
 /// Операция может встать ждать в кольце (в придержанной цепочке такие нельзя).
@@ -1567,13 +1578,14 @@ fn waiting_call(nr: u64) -> bool {
 /// разбудит поток).
 fn waiting(tid: u32, pid: u32, nr: u64, x8: u64, a: [u64; 8]) -> Result<Flow, Error> {
     let msg = || -> Result<ipc::Msg, Error> {
-        let info = MsgInfo::decode(x8).ok_or(Error::InvalidArgs)?;
+        let (info, extra) = MsgInfo::decode_extended(x8).ok_or(Error::InvalidArgs)?;
         // Поэлементно: копия среза — вызов `memcpy`, дороже самих семи слов.
         let words = [a[1], a[2], a[3], a[4], a[5], a[6], a[7]];
-        let m = ipc::Msg { info, words };
+        let m = ipc::Msg { info, words, extra };
         // Capabilities сообщения проверяются при посылке (у ответа — до траты права
         // ответа); забирает их доставка.
         ipc::check(pid, &m)?;
+        m.snapshot(tid)?;
         Ok(m)
     };
     let ipc_call = matches!(
