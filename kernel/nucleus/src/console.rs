@@ -18,6 +18,7 @@ use aid_hwgraph::Mpidr;
 use crate::arch;
 
 pub mod frame;
+mod tx;
 
 const UARTDR: usize = 0x000;
 const UARTFR: usize = 0x018;
@@ -329,6 +330,28 @@ pub fn memlog_finish(state: u32) {
     }
 }
 
+/// Однократная попытка под блокировкой передатчика. При полном
+/// FIFO повторит таймер, ожидания на регистре здесь нет.
+fn try_putc(base: usize, byte: u8) -> bool {
+    // SAFETY: base — уже установленное отображение PL011. Регистры
+    // выровнены и входят в окно. DR доступен только при TXFF = 0.
+    unsafe {
+        if read_volatile((base + UARTFR) as *const u32) & FR_TXFF != 0 {
+            return false;
+        }
+        write_volatile((base + UARTDR) as *mut u32, u32::from(byte));
+    }
+    true
+}
+
+pub fn enable_deferred_uart() {
+    tx::start();
+}
+
+pub fn uart_busy() -> bool {
+    tx::busy()
+}
+
 fn putc(base: usize, byte: u8) {
     let stalls = STALLS.load(Ordering::Relaxed);
     if stalls >= DEAD_AFTER {
@@ -376,6 +399,7 @@ pub fn lock_enabled() -> bool {
 /// остальных отбрасывается. Без RMW — годится и до MMU.
 pub fn freeze() {
     OWNER.store((arch::mpidr() & Mpidr::AFF_MASK) + 1, Ordering::Release);
+    tx::finish();
 }
 
 /// Строка ядра — с начала строки порта: драйвер консоли мог оставить свою незаконченной
@@ -468,9 +492,7 @@ pub fn el0_write(bytes: &[u8], quiet: bool) -> (usize, usize, u32) {
                 // Неверный или оборванный концом куска знак: в порт — как есть (терминал соберёт
                 // знак, разрезанный между кусками), в копии — «?».
                 g.opaque(chunk.invalid());
-                for &b in chunk.invalid() {
-                    putc(base, b);
-                }
+                tx::send(base, chunk.invalid(), false);
                 mirror_program("?");
             }
         }
@@ -492,9 +514,7 @@ pub fn el0_write(bytes: &[u8], quiet: bool) -> (usize, usize, u32) {
 /// платы — копия вывода в порт: QR, `LOG.TXT`; на плате без UART сеанс оболочки виден на HDMI),
 /// без `\r`.
 fn el0_emit(base: usize, s: &str) {
-    for b in s.bytes() {
-        putc(base, b);
-    }
+    tx::send(base, s.as_bytes(), false);
     for part in s.split('\r') {
         mirror_program(part);
     }
@@ -575,12 +595,7 @@ impl Write for Console {
         }
         let base = PL011_BASE.load(Ordering::Relaxed);
         if base != 0 {
-            for b in s.bytes() {
-                if b == b'\n' {
-                    putc(base, b'\r');
-                }
-                putc(base, b);
-            }
+            tx::send(base, s.as_bytes(), true);
         }
         let fb = FB_BASE.load(Ordering::Relaxed);
         if fb != 0 {

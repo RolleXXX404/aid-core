@@ -7,6 +7,7 @@
 
 pub mod claims;
 pub mod ranks;
+pub mod transmit;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 

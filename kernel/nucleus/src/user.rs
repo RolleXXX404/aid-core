@@ -473,6 +473,9 @@ fn console_write(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     }
     let mut buf = [0u8; WRITE_MAX];
     read_user(pid, a[1], &mut buf[..len])?;
+    if len != 0 && crate::console::uart_busy() {
+        return Err(Error::WouldBlock);
+    }
     let (sent, added, lines) = crate::console::el0_write(&buf[..len], a[3] & QUIET != 0);
     Ok([sent as u64, u64::from(lines), added as u64, 0])
 }
@@ -2177,7 +2180,7 @@ fn debug_write(pid: u32, h: u64, va: u64, len: u64) -> Result<[u64; 4], Error> {
     let cost = crate::console::measure(format_args!("[{name}] {}\n", Escaped(text)))
         + crate::console::measure(format_args!("@aid:user name={name} text={}\n", Quoted(text)));
     let start = timer::now_ns();
-    if !process::log_admit(pid, cost as u64, start) {
+    if crate::console::uart_busy() || !process::log_admit(pid, cost as u64, start) {
         LOG_REFUSED.fetch_add(1, Ordering::Relaxed);
         return Err(Error::WouldBlock);
     }

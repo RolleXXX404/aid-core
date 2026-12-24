@@ -27,20 +27,22 @@ pub type Callback = fn(TimerId, u64);
 
 /// Сколько записей очереди ЦП-ядра доступно таймеру. Таймеры программ (таймауты
 /// ожиданий, объекты-таймеры) не вытесняют таймеры ядра, а срезу планировщика место
-/// есть всегда (его таймер на ЦП-ядре один).
+/// есть всегда. На ЦП-ядре не больше одного среза и одной заявки
+/// передатчика. Две последние записи оставлены этим двум источникам.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     User,
     Kernel,
     Slice,
+    Console,
 }
 
 impl Class {
     const fn limit(self) -> usize {
         match self {
             Class::User => CAPACITY / 4 * 3,
-            Class::Kernel => CAPACITY - 1,
-            Class::Slice => CAPACITY,
+            Class::Kernel => CAPACITY - 2,
+            Class::Slice | Class::Console => CAPACITY,
         }
     }
 }

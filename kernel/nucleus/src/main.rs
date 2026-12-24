@@ -524,6 +524,7 @@ fn kmain_va() -> ! {
     // сторож, если его взвёл загрузчик, остаётся до старта init.
     watchdog::progress();
     arm_memlog_watchdog();
+    console::enable_deferred_uart();
     user::run_init(state.platform.initrd, after_init)
 }
 

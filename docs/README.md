@@ -99,3 +99,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [090](adr/090-serror.md) | Asynchronous system errors at the EL0 boundary | Ошибки SError при входе из EL0 |
 | [091](adr/091-platform.md) | UEFI platform snapshot and offline replay | Снимок UEFI и разбор на хосте |
 | [092](adr/092-early-watchdog.md) | Early SBSA watchdog on Sky1 | Ранний сторож SBSA на Sky1 |
+| [093](adr/093-uart-output.md) | Deferred PL011 transmission | Очередь передачи PL011 |

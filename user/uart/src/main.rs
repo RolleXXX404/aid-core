@@ -119,8 +119,14 @@ struct Wire {
 impl Port for Wire {
     fn write(&mut self, chunk: &[u8], quiet: bool) -> Wrote {
         let flags = if quiet { console::QUIET } else { 0 };
-        let [st, sent, lines, added] =
-            syscall(sys::CONSOLE_WRITE, [self.mmio, chunk.as_ptr() as u64, chunk.len() as u64, flags]);
+        let [st, sent, lines, added] = loop {
+            let r = syscall(sys::CONSOLE_WRITE, [self.mmio, chunk.as_ptr() as u64, chunk.len() as u64, flags]);
+            if r[0] as i64 != Error::WouldBlock.status() {
+                break r;
+            }
+            // Ещё ничего не передано. На повторе ядро заново сверит QUIET.
+            pause(1_000_000);
+        };
         if st != 0 {
             return Wrote::default();
         }

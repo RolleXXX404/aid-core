@@ -1913,6 +1913,20 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     Case {
+        name: "service-uart-queue",
+        smp: 2,
+        debug_only: true,
+        append: "aid.tx_test=busy",
+        service: Some(&run::SERVICE),
+        expect: &[
+            ("uart-tx", "mode", "timer"),
+            ("uart-tx", "fallback", "0"),
+            ("power", "op", "off"),
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "service-uart",
         smp: 2,
         service: Some(&run::SERVICE),
