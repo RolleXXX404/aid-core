@@ -10458,6 +10458,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::PROCESS_IDENTITY != 0
             && feats & features::THREAD_UCB != 0
             && feats & features::IPC_EXTENDED != 0
+            && feats & features::IRQ_VECTOR_ROUTE != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0
@@ -10748,7 +10749,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     log_budget_test(&mut t, log, clock, ctl_h, pkg_h, main_core);
     pci_bus_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     dma_domain_test(&mut t, log, clock, proc_h, devs_h);
-    msix::check(&mut t, log, devs_h);
+    msix::check(&mut t, log, devs_h, proc_h);
     shared_sid_test(&mut t, log, devs_h);
     tty_test(&mut t, log, clock, pkg_h, power, devs_h);
     if has_arg("aid.kbd_test=1") || has_arg("aid.kbd_test=no-smmu") {

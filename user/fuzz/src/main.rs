@@ -51,7 +51,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 80] = [
+const CALLS: &[u64] = &[
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -99,6 +99,7 @@ const CALLS: [u64; 80] = [
     sys::FB_FILL,
     sys::IRQ_VECTOR_BIND,
     sys::IRQ_VECTOR_INFO,
+    sys::IRQ_VECTOR_ROUTE,
     sys::POOL_CREATE,
     sys::POOL_INFO,
     sys::CHANNEL_CREATE,
@@ -202,7 +203,7 @@ static N_MADE: AtomicU64 = AtomicU64::new(0);
 static N_ODD: AtomicU64 = AtomicU64::new(0);
 static N_BUG: AtomicU64 = AtomicU64::new(0);
 /// Счёт по номерам вызовов (последняя ячейка — номера вне таблицы): всего и успешных.
-const PER_NR: usize = sys::THREAD_UCB as usize + 2;
+const PER_NR: usize = sys::IRQ_VECTOR_ROUTE as usize + 2;
 static PER_CALLS: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 static PER_OK: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 
@@ -407,7 +408,7 @@ fn primary(nr: u64) -> u16 {
         sys::TOPOLOGY_INFO => obj::TOPOLOGY,
         sys::SYSTEM_SNAPSHOT => obj::DIAG,
         sys::FB_CLAIM => obj::DEVICES,
-        sys::IRQ_VECTOR_BIND | sys::IRQ_VECTOR_INFO => obj::INTERRUPT,
+        sys::IRQ_VECTOR_BIND | sys::IRQ_VECTOR_INFO | sys::IRQ_VECTOR_ROUTE => obj::INTERRUPT,
         sys::FB_INFO | sys::FB_PRESENT | sys::FB_FILL => obj::FRAMEBUFFER,
         sys::LOG_READ => obj::LOG,
         sys::WATCHDOG_PET => obj::POWER,
@@ -740,7 +741,7 @@ fn one_call(r: &mut Rng, buf: u64, strict: bool) {
     let nr = CALLS
         .get(i)
         .copied()
-        .unwrap_or(sys::THREAD_UCB + 1 + r.below(64));
+        .unwrap_or(sys::IRQ_VECTOR_ROUTE + 1 + r.below(64));
     let (a, info) = build_args(r, buf, nr);
     let ret = syscall8(nr | info, a);
     bump(&N_CALLS);

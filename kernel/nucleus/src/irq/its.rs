@@ -59,6 +59,7 @@ const CBASER_ADDR: u64 = 0x000f_ffff_ffff_f000;
 /// Адрес ITT в команде MAPD — биты [51:8].
 const ITT_ADDR: u64 = 0x000f_ffff_ffff_ff00;
 
+const CMD_MOVI: u64 = 0x01;
 const CMD_SYNC: u64 = 0x05;
 const CMD_MAPD: u64 = 0x08;
 const CMD_MAPC: u64 = 0x09;
@@ -728,6 +729,54 @@ impl Device {
 
     pub fn failed(&self) -> bool {
         self.failed
+    }
+
+    /// Меняется только коллекция существующего события. Не освобождаем
+    /// LPI и ITT, не меняем получателя или его статистику. Уже принятый
+    /// старым ЦП сигнал может завершиться после переноса.
+    pub fn route(&mut self, event: u16, cpu: usize) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::BadState);
+        }
+        if event >= self.events {
+            return Err(Error::OutOfRange);
+        }
+        let v = self.get(event).ok_or(Error::NotFound)?;
+        let old = destination(self.unit, v.cpu).ok_or(Error::BadState)?;
+        let new = destination(self.unit, cpu).ok_or(Error::OutOfRange)?;
+        let mut g = ITS.lock();
+        let (s, _) = g.pair(self.unit).ok_or(Error::NotSupported)?;
+        if s.stalled {
+            return Err(Error::BadState);
+        }
+        if cpu == v.cpu {
+            return Ok(());
+        }
+        // SYNC исходного редистрибьютора после MOVI. Ждём также
+        // новый редистрибьютор, в том числе при обратном переносе.
+        let move_to = |s: &mut State, from: Collection, to: Collection| {
+            s.run(&[
+                [
+                    CMD_MOVI | (u64::from(self.id) << 32),
+                    u64::from(event),
+                    u64::from(to.id),
+                    0,
+                ],
+                [CMD_SYNC, 0, from.rd, 0],
+                [CMD_SYNC, 0, to.rd, 0],
+            ])
+        };
+        if let Err(e) = move_to(s, old, new) {
+            // Первая команда могла успеть изменить ITT. Если возврат
+            // тоже не подтверждён, больше нельзя сообщать старую цель
+            // как действующую или отдавать её номер другому устройству.
+            if move_to(s, new, old).is_err() {
+                self.failed = true;
+            }
+            return Err(e);
+        }
+        self.routes[(v.lpi - LPI_BASE) as usize].cpu = cpu as u16;
+        Ok(())
     }
 
     /// Отменить только что добавленное событие. Последнюю запись

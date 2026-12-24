@@ -424,6 +424,7 @@ pub fn features() -> u64 {
         | features::PROCESS_IDENTITY
         | features::THREAD_UCB
         | features::IPC_EXTENDED
+        | features::IRQ_VECTOR_ROUTE
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -1013,6 +1014,15 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .map(|_| [0; 4]),
         sys::IRQ_BIND => irq_bind(pid, a[0], a[1], a[2]),
         sys::IRQ_VECTOR_BIND => irq_vector_bind(pid, a),
+        sys::IRQ_VECTOR_ROUTE => {
+            let irq = lookup(pid, a[0], ObjKind::Interrupt, Rights::MANAGE)?;
+            if a[3..].iter().any(|&v| v != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            let event = u16::try_from(a[1]).map_err(|_| Error::OutOfRange)?;
+            let cpu = crate::arch::index_nospec(a[2], smp::MAX_CORES).ok_or(Error::OutOfRange)?;
+            crate::dev::irq_vector_route(irq.obj.id, event, cpu).map(|()| [0; 4])
+        }
         sys::IRQ_VECTOR_INFO => {
             let irq = lookup(pid, a[0], ObjKind::Interrupt, Rights::INSPECT)?;
             let event = u16::try_from(a[1]).map_err(|_| Error::OutOfRange)?;

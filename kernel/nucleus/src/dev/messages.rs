@@ -224,6 +224,16 @@ pub(super) fn bind(
     bound
 }
 
+pub(super) fn route(pci: Pci, c: &mut Claim, event: u16, cpu: usize) -> Result<(), Error> {
+    if c.held || (c.dma.is_none() && pci.stream.is_some()) {
+        return Err(Error::BadState);
+    }
+    let group = c.msi.as_mut().ok_or(Error::NotFound)?;
+    let result = group.vectors.route(event, cpu);
+    c.held |= group.vectors.failed();
+    result
+}
+
 pub(super) fn info(
     i: u32,
     e: &Entry,
@@ -232,6 +242,9 @@ pub(super) fn info(
     deliveries: bool,
 ) -> Result<[u64; 4], Error> {
     let caps = e.pci.ok_or(Error::NotSupported)?.messages;
+    if c.held || c.msi.as_ref().is_some_and(|g| g.vectors.failed()) {
+        return Err(Error::BadState);
+    }
     let count = caps.msix.map_or(0, |x| x.count);
     if count == 0 && caps.msi.is_none() {
         return Err(Error::NotSupported);

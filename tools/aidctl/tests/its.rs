@@ -224,6 +224,51 @@ fn two_controllers_share_only_the_property_table_and_lpi_numbers() {
     assert_ne!(x.lpi, y.lpi);
     assert_eq!((x.cpu, y.cpu), (1, 0));
     let z = a.add(6, Some(0)).unwrap();
+    assert!(a.route(0, 0).is_err());
+    assert!(a.route(8, 0).is_err());
+    assert!(b.route(4, 1).is_err());
+    let before = BUS.lock().unwrap().commands[0].len();
+    a.route(4, 1).unwrap();
+    assert_eq!(BUS.lock().unwrap().commands[0].len(), before);
+    a.route(4, 0).unwrap();
+    let moved = a.get(4).unwrap();
+    assert_eq!((moved.cpu, moved.lpi), (0, x.lpi));
+    assert_eq!(a.get(6).unwrap().lpi, z.lpi);
+    assert_eq!(b.get(4).unwrap().cpu, 0);
+    {
+        let m = BUS.lock().unwrap();
+        assert_eq!(
+            &m.commands[0][before..],
+            &[
+                [1 | (7 << 32), 4, 0, 0],
+                [5, 0, 0x902_0000, 0],
+                [5, 0, 0x900_0000, 0],
+            ]
+        );
+        assert!(!m.commands[1].iter().any(|cmd| cmd[0] & 0xff == 1));
+    }
+    #[cfg(debug_assertions)]
+    {
+        let before = BUS.lock().unwrap().commands[0].len();
+        its::inject_failures(1);
+        assert!(a.route(4, 1).is_err());
+        assert!(!a.failed());
+        assert_eq!(a.get(4).unwrap().cpu, 0);
+        let m = BUS.lock().unwrap();
+        assert_eq!(
+            &m.commands[0][before..],
+            &[
+                [1 | (7 << 32), 4, 1, 0],
+                [5, 0, 0x900_0000, 0],
+                [5, 0, 0x902_0000, 0],
+                [1 | (7 << 32), 4, 0, 0],
+                [5, 0, 0x902_0000, 0],
+                [5, 0, 0x900_0000, 0],
+            ]
+        );
+    }
+    a.route(4, 1).unwrap();
+    assert_eq!(a.get(4).unwrap().cpu, 1);
     assert!(a.discard(z));
     let (left, right) = {
         let m = BUS.lock().unwrap();
@@ -277,5 +322,22 @@ fn two_controllers_share_only_the_property_table_and_lpi_numbers() {
         assert_ne!(a.add(0, None).unwrap().lpi, held);
         assert!(a.remove());
         assert_eq!(its::held(), 1);
+        // Если не подтверждены перенос и обратный перенос, номер
+        // не используется повторно даже независимым контроллером.
+        let mut a = its::Device::at(16, 11, 2).unwrap();
+        let uncertain = a.add(1, Some(0)).unwrap().lpi;
+        its::inject_failures(2);
+        assert!(a.route(1, 1).is_err());
+        assert!(a.failed());
+        assert!(a.route(1, 0).is_err());
+        assert!(a.add(0, Some(0)).is_err());
+        assert!(!a.remove());
+        assert_eq!(its::held(), 2);
+        let mut b = its::Device::at(17, 15, 2).unwrap();
+        let fresh = b.add(1, None).unwrap().lpi;
+        assert_ne!(fresh, uncertain);
+        assert_ne!(fresh, held);
+        assert!(b.remove());
+        assert_eq!(its::held(), 2);
     }
 }

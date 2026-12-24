@@ -85,6 +85,10 @@ impl Signal {
         let Some(before) = deliveries(h, self.event, self.cpu) else {
             return false;
         };
+        self.trigger_after(m, h, before)
+    }
+
+    fn trigger_after(&self, m: u64, h: u64, before: u64) -> bool {
         if !ok(mmio_put(m, ICS, 4, self.cause)) {
             return false;
         }
@@ -101,7 +105,62 @@ impl Signal {
     }
 }
 
-fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64) {
+fn route(h: u64, event: u64, cpu: u64) -> [u64; 4] {
+    syscall(sys::IRQ_VECTOR_ROUTE, [h, event, cpu, 0])
+}
+
+fn route_back(proc_h: u64, h: u64) -> bool {
+    let base = aid_abi::vm::MAP_BASE + (61 << 30);
+    let Some((rh, mo, mut ring)) = super::ring_at(proc_h, base, 8) else {
+        return false;
+    };
+    let op = super::sqe(sys::IRQ_VECTOR_ROUTE, 0, 0x106, [h, 4, 1, 0, 0, 0]);
+    let passed = ring.push(&op)
+        && ok(ring.enter(1, 1, 0))
+        && super::next_is(&mut ring, 0x106, 0)
+        && ring.pop().is_none();
+    super::ring_drop(proc_h, base, 8, rh, mo);
+    passed
+}
+
+/// Сначала переносим событие 4 к событию 0, затем возвращаем через
+/// кольцо. Перед новым сигналом виден прежний последний получивший ЦП.
+fn move_tx(proc_h: u64, h: u64, m: u64, tx: &Signal) -> bool {
+    for (prev, next) in [(2, 1), (1, 2)] {
+        if !reset(m) {
+            return false;
+        }
+        let Some(count) = deliveries(h, tx.event, prev) else {
+            return false;
+        };
+        let moved = if next == 1 {
+            ok(route(h, tx.event, 0))
+        } else {
+            route_back(proc_h, h)
+        };
+        if !moved || !ok(route(h, tx.event, next - 1)) || !vector(h, 0, 1, 1) {
+            return false;
+        }
+        let v = ipc_raw(
+            sys::IRQ_VECTOR_INFO,
+            h,
+            [tx.event, irq::INFO_COUNT, 0, 0, 0, 0, 0],
+        );
+        let signal = Signal { cpu: next, ..*tx };
+        if v.status != 0
+            || v.w[..4] != [5, next, prev, count]
+            || count == 0
+            || !ok(mmio_put(m, IVAR, 4, 0x0c08))
+            || !ok(mmio_put(m, IMS, 4, RX | TX))
+            || !signal.trigger_after(m, h, count)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64, proc_h: u64) {
     let set = |off, value| ok(mmio_put(m, off, 4, value));
     let bind = |h, to, bits, event, cpu, flags| {
         syscall8(sys::IRQ_VECTOR_BIND, [h, to, bits, event, cpu, flags, 0, 0])
@@ -112,6 +171,15 @@ fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64) {
         weak != 0
             && vector(weak, 0, 0, 0)
             && failed_with(bind(weak, n, 1, 0, 0, 0), Error::AccessDenied)
+            && failed_with(route(weak, 0, 0), Error::AccessDenied)
+            && failed_with(route(n, 0, 0), Error::WrongType)
+            && failed_with(route(h, 0, 0), Error::NotFound)
+            && failed_with(route(h, 0x1_0000, 0), Error::OutOfRange)
+            && failed_with(route(h, 0, ANY_CORE), Error::OutOfRange)
+            && failed_with(
+                syscall8(sys::IRQ_VECTOR_ROUTE, [h, 0, 0, 0, 0, 0, 0, 1]),
+                Error::InvalidArgs,
+            )
             && failed_with(bind(h, n, 1, 5, 0, 0), Error::OutOfRange)
             && failed_with(bind(h, n, 1, 0x1_0000, 0, 0), Error::OutOfRange)
             && failed_with(bind(h, n, 1, 0, 127, 0), Error::OutOfRange)
@@ -144,6 +212,9 @@ fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64) {
         "MSI-X: чужая коллекция не подменяет действующую",
         ready
             && failed_with(bind(h, n, 8, 4, 0, 0), Error::Busy)
+            && failed_with(route(h, 2, 0), Error::NotFound)
+            && failed_with(route(h, 5, 0), Error::OutOfRange)
+            && failed_with(route(h, 4, 127), Error::OutOfRange)
             && vector(h, 4, 2, 0)
             && protected(m),
     );
@@ -206,13 +277,17 @@ fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64) {
         "MSI-X: повторное событие 4 у нового получателя",
         switched && next_tx.trigger(m, h) && ok(call1(sys::IRQ_ACK, h)),
     );
+    t.check(
+        "MSI-X: перенос события 4 командой MOVI и возврат через кольцо с сохранением адресата",
+        switched && move_tx(proc_h, h, m, &next_tx),
+    );
     t.check("MSI-X: MAC остановлен перед возвратом устройства", reset(m));
     for cap in [ta, tb, a, b].into_iter().filter(|&x| x != 0) {
         close(cap);
     }
 }
 
-pub(super) fn check(t: &mut Checks, log: u64, devs: u64) {
+pub(super) fn check(t: &mut Checks, log: u64, devs: u64, proc_h: u64) {
     if !has_arg("aid.pci_test=msix") {
         return;
     }
@@ -236,7 +311,7 @@ pub(super) fn check(t: &mut Checks, log: u64, devs: u64) {
             dom != 0 && protected(m) && vector(h, 4, 0, 0),
         );
         if dom != 0 && n != 0 && tm != 0 && p != 0 {
-            exercise(t, m, h, p, n, tm);
+            exercise(t, m, h, p, n, tm, proc_h);
         } else {
             t.check("MSI-X: ресурсы для проверки выделены", false);
         }
@@ -258,6 +333,6 @@ pub(super) fn check(t: &mut Checks, log: u64, devs: u64) {
         }
     }
     if before == t.failed {
-        write(log, "@msix events=2 cpus=2 reclaims=1");
+        write(log, "@msix events=2 cpus=2 reclaims=1 moves=4 ring=2");
     }
 }

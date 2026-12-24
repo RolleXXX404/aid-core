@@ -923,6 +923,15 @@ pub fn irq_vector_info(i: u32, event: u16, count: bool) -> Result<[u64; 4], Erro
     messages::info(i, &e, &c, event, count)
 }
 
+/// Перенос сериализован с выдачей сведений, заменой привязки и снятием
+/// устройства. Дескриптор Interrupt удерживается до ответа.
+pub fn irq_vector_route(i: u32, event: u16, cpu: usize) -> Result<(), Error> {
+    let e = info(i).ok_or(Error::NotFound)?;
+    let pci = e.pci.ok_or(Error::NotSupported)?;
+    let mut c = CLAIMS[i as usize].lock();
+    messages::route(pci, &mut c, event, cpu)
+}
+
 /// Устройство обслужено: линия SPI снова может сработать. У MSI (LPI) активного состояния
 /// нет — гасить нечего.
 pub fn irq_ack(i: u32) -> Result<(), Error> {
