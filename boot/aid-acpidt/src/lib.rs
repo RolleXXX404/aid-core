@@ -277,6 +277,7 @@ fn decode<'a>(
                 let arch = u16_at(t, 129);
                 a.psci = (arch & 1 != 0).then_some(arch & 2 != 0);
                 if let Some(t) = lookup_dsdt(t) {
+                    a.devices.wide = t[8] >= 2;
                     if &t[10..24] == b"CIXTEKSKY1EDK2" {
                         a.devices.read_sky1(&t[HEADER..], &mut read);
                     } else {

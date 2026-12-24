@@ -2,6 +2,7 @@
 use super::*;
 
 mod cix;
+mod computed;
 mod sky1;
 
 /// Пакеты AML с тем же представлением длины, что у QEMU virt.

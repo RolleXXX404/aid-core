@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Статические описания устройств из AML (ACPI 6.6, гл. 20 и §6.4).
 //! https://uefi.org/specs/ACPI/6.6/20_AML_Specification.html
-//! Идём от границы терма к границе. Не ищем сигнатуры в данных и не исполняем методы.
+//! Идём от границы терма к границе. Для вычисляемых ресурсов принимаем
+//! только локальные выражения без обращений к устройствам и методам.
 //! Неизвестный терм завершает разбор своего пакета. Следующий пакет от него независим.
 
 use super::{Name, Writer, pci, u16_at, u32_at, u64_at};
 
+pub(crate) mod calc;
 mod sky1;
 
 fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -198,13 +200,20 @@ fn conditional_status(mut body: &[u8]) -> Option<u64> {
 
 /// Метод без аргументов с единственным Return(константа). Ещё одна
 /// статическая форма _CRS — Name(RBUF, Buffer(...)) и сразу Return(RBUF).
-fn constant<'a>(name: &[u8], val: Value<'a>) -> Value<'a> {
+fn constant<'a>(name: &[u8], val: Value<'a>, wide: bool) -> Value<'a> {
     let Value::Method(flags, body) = val else {
         return val;
     };
     if name == b"_STA"
         && flags & 7 == 0
         && let Some(n) = conditional_status(body)
+    {
+        return Value::Integer(n);
+    }
+    if wide
+        && matches!(flags, 0 | 8)
+        && matches!(name, b"_STA" | b"_SEG" | b"_BBN" | b"_CBA" | b"_CCA")
+        && let Some(n) = calc::scalar(body)
     {
         return Value::Integer(n);
     }
@@ -226,7 +235,13 @@ fn constant<'a>(name: &[u8], val: Value<'a>) -> Value<'a> {
     val
 }
 
-fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
+fn device<'a>(
+    path: &[u8],
+    mut body: &'a [u8],
+    wide: bool,
+    scratch: &'a mut [u8; calc::BUFFER],
+) -> Option<Device<'a>> {
+    let scope = body;
     let (mut has_sta, mut flag, mut shadow) = (false, None, false);
     let (mut uid, mut usb) = (None, None);
     let mut invalid_uid = false;
@@ -236,13 +251,15 @@ fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
         let Term::Binding(name, value) = term(&mut body)? else {
             continue;
         };
-        match (name, constant(name, value)) {
+        match (name, constant(name, value, wide)) {
             (b"_HID", Value::String(id)) if hid.is_none() => hid = Some(id),
             (b"_UID", Value::Integer(id)) if uid.is_none() => uid = Some(id),
             (b"_UID", _) => invalid_uid = true,
             // EISA ID PNP0A08 в целочисленной записи.
             (b"_HID", Value::Integer(0x080a_d041)) if hid.is_none() => hid = Some(b"PNP0A08"),
-            (b"_CRS", Value::Buffer(buf)) if crs.is_none() => crs = Some(buf),
+            (b"_CRS", val @ (Value::Buffer(_) | Value::Method(8, _))) if crs.is_none() => {
+                crs = Some(val)
+            }
             (b"_CCA", Value::Integer(v @ 0..=1)) if coherent.is_none() => coherent = Some(v == 1),
             (b"_SEG", Value::Integer(v)) if segment.is_none() => {
                 segment = Some(u16::try_from(v).ok()?)
@@ -279,12 +296,17 @@ fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
     }) {
         return None;
     }
+    let crs = match crs? {
+        Value::Buffer(b) => b,
+        Value::Method(8, b) if wide => calc::resources(b, scratch, scope)?,
+        _ => return None,
+    };
     Some(Device {
         hid,
         flag,
         usb,
         coherent: coherent.unwrap_or(false),
-        crs: crs?,
+        crs,
         segment: segment.unwrap_or(0),
         bbn,
         cba,
@@ -292,21 +314,22 @@ fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
 }
 
 /// Только непосредственные дети системной шины. Пакеты вложенных устройств пропускаются.
-fn visit(mut aml: &[u8], mut found: impl FnMut(Device<'_>)) {
+fn visit(mut aml: &[u8], wide: bool, mut found: impl FnMut(Device<'_>)) {
+    let mut scratch = [0; calc::BUFFER];
     while let Some(t) = term(&mut aml) {
         match t {
             Term::Scope(b"_SB_", mut body) => {
                 while let Some(child) = term(&mut body) {
                     if let Term::Device(false, name, data) = child
                         && name.len() == 4
-                        && let Some(d) = device(name, data)
+                        && let Some(d) = device(name, data, wide, &mut scratch)
                     {
                         found(d);
                     }
                 }
             }
             Term::Device(_, name, data) if name.len() == 8 && name.starts_with(b"_SB_") => {
-                if let Some(d) = device(&name[4..], data) {
+                if let Some(d) = device(&name[4..], data, wide, &mut scratch) {
                     found(d);
                 }
             }
@@ -440,6 +463,7 @@ pub struct UsbController {
 /// прерывание, сам порт определяют SPCR, DBG2 или параметры запуска.
 #[derive(Default)]
 pub(super) struct Devices {
+    pub(super) wide: bool,
     pub(super) usb: [Option<UsbController>; 10],
     virtio: [Option<Mmio>; 32],
     ports: [Option<Mmio>; 8],
@@ -463,7 +487,7 @@ impl Devices {
     }
 
     fn read_enabled(&mut self, aml: &[u8], sky1: bool, mut read: impl FnMut(usize) -> Option<u8>) {
-        visit(aml, |d| {
+        visit(aml, self.wide, |d| {
             let slots: &mut [_] = match d.hid {
                 b"LNRO0005" => &mut self.virtio,
                 b"ARMH0011" => &mut self.ports,

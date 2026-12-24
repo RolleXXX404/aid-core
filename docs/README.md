@@ -102,3 +102,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [093](adr/093-uart-output.md) | Deferred PL011 transmission | Очередь передачи PL011 |
 | [094](adr/094-its-routing.md) | Multiple GICv3 ITS controllers | Выбор контроллера ITS по маршруту |
 | [095](adr/095-sky1-usb.md) | On-board USB controllers on Sky1 | Статусы встроенных xHCI на Sky1 |
+| [096](adr/096-calculated-resources.md) | Calculated ACPI resources | Вычисляемые ресурсы DSDT |
