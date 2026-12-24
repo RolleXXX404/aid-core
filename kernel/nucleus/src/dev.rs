@@ -29,6 +29,7 @@
 #![forbid(unsafe_code)]
 mod bridge;
 mod messages;
+mod observe;
 pub use messages::Request as IrqRequest;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -277,19 +278,15 @@ pub fn init(p: &Platform, io: &Io) -> usize {
             regions,
         });
     }
+    if let crate::platform::PciMode::Observe(inventory) = io.pci_mode {
+        observe::compare(p, io, inventory);
+        let _ = HOSTS.set([None; MAX_PCI_HOSTS]);
+        return count();
+    }
     let mut hosts = [None; MAX_PCI_HOSTS];
     for (h, host) in io.pci_hosts().iter().enumerate() {
         let mut host = *host;
-        // Два хоста с общим ECAM дали бы две независимые блокировки
-        // одного маршрута. Окно с живым GOP оставляем прошивке целиком.
-        let size = ecam_size(&host);
-        if reserved(p, io, host.ecam, size)
-            || io.pci_hosts().iter().enumerate().any(|(i, other)| {
-                (i != h && overlaps(host.ecam, size, other.ecam, ecam_size(other)))
-                    || [other.mem32, other.mem64]
-                        .iter()
-                        .any(|w| overlaps(host.ecam, size, w.cpu, w.size))
-            })
+        if ecam_conflict(p, io, h, &host)
             || p.fb.is_some_and(|fb| {
                 [host.mem32, host.mem64]
                     .iter()
@@ -341,6 +338,19 @@ pub fn init(p: &Platform, io: &Io) -> usize {
     }
     let _ = HOSTS.set(hosts);
     count()
+}
+
+/// Два перекрывающихся ECAM дали бы независимые блокировки одного
+/// маршрута. Проверка обязательна и для режима чтения.
+fn ecam_conflict(p: &Platform, io: &Io, h: usize, host: &PciHost) -> bool {
+    let size = ecam_size(host);
+    reserved(p, io, host.ecam, size)
+        || io.pci_hosts().iter().enumerate().any(|(i, other)| {
+            (i != h && overlaps(host.ecam, size, other.ecam, ecam_size(other)))
+                || [other.mem32, other.mem64]
+                    .iter()
+                    .any(|w| overlaps(host.ecam, size, w.cpu, w.size))
+        })
 }
 
 /// Записей в списке.

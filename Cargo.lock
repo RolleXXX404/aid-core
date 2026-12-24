@@ -13,6 +13,7 @@ dependencies = [
 name = "aid-acpidt"
 version = "0.1.0"
 dependencies = [
+ "aid-bootinfo",
  "aid-fdt",
  "aid-mutfuzz",
 ]

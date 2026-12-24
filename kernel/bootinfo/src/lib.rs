@@ -28,6 +28,9 @@ pub const REGION: usize = 24;
 
 /// Вошли через UEFI (Boot Services уже закрыты).
 pub const FLAG_UEFI: u64 = 1;
+/// aid-boot сам построил дерево из ACPI и вложил полный список EFI_PCI_IO
+/// этого запуска. Внешнее дерево и выгрузка с тома такой отметки не получают.
+pub const FLAG_PCI_CAPTURE: u64 = 1 << 1;
 
 const OFF_VERSION: usize = 8;
 const OFF_SIZE: usize = 12;

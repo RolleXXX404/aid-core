@@ -312,8 +312,22 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         if case.esp_log {
             run::check_esp_log(&esp, expected, &mut sub);
         }
-        if case.name == "uefi-platform" {
-            crate::board::check_qemu(&esp.join("AID"), &mut sub);
+        if matches!(case.name, "uefi-platform" | "uefi-pci-observe") {
+            let trace = (case.name == "uefi-pci-observe").then(|| outcome.lines.join("\n"));
+            crate::board::check_qemu(&esp.join("AID"), &mut sub, trace.as_deref());
+        }
+        if matches!(case.name, "uefi-pci-observe" | "uefi-standalone")
+            && (outcome.event("its").is_some()
+                || outcome.event("smmu").is_some()
+                || outcome
+                    .events_named("proc-spawn")
+                    .any(|e| e.get("name") == Some("pcid"))
+                || case.name == "uefi-standalone" && outcome.event("pci-read").is_some())
+        {
+            sub.error(
+                "AID-BRD-0001",
+                "в режиме наблюдения запущена настройка PCIe или чтение без списка UEFI",
+            );
         }
         if case.ramtest {
             run::check_ramtest(&esp, &mut sub);

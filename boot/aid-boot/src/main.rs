@@ -193,15 +193,16 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     });
     let firmware_dt = efi.dtb();
     let file_dt = firmware_dt.is_none() && from_file.is_some();
+    let complete = snapshot.as_mut().is_some_and(|s| efi.record_pci(s));
+    let observe = flag(board::OBSERVE) && complete && firmware_dt.is_none() && !file_dt;
     let mut sky1_watchdog = false;
     let selected = firmware_dt
         .or(from_file)
-        .or_else(|| dt_from_acpi(efi, cmdline, snapshot.as_mut(), &mut sky1_watchdog));
+        .or_else(|| dt_from_acpi(efi, cmdline, snapshot.as_mut(), &mut sky1_watchdog, observe));
     if let Some(mut out) = snapshot {
         if let Some(dt) = selected {
             out.bind_tree(dt, firmware_dt.is_none() && !file_dt);
         }
-        let complete = efi.record_pci(&mut out);
         if root.write(PLATFORM, &[out.finish(complete)]).is_err() {
             efi.print("aid-boot: cannot write \\AID\\PLATFORM.BIN\n");
         }
@@ -275,7 +276,14 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     if efi.random(&mut seed) {
         b.set_rng_seed(&seed);
     }
-    b.set_flags(FLAG_UEFI);
+    b.set_flags(
+        FLAG_UEFI
+            | if observe {
+                aid_bootinfo::FLAG_PCI_CAPTURE
+            } else {
+                0
+            },
+    );
     b.set_entry_el(uefi::current_el());
     if let Some(log) = &memlog {
         b.set_log(log.addr, LOG_SIZE as u64);
@@ -926,6 +934,7 @@ fn dt_from_acpi(
     cmdline: &str,
     mut snapshot: Option<&mut board::Snapshot>,
     sky1_watchdog: &mut bool,
+    observe: bool,
 ) -> Option<&'static [u8]> {
     let rsdp = efi.config_table(&uefi::ACPI_20_TABLE)?;
     let mut nvs = efi.nvs_reader();
@@ -994,7 +1003,11 @@ fn dt_from_acpi(
     }
     efi.print(core::str::from_utf8(line.bytes()).unwrap_or(""));
     let (_, buf) = efi.allocate(DT_ROOM, PAGE).ok()?;
-    let len = match tables.build_dt(buf) {
+    let pci = snapshot
+        .as_deref()
+        .filter(|_| observe)
+        .map(board::Snapshot::inventory);
+    let len = match tables.build_dt_with_pci(buf, pci) {
         Ok(len) => len,
         Err(why) => {
             efi.print("aid-boot: device tree from ACPI failed: ");

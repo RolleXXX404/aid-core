@@ -1681,7 +1681,10 @@ pub const CASES: &[Case] = &[
         level: Some(IsaLevel::A2),
         uefi: true,
         transports: Transports::Empty,
+        append: "aid.pci=observe",
         expect: &[
+            ("pci-observe", "state", "unavailable"),
+            ("pci-observe", "listed", "0"),
             ("handoff", "kind", "uefi"),
             ("@vcon", "state", "absent"),
             ("@vcon", "transports", "empty"),
@@ -1726,6 +1729,33 @@ pub const CASES: &[Case] = &[
     },
     // Журнал на томе загрузки (`aid.log=esp`). После тёплой перезагрузки ядра
     // aid-boot сохраняет вывод в AID/LOG.TXT и выключает машину.
+    Case {
+        name: "uefi-pci-observe",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        uefi: true,
+        acpi: true,
+        esp_log: true,
+        smmu: true,
+        transports: Transports::Empty,
+        append: "aid.log=esp aid.pci=observe",
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            ("platform", "model", "ACPI: BOCHS BXPC"),
+            ("smmu-unit", "state", "firmware"),
+            ("pci-compare", "ids", "0x11e81234"),
+            ("pci-observe", "state", "matched"),
+            ("pci-observe", "different", "0"),
+            ("pci-observe", "skipped", "0"),
+            ("user", "text", "шина PCI: моста нет — пропуск"),
+            INIT_OK,
+            PAGES_CLEAN,
+            CAPS_CLEAN,
+            DEVICES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
     Case {
         name: "uefi-platform",
         cpu: "max",

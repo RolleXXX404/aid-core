@@ -613,6 +613,15 @@ impl Acpi<'_> {
 
     /// Дерево для ядра в `out`; длина блоба.
     pub fn build_dt(&self, out: &mut [u8]) -> Result<usize, &'static str> {
+        self.build_dt_with_pci(out, None)
+    }
+
+    /// При явной сверке ECAM передаём функции EFI_PCI_IO этого запуска.
+    pub fn build_dt_with_pci(
+        &self,
+        out: &mut [u8],
+        pci: Option<aid_bootinfo::board::Inventory<'_>>,
+    ) -> Result<usize, &'static str> {
         let mut w = Writer::new(out);
         let numa = self.srat.and_then(|t| {
             srat::Affinity::read(t, &self.uids[..self.ncpus], &self.its_ids[..self.nits])
@@ -628,6 +637,9 @@ impl Acpi<'_> {
         w.cells("interrupt-parent", &[GIC_PHANDLE]);
 
         w.begin("chosen");
+        if let Some(entries) = pci {
+            w.prop(aid_bootinfo::board::PCI_PROPERTY, entries.bytes());
+        }
         if let Some((base, _)) = self.uart {
             w.strs("stdout-path", &[name.at("/serial@", base).as_str()]);
         }

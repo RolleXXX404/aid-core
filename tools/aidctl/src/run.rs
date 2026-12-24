@@ -826,6 +826,22 @@ fn check_decoded_boot(log: &str, r: &mut Report) {
         ..Outcome::default()
     };
     check_init_and_stack(&out, r);
+    if let Some(obs) = out.event("pci-observe") {
+        match obs.get("state") {
+            Some("matched") if obs.get("different") == Some("0") => {}
+            Some("partial" | "unavailable" | "empty") if obs.get("different") == Some("0") => {
+                r.warn("AID-BRD-0002","сверка PCIe не завершена для всех функций, проверьте снимок через aidctl board --log");
+            }
+            _ => {
+                r.error(
+                    "AID-BRD-0001",
+                    "расхождение при чтении ECAM, проверьте снимок через aidctl board --log",
+                );
+            }
+        }
+    } else if out.event("pci-read").is_some() || out.event("pci-compare").is_some() {
+        r.error("AID-BRD-0001", "сверка ECAM оборвалась до итога");
+    }
     for st in out.events_named("selftest") {
         if st.get("result") != Some("ok") {
             r.error(

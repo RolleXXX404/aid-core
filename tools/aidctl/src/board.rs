@@ -7,10 +7,15 @@ use std::io::Read;
 use std::path::Path;
 
 mod firmware;
+mod observe;
 
-pub fn run(dir: &Path) -> Report {
+pub fn run(dir: &Path, log: Option<&Path>) -> Report {
     let mut r = Report::new("board");
-    match inspect(dir, &mut r, false) {
+    let data = log
+        .map(observe::read_log)
+        .transpose()
+        .and_then(|log| inspect(dir, &mut r, false, log.as_deref()));
+    match data {
         Ok(data) => r.data = data,
         Err(e) => {
             r.error("AID-BRD-0001", e);
@@ -127,7 +132,12 @@ fn describe(flag: Flag) -> String {
     }
 }
 
-fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, String> {
+fn inspect(
+    dir: &Path,
+    r: &mut Report,
+    require_capture: bool,
+    log: Option<&str>,
+) -> Result<Json, String> {
     let raw = read(dir, "ACPI.BIN", 64 << 20)?.ok_or("нет ACPI.BIN")?;
     let meta = read(dir, "PLATFORM.BIN", board::LIMIT)?;
     let dtb = read(dir, "BOARD.DTB", 2 << 20)?;
@@ -228,6 +238,18 @@ fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, St
         .build_dt(&mut dt)
         .map_err(|e| format!("повтор ACPI → DT завершился ошибкой ({e})"))?;
     let replay = roots(&dt[..n])?;
+    let entries = observe::inventory(dtb.as_deref(), snap.as_ref())?;
+    if let Some(list) = entries {
+        data.set("pci_inventory_tag", list.tag());
+        r.ok(
+            "EFI_PCI_IO",
+            format!("перечень в DT совпал, функций {}", list.functions().len()),
+        );
+    }
+    if let Some(text) = log {
+        let checked = observe::verify(text, &replay, entries, require_capture, r)?;
+        data.set("pci_accepted", checked);
+    }
     let units = firmware::units(&dt[..n])?;
     data.set(
         "firmware_smmus",
@@ -389,8 +411,8 @@ fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, St
     Ok(data)
 }
 
-pub fn check_qemu(dir: &Path, r: &mut Report) {
-    if let Err(e) = inspect(dir, r, true) {
+pub fn check_qemu(dir: &Path, r: &mut Report, log: Option<&str>) {
+    if let Err(e) = inspect(dir, r, true, log) {
         r.error("AID-BRD-0001", e);
     }
 }
@@ -461,7 +483,7 @@ mod tests {
         std::fs::write(dir.join("platform.bin"), s.finish(false)).unwrap();
         std::fs::write(dir.join("BOARD.DTB"), &dt).unwrap();
         let mut report = Report::new("board");
-        let data = inspect(&dir, &mut report, false).unwrap();
+        let data = inspect(&dir, &mut report, false, None).unwrap();
         assert!(matches!(data.get("roots"),Some(Json::Arr(items)) if items.len()==expected.len()));
         assert!(
             matches!(data.get("xhci"),Some(Json::Arr(items)) if items.len()==10 && items.iter().all(|u|u.get("status")==Some(&Json::from("enabled"))))
@@ -501,14 +523,14 @@ mod tests {
         std::fs::write(dir.join("platform.bin"), s.finish(false)).unwrap();
         std::fs::write(dir.join("BOARD.DTB"), &dt).unwrap();
         assert!(
-            inspect(&dir, &mut report, false)
+            inspect(&dir, &mut report, false, None)
                 .unwrap_err()
                 .contains("IORT")
         );
         dt[12] ^= 1;
         std::fs::write(dir.join("BOARD.DTB"), &dt).unwrap();
         assert!(
-            inspect(&dir, &mut report, false)
+            inspect(&dir, &mut report, false, None)
                 .unwrap_err()
                 .contains("снимку")
         );

@@ -340,6 +340,10 @@ fn publish_platform(
                 handoff::at(mm::phys_to_virt(start as usize), size as usize)
             });
             let armed = info.as_ref().is_some_and(|b| b.early_watchdog());
+            let required = aid_bootinfo::FLAG_UEFI | aid_bootinfo::FLAG_PCI_CAPTURE;
+            let captured = info
+                .as_ref()
+                .is_some_and(|b| b.flags() & required == required);
             if let Some(info) = info {
                 platform.apply_boot_info(&info);
             }
@@ -351,7 +355,7 @@ fn publish_platform(
                 panic!("повторная публикация состояния загрузки");
             }
             summary::print_numa(&fdt);
-            (platform::discover_io(&fdt), armed)
+            (platform::discover_io(&fdt, captured), armed)
         }
         Err(e) => panic!("DTB по линейному адресу: {e}"),
     }
@@ -415,7 +419,10 @@ fn kmain_va() -> ! {
         panic!("почтовые ящики: {e}");
     }
     // ITS — до устройств: MSI функций PCI идут через него (ADR 034).
-    let controllers = state.platform.gic.map(|g| g.its).unwrap_or_default();
+    let controllers = match io.pci_mode {
+        platform::PciMode::Native => state.platform.gic.map(|g| g.its).unwrap_or_default(),
+        platform::PciMode::Observe(_) => Default::default(),
+    };
     match irq::its::init(&controllers) {
         Ok(Some(i)) => {
             kprintln!(

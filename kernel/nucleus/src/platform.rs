@@ -69,6 +69,7 @@ pub const MAX_IOMMU_MAP: usize = 4;
 /// Мост PCIe с ECAM (`pci-host-ecam-generic`, раздел 12.6).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PciHost {
+    pub segment: u16,
     pub ecam: u64,
     pub bus_start: u8,
     pub bus_end: u8,
@@ -191,10 +192,18 @@ pub struct Platform {
 /// SMMU и мосты PCIe из DT. Разбираются только после включения MMU (`discover_io`): до него
 /// они не нужны, а каждое лишнее поле `Platform` — ещё копии на загрузочном стеке.
 pub struct Io {
+    pub pci_mode: PciMode,
     pub smmus: [Smmu; MAX_SMMUS],
     pub smmu_count: usize,
     pub pci: [PciHost; MAX_PCI_HOSTS],
     pub pci_count: usize,
+}
+
+#[derive(Clone, Copy)]
+pub enum PciMode {
+    Native,
+    /// Без полного списка UEFI доступов к конфигурации не будет.
+    Observe(Option<aid_bootinfo::board::Inventory<'static>>),
 }
 
 impl Io {
@@ -208,10 +217,29 @@ impl Io {
 }
 
 /// SMMU и мосты PCIe из DT (после включения MMU).
-pub fn discover_io(fdt: &Fdt<'static>) -> Io {
-    let (smmus, smmu_count) = find_smmus(fdt);
+pub fn discover_io(fdt: &Fdt<'static>, captured: bool) -> Io {
+    let (mut smmus, smmu_count) = find_smmus(fdt);
     let (pci, pci_count) = find_pci_hosts(fdt);
+    let pci_mode = if crate::bootargs::cmdline()
+        .split_ascii_whitespace()
+        .any(|a| a == aid_bootinfo::board::OBSERVE)
+    {
+        for s in &mut smmus[..smmu_count] {
+            s.foreign = true;
+        }
+        let inventory = if captured && fdt.root().is_compatible("aid,acpi") {
+            fdt.find_node("/chosen")
+                .and_then(|c| c.property(aid_bootinfo::board::PCI_PROPERTY))
+                .and_then(|p| aid_bootinfo::board::Inventory::parse(p.value))
+        } else {
+            None
+        };
+        PciMode::Observe(inventory)
+    } else {
+        PciMode::Native
+    };
     Io {
+        pci_mode,
         smmus,
         smmu_count,
         pci,
@@ -359,7 +387,14 @@ fn find_pci_hosts(fdt: &Fdt<'static>) -> ([PciHost; MAX_PCI_HOSTS], usize) {
         let Some((ecam, ecam_size)) = node.reg().next().filter(|&(_, size)| size >= 1 << 20) else {
             continue;
         };
+        let Some(segment) = node
+            .property("linux,pci-domain")
+            .map_or(Some(0), |p| p.as_u32().and_then(|v| u16::try_from(v).ok()))
+        else {
+            continue;
+        };
         let mut h = PciHost {
+            segment,
             ecam,
             iommu_mask: u32::MAX,
             msi_mask: u32::MAX,

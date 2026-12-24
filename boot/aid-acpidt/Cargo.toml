@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[dependencies]
+aid-bootinfo = { path = "../../kernel/bootinfo" }
+
 [dev-dependencies]
 aid-mutfuzz = { path = "../../tools/mutfuzz" }
 aid-fdt = { path = "../../kernel/fdt" }

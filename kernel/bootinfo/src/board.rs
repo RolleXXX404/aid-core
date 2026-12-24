@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Снимок перед выходом из Boot Services. Потребитель — только
-//! хостовая диагностика. Загрузчик не принимает этот файл на вход.
+//! Снимок перед выходом из Boot Services. Для сверки ECAM в DT передаётся
+//! список функций текущей загрузки. Файлы снимка читает только хост.
 use crate::memlog::{SUM_INIT, sum};
 
 const OLD_MAGIC: &[u8; 8] = b"AIDBRD01";
@@ -13,6 +13,8 @@ pub const LIMIT: usize = HEADER + CAPACITY * ENTRY;
 pub const PORTS: usize = 5;
 const USB_FLAGS: usize = 13;
 pub const FLAGS: usize = PORTS + USB_FLAGS;
+pub const PCI_PROPERTY: &str = "aid,uefi-pci-v1";
+pub const OBSERVE: &str = "aid.pci=observe";
 
 /// Состояние запроса _STA на Sky1. Отсутствие значения не равно нулю.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +39,30 @@ pub struct Function {
 }
 
 impl Function {
+    /// Смещение шины отсчитывается от начала окна, уже с учётом
+    /// начального номера из MCFG. Для одной функции нужны 4 КиБ.
+    pub fn ecam(self, segment: u16, first: u8, last: u8, start: u64) -> Option<u64> {
+        if !self.valid()
+            || self.segment != segment
+            || self.bus < first
+            || self.bus > last
+            || start == 0
+            || !start.is_multiple_of(1 << 20)
+        {
+            return None;
+        }
+        let size = (u64::from(last - first) + 1) << 20;
+        start.checked_add(size)?;
+        let off = (u64::from(self.bus - first) << 20)
+            | (u64::from(self.device) << 15)
+            | (u64::from(self.function) << 12);
+        start.checked_add(off)
+    }
+
+    pub const fn ids(self) -> u32 {
+        (self.product as u32) << 16 | self.vendor as u32
+    }
+
     fn valid(self) -> bool {
         self.device < 32 && self.function < 8 && !matches!(self.vendor, 0 | 0xffff)
     }
@@ -62,6 +88,35 @@ impl Function {
             product: u16::from_le_bytes([b[10], b[11]]),
             class_revision: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
         }
+    }
+}
+
+/// Массив 16-байтных записей little-endian. Один и тот же разбор на
+/// хосте и в ядре. Других данных из PLATFORM.BIN ядро не получает.
+#[derive(Clone, Copy, Debug)]
+pub struct Inventory<'a>(&'a [[u8; ENTRY]]);
+
+impl<'a> Inventory<'a> {
+    pub fn parse(b: &'a [u8]) -> Option<Self> {
+        let (functions, tail) = b.as_chunks::<ENTRY>();
+        if !tail.is_empty() || functions.len() > CAPACITY {
+            return None;
+        }
+        for (i, f) in functions.iter().enumerate() {
+            if !Function::read(f).valid() || functions[..i].iter().any(|e| e[..5] == f[..5]) {
+                return None;
+            }
+        }
+        Some(Self(functions))
+    }
+    pub fn functions(self) -> impl ExactSizeIterator<Item = Function> + 'a {
+        self.0.iter().map(Function::read)
+    }
+    pub fn bytes(self) -> &'a [u8] {
+        self.0.as_flattened()
+    }
+    pub fn tag(self) -> u32 {
+        sum(SUM_INIT, self.0.as_flattened())
     }
 }
 
@@ -146,6 +201,14 @@ impl Snapshot {
         self.data[32..36].copy_from_slice(&sum(SUM_INIT, dt).to_le_bytes());
     }
 
+    pub fn inventory(&self) -> Inventory<'_> {
+        Inventory(
+            self.data[HEADER..HEADER + ENTRY * self.count]
+                .as_chunks::<ENTRY>()
+                .0,
+        )
+    }
+
     /// complete относится только к списку PCI-функций прошивки.
     pub fn finish(&mut self, complete: bool) -> &[u8] {
         self.data[27] = (self.data[27] & 6) | u8::from(complete);
@@ -198,17 +261,9 @@ impl<'a> Report<'a> {
         if u32::from_le_bytes(b[36..40].try_into().ok()?) != stamp {
             return None;
         }
-        let (functions, tail) = b[header..].as_chunks::<ENTRY>();
-        if !tail.is_empty()
-            || functions.len() > CAPACITY
-            || u32::from_le_bytes(b[28..32].try_into().ok()?) as usize != functions.len()
-        {
+        let functions = Inventory::parse(&b[header..])?.0;
+        if u32::from_le_bytes(b[28..32].try_into().ok()?) as usize != functions.len() {
             return None;
-        }
-        for (i, f) in functions.iter().enumerate() {
-            if !Function::read(f).valid() || functions[..i].iter().any(|e| e[..5] == f[..5]) {
-                return None;
-            }
         }
         Some(Self {
             header: &b[..header],
@@ -284,6 +339,39 @@ mod tests {
             let hash = sum(sum(SUM_INIT, &b[..36]), &b[PREFIX..]);
             b[36..40].copy_from_slice(&hash.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn inventory_checks_routes_duplicates_and_size() {
+        let mut s = Snapshot::new(&[b"IORT"]);
+        assert!(s.push(DEV));
+        let mut data = s.inventory().bytes().to_vec();
+        let table = Inventory::parse(&data).unwrap();
+        assert!(table.functions().eq([DEV]));
+        assert_eq!(DEV.ids(), 0x5678_1234);
+        assert_eq!(DEV.ecam(0, 0xc0, 0xff, 0x2c00_0000), Some(0x2c11_1000));
+        assert_eq!(DEV.ecam(1, 0xc0, 0xff, 0x2c00_0000), None);
+        assert_eq!(DEV.ecam(0, 0xc2, 0xff, 0x2c00_0000), None);
+        assert_eq!(DEV.ecam(0, 0xc0, 0xc0, 0x2c00_0000), None);
+        assert_eq!(DEV.ecam(0, 0xc0, 0xff, 0x2c00_0001), None);
+        assert_eq!(DEV.ecam(0, 0xc0, 0xff, 0xffff_ffff_fff0_0000), None);
+        assert!(Inventory::parse(&data[1..]).is_none());
+        data.extend_from_within(..);
+        assert!(Inventory::parse(&data).is_none());
+        let mut second = DEV;
+        second.function = 2;
+        assert!(s.push(second));
+        let seeds = [s.inventory().bytes().to_vec(), data];
+        aid_mutfuzz::run("boot-pci-list", &seeds, 2000, aid_mutfuzz::as_is, |v| {
+            if let Some(t) = Inventory::parse(v) {
+                assert_eq!(t.bytes(), v);
+                assert!(t.functions().len() <= CAPACITY);
+                for f in t.functions() {
+                    let a = f.ecam(f.segment, 0, 255, 1 << 28).unwrap();
+                    assert!((1 << 28..2 << 28).contains(&a) && a.is_multiple_of(4096));
+                }
+            }
+        });
     }
 
     #[test]
