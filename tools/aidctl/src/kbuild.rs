@@ -385,6 +385,19 @@ pub fn build(root: &Path, level: IsaLevel, release: bool, r: &mut Report) -> Opt
 
     let profile = if release { "release" } else { "debug" };
     let elf_path = target_dir.join(TARGET).join(profile).join("aid-nucleus");
+    match crate::audit::inputs::verify(root, &elf_path) {
+        Ok(n) => r.ok(
+            "состав ядра",
+            format!(
+                "{} · сверено с Cargo, файлов Rust и ассемблера {n}",
+                level.name()
+            ),
+        ),
+        Err(e) => {
+            r.error("AID-UNS-0007", e);
+            return None;
+        }
+    }
     let data = match std::fs::read(&elf_path) {
         Ok(d) => d,
         Err(e) => {

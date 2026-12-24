@@ -119,3 +119,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [110](adr/110-vm-continuations.md) | Scheduling large memory operations | Продолжения операций над регионами памяти |
 | [111](adr/111-qr-recordings.md) | Streaming QR log recovery and session selection | Восстановление журнала с записи загрузки |
 | [112](adr/112-process-reclaim.md) | Scheduling region teardown on process exit | Снятие регионов после ухода последнего потока |
+| [113](adr/113-kernel-inventory.md) | Verifying the kernel source inventory against Cargo | Границы отчёта о размере ядра |
