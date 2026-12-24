@@ -319,6 +319,7 @@ extern "C" fn secondary_main(index: usize) -> ! {
         .and_then(|c| c.stack())
         .unwrap_or((0, 0));
     percore::set_current(index, stack);
+    arch::enable_serror();
     debug_assert!(mm::sealed(), "вход вторичного ЦП-ядра до закрытия TTBR1");
     if let Err(e) = irq::init_cpu() {
         panic!("GIC ЦП-ядра {index}: {e}");
@@ -398,6 +399,7 @@ fn kmain_va() -> ! {
     percore::paint_own_stack();
     arch::set_vbar(arch::vectors(mode == BootMode::Vhe, smp::boot_index()));
     mm::finish_switch();
+    arch::enable_serror();
     let io = publish_platform(mode, dtb, handoff);
     summary::stage("mmu");
     let state = boot_state();

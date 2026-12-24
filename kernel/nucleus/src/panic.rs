@@ -161,6 +161,21 @@ pub fn exception(frame: &TrapFrame, vector: Vector) -> ! {
         dump_aborted(format_args!("исключение {} ({})", vector.class(), vector.source()));
     }
     let ec = (frame.esr >> 26) & 0x3f;
+    if vector.index & 3 == 3 {
+        // При отложенной ошибке ELR отмечает место доставки, а FAR
+        // не содержит достоверного адреса операции. Адрес EL0 нельзя
+        // символизировать как инструкцию ядра.
+        kprintln!(
+            "Аппаратная ошибка SError при исполнении в {}. Источник не установлен. ESR {:#x}, ELR {:#x}, SPSR {:#x}",
+            vector.source(), frame.esr, frame.elr, frame.spsr
+        );
+        kprintln!(
+            "@aid:exception el={} vector={} class=SError ec={ec:#x} esr={:#x} interrupted_pc={:#x} origin=unknown",
+            vector.el, vector.index, frame.esr, frame.elr
+        );
+        backtrace(arch::frame_pointer());
+        finish(false);
+    }
     let elr = arch::link_address(frame.elr);
     kprintln!();
     kprintln!(

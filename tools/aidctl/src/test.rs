@@ -293,7 +293,9 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         let outcome = qemu::run(&machine, &image, &[], echo);
         let mut sub = Report::new(case.name);
         let data = run::analyze(root, &elf, &outcome, expected, &mut sub);
-        if outcome.event("init").is_some() && case.service.is_none() && !case.watchdog {
+        // Проверка SError останавливает машину при первом входе из EL0.
+        // Маркер старта init уже есть, драйверы в этом кейсе не запускаются.
+        if outcome.event("init").is_some() && expected == Expected::Clean {
             if run::dma_allowed(&machine) {
                 run::check_console(root, &machine.console, &mut sub);
                 run::check_disk(root, &machine, &mut sub);
@@ -317,6 +319,13 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
             sub.error("AID-TST-0016", why);
         }
         let mut failures = Vec::new();
+        if case.selftest == "serror"
+            && (outcome.events_named("init").any(|e| e.get("exit").is_some())
+                || outcome.event("proc-exit").is_some()
+                || outcome.event("exception-msg").is_some())
+        {
+            failures.push("SError ошибочно передан обработчику процесса".to_string());
+        }
         if case.service.is_some_and(|s| s.power_by == "shell")
             && let Err(why) = check_services(case.name, &outcome.events)
         {

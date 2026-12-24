@@ -1702,6 +1702,22 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     Case {
+        name: "serror-el0",
+        debug_only: true,
+        selftest: "serror",
+        smp: 2,
+        expect: &[
+            ("injection", "input", "synthetic"),
+            ("exception", "class", "SError"),
+            ("exception", "vector", "11"),
+            ("exception", "ec", "0x2f"),
+            ("exception", "origin", "unknown"),
+            ("done", "status", "panic"),
+        ],
+        order: &["injection", "exception", "bt", "diag", "done"],
+        ..BASE
+    },
+    Case {
         name: "stack-end-check",
         smp: 1,
         selftest: "stackend",

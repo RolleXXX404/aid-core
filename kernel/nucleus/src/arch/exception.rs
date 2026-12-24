@@ -176,9 +176,33 @@ extern "C" fn aid_user_exception(frame: *mut TrapFrame, kind: u64) -> *mut TrapF
 #[inline(never)]
 fn user_exception_slow(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
     let vector = Vector::from_kind(kind);
+    #[cfg(debug_assertions)]
+    let vector = if vector.index == 8
+        && crate::bootargs::selftests() & crate::bootargs::SELFTEST_SERROR != 0
+    {
+        // Только проверка диспетчера. Доставка аппаратного сигнала
+        // не моделируется. Кадр получен при настоящем входе из EL0.
+        crate::kprintln!("@aid:injection name=serror input=synthetic");
+        // SAFETY: единственный владелец кадра текущего потока до выхода
+        // из диспетчера. Тест завершает машину, кадр не возобновляется.
+        unsafe {
+            (*frame).esr = 0x2f << 26;
+            (*frame).far = 0;
+        }
+        Vector { index: 11, ..vector }
+    } else {
+        vector
+    };
     match vector.index {
         8 => crate::user::on_sync(frame),
         9 => crate::irq::handle(),
+        // Асинхронная ошибка могла быть вызвана более ранним обращением
+        // ядра или устройства. ELR не указывает на виновный процесс.
+        11 | 15 => {
+            // SAFETY: кадр текущего потока на этом ЦП-ядре, переключения
+            // не будет. panic::exception не возвращает управление.
+            panic::exception(unsafe { &*frame }, vector)
+        }
         _ => crate::user::on_async(frame, vector),
     }
     crate::user::deferred_work();

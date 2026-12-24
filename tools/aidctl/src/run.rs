@@ -667,7 +667,7 @@ impl Expected {
         let names: Vec<&str> = list.split(',').collect();
         if names
             .iter()
-            .any(|n| matches!(*n, "undef" | "rodata" | "nx"))
+            .any(|n| matches!(*n, "undef" | "rodata" | "nx" | "serror"))
         {
             Expected::Exception
         } else if names.iter().any(|n| {
@@ -1130,7 +1130,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     if opts.qr {
         check_qr(root, &qr_dir, &outcome, &[], &mut r);
     }
-    if outcome.event("init").is_some() && !opts.service {
+    if outcome.event("init").is_some() && expected == Expected::Clean {
         if dma_allowed(&machine) {
             check_console(root, &machine.console, &mut r);
             check_disk(root, &machine, &mut r);
@@ -1442,16 +1442,21 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
         }
     }
     if let Some(e) = out.event("exception") {
-        let place = e
-            .get("elr")
-            .and_then(parse_hex)
-            .and_then(|a| symbolize::lookup(root, elf, &[a]).pop())
-            .unwrap_or_else(|| "?".to_string());
-        let msg = format!(
-            "исключение {} (EC {}) в {place}",
-            e.get("class").unwrap_or("?"),
-            e.get("ec").unwrap_or("?")
-        );
+        let msg = if e.get("class") == Some("SError") {
+            let pc = e.get("interrupted_pc").unwrap_or("?");
+            format!("SError при PC {pc}, источник не установлен")
+        } else {
+            let place = e
+                .get("elr")
+                .and_then(parse_hex)
+                .and_then(|a| symbolize::lookup(root, elf, &[a]).pop())
+                .unwrap_or_else(|| "?".to_string());
+            format!(
+                "исключение {} (EC {}) в {place}",
+                e.get("class").unwrap_or("?"),
+                e.get("ec").unwrap_or("?")
+            )
+        };
         if expected == Expected::Exception {
             r.ok("ожидаемое исключение", msg);
         } else {
@@ -2162,6 +2167,7 @@ mod tests {
             "aid.selftest=brk,panic aid.halt=1 x=1"
         );
         assert_eq!(Expected::from_selftest("brk,undef"), Expected::Exception);
+        assert_eq!(Expected::from_selftest("serror"), Expected::Exception);
         assert_eq!(Expected::from_selftest("brk"), Expected::Clean);
     }
 

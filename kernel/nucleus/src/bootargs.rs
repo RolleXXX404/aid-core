@@ -56,6 +56,8 @@ pub const SELFTEST_DIAGABORT: u32 = 1 << 17;
 pub const SELFTEST_FBPANIC: u32 = 1 << 18;
 /// Доставка LPI на каждое ЦП-ядро через команду INT, только отладочное ядро.
 pub const SELFTEST_LPI: u32 = 1 << 19;
+/// Проверка диспетчера SError на кадре EL0, только отладочное ядро.
+pub const SELFTEST_SERROR: u32 = 1 << 20;
 const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_PANIC
     | SELFTEST_UNDEF
@@ -75,7 +77,8 @@ const SELFTEST_MASK: u32 = SELFTEST_BRK
     | SELFTEST_DIAGBUSY
     | SELFTEST_DIAGABORT
     | SELFTEST_FBPANIC
-    | SELFTEST_LPI;
+    | SELFTEST_LPI
+    | SELFTEST_SERROR;
 /// Самопроверки по умолчанию — дешёвые и безопасные.
 const SELFTEST_DEFAULT: u32 = SELFTEST_BRK
     | SELFTEST_FRAMES
@@ -167,6 +170,7 @@ pub fn parse(args: &str) {
                         "frames" => SELFTEST_FRAMES,
                         "irq" => SELFTEST_IRQ,
                         "lpi" if cfg!(debug_assertions) => SELFTEST_LPI,
+                        "serror" if cfg!(debug_assertions) => SELFTEST_SERROR,
                         "timers" => SELFTEST_TIMERS,
                         "smp" => SELFTEST_SMP,
                         "stackend" => SELFTEST_STACKEND,

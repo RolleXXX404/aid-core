@@ -229,11 +229,21 @@ aid_user_common_\el\()\sfx:
     mov     x0, sp
     ldr     x2, [sp, #{TF_KSTACK}]
     mov     sp, x2
+    // Кадр EL0 сохранён и SP уже указывает на стек ядра. Сама
+    // обработка SError идёт с A=1, чтобы не войти в неё повторно.
+    and     x2, x1, #3
+    cmp     x2, #3
+    b.eq    1f
+    msr     daifclr, #4
+1:
     bl      aid_user_exception
 // extern "C" fn aid_resume_<el>(frame: *mut TrapFrame) -> !
 // Вернуться в EL0 в поток с кадром frame (кадр лежит в его TCB).
 .global aid_resume_\el\()\sfx
 aid_resume_\el\()\sfx:
+    // До ERET SP временно указывает в TCB, вход исключения недопустим.
+    // Прерывания IRQ и FIQ уже замаскированы.
+    msr     daifset, #4
     mov     sp, x0
     aid_restore_eret \el, \spec
 .endm

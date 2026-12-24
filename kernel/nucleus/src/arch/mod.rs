@@ -1252,6 +1252,17 @@ pub fn mapping_barrier() {
     unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
 }
 
+/// Разрешить SError при готовых векторах и стеке текущего ЦП-ядра.
+/// Маски IRQ, FIQ и отладочных исключений остаются прежними.
+pub fn enable_serror() {
+    let daif: u64;
+    // SAFETY: вызов после установки VBAR и TPIDR, стек принадлежит ядру.
+    unsafe {
+        asm!("msr daifclr, #4", "isb", "mrs {}, daif", out(reg) daif, options(nostack, preserves_flags))
+    };
+    debug_assert_eq!(daif & (1 << 8), 0);
+}
+
 /// Разрешить IRQ (DAIF.I = 0). Смена маски — без `nomem` (как clobber "memory" в Linux): иначе
 /// компилятор вправе перенести через неё обращения к памяти — запись блокировки, учёт рангов.
 pub fn irq_enable() {

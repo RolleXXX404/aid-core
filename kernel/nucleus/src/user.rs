@@ -651,7 +651,7 @@ fn page_fault(esr: u64, ec: u64, far: u64) -> bool {
     handled
 }
 
-/// FIQ, SError или исключение AArch32 из EL0 — процесс завершается.
+/// FIQ или оставшиеся исключения AArch32 из EL0 — процесс завершается.
 pub fn on_async(frame: *mut TrapFrame, vector: Vector) {
     // SAFETY: как в on_sync.
     let (elr, esr) = unsafe { ((*frame).elr, (*frame).esr) };
