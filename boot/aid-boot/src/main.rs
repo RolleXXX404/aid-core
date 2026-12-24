@@ -938,7 +938,7 @@ fn dt_from_acpi(
         flag
     });
     if skipped {
-        efi.print("aid-boot: ACPI NVS unavailable, skipping PCI roots with unknown status\n");
+        efi.print("aid-boot: ACPI NVS unavailable, some device states are unknown\n");
     }
     let mut tables = match parsed {
         Ok(t) => t,

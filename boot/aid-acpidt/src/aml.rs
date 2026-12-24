@@ -169,6 +169,7 @@ struct Device<'a> {
     bbn: Option<u8>,
     cba: Option<u64>,
     flag: Option<usize>,
+    usb: Option<sky1::UsbStatus>,
 }
 
 /// Обе ветви _STA состоят из Return с целой константой. Условие
@@ -227,6 +228,8 @@ fn constant<'a>(name: &[u8], val: Value<'a>) -> Value<'a> {
 
 fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
     let (mut has_sta, mut flag, mut shadow) = (false, None, false);
+    let (mut uid, mut usb) = (None, None);
+    let mut invalid_uid = false;
     let (mut hid, mut coherent, mut crs) = (None, None, None);
     let (mut segment, mut bbn, mut cba) = (None, None, None);
     while !body.is_empty() {
@@ -235,6 +238,8 @@ fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
         };
         match (name, constant(name, value)) {
             (b"_HID", Value::String(id)) if hid.is_none() => hid = Some(id),
+            (b"_UID", Value::Integer(id)) if uid.is_none() => uid = Some(id),
+            (b"_UID", _) => invalid_uid = true,
             // EISA ID PNP0A08 в целочисленной записи.
             (b"_HID", Value::Integer(0x080a_d041)) if hid.is_none() => hid = Some(b"PNP0A08"),
             (b"_CRS", Value::Buffer(buf)) if crs.is_none() => crs = Some(buf),
@@ -250,6 +255,10 @@ fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
                 flag = Some(sky1::index(path, body)?);
                 has_sta = true;
             }
+            (b"_STA", Value::Method(0, body)) if !has_sta => {
+                usb = Some(sky1::usb(path, body)?);
+                has_sta = true;
+            }
             (b"GETV", _) => shadow = true,
             (b"_STA" | b"_HID" | b"_CRS" | b"_CCA" | b"_SEG" | b"_BBN" | b"_CBA", _) => {
                 return None;
@@ -261,9 +270,19 @@ fn device<'a>(path: &[u8], mut body: &'a [u8]) -> Option<Device<'a>> {
     if flag.is_some() && (shadow || hid != b"PNP0A08") {
         return None;
     }
+    if usb.is_some_and(|q| {
+        shadow
+            || invalid_uid
+            || hid != b"PNP0D10"
+            || uid != Some(u64::from(q.uid))
+            || coherent.is_none()
+    }) {
+        return None;
+    }
     Some(Device {
         hid,
         flag,
+        usb,
         coherent: coherent.unwrap_or(false),
         crs: crs?,
         segment: segment.unwrap_or(0),
@@ -403,10 +422,25 @@ impl Device<'_> {
     }
 }
 
+/// Инвентаризация встроенного xHCI. Само наличие в таблицах не
+/// подтверждает возможность DMA и не передаёт контроллер драйверу.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbController {
+    pub uid: u8,
+    pub base: u32,
+    pub size: u32,
+    pub irq: u32,
+    pub coherent: bool,
+    pub enabled: Option<bool>,
+    pub on: usize,
+    pub other_role: Option<usize>,
+}
+
 /// Столько транспортов принимает platform::find_devices. У PL011 выбирается только
 /// прерывание, сам порт определяют SPCR, DBG2 или параметры запуска.
 #[derive(Default)]
 pub(super) struct Devices {
+    pub(super) usb: [Option<UsbController>; 10],
     virtio: [Option<Mmio>; 32],
     ports: [Option<Mmio>; 8],
     pub(super) roots: [Option<pci::Root>; pci::MAX_HOSTS],
@@ -414,7 +448,7 @@ pub(super) struct Devices {
 
 impl Devices {
     pub(super) fn read(&mut self, aml: &[u8]) {
-        self.read_enabled(aml, |flag| flag.is_none());
+        self.read_enabled(aml, false, |_| None);
     }
 
     pub(super) fn read_sky1(
@@ -425,21 +459,50 @@ impl Devices {
         let base = sky1::base(aml);
         // На этой прошивке каждый корень должен подтвердить свой индекс.
         // При потере _STA обычное правило «нет _STA — включён» неприменимо.
-        self.read_enabled(aml, |flag| {
-            base.zip(flag)
-                .and_then(|(a, i)| read(a, sky1::LEN, i))
-                .is_some_and(|v| v != 0)
-        });
+        self.read_enabled(aml, true, |i| base.and_then(|a| read(a, sky1::LEN, i)));
     }
 
-    fn read_enabled(&mut self, aml: &[u8], mut enabled: impl FnMut(Option<usize>) -> bool) {
+    fn read_enabled(&mut self, aml: &[u8], sky1: bool, mut read: impl FnMut(usize) -> Option<u8>) {
         visit(aml, |d| {
             let slots: &mut [_] = match d.hid {
                 b"LNRO0005" => &mut self.virtio,
                 b"ARMH0011" => &mut self.ports,
+                b"PNP0D10" if sky1 => {
+                    let (Some(q), Some(m)) = (d.usb, d.mmio()) else {
+                        return;
+                    };
+                    if m.edge
+                        || m.size != 0x8000
+                        || !m.base.is_multiple_of(0x8000)
+                        || self
+                            .usb
+                            .iter()
+                            .flatten()
+                            .any(|u| u.base == m.base || u.irq == m.irq)
+                    {
+                        return;
+                    }
+                    let on = read(q.on);
+                    let role = q.other_role.map_or(Some(0), &mut read);
+                    self.usb[usize::from(q.uid)] = Some(UsbController {
+                        uid: q.uid,
+                        base: m.base,
+                        size: m.size,
+                        irq: m.irq,
+                        coherent: m.coherent,
+                        enabled: on.zip(role).map(|(v, other)| v != 0 && other == 0),
+                        on: q.on,
+                        other_role: q.other_role,
+                    });
+                    return;
+                }
                 b"PNP0A08" => {
                     if let Some(root) = pci::Root::read(d.crs, d.segment, d.bbn, d.cba, d.coherent)
-                        && enabled(d.flag)
+                        && if sky1 {
+                            d.flag.and_then(&mut read).is_some_and(|v| v != 0)
+                        } else {
+                            d.flag.is_none()
+                        }
                         && let Some(slot) = self.roots.iter_mut().find(|s| s.is_none())
                     {
                         *slot = Some(root);

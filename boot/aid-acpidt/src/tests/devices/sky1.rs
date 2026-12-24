@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Разбор PCI из DSDT CIX Sky1. На хосте NVS заменяет проверяемая функция.
 use super::*;
+mod usb;
 
 fn sky1() -> Vec<u8> {
+    sky1_with(&[])
+}
+
+fn sky1_with(extra: &[u8]) -> Vec<u8> {
     let mut d = b"PCI0\x08_HID\x0dPNP0A08\0\x08_SEG\x0a\x07\x08_BBN\x0a\x02\x08_CCA\x01".to_vec();
     // If (GETV (13)) { Return (15) } Else { Return (0) }
     d.extend(package(
@@ -21,6 +26,7 @@ fn sky1() -> Vec<u8> {
     scope.extend(package(&[0x5b, 0x81], b"REG0\x01FLD0\x08"));
     scope.extend(package(&[0x5b, 0x85], b"THM0"));
     scope.extend(package(&[0x5b, 0x82], &d));
+    scope.extend_from_slice(extra);
     scope.extend_from_slice(b"\x08GNVA\x0c\x00\x10\x34\x12\x08GNVL\x0b\x2c\x00");
     scope.extend(package(&[0x14], b"GETV\x09\xa0\x08\x92\x95h\x0a\x2c\xa4\0rhGNVA\x60\x5b\x80GPNV\0\x60\x01\x5b\x81\x0bGPNV\x01VARV\x08\x99VARV\x60\xa4\x60"));
     let mut outer = package(&[0xa0], b"\x00\x15TEST\x08\x00");
@@ -116,6 +122,9 @@ fn real_board_sky1_linux_status() {
     let a = parse_with_nvs(&mem.phys(), RSDP_AT, |base, len, off| {
         assert_eq!(len, 44);
         assert_ne!(base, 0);
+        if off > 17 {
+            return None;
+        }
         reads.push(off);
         flags[off - 13]
     })

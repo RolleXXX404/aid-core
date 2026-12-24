@@ -148,11 +148,11 @@ fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, St
             "нет PLATFORM.BIN с результатом чтения NVS и функциями PCI",
         );
     }
-    let mut asked = [false; board::PORTS];
+    let mut asked = [false; board::FLAGS];
     let a = aid_acpidt::parse_dump(&raw, |_, _, off| {
         let i = off.checked_sub(13)?;
         *asked.get_mut(i)? = true;
-        if let Flag::Read(v) = snap.as_ref()?.port(i) {
+        if let Flag::Read(v) = snap.as_ref()?.nvs(off) {
             Some(v)
         } else {
             None
@@ -206,6 +206,21 @@ fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, St
                 .with("secure", w.secure()),
         );
     }
+    let mut mcfg = Vec::new();
+    for (segment, first, last, base) in a.ecam_ranges() {
+        r.ok(
+            "MCFG",
+            format!("сегмент {segment}, шины {first:02x}–{last:02x}, база шины 0 {base:#x}"),
+        );
+        mcfg.push(
+            Json::obj()
+                .with("domain", u32::from(segment))
+                .with("first", u32::from(first))
+                .with("last", u32::from(last))
+                .with("bus_zero", base),
+        );
+    }
+    data.set("mcfg", mcfg);
     let mut dt = vec![0; 128 << 10];
     let n = a
         .build_dt(&mut dt)
@@ -218,10 +233,10 @@ fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, St
         if saved != replay {
             return Err("маршруты PCI в BOARD.DTB отличаются от повтора ACPI".into());
         }
-        if asked
+        if asked[..s.flags()]
             .iter()
             .enumerate()
-            .any(|(i, &saw)| saw != (s.port(i) != Flag::NotQueried))
+            .any(|(i, &saw)| saw != (s.nvs(i + 13) != Flag::NotQueried))
         {
             return Err("запросы NVS не совпадают с методами DSDT".into());
         }
@@ -239,6 +254,51 @@ fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, St
             flags.push(Json::from(v));
         }
         data.set("nvs", flags);
+        let mut usb = Vec::new();
+        for u in a.usb() {
+            let name = if u.uid < 6 {
+                format!("XHC{}", u.uid)
+            } else {
+                format!("USB{}", u.uid - 6)
+            };
+            let status = match u.enabled {
+                Some(true) => "enabled",
+                Some(false) => "disabled",
+                None => "unknown",
+            };
+            let on = snap
+                .as_ref()
+                .map_or_else(|| "unknown".into(), |s| describe(s.nvs(u.on)));
+            let role = u.other_role.map(|i| {
+                snap.as_ref()
+                    .map_or_else(|| "unknown".into(), |s| describe(s.nvs(i)))
+            });
+            r.ok(
+                &name,
+                format!(
+                    "xHCI {:#x}, GSIV {}, _CCA {}, _STA {status}",
+                    u.base,
+                    u.irq,
+                    u8::from(u.coherent)
+                ),
+            );
+            let mut item = Json::obj()
+                .with("name", name)
+                .with("uid", u32::from(u.uid))
+                .with("base", u.base)
+                .with("size", u.size)
+                .with("irq", u.irq)
+                .with("coherent", u.coherent)
+                .with("status", status)
+                .with("nvs_offset", u.on)
+                .with("nvs", on);
+            if let Some((i, v)) = u.other_role.zip(role) {
+                item.set("role_offset", i);
+                item.set("other_role", v);
+            }
+            usb.push(item);
+        }
+        data.set("xhci", usb);
     }
     r.ok(
         "PCIe",
@@ -311,5 +371,84 @@ fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, St
 pub fn check_qemu(dir: &Path, r: &mut Report) {
     if let Err(e) = inspect(dir, r, true) {
         r.error("AID-BRD-0001", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replay_sky1_snapshot_with_simulated_status() {
+        let Some(path) = std::env::var_os("AID_ACPI_BIN") else {
+            return;
+        };
+        let raw = std::fs::read(path).unwrap();
+        let mut s = board::Snapshot::new(&[&raw]);
+        let a = aid_acpidt::parse_dump(&raw, |_, _, off| {
+            // Синтетические состояния. Значения из файла прошивки
+            // никогда не подменяют фактический запрос NVS.
+            let v = Some(u8::from(off != 14 && off < 28));
+            s.note(off, v);
+            v
+        })
+        .unwrap();
+        if a.oem() != b"CIXTEKSKY1EDK2" {
+            return;
+        }
+        // У архивной платы два диапазона в MCFG. В выгрузке с
+        // проверенными статусами Linux для ADR 074 были ещё два.
+        // В обоих случаях ожидаются только описанные здесь окна.
+        let expected: Vec<_> = [(0x00, 0x1f), (0x30, 0x4f), (0x60, 0x7f), (0xc0, 0xff)]
+            .into_iter()
+            .filter(|&(f, l)| {
+                a.ecam_ranges().any(|(seg, start, end, base)| {
+                    seg == 0 && start <= f && end >= l && base == 0x2000_0000
+                })
+            })
+            .map(|(f, l)| {
+                (
+                    u32::from(f),
+                    u32::from(l),
+                    0x2000_0000 + (u64::from(f) << 20),
+                )
+            })
+            .collect();
+        assert!(expected.contains(&(0x30, 0x4f, 0x2300_0000)));
+        assert!(expected.contains(&(0x60, 0x7f, 0x2600_0000)));
+        let mut dt = vec![0; 128 << 10];
+        let n = a.build_dt(&mut dt).unwrap();
+        dt.truncate(n);
+        assert_eq!(
+            roots(&dt)
+                .unwrap()
+                .iter()
+                .map(|r| (r.first, r.last, r.ecam.0))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        s.bind_tree(&dt, true);
+        let dir = std::env::temp_dir().join(format!(
+            "aid-board-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("ACPI.BIN"), raw).unwrap();
+        std::fs::write(dir.join("platform.bin"), s.finish(false)).unwrap();
+        std::fs::write(dir.join("BOARD.DTB"), &dt).unwrap();
+        let mut report = Report::new("board");
+        let data = inspect(&dir, &mut report, false).unwrap();
+        assert!(matches!(data.get("roots"),Some(Json::Arr(items)) if items.len()==expected.len()));
+        assert!(
+            matches!(data.get("xhci"),Some(Json::Arr(items)) if items.len()==10 && items.iter().all(|u|u.get("status")==Some(&Json::from("enabled"))))
+        );
+        assert_eq!(data.get("pci_complete"), Some(&Json::from(false)));
+        dt[12] ^= 1;
+        std::fs::write(dir.join("BOARD.DTB"), &dt).unwrap();
+        assert!(inspect(&dir, &mut report, false).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod aml;
+pub use aml::UsbController;
 mod gtdt;
 pub use gtdt::Watchdog;
 mod nvs;
@@ -375,6 +376,23 @@ pub fn raw_tables<'a>(
 }
 
 impl Acpi<'_> {
+    /// Хостовая диагностика. Записи MCFG до пересечения с _STA, _CRS
+    /// и IORT. База в таблице задана относительно шины 0.
+    pub fn ecam_ranges(&self) -> impl Iterator<Item = (u16, u8, u8, u64)> + '_ {
+        self.mcfg
+            .and_then(|b| b.get(44..))
+            .filter(|b| b.len().is_multiple_of(16))
+            .unwrap_or_default()
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|b| (u16_at(b, 8), b[10], b[11], u64_at(b, 0)))
+    }
+
+    pub fn usb(&self) -> impl Iterator<Item = &UsbController> {
+        self.devices.usb.iter().flatten()
+    }
+
     pub fn watchdog(&self) -> Option<Watchdog> {
         self.watchdog
     }

@@ -3,12 +3,16 @@
 //! хостовая диагностика. Загрузчик не принимает этот файл на вход.
 use crate::memlog::{SUM_INIT, sum};
 
-const MAGIC: &[u8; 8] = b"AIDBRD01";
-const HEADER: usize = 40;
+const OLD_MAGIC: &[u8; 8] = b"AIDBRD01";
+const MAGIC: &[u8; 8] = b"AIDBRD02";
+const PREFIX: usize = 40;
+const HEADER: usize = 64;
 const ENTRY: usize = 16;
 pub const CAPACITY: usize = 128;
 pub const LIMIT: usize = HEADER + CAPACITY * ENTRY;
 pub const PORTS: usize = 5;
+const USB_FLAGS: usize = 13;
+pub const FLAGS: usize = PORTS + USB_FLAGS;
 
 /// Состояние запроса _STA на Sky1. Отсутствие значения не равно нулю.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +90,22 @@ impl Snapshot {
     /// Отметить результат единственного разрешённого чтения. Если
     /// описание дублируется, неоднозначное значение не воспроизводим.
     pub fn note(&mut self, offset: usize, value: Option<u8>) {
+        if let Some(i) = offset.checked_sub(18).filter(|&i| i < USB_FLAGS) {
+            let mask = 1u8 << (i % 8);
+            let seen = 40 + i / 8;
+            let known = seen + 2;
+            if self.data[seen] & mask != 0 {
+                self.data[known] &= !mask;
+                self.data[44 + i] = 0;
+                return;
+            }
+            self.data[seen] |= mask;
+            if let Some(v) = value {
+                self.data[known] |= mask;
+                self.data[44 + i] = v;
+            }
+            return;
+        }
         let Some(i) = offset.checked_sub(13).filter(|&i| i < PORTS) else {
             return;
         };
@@ -131,7 +151,7 @@ impl Snapshot {
         self.data[27] = (self.data[27] & 6) | u8::from(complete);
         self.data[28..32].copy_from_slice(&(self.count as u32).to_le_bytes());
         let end = HEADER + self.count * ENTRY;
-        let stamp = sum(sum(SUM_INIT, &self.data[..36]), &self.data[HEADER..end]);
+        let stamp = sum(sum(SUM_INIT, &self.data[..36]), &self.data[PREFIX..end]);
         self.data[36..40].copy_from_slice(&stamp.to_le_bytes());
         &self.data[..end]
     }
@@ -144,9 +164,24 @@ pub struct Report<'a> {
 
 impl<'a> Report<'a> {
     pub fn parse(b: &'a [u8], acpi: &[u8]) -> Option<Self> {
-        if !(HEADER..=LIMIT).contains(&b.len()) || b[..8] != *MAGIC {
+        if !(PREFIX..=LIMIT).contains(&b.len()) {
             return None;
         }
+        let header = if b[..8] == *OLD_MAGIC {
+            PREFIX
+        } else if b[..8] == *MAGIC && b.len() >= HEADER {
+            if b[41] & !31 != 0
+                || b[42] & !b[40] != 0
+                || b[43] & !b[41] != 0
+                || b[57..64] != [0; 7]
+                || (0..USB_FLAGS).any(|i| b[42 + i / 8] & (1 << (i % 8)) == 0 && b[44 + i] != 0)
+            {
+                return None;
+            }
+            HEADER
+        } else {
+            return None;
+        };
         if u64::from_le_bytes(b[8..16].try_into().ok()?) != acpi.len() as u64
             || u32::from_le_bytes(b[16..20].try_into().ok()?) != sum(SUM_INIT, acpi)
             || b[20] & !31 != 0
@@ -159,12 +194,13 @@ impl<'a> Report<'a> {
         if (0..PORTS).any(|i| b[21] & (1 << i) == 0 && b[22 + i] != 0) {
             return None;
         }
-        let stamp = sum(sum(SUM_INIT, &b[..36]), &b[HEADER..]);
+        let stamp = sum(sum(SUM_INIT, &b[..36]), &b[PREFIX..]);
         if u32::from_le_bytes(b[36..40].try_into().ok()?) != stamp {
             return None;
         }
-        let (functions, tail) = b[HEADER..].as_chunks::<ENTRY>();
+        let (functions, tail) = b[header..].as_chunks::<ENTRY>();
         if !tail.is_empty()
+            || functions.len() > CAPACITY
             || u32::from_le_bytes(b[28..32].try_into().ok()?) as usize != functions.len()
         {
             return None;
@@ -175,7 +211,7 @@ impl<'a> Report<'a> {
             }
         }
         Some(Self {
-            header: &b[..HEADER],
+            header: &b[..header],
             functions,
         })
     }
@@ -203,6 +239,31 @@ impl<'a> Report<'a> {
     pub fn pci(&self) -> impl ExactSizeIterator<Item = Function> + '_ {
         self.functions.iter().map(Function::read)
     }
+    pub fn flags(&self) -> usize {
+        if self.header.len() == HEADER {
+            FLAGS
+        } else {
+            PORTS
+        }
+    }
+
+    pub fn nvs(&self, offset: usize) -> Flag {
+        let Some(i) = offset.checked_sub(13).filter(|&i| i < self.flags()) else {
+            return Flag::NotQueried;
+        };
+        if i < PORTS {
+            return self.port(i);
+        }
+        let i = i - PORTS;
+        let mask = 1 << (i % 8);
+        if self.header[40 + i / 8] & mask == 0 {
+            Flag::NotQueried
+        } else if self.header[42 + i / 8] & mask == 0 {
+            Flag::Unavailable
+        } else {
+            Flag::Read(self.header[44 + i])
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -219,8 +280,8 @@ mod tests {
         class_revision: 0x0c033001,
     };
     fn seal(b: &mut [u8]) {
-        if b.len() >= HEADER {
-            let hash = sum(sum(SUM_INIT, &b[..36]), &b[HEADER..]);
+        if b.len() >= PREFIX {
+            let hash = sum(sum(SUM_INIT, &b[..36]), &b[PREFIX..]);
             b[36..40].copy_from_slice(&hash.to_le_bytes());
         }
     }
@@ -235,6 +296,11 @@ mod tests {
         s.note(16, Some(1));
         s.note(16, Some(2));
         s.note(18, Some(1));
+        s.note(23, None);
+        s.note(28, Some(3));
+        s.note(28, Some(0));
+        s.note(30, Some(0));
+        s.note(31, Some(0xff));
         assert!(s.push(DEV));
         assert!(!s.push(DEV));
         s.bind_tree(b"DTB", true);
@@ -247,6 +313,19 @@ mod tests {
         assert_eq!(r.port(3), Flag::Unavailable);
         assert_eq!(r.port(4), Flag::NotQueried);
         assert_eq!(r.port(usize::MAX), Flag::NotQueried);
+        assert_eq!(r.nvs(18), Flag::Read(1));
+        assert_eq!(r.nvs(23), Flag::Unavailable);
+        assert_eq!(r.nvs(28), Flag::Unavailable);
+        assert_eq!(r.nvs(30), Flag::Read(0));
+        assert_eq!(r.nvs(31), Flag::NotQueried);
+        assert_eq!(r.nvs(usize::MAX), Flag::NotQueried);
+        let mut old = [&b[..PREFIX], &b[HEADER..]].concat();
+        old[..8].copy_from_slice(OLD_MAGIC);
+        seal(&mut old);
+        let v1 = Report::parse(&old, b"XSDTDSDT").unwrap();
+        assert_eq!(v1.nvs(13), Flag::Read(0));
+        assert_eq!(v1.nvs(18), Flag::NotQueried);
+        assert_eq!(v1.pci().next(), Some(DEV));
         assert!(r.complete());
         assert!(r.matches_tree(b"DTB"));
         assert!(r.built_from_acpi());
@@ -270,6 +349,11 @@ mod tests {
             (27, 4),
             (28, 0),
             (35, 1),
+            (41, 0x20),
+            (42, 0x01),
+            (44, 0x01),
+            (56, 0xff),
+            (57, 1),
             (HEADER + 3, 32),
             (HEADER + 4, 8),
             (HEADER + ENTRY + 4, 1),

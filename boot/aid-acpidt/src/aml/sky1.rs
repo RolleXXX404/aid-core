@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Узкая форма _STA корней PCI на CIX Sky1. Метод не исполняем. Прежде
+//! Узкие формы _STA корней PCI и USB на CIX Sky1. Прежде
 //! чем просить байт у загрузчика, проверяем всё тело GETV и его область.
 use super::{Term, Value, term};
 
@@ -19,6 +19,52 @@ fn number(name: &[u8]) -> Option<u8> {
     }
 }
 
+fn usb_id(name: &[u8]) -> Option<u8> {
+    match name {
+        [b'X', b'H', b'C', n @ b'0'..=b'5'] => Some(n - b'0'),
+        [b'U', b'S', b'B', n @ b'0'..=b'3'] => Some(6 + n - b'0'),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UsbStatus {
+    pub uid: u8,
+    pub on: usize,
+    pub other_role: Option<usize>,
+}
+
+/// _STA проверяет разрешение контроллера и у трёх разъёмов
+/// дополнительно исключает альтернативный режим работы.
+pub(super) fn usb(name: &[u8], body: &[u8]) -> Option<UsbStatus> {
+    let uid = usb_id(name)?;
+    let on = [18, 19, 22, 21, 23, 24, 20, 27, 26, 25][usize::from(uid)];
+    let other_role = match uid {
+        0 => Some(28),
+        4 => Some(29),
+        5 => Some(30),
+        _ => None,
+    };
+    let cond = body.strip_suffix(b"\xa4\x0a\x0f\xa1\x03\xa4\x00")?;
+    if let Some(role) = other_role {
+        let [a, b'\x93', b'G', b'E', b'T', b'V', 0x0a, b, 0] =
+            cond.strip_prefix(b"\xa0\x13\x90GETV\x0a")?
+        else {
+            return None;
+        };
+        if usize::from(*a) != on || usize::from(*b) != role {
+            return None;
+        }
+    } else if cond.strip_prefix(b"\xa0\x0aGETV\x0a")? != [on as u8] {
+        return None;
+    }
+    Some(UsbStatus {
+        uid,
+        on,
+        other_role,
+    })
+}
+
 /// В этой DSDT объявления идут после устройств. Разбираем весь пакет,
 /// отказываясь от неоднозначных имён и незнакомых термов верхнего уровня.
 pub(super) fn base(mut aml: &[u8]) -> Option<u64> {
@@ -32,7 +78,7 @@ pub(super) fn base(mut aml: &[u8]) -> Option<u64> {
     }
     let mut body = bus?;
     let (mut addr, mut len, mut getv) = (None, false, false);
-    let mut roots = 0u8;
+    let mut roots = 0u16;
     while !body.is_empty() {
         match term(&mut body)? {
             Term::Binding(b"GNVA", Value::Integer(a)) if addr.is_none() => addr = Some(a),
@@ -40,7 +86,7 @@ pub(super) fn base(mut aml: &[u8]) -> Option<u64> {
             Term::Binding(b"GETV", Value::Method(9, GETV)) if !getv => getv = true,
             Term::Binding(b"GNVA" | b"GNVL" | b"GETV", _) => return None,
             Term::Device(false, name, _) => {
-                if let Some(i) = number(name) {
+                if let Some(i) = number(name).or_else(|| usb_id(name).map(|id| id + 5)) {
                     if roots & (1 << i) != 0 {
                         return None;
                     }
