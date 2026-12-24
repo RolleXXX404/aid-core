@@ -1082,6 +1082,57 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Несовместимая гранула. GBPA уже закрыл обход. Ни таблиц, ни IRQ домену не выдаётся.
+    Case {
+        name: "smmu-page-mismatch",
+        cpu: "max",
+        smp: 2,
+        smmu: true,
+        debug_only: true,
+        append: "aid.granule=4k aid.smmu_test=16k-only",
+        expect: &[
+            G4K,
+            ("smmu-page", "state", "blocked"),
+            ("smmu-page", "k4", "0"),
+            ("smmu-page", "k16", "1"),
+            ("irq-lines", "held", "0"),
+            ("irq-lines", "active", "3"),
+            (
+                "user",
+                "text",
+                "домены DMA: SMMU не запущена — функция за ней не взята",
+            ),
+            INIT_OK,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "smmu-small-page",
+        cpu: "max",
+        smp: 2,
+        smmu: true,
+        debug_only: true,
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        append: "aid.granule=16k aid.smmu_test=4k-only",
+        expect: &[
+            G16K,
+            ("smmu", "granule", "4K"),
+            SMMU_TEST,
+            DMA_TESTED,
+            INIT_OK,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
     // SMMUv3 (12.5): edu на PCIe делает DMA через домен ядра; init — как обычно, а DMA
     // устройств без домена заблокирован.
     Case {

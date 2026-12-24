@@ -787,6 +787,16 @@ fn frames_check() -> Result<(), &'static str> {
     let words = |order: usize| ((1usize << order) << shift) / 8;
     let before = frames::free_frames();
     let pool_before = frames::pool_used(pool);
+    if shift == aid_mm::Granule::K4.shift() {
+        let mut oversized = mm::FrameStore::new(aid_mm::Granule::K16, mm::state().linear_offset);
+        if aid_mm::TableStore::alloc_table(&mut oversized).is_some()
+            || oversized.count != 0
+            || frames::free_frames() != before
+            || frames::pool_used(pool) != pool_before
+        {
+            return Err("таблица больше одного кадра изменила состояние пула");
+        }
+    }
     let mut got = [(0u64, 0usize); 5];
     for (slot, order) in got.iter_mut().zip([0usize, 1, 3, 5, 8]) {
         let pa = frames::alloc(order, pool).map_err(|_| "нет памяти")?;

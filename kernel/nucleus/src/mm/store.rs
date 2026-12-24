@@ -145,6 +145,11 @@ impl aid_mm::stack::StackStore for FrameStore {
 
 impl TableStore for FrameStore {
     fn alloc_table(&mut self) -> Option<u64> {
+        // У таблицы ровно один кадр порядка 0. Эта проверка нужна
+        // до выделения и до первой записи, в том числе для SMMU.
+        if self.granule.shift() > crate::frames::get().shift {
+            return None;
+        }
         let pa = crate::frames::alloc(0, self.pool).ok()?;
         self.count += 1;
         for i in 0..self.granule.entries() {

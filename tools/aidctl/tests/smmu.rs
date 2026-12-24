@@ -270,6 +270,18 @@ mod platform {
 #[path = "../../../kernel/nucleus/src/smmu.rs"]
 mod smmu;
 
+#[test]
+fn domain_tables_and_smallest_mapping_fit_a_frame() {
+    use aid_mm::Granule::{K4, K16};
+    for frame in [K4, K16] {
+        assert_eq!(smmu::domain_granule(frame, false, false), None);
+        assert_eq!(smmu::domain_granule(frame, true, false), Some(K4));
+        assert_eq!(smmu::domain_granule(frame, true, true), Some(frame));
+    }
+    assert_eq!(smmu::domain_granule(K4, false, true), None);
+    assert_eq!(smmu::domain_granule(K16, false, true), Some(K16));
+}
+
 fn fault(unit: usize, sid: u32, addr: u64) {
     let mut m = BUS.lock().unwrap();
     let pa = m.reg[unit][&0xa0] & 0x000f_ffff_ffff_ffe0;

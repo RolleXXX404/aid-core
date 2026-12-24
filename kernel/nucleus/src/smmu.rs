@@ -310,6 +310,16 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
     Ok(Some(info))
 }
 
+/// И таблица, и минимальное отображение домена должны помещаться
+/// в один кадр ядра. Соседние кадры могут иметь разных владельцев.
+pub(super) fn domain_granule(frame: Granule, k4: bool, k16: bool) -> Option<Granule> {
+    match (frame, k4, k16) {
+        (Granule::K16, _, true) => Some(Granule::K16),
+        (_, true, _) => Some(Granule::K4),
+        _ => None,
+    }
+}
+
 fn init_one(unit: usize, desc: Smmu, handlers: &mut irq::Setup) -> Result<Info, &'static str> {
     if desc.size < REGS_SIZE {
         return Err("окно регистров SMMU меньше двух страниц");
@@ -338,15 +348,25 @@ fn init_one(unit: usize, desc: Smmu, handlers: &mut irq::Setup) -> Result<Info, 
     if idr1 & (0b11 << 29) != 0 {
         return Err("предустановленные таблицы или очереди SMMU — не поддерживаются");
     }
-    let granule = match (
-        mm::state().granule,
-        idr5 & (1 << 4) != 0,
-        idr5 & (1 << 5) != 0,
-    ) {
-        (Granule::K16, _, true) => Granule::K16,
-        (_, true, _) => Granule::K4,
-        (Granule::K4, false, true) => Granule::K16,
-        _ => return Err("SMMU без гранулы 4K и 16K"),
+    let frame = mm::state().granule;
+    let supported = |bit: u32, disable: &str| {
+        idr5 & (1u32 << bit) != 0
+            && !(cfg!(debug_assertions)
+                && crate::bootargs::cmdline()
+                    .split_ascii_whitespace()
+                    .any(|a| a == disable))
+    };
+    // Проверка может только убрать возможность, заявленную IDR5.
+    let k4 = supported(4, "aid.smmu_test=16k-only");
+    let k16 = supported(5, "aid.smmu_test=4k-only");
+    let Some(granule) = domain_granule(frame, k4, k16) else {
+        kprintln!(
+            "@aid:smmu-page frame={} k4={} k16={} state=blocked",
+            frame.name(),
+            u8::from(k4),
+            u8::from(k16)
+        );
+        return Err("гранулы SMMU не помещаются в кадр ядра");
     };
     let oas = idr5 & 0b111;
     let oas_bits = [32, 36, 40, 42, 44, 48, 52]
