@@ -6,6 +6,7 @@
 
 pub mod io;
 pub mod message;
+pub mod runtime;
 pub mod session;
 
 use core::arch::asm;

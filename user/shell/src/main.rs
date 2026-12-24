@@ -18,7 +18,8 @@
 //! `dev`, `irq`, `pool`, `objs`, `log`, `trace` (концепт 9.1, 9.4). Программа идёт в подсеансе
 //! терминала (`PUSH`: она — верхний читатель, пишет в терминал сама) с пулом на запуск, журналом
 //! (WRITE) и часами; монитор — ещё с копиями `Diag`, `Trace` и журнала с READ; `run` по просьбе
-//! — `+diag` (READ), `+diag-full` (READ|INSPECT), `+log` (чтение журнала), `+trace`; `Power` —
+//! — `+diag` (READ), `+diag-full` (READ|INSPECT), `+log` (чтение журнала), `+trace`,
+//! `+std` (настройка aid-std со ссылкой на себя). `Power` —
 //! никогда. Всё — запечатанным (без TRANSFER: дальше не передать). Канал `a | b` (В-Э4-3, до
 //! четырёх звеньев-программ): вывод звена — поток `aid.stream` к следующему (роли `in`/`out` в
 //! стартовом сообщении), подсеанс — у первого (ввод терминала, Ctrl+C и его ошибки), ошибки
@@ -84,13 +85,13 @@ const RELAYS: usize = STAGES_MAX + 1;
 /// Ключей порта на запуск: выходы звеньев и пересылаемые потоки.
 const KEYS_PER_RUN: u64 = (STAGES_MAX + RELAYS) as u64;
 /// Дескрипторов звену не больше: пул, подсеанс, три потока, журнал, часы, `Diag`, `Trace`,
-/// `Devices`.
-const SPAWN_CAPS: usize = 10;
+/// `Devices`, одноразовый канал настройки Rust.
+const SPAWN_CAPS: usize = 11;
 
 /// Команды монитора, которые оболочка понимает без `mon` впереди.
 const MON_SHORT: [&str; 10] = ["uptime", "cpu", "mem", "proc", "dev", "irq", "pool", "objs", "log", "trace"];
 /// Capabilities по просьбе `run` (дополнение по Tab).
-const EXTRAS: [&str; 5] = ["+diag", "+diag-full", "+log", "+trace", "+devices"];
+const EXTRAS: [&str; 6] = ["+diag", "+diag-full", "+log", "+trace", "+devices", "+std"];
 /// Кандидатов дополнения не больше; имя — не длиннее имени записи пакета.
 const CANDS_MAX: usize = 64;
 const CAND_BYTES: usize = aid_abi::bootpkg::NAME_BYTES;
@@ -169,6 +170,7 @@ struct Extra {
     log: bool,
     trace: bool,
     devices: bool,
+    std: bool,
 }
 
 /// Звено конвейера: программа, аргументы, кошелёк монитора, запрошенное.
@@ -181,7 +183,7 @@ struct Stage<'a> {
 }
 
 impl Stage<'static> {
-    const EMPTY: Stage<'static> = Stage { name: "", args: Builder::new(), wallet: false, extra: Extra { diag: 0, log: false, trace: false, devices: false } };
+    const EMPTY: Stage<'static> = Stage { name: "", args: Builder::new(), wallet: false, extra: Extra { diag: 0, log: false, trace: false, devices: false, std: false } };
 }
 
 /// Текст в буфер (не влезшее отбрасывается).
@@ -431,7 +433,7 @@ impl Shell {
                 }
                 if self.launcher() {
                     self.say(&[
-                        "программа: run <имя> [аргументы] [+diag|+diag-full|+log|+trace|+devices] [-- аргументы]\n",
+                        "программа: run <имя> [аргументы] [+diag|+diag-full|+log|+trace|+devices|+std] [-- аргументы]\n",
                         "  Ctrl+C прерывает её (через 2 с — завершает); канал: run a … | run b …\n",
                         "  кавычки: '…' буквально, \"…\" (кроме \\\" и \\\\), \\ — следующий знак\n",
                     ]);
@@ -537,6 +539,15 @@ impl Shell {
                 return None;
             }
         };
+        // Соглашение Rust для args(). В остальных запусках первый аргумент
+        // по-прежнему принадлежит самой программе.
+        let pushed = pushed && (!st.extra.std || {
+            let mut args = Builder::new();
+            let ok = args.push(st.name) && aid_abi::args::split(st.args.as_bytes())
+                .all(|word| core::str::from_utf8(word).is_ok_and(|s| args.push(s)));
+            st.args = args;
+            ok
+        });
         if !pushed {
             let mut d = [0u8; 20];
             self.say(&[st.name, ": аргументы длиннее ", decimal(ARGS_MAX as u64, &mut d), " байт\n"]);
@@ -569,12 +580,16 @@ impl Shell {
                 e.devices = true;
                 ("Devices", self.devices)
             }
+            "+std" => {
+                e.std = true;
+                ("пула для aid-std", self.pool)
+            }
             "+power" => {
                 self.say(&["run: Power программам не передаётся никогда\n"]);
                 return false;
             }
             _ => {
-                self.say(&["run: неизвестная capability ", word, " (есть: +diag, +diag-full, +log, +trace, +devices; -- — дальше аргументы)\n"]);
+                self.say(&["run: неизвестная capability ", word, " (есть: +diag, +diag-full, +log, +trace, +devices, +std; -- — дальше аргументы)\n"]);
                 return false;
             }
         };
@@ -808,6 +823,19 @@ impl Shell {
                 add(new_handle(syscall(sys::HANDLE_DUP, [h, u64::from(mask), 0, 0])), role::NONE);
             }
         }
+        let setup = if st.extra.std {
+            let Some((tx, rx)) = aid_sys::runtime::Setup::prepare() else {
+                for &h in &caps[..n] {
+                    close(u64::from(h));
+                }
+                close(pool);
+                return Err(Error::NoResources.status() as u64);
+            };
+            add(rx, role::NONE);
+            Some(tx)
+        } else {
+            None
+        };
         let Some(block) = SpawnBlock::with_roles(st.args.as_bytes(), roles) else {
             for &h in &caps[..n] {
                 close(u64::from(h));
@@ -836,8 +864,13 @@ impl Shell {
             close(pool);
             return Err(r[0]);
         }
-        // Свой процесс — с `Trace` (буфер самописца отображается в себя), тоже запечатанным.
-        if trace && self.trace != 0 {
+        // Если начальная настройка сорвалась, aid-std получит закрытие канала
+        // и выйдет с ошибкой. Оболочка по-прежнему наблюдает за процессом.
+        if let Some(tx) = setup {
+            let [_, online, _, _] = call1(sys::TOPOLOGY_INFO, self.topo);
+            tx.finish(r[1], online, quota[aid_abi::pool::THREAD]);
+        } else if trace && self.trace != 0 {
+            // С `Trace` нужен собственный процесс для отображения буфера.
             let mask = rights::MANAGE | rights::INSPECT | rights::TRANSFER;
             let me = new_handle(syscall(sys::HANDLE_DUP, [r[1], u64::from(mask), 0, 0]));
             if me != 0 && syscall(sys::HANDLE_GIVE, [r[1], me, seal::GIVE, 0])[0] != 0 {

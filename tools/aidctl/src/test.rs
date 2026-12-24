@@ -115,6 +115,11 @@ fn case_filter(cases: &[Case], spec: &str) -> Result<Vec<&'static str>, Vec<Stri
 }
 
 pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
+    if kbuild::std_probe().is_some() {
+        let mut cases = CASES.to_vec();
+        cases.push(crate::matrix::STD_SERVICE);
+        return matrix(root, release, echo, "test integ", &cases);
+    }
     matrix(root, release, echo, "test integ", CASES)
 }
 
@@ -404,10 +409,10 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
     r
 }
 
-/// Три запуска с каталогом и один без него. Информационные строки
+/// Три запуска с каталогом, один без него, потоки и терминал. Строки
 /// программы не подтверждают ни передачу прав, ни её завершение.
 fn check_std(events: &[qemu::Event]) -> Result<(), &'static str> {
-    let mut gifts = ["5", "5", "5", "4"].into_iter();
+    let mut gifts = ["5", "5", "5", "4", "7", "5"].into_iter();
     let mut active = None;
     for e in events {
         match e.name.as_str() {
@@ -431,7 +436,7 @@ fn check_std(events: &[qemu::Event]) -> Result<(), &'static str> {
         }
     }
     if active.is_some() || gifts.next().is_some() {
-        return Err("std::fs: нет полного цикла записи, чтения, RAM-ФС и отказа без каталога");
+        return Err("aid-std: нет полного цикла записи, чтения, RAM-ФС, отказа, потоков и терминала");
     }
     Ok(())
 }
@@ -668,19 +673,22 @@ mod tests {
     fn std_requires_each_kernel_exit_and_a_run_without_a_root() {
         let line = |s: &str| qemu::Event::parse(s).unwrap();
         let mut events = Vec::new();
-        for n in [5, 5, 5, 4] {
+        for n in [5, 5, 5, 4, 7, 5] {
             events.push(line(&format!("@aid:proc-spawn pid=2 name=stdcheck caps={n}")));
             events.push(line("@aid:proc-exit pid=2 code=0 leaked_pages=0"));
         }
         assert_eq!(check_std(&events), Ok(()));
-        assert!(check_std(&events[..6]).is_err());
-        assert!(check_std(&events[..7]).is_err());
+        for n in 0..events.len() {
+            assert!(check_std(&events[..n]).is_err());
+        }
         for (i, event) in [
             (0, "@aid:user name=stdcheck text=\"@aid-std mode=write bytes=32\""),
             (1, "@aid:proc-exit pid=2 code=1 leaked_pages=0"),
             (3, "@aid:proc-exit pid=2 code=0 leaked_pages=1"),
             (5, "@aid:proc-exit pid=3 code=0 leaked_pages=0"),
             (6, "@aid:proc-spawn pid=2 name=stdcheck caps=5"),
+            (8, "@aid:proc-spawn pid=2 name=stdcheck caps=6"),
+            (11, "@aid:proc-exit pid=2 code=1 leaked_pages=0"),
         ] {
             let mut bad = events.clone();
             bad[i] = line(event);

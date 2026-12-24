@@ -7,12 +7,14 @@ use super::{
     syscall, vm, write,
 };
 use aid_abi::file::{self, Kind, Status};
-use aid_abi::runtime;
 use aid_supervisor::mount::Mount;
+use aid_sys::runtime::Setup;
 use aidfs_client::{Failure, Reference};
 
+mod stdio;
+
 const APP_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-const SDK_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 8, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const SDK_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 8, 24, 0, 2, 0, 0, 0, 1, 0, 0, 0];
 const VA: u64 = vm::MAP_BASE + (20 << 30);
 
 /// Проверочная программа SDK получает часы, журнал и при необходимости каталог.
@@ -25,14 +27,19 @@ fn sdk(log: u64, clock: u64, pkg: u64, root: Option<&Reference>, mode: &str, onl
     if !args.push("stdcheck") || !args.push(mode) {
         return false;
     }
-    let Some(block) = aid_abi::args::SpawnBlock::new(args.as_bytes()) else {
+    let Some(mut peer_io) = stdio::Peer::open(mode) else {
         return false;
     };
-    let [0, end, peer, _] = super::call1(sys::CHANNEL_CREATE, 0) else {
+    let first = 3 + usize::from(root.is_some());
+    // spawn_with_args добавляет пул в слот 0 перед списком gifts.
+    let Some(block) =
+        aid_abi::args::SpawnBlock::with_roles(args.as_bytes(), peer_io.roles(first + 1))
+    else {
         return false;
     };
-    let receive = new_handle(dup(peer, runtime::RECEIVE | rights::TRANSFER));
-    close(peer);
+    let Some((setup, receive)) = Setup::prepare() else {
+        return false;
+    };
     let handles = [
         root.map_or(0, |r| {
             new_handle(dup(r.handle(), rights::WRITE | rights::TRANSFER))
@@ -42,11 +49,11 @@ fn sdk(log: u64, clock: u64, pkg: u64, root: Option<&Reference>, mode: &str, onl
         receive,
     ]
     .map(|h| h as u32);
-    let gifts = if root.is_some() {
-        &handles[..]
-    } else {
-        &handles[1..]
-    };
+    let mut list = [0; 7];
+    list[..first].copy_from_slice(&handles[4 - first..]);
+    let end_gifts = first + peer_io.gifts().len();
+    list[first..end_gifts].copy_from_slice(peer_io.gifts());
+    let gifts = &list[..end_gifts];
     if !gifts.contains(&0)
         && let [0, p, th, _] = spawn_with_args(
             pkg,
@@ -60,28 +67,16 @@ fn sdk(log: u64, clock: u64, pkg: u64, root: Option<&Reference>, mode: &str, onl
             SEAL_ALL,
         )
     {
-        let own = new_handle(dup(p, runtime::PROCESS | rights::TRANSFER));
-        let sent = match syscall(sys::HANDLE_GIVE, [p, own, aid_abi::seal::GIVE, 0]) {
-            [0, h, _, _] => {
-                let info = runtime::Start {
-                    owner: h as u32,
-                    parallelism: online.min(u64::from(SDK_QUOTA[aid_abi::pool::THREAD])) as u32,
-                };
-                ok(ch_write(end, &info.encode(), &[]))
-            }
-            _ => {
-                close(own);
-                false
-            }
-        };
-        close(end);
-        let ok = process_code(clock, p, th) == Some(0) && sent;
+        peer_io.moved();
+        let sent = setup.finish(p, online, SDK_QUOTA[aid_abi::pool::THREAD]);
+        let io_ok = sent && peer_io.check(clock);
+        drop(peer_io);
+        let ok = process_code(clock, p, th) == Some(0) && io_ok;
         close(th);
         close(p);
         return ok;
     }
-    close(end);
-    for h in gifts.iter().copied().filter(|h| *h != 0) {
+    for h in gifts[..first].iter().copied().filter(|h| *h != 0) {
         close(u64::from(h));
     }
     false
@@ -270,6 +265,14 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64, o
             t.check(
                 "std::fs без каталога возвращает PermissionDenied",
                 sdk(log, clock, pkg, None, "unbound", online),
+            );
+            t.check(
+                "std::io сохраняет байты, EOF и независимость stdout и stderr",
+                sdk(log, clock, pkg, None, "streams", online),
+            );
+            t.check(
+                "std::io обслуживает сеанс терминала из двух потоков",
+                sdk(log, clock, pkg, None, "terminal", online),
             );
         }
         t.check("клиент RAM-ФС с одной ссылкой завершён успешно", child);

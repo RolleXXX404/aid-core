@@ -333,6 +333,23 @@ pub const SERVICE_EDIT: Service = Service {
     console: None,
 };
 
+/// Rust std в подсеансе терминала и в конвейере двух программ.
+pub const SERVICE_STD: Service = Service {
+    steps: &[
+        Step::shell("run stdcheck interactive +std\n"),
+        Step { after: qemu::Trigger::Line("std reader ready"), send: qemu::Send::Text("aid\n") },
+        Step { after: qemu::Trigger::Line("std received AID"), send: qemu::Send::Text("run stdcheck send +std | run stdcheck receive +std\n") },
+        Step { after: qemu::Trigger::Line("std pipe 100000"), send: qemu::Send::Text("poweroff\n") },
+    ],
+    markers: &["std received AID", "std pipe 100000", "std stderr ready", "система: poweroff"],
+    absent: &[LOST_OUTPUT, "stdcheck: код", "run: неизвестная capability"],
+    power: &["off"],
+    power_by: "shell",
+    children: &[("tty", "—"), ("stdcheck", "0"), ("stdcheck", "0"), ("stdcheck", "0")],
+    redraw: None,
+    console: None,
+};
+
 /// Каналы и capabilities по просьбе (Э4, ADR 063; концепт TTY 9.2–9.3): конвейер из двух и трёх
 /// звеньев (`hog emit` → `hog count`: строки потока доходят все; монитор в конвейере), `run …
 /// +diag` — `Diag` приходит

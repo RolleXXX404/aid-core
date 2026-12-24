@@ -6,6 +6,7 @@ use crate::qemu::{Keyboard, PciBars, PciPort};
 use crate::run;
 
 /// Кейс: машина, параметры ядра и ожидания `(событие, ключ, значение)` по строкам `@aid:`.
+#[derive(Clone, Copy)]
 pub struct Case {
     pub name: &'static str,
     pub cpu: &'static str,
@@ -64,6 +65,15 @@ pub struct Case {
 }
 
 pub type Expect = (&'static str, &'static str, &'static str);
+
+/// Добавляется только при наличии ELF программы из порта Rust std.
+pub const STD_SERVICE: Case = Case {
+    name: "service-std",
+    smp: 2,
+    service: Some(&run::SERVICE_STD),
+    expect: &[("power", "op", "off"), OK],
+    ..BASE
+};
 
 const OK: Expect = ("done", "status", "ok");
 /// Консоль на кадровом буфере GOP (`ramfb` в машинах UEFI, ADR 046).

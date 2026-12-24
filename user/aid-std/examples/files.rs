@@ -2,7 +2,7 @@
 //! Обычная программа Rust. Единственная файловая система процесса
 //! задаётся ссылкой на каталог в стартовом сообщении.
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, RwLock};
@@ -243,12 +243,87 @@ fn threads() -> io::Result<()> {
     Ok(())
 }
 
+fn streams() -> io::Result<()> {
+    assert!(
+        !io::stdin().is_terminal() && !io::stdout().is_terminal() && !io::stderr().is_terminal()
+    );
+    let mut input = io::stdin().lock();
+    let mut first = [0; 7];
+    assert_eq!(input.read(&mut [])?, 0);
+    input.read_exact(&mut first[..1])?;
+    input.read_exact(&mut first[1..])?;
+    assert_eq!(&first, b"\x00\xffA\r\n\x80B");
+    assert_eq!(input.read(&mut [0])?, 0);
+    assert_eq!(input.read(&mut [0])?, 0);
+    let worker = std::thread::spawn(move || -> io::Result<()> {
+        let mut out = io::stdout().lock();
+        out.write_all(&first)?;
+        let data: Vec<_> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        out.write_all(&data)?;
+        out.flush()
+    });
+    std::thread::sleep(Duration::from_millis(25));
+    io::stderr().write_all(b"ready")?;
+    worker.join().unwrap()?;
+    io::stderr().write_all(b"complete")
+}
+
+fn terminal() -> io::Result<()> {
+    assert!(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal());
+    let worker = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(25));
+        println!("reader");
+    });
+    let mut text = String::new();
+    io::stdin().read_line(&mut text)?;
+    assert_eq!(text, "ответ\n");
+    worker.join().unwrap();
+    assert_eq!(io::stdin().read(&mut [0])?, 0);
+    io::stderr().write_all(text.as_bytes())
+}
+
 fn main() -> io::Result<()> {
     assert_eq!(std::env::consts::OS, "aid");
     let start = Instant::now();
     std::thread::yield_now();
     let mode = std::env::args().nth(1).ok_or(ErrorKind::InvalidInput)?;
     match mode.as_str() {
+        "streams" => return streams(),
+        "terminal" => return terminal(),
+        "interactive" => {
+            assert!(io::stdin().is_terminal() && io::stdout().is_terminal());
+            assert_eq!(std::thread::available_parallelism()?.get(), 2);
+            let reader = std::thread::Builder::new().spawn(|| {
+                let mut text = String::new();
+                io::stdin().read_line(&mut text).unwrap();
+                text
+            })?;
+            println!("std reader ready");
+            let text = reader.join().unwrap();
+            assert_eq!(text, "aid\n");
+            println!("std received {}", text.trim_end().to_uppercase());
+            return Ok(());
+        }
+        "send" => {
+            assert!(io::stdin().is_terminal() && !io::stdout().is_terminal());
+            let bytes: Vec<_> = (0..100_000).map(|i| (i % 256) as u8).collect();
+            io::stdout().write_all(&bytes)?;
+            return io::stdout().flush();
+        }
+        "receive" => {
+            assert!(
+                !io::stdin().is_terminal()
+                    && !io::stdout().is_terminal()
+                    && !io::stderr().is_terminal()
+            );
+            let mut data = Vec::new();
+            io::stdin().read_to_end(&mut data)?;
+            assert_eq!(data.len(), 100_000);
+            assert!(data.iter().enumerate().all(|(i, &b)| b == i as u8));
+            eprintln!("std stderr ready");
+            println!("std pipe {}", data.len());
+            return Ok(());
+        }
         "ram" => {
             memory();
             threads()?;

@@ -95,6 +95,7 @@ def platform(lib):
         ("aid.rs", "aid.rs"), ("fs.rs", "fs/aid.rs"), ("alloc.rs", "alloc/aid.rs"),
         ("memory.rs", "aid_memory.rs"), ("tls.rs", "thread_local/key/aid.rs"),
         ("thread.rs", "thread/aid.rs"), ("futex.rs", "sync/futex/aid.rs"),
+        ("stdio.rs", "stdio/aid.rs"), ("terminal.rs", "io/is_terminal/aid.rs"),
     ]:
         shutil.copyfile(PORT / "sys" / src, pal / dst)
     before = '|| target_os == "uefi"'
@@ -151,17 +152,12 @@ pub mod os {
         "pub type Args = crate::vec::IntoIter<crate::ffi::OsString>;\n"
         "pub fn args() -> Args { crate::sys::aid::args() }\n"
     )
-    out = pal / "stdio/unsupported.rs"
-    replace(out, "IoSlice, IoSliceMut", "IoSliceMut")
-    text = out.read_text()
-    start = text.index("impl io::Write for Stdout {")
-    end = text.index("pub const STDIN_BUF_SIZE", start)
-    out.write_text(text[:start] + '''impl io::Write for Stdout {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { crate::sys::aid::write(buf) }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
-}
-
-''' + text[end:])
+    replace(pal / "stdio/mod.rs", '    target_os = "uefi" => {',
+            '    target_os = "aid" => { mod aid; pub use aid::*; }\n'
+            '    target_os = "uefi" => {')
+    replace(pal / "io/mod.rs", '        target_os = "hermit" => {',
+            '        target_os = "aid" => { mod aid; pub use aid::*; }\n'
+            '        target_os = "hermit" => {')
 
 
 def target_spec(work, rustc):
@@ -247,15 +243,15 @@ def build(work, toolchain, src):
 
 
 def test(elf):
-    required = ["fat32-write", "exfat-write"]
+    required = ["fat32-write", "exfat-write", "service-std"]
     env = dict(os.environ, AID_STD_PROBE=str(elf), AIDCTL_CASES=",".join(required))
     subprocess.run(["cargo", "aidctl", "test", "integ"], cwd=ROOT, env=env, check=True)
     # Отсутствие модели CPU в обычной матрице даёт предупреждение и пропуск.
-    # Для подтверждения порта нужны обе загрузки.
+    # Для подтверждения порта нужны файловые проверки и сценарий оболочки.
     report = json.loads((ROOT / "target/aidctl/last-report.json").read_text())
     cases = report.get("data", {}).get("cases", [])
     if [c.get("case") for c in cases if c.get("ok") is True] != required:
-        raise ValueError("QEMU не подтвердил обе проверки std::fs")
+        raise ValueError("QEMU не подтвердил все проверки aid-std")
 
 
 def main():
