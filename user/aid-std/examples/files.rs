@@ -4,6 +4,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 const DIRECTORY: &str = "Rust";
@@ -99,20 +101,158 @@ fn inspect(ro: bool) -> io::Result<()> {
     Ok(())
 }
 
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+struct Local(std::cell::Cell<usize>);
+impl Drop for Local {
+    fn drop(&mut self) {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+thread_local! {static LOCAL:Local=const{Local(std::cell::Cell::new(0))};}
+
+fn memory() {
+    // Суммарно больше пула программы. Освобождение должно возвращать
+    // квоту отображений, большие выделения и стеки.
+    for i in 1..=12 {
+        let mut v = vec![0u8; 2 << 20];
+        assert_eq!(v[65536], 0);
+        v[65536] = i;
+        assert_eq!(std::hint::black_box(&v)[65536], i);
+    }
+    let mut grow = Vec::from([9u8; 32]);
+    grow.resize(65537, 7);
+    assert_eq!(grow[0], 9);
+    assert_eq!(grow[65536], 7);
+    grow.truncate(32);
+    grow.shrink_to_fit();
+    assert_eq!(grow, [9; 32]);
+    let mut huge = Vec::<u8>::new();
+    assert!(huge.try_reserve_exact(64 << 20).is_err());
+}
+
+fn threads() -> io::Result<()> {
+    assert!((1..=8).contains(&std::thread::available_parallelism()?.get()));
+    let both = Arc::new(Barrier::new(3));
+    let lock = Arc::new(RwLock::new(Vec::new()));
+    let once = Arc::new(OnceLock::new());
+    let file = File::create("concurrent")?;
+    let mut joins = Vec::new();
+    for i in 1..=2 {
+        let gate = both.clone();
+        let values = lock.clone();
+        let shared = once.clone();
+        let mut f = file.try_clone()?;
+        joins.push(
+            std::thread::Builder::new()
+                .name(format!("writer{i}"))
+                .spawn(move || {
+                    LOCAL.with(|v| assert_eq!(v.0.replace(i), 0));
+                    let first = *shared.get_or_init(|| i);
+                    gate.wait();
+                    for _ in 0..8 {
+                        std::thread::yield_now();
+                        LOCAL.with(|v| assert_eq!(v.0.get(), i));
+                        values.write().unwrap().push(i);
+                        f.write_all(&[i as u8; 32]).unwrap();
+                    }
+                    first
+                })?,
+        );
+    }
+    both.wait();
+    for join in joins {
+        assert_eq!(join.join().unwrap(), *once.get().unwrap());
+    }
+    assert_eq!(DROPPED.load(Ordering::Acquire), 2);
+    assert_eq!(lock.read().unwrap().len(), 16);
+    drop(file);
+    let content = fs::read("concurrent")?;
+    assert_eq!(content.len(), 512);
+    for byte in [1, 2] {
+        assert_eq!(content.iter().filter(|&&b| b == byte).count(), 256);
+    }
+    fs::remove_file("concurrent")?;
+    // В проверочном пуле восемь потоков вместе с главным. Неудача
+    // создания девятого должна вернуть и стек, и пакет замыкания.
+    let quota = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut group = Vec::new();
+    for _ in 0..7 {
+        let q = quota.clone();
+        group.push(std::thread::Builder::new().spawn(move || {
+            let mut go = q.0.lock().unwrap();
+            while !*go {
+                go = q.1.wait(go).unwrap();
+            }
+        })?);
+    }
+    let token = Arc::new(());
+    for _ in 0..33 {
+        let borrowed = token.clone();
+        assert_eq!(
+            std::thread::Builder::new()
+                .spawn(move || drop(borrowed))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::ResourceBusy
+        );
+        assert_eq!(Arc::strong_count(&token), 1);
+    }
+    *quota.0.lock().unwrap() = true;
+    quota.1.notify_all();
+    for worker in group {
+        worker.join().unwrap();
+    }
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let peer = state.clone();
+    let detached = std::thread::Builder::new().spawn(move || {
+        LOCAL.with(|x| assert_eq!(x.0.get(), 0));
+        *peer.0.lock().unwrap() = true;
+        peer.1.notify_one();
+    })?;
+    drop(detached);
+    let mut ready = state.0.lock().unwrap();
+    while !*ready {
+        ready = state.1.wait(ready).unwrap();
+    }
+    let (_guard, deadline) = state
+        .1
+        .wait_timeout(ready, Duration::from_millis(1))
+        .unwrap();
+    assert!(deadline.timed_out());
+    for i in 0..12 {
+        let result = std::thread::Builder::new()
+            .spawn(move || i)?
+            .join()
+            .unwrap();
+        assert_eq!(result, i);
+    }
+    let counter = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+    });
+    assert_eq!(counter.load(Ordering::Acquire), 2);
+    let wait = Instant::now();
+    while DROPPED.load(Ordering::Acquire) != 3 {
+        assert!(wait.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     assert_eq!(std::env::consts::OS, "aid");
     let start = Instant::now();
-    for _ in 0..48 {
-        let v = vec![0x42u8; 65537];
-        assert_eq!(std::hint::black_box(&v)[65536], 0x42);
-    }
-    let mut huge = Vec::<u8>::new();
-    assert!(huge.try_reserve_exact(2 << 20).is_err());
-    assert_eq!(std::thread::available_parallelism()?.get(), 1);
     std::thread::yield_now();
     let mode = std::env::args().nth(1).ok_or(ErrorKind::InvalidInput)?;
     match mode.as_str() {
         "ram" => {
+            memory();
+            threads()?;
+            println!("@aid-runtime threads=2 tls=3 reclaim=1");
             save(false)?;
             inspect(false)?;
             assert_eq!(fs::copy(NAME, "copy")?, 32);

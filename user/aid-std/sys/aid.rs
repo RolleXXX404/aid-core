@@ -1,11 +1,60 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Старт однопоточной программы AID. Вводится как std::sys::aid.
+//! Старт процесса AID и получение запечатанной ссылки на себя.
 use crate::sync::OnceLock;
-use aid_abi::{StartInfo, obj, sys};
+use aid_abi::{StartInfo, obj, runtime, sys};
 use aidfs_client::Reference;
 
 static START: OnceLock<StartInfo> = OnceLock::new();
 static ROOT: OnceLock<Reference> = OnceLock::new();
+static OWNER: OnceLock<runtime::Start> = OnceLock::new();
+
+pub(crate) fn owner() -> u64 {
+    OWNER.get().map_or(0, |s| u64::from(s.owner))
+}
+
+pub(crate) fn parallelism() -> usize {
+    OWNER.get().map_or(1, |s| s.parallelism as usize)
+}
+
+/// Канал начальной настройки только для чтения. Дескриптор уже
+/// перемещён в процесс через HANDLE_GIVE с печатью.
+fn connect(info: &StartInfo) -> Option<runtime::Start> {
+    let basic = runtime::Start {
+        owner: 0,
+        parallelism: 1,
+    };
+    let Some(end) = info.find(obj::CHANNEL).map(u64::from) else {
+        return Some(basic);
+    };
+    let [0, _, r, _] = aid_sys::call1(sys::HANDLE_INSPECT, end) else {
+        return None;
+    };
+    if r != u64::from(runtime::RECEIVE) {
+        return Some(basic);
+    }
+    let mut m = aid_sys::message::Message::new();
+    let ok = m.read(end, true).is_ok();
+    aid_sys::call1(sys::HANDLE_CLOSE, end);
+    if !ok || !m.caps().is_empty() {
+        return None;
+    }
+    let start = runtime::Start::decode(m.data())?;
+    let h = u64::from(start.owner);
+    let [0, kind, mask, 1] =
+        aid_sys::syscall(sys::HANDLE_INSPECT, [h, aid_abi::inspect::SELF, 0, 0])
+    else {
+        return None;
+    };
+    (kind == u64::from(obj::PROCESS) && mask == u64::from(runtime::PROCESS)).then_some(start)
+}
+
+pub(crate) fn terminate(code: i32) -> ! {
+    let h = owner();
+    if h != 0 {
+        aid_sys::syscall(sys::PROCESS_TERMINATE, [h, code as u64, 0, 0]);
+    }
+    aid_sys::exit(code as u64)
+}
 
 pub(crate) fn root() -> crate::io::Result<&'static Reference> {
     ROOT.get()
@@ -79,6 +128,17 @@ pub(crate) unsafe extern "C" fn _start(start: *const u8) -> ! {
     let Some(info) = (unsafe { aid_sys::start_info(start) }) else {
         aid_sys::exit(90)
     };
+    let [0, _, flags, _] = aid_sys::call1(sys::SYSTEM_INFO, 0) else {
+        aid_sys::exit(91)
+    };
+    let need = aid_abi::features::THREAD_POINTER | aid_abi::features::PROCESS_IDENTITY;
+    if flags & need != need {
+        aid_sys::exit(92);
+    }
+    let Some(me) = connect(&info) else {
+        aid_sys::exit(93)
+    };
+    let _ = OWNER.set(me);
     if let Some(h) = info.find(obj::ENDPOINT) {
         let _ = ROOT.set(Reference::from_handle(u64::from(h)));
     }
@@ -86,8 +146,13 @@ pub(crate) unsafe extern "C" fn _start(start: *const u8) -> ! {
         aid_sys::exit(91);
     }
     let args = [c"aid".as_ptr().cast::<u8>(), core::ptr::null()];
-    // SAFETY: точку main генерирует rustc. Оба указателя живы до
-    // её возврата. std::env::args получает аргументы из START.
-    let code = unsafe { main(1, args.as_ptr()) };
+    let code = crate::sys::thread_local::key::with_tls(|| {
+        // SAFETY: точку main генерирует rustc. Оба указателя живы до
+        // её возврата. std::env::args получает аргументы из START.
+        unsafe { main(1, args.as_ptr()) }
+    });
+    if me.owner != 0 && aid_sys::call1(sys::PROCESS_INFO, owner())[3] > 1 {
+        terminate(code);
+    }
     aid_sys::exit(code as u64)
 }

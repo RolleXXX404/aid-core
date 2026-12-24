@@ -15,6 +15,7 @@ pub mod framebuffer;
 pub mod manager;
 pub mod pager;
 pub mod pci;
+pub mod runtime;
 pub mod term;
 pub mod volume;
 
@@ -49,6 +50,8 @@ pub mod sys {
     /// x2 — бэдж (0 — не ставить), x3 — `Revoker` (MANAGE) или 0; x1 ← новый дескриптор.
     pub const HANDLE_MINT: u64 = 7;
     /// Что за capability: x0 — дескриптор; x1 — тип объекта (`obj`), x2 — права.
+    /// x3 обычно ноль. С PROCESS_IDENTITY при x1 = inspect::SELF
+    /// он равен 1 только у Process вызывающего.
     pub const HANDLE_INSPECT: u64 = 8;
     /// Новый отзыватель (10.4): x1 ← дескриптор.
     pub const REVOKER_CREATE: u64 = 9;
@@ -1218,6 +1221,10 @@ pub mod features {
     pub const IRQ_DELIVERIES: u64 = 1 << 47;
     /// Домен DMA даёт право WAIT на независимую привязку драйвера.
     pub const DMA_WATCH: u64 = 1 << 48;
+    /// TPIDR_EL0 обнулён на входе и сохраняется в индивидуальном кадре потока.
+    pub const THREAD_POINTER: u64 = 1 << 49;
+    /// HANDLE_INSPECT различает текущий и другой процесс без выдачи номера слота.
+    pub const PROCESS_IDENTITY: u64 = 1 << 50;
 }
 
 /// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;
@@ -1513,6 +1520,12 @@ pub mod seal {
     pub const fn spawn_count(n: usize, mask: u16) -> u64 {
         n as u64 | ((mask as u64) << SPAWN_SHIFT)
     }
+}
+
+/// Дополнительный запрос HANDLE_INSPECT (x1).
+pub mod inspect {
+    /// В x3 вернуть признак собственного процесса.
+    pub const SELF:u64=1;
 }
 
 /// `x6` у `SCHEDCTX_CONFIGURE`: ЦП-ядро не задано.

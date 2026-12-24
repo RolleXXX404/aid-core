@@ -91,12 +91,17 @@ def platform(lib):
     """Регистрируем реализации в копии std, проверяя каждую точку подключения."""
     std = lib / "std"
     pal = std / "src/sys"
-    for src, dst in [("aid.rs", "aid.rs"), ("fs.rs", "fs/aid.rs"), ("alloc.rs", "alloc/aid.rs")]:
+    for src, dst in [
+        ("aid.rs", "aid.rs"), ("fs.rs", "fs/aid.rs"), ("alloc.rs", "alloc/aid.rs"),
+        ("memory.rs", "aid_memory.rs"), ("tls.rs", "thread_local/key/aid.rs"),
+        ("thread.rs", "thread/aid.rs"), ("futex.rs", "sync/futex/aid.rs"),
+    ]:
         shutil.copyfile(PORT / "sys" / src, pal / dst)
     before = '|| target_os == "uefi"'
     replace(std / "build.rs", before, before + '\n        || target_os == "aid"')
     replace(pal / "mod.rs", "pub mod alloc;",
-            'pub mod alloc;\n#[cfg(target_os = "aid")]\npub(crate) mod aid;')
+            'pub mod alloc;\n#[cfg(target_os = "aid")]\npub(crate) mod aid;\n'
+            '#[cfg(target_os = "aid")]\npub(crate) mod aid_memory;')
     before = '#[cfg(target_os = "uefi")]'
     replace(pal / "env_consts.rs", before, '''#[cfg(target_os = "aid")]
 pub mod os {
@@ -115,22 +120,33 @@ pub mod os {
                 '    target_os = "aid" => { mod aid; use aid as imp; }\n' + before)
     replace(pal / "io/error/mod.rs", 'any(target_os = "vexos", target_family = "wasm"',
             'any(target_os = "aid", target_os = "vexos", target_family = "wasm"')
-    replace(pal / "thread_local/mod.rs", 'target_os = "uefi",',
-            'target_os = "aid", target_os = "uefi",', 2)
+    tls = pal / "thread_local/mod.rs"
+    replace(tls, 'any(target_os = "hermit", target_os = "xous") => {',
+            'any(target_os = "aid", target_os = "hermit", target_os = "xous") => {')
+    replace(tls, 'pub(crate) mod key {\n    cfg_select! {',
+            '''pub(crate) mod key {
+    cfg_select! {
+        target_os = "aid" => {
+            mod aid;
+            pub(super) use aid::{Key, LazyKey, get, set};
+            pub(crate) use aid::with_tls;
+        }''')
+    for service in ("mutex", "once", "condvar", "rwlock", "thread_parking"):
+        replace(pal / "sync" / service / "mod.rs", '        target_os = "hermit",',
+                '        target_os = "aid",\n        target_os = "hermit",')
+    for service in ("thread", "sync/futex"):
+        replace(pal / service / "mod.rs", '    target_os = "hermit" => {',
+                '    target_os = "aid" => { mod aid; pub use aid::*; }\n'
+                '    target_os = "hermit" => {')
     replace(pal / "random/mod.rs", 'target_os = "vexos",',
             'target_os = "vexos", target_os = "aid",', 2)
     before = '        target_os = "hermit" => unsafe { hermit_abi::exit(code) },'
     replace(pal / "exit.rs", before,
-            '        target_os = "aid" => aid_sys::exit(code as u64),\n' + before)
+            '        target_os = "aid" => crate::sys::aid::terminate(code),\n' + before)
     replace(pal / "pal/unsupported/common.rs", "core::intrinsics::abort_immediate();",
-            "aid_sys::exit(101);")
+            "crate::sys::aid::terminate(101);")
     replace(pal / "time/unsupported.rs", 'panic!("time not implemented on this platform")\n}',
             'crate::sys::aid::now()\n}')
-    thread = pal / "thread/unsupported.rs"
-    replace(thread, "pub fn yield_now() {\n    // do nothing",
-            "pub fn yield_now() {\n    aid_sys::call1(aid_abi::sys::THREAD_YIELD, 0);")
-    replace(thread, 'panic!("can\'t sleep");', "crate::sys::aid::sleep(_dur);")
-    replace(thread, "Err(io::Error::UNKNOWN_THREAD_COUNT)", "Ok(NonZero::new(1).unwrap())")
     (pal / "args/unsupported.rs").write_text(
         "pub type Args = crate::vec::IntoIter<crate::ffi::OsString>;\n"
         "pub fn args() -> Args { crate::sys::aid::args() }\n"
@@ -161,7 +177,7 @@ def target_spec(work, rustc):
         "relocation-model": "pie",
         "position-independent-executables": True,
         "static-position-independent-executables": True,
-        "singlethread": True,
+        "singlethread": False,
     })
     path = work / (TARGET + ".json")
     path.write_text(json.dumps(spec, indent=2) + "\n")

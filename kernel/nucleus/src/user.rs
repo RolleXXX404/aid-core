@@ -419,6 +419,8 @@ pub fn features() -> u64 {
         | features::PCI_TREE
         | features::IRQ_DELIVERIES
         | features::DMA_WATCH
+        | features::THREAD_POINTER
+        | features::PROCESS_IDENTITY
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -877,7 +879,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::HANDLE_CLOSE => handle_close(pid, a[0]),
         sys::HANDLE_DUP => handle_mint(pid, a[0], a[1], 0, 0),
         sys::HANDLE_MINT => handle_mint(pid, a[0], a[1], a[2], a[3]),
-        sys::HANDLE_INSPECT => handle_inspect(pid, a[0]),
+        sys::HANDLE_INSPECT => handle_inspect(pid, a[0], a[1]),
         sys::HANDLE_LIST => handle_list(pid, a[0], a[1], a[2]),
         sys::REVOKER_CREATE => revoker_create(pid),
         sys::REVOKE => revoke(pid, a[0]),
@@ -2007,11 +2009,12 @@ fn pool_terminate(pid: u32, h: u64, code: i32) -> Result<[u64; 4], Error> {
     Ok([count, 0, 0, 0])
 }
 
-fn handle_inspect(pid: u32, h: u64) -> Result<[u64; 4], Error> {
+fn handle_inspect(pid: u32, h: u64, query: u64) -> Result<[u64; 4], Error> {
     let h = handle(h)?;
     let mut cs = cspace(pid).lock();
-    let (kind, rights) = cs.inspect(h, &mut *OBJECTS.lock()).map_err(cap::to_abi)?;
-    Ok([u64::from(kind.code()), u64::from(rights.bits()), 0, 0])
+    let c = cs.resolve(h, &mut *OBJECTS.lock()).map_err(cap::to_abi)?;
+    let own = query == aid_abi::inspect::SELF && c.obj.kind == ObjKind::Process && c.obj.id == pid;
+    Ok([u64::from(c.obj.kind.code()), u64::from(c.rights.bits()), u64::from(own), 0])
 }
 
 /// `PORT_BIND`: события объекта `a[1]` — наблюдателю порта `a[0]` с ключом `a[2]`; порт 0 —

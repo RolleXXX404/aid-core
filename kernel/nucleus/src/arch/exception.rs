@@ -14,6 +14,9 @@ pub struct TrapFrame {
     pub spsr: u64,
     pub esr: u64,
     pub far: u64,
+    /// Указатель данных потока задаёт EL0. Ядро его не разыменовывает.
+    pub tpidr_el0: u64,
+    reserved: u64,
     /// Запись кадра {x29, ELR + 4}: через неё бэктрейс проходит сквозь исключение.
     pub fp_rec: [u64; 2],
 }
@@ -26,6 +29,8 @@ impl TrapFrame {
         spsr: 0,
         esr: 0,
         far: 0,
+        tpidr_el0: 0,
+        reserved: 0,
         fp_rec: [0; 2],
     };
 }

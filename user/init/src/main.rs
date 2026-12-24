@@ -118,6 +118,19 @@ const W_OK: u64 = 0;
 const W_BARRIER: u64 = 2;
 const W_FP_LOST: u64 = 3;
 const W_FP_DIRTY: u64 = 4;
+const W_TLS: u64 = 5;
+
+fn tls_word() -> u64 {
+    let word;
+    // SAFETY: читается собственный пользовательский регистр текущего потока.
+    unsafe { asm!("mrs {}, tpidr_el0", out(reg) word, options(nostack, preserves_flags)) }
+    word
+}
+
+fn set_tls_word(word: u64) {
+    // SAFETY: init без рантайма TLS, значение используется только как число.
+    unsafe { asm!("msr tpidr_el0, {}", in(reg) word, options(nostack, preserves_flags)) }
+}
 
 /// Загрузить V0–V31 и FPCR. Компилятор этих регистров не трогает (цель softfloat).
 fn fp_load(v: &[u128; 32], fpcr: u64) {
@@ -212,6 +225,8 @@ extern "C" fn worker(index: u64) -> ! {
     let mut first = [1u128; 32];
     let dirty = fp_store(&mut first) != 0 || first.iter().any(|&r| r != 0);
     let seed = 0x100 + index;
+    let clean_tls = tls_word() == 0;
+    set_tls_word(seed);
     fp_fill(seed);
     let expected = EXPECTED.load(Ordering::Acquire);
     let barrier = WORKERS.wait(expected, || now(clock));
@@ -225,6 +240,8 @@ extern "C" fn worker(index: u64) -> ! {
         W_FP_DIRTY
     } else if !fp_intact(seed) {
         W_FP_LOST
+    } else if !clean_tls || tls_word() != seed {
+        W_TLS
     } else {
         W_OK
     };
@@ -253,6 +270,8 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
     );
     // Главный поток тоже держит свой FP-узор, пока рабочие вытесняют друг друга.
     fp_fill(0x77);
+    t.check("TPIDR_EL0 при входе", tls_word() == 0);
+    set_tls_word(0x77);
     let started = handles
         .iter()
         .filter(|&&h| ok(call1(sys::THREAD_START, h)))
@@ -278,6 +297,8 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
     };
     t.check("рабочие завершились", all_dead);
     t.check("FP главного потока цел", fp_intact(0x77));
+    t.check("TPIDR_EL0 главного потока цел", tls_word() == 0x77);
+    set_tls_word(0);
     let (mut min_cpu, mut max_cpu, mut bad) = (u64::MAX, 0u64, 0u64);
     for &h in handles {
         let [_, _, code, cpu] = call1(sys::THREAD_INFO, h);
@@ -10337,6 +10358,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::PCI_TREE != 0
             && feats & features::IRQ_DELIVERIES != 0
             && feats & features::DMA_WATCH != 0
+            && feats & features::THREAD_POINTER != 0
+            && feats & features::PROCESS_IDENTITY != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0
@@ -10389,6 +10412,12 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     log_read_test(&mut t, log, clock, proc_h, init_pid);
     watchdog_test(&mut t, power, log);
     handle_list_test(&mut t, log, clock);
+    t.check(
+        "HANDLE_INSPECT SELF определяет только свой Process по запросу",
+        inspect(proc_h)[3] == 0
+            && syscall(sys::HANDLE_INSPECT, [proc_h, aid_abi::inspect::SELF, 0, 0])[3] == 1
+            && syscall(sys::HANDLE_INSPECT, [clock, aid_abi::inspect::SELF, 0, 0])[3] == 0,
+    );
     framebuffer::test(&mut t, devs_h);
 
     // Дескриптор проверяется целиком: тип, номер, старшие биты регистра.
@@ -10626,7 +10655,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     rng::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     net::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     gpu::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
-    files::test(&mut t, log, clock, pkg_h, proc_h);
+    files::test(&mut t, log, clock, pkg_h, proc_h, online);
     fuzz_test(&mut t, clock, log, pkg_h, diag_h);
     // Пакетный монитор (В10): после проверок, до выхода init.
     let mut mon_args = [0u8; 1024];

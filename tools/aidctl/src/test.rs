@@ -407,7 +407,7 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
 /// Три запуска с каталогом и один без него. Информационные строки
 /// программы не подтверждают ни передачу прав, ни её завершение.
 fn check_std(events: &[qemu::Event]) -> Result<(), &'static str> {
-    let mut gifts = ["4", "4", "4", "3"].into_iter();
+    let mut gifts = ["5", "5", "5", "4"].into_iter();
     let mut active = None;
     for e in events {
         match e.name.as_str() {
@@ -668,7 +668,7 @@ mod tests {
     fn std_requires_each_kernel_exit_and_a_run_without_a_root() {
         let line = |s: &str| qemu::Event::parse(s).unwrap();
         let mut events = Vec::new();
-        for n in [4, 4, 4, 3] {
+        for n in [5, 5, 5, 4] {
             events.push(line(&format!("@aid:proc-spawn pid=2 name=stdcheck caps={n}")));
             events.push(line("@aid:proc-exit pid=2 code=0 leaked_pages=0"));
         }
@@ -680,7 +680,7 @@ mod tests {
             (1, "@aid:proc-exit pid=2 code=1 leaked_pages=0"),
             (3, "@aid:proc-exit pid=2 code=0 leaked_pages=1"),
             (5, "@aid:proc-exit pid=3 code=0 leaked_pages=0"),
-            (6, "@aid:proc-spawn pid=2 name=stdcheck caps=4"),
+            (6, "@aid:proc-spawn pid=2 name=stdcheck caps=5"),
         ] {
             let mut bad = events.clone();
             bad[i] = line(event);

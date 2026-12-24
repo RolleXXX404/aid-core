@@ -94,3 +94,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [085](adr/085-file-aliases.md) | File references and rights by node | Учёт ссылок и прав по узлам тома |
 | [086](adr/086-uart-rx-burst.md) | UART input across multiple FIFO reads | Повторное чтение FIFO после полной порции ввода PL011 |
 | [087](adr/087-ram-index.md) | Compact frame metadata for sparse banks | Индекс кадров по банкам ОЗУ |
+| [088](adr/088-std-threads.md) | Rust threads, TLS and process memory | Потоки Rust и память процесса |

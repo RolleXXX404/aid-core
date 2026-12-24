@@ -98,6 +98,8 @@
     str     x1, [sp, #{TF_ESR}]
     mrs     x1, far_\el
     str     x1, [sp, #{TF_FAR}]
+    mrs     x1, tpidr_el0
+    stp     x1, xzr, [sp, #{TF_TLS}]
 .endm
 
 // sp — начало кадра; после ERET sp указывает на его конец. spec = 1 — обход эрраты
@@ -110,6 +112,8 @@
     msr     spsr_\el, x1
     ldr     x1, [sp, #{TF_SP_EL0}]
     msr     sp_el0, x1
+    ldr     x1, [sp, #{TF_TLS}]
+    msr     tpidr_el0, x1
     ldp     x0, x1, [sp]
     ldp     x2, x3, [sp, #16]
     ldp     x4, x5, [sp, #32]

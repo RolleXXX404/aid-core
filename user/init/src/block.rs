@@ -334,8 +334,9 @@ pub(super) fn test(
                     _ => break None,
                 }
             };
-            let ok = session
-                .is_some_and(|c| super::files::media(log, clock, pkg, c.end, extended, read_only));
+            let ok = session.is_some_and(|c| {
+                super::files::media(log, clock, pkg, c.end, extended, read_only, online)
+            });
             t.check(
                 if read_only {
                     "раздел: чтение после перезапуска, от записи защищён"

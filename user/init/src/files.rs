@@ -7,15 +7,17 @@ use super::{
     syscall, vm, write,
 };
 use aid_abi::file::{self, Kind, Status};
+use aid_abi::runtime;
 use aid_supervisor::mount::Mount;
 use aidfs_client::{Failure, Reference};
 
 const APP_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const SDK_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 8, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const VA: u64 = vm::MAP_BASE + (20 << 30);
 
 /// Проверочная программа SDK получает часы, журнал и при необходимости каталог.
 /// Объекты раздела, драйвера и сервиса ей не передаются.
-fn sdk(log: u64, clock: u64, pkg: u64, root: Option<&Reference>, mode: &str) -> bool {
+fn sdk(log: u64, clock: u64, pkg: u64, root: Option<&Reference>, mode: &str, online: u64) -> bool {
     if !super::has_arg("aid.std_test=1") {
         return true;
     }
@@ -26,12 +28,18 @@ fn sdk(log: u64, clock: u64, pkg: u64, root: Option<&Reference>, mode: &str) -> 
     let Some(block) = aid_abi::args::SpawnBlock::new(args.as_bytes()) else {
         return false;
     };
+    let [0, end, peer, _] = super::call1(sys::CHANNEL_CREATE, 0) else {
+        return false;
+    };
+    let receive = new_handle(dup(peer, runtime::RECEIVE | rights::TRANSFER));
+    close(peer);
     let handles = [
         root.map_or(0, |r| {
             new_handle(dup(r.handle(), rights::WRITE | rights::TRANSFER))
         }),
         new_handle(dup(clock, rights::READ | rights::TRANSFER)),
         new_handle(dup(log, rights::WRITE | rights::TRANSFER)),
+        receive,
     ]
     .map(|h| h as u32);
     let gifts = if root.is_some() {
@@ -47,16 +55,32 @@ fn sdk(log: u64, clock: u64, pkg: u64, root: Option<&Reference>, mode: &str) -> 
             0,
             0,
             CHILD_LIMIT,
-            &APP_QUOTA,
+            &SDK_QUOTA,
             block.addr(),
             SEAL_ALL,
         )
     {
-        let ok = process_code(clock, p, th) == Some(0);
+        let own = new_handle(dup(p, runtime::PROCESS | rights::TRANSFER));
+        let sent = match syscall(sys::HANDLE_GIVE, [p, own, aid_abi::seal::GIVE, 0]) {
+            [0, h, _, _] => {
+                let info = runtime::Start {
+                    owner: h as u32,
+                    parallelism: online.min(u64::from(SDK_QUOTA[aid_abi::pool::THREAD])) as u32,
+                };
+                ok(ch_write(end, &info.encode(), &[]))
+            }
+            _ => {
+                close(own);
+                false
+            }
+        };
+        close(end);
+        let ok = process_code(clock, p, th) == Some(0) && sent;
         close(th);
         close(p);
         return ok;
     }
+    close(end);
     for h in gifts.iter().copied().filter(|h| *h != 0) {
         close(u64::from(h));
     }
@@ -218,7 +242,7 @@ fn capacity(root: &Reference) -> Result<(), Failure> {
     Ok(())
 }
 
-pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64) {
+pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64, online: u64) {
     let Some(mount) = Mount::start(log, clock, pkg, b"ram1", &[]) else {
         t.check("сервис RAM-ФС запущен", false);
         return;
@@ -237,7 +261,7 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64) {
         if super::has_arg("aid.std_test=1") {
             t.check(
                 "std::fs через ссылку на RAM-ФС",
-                sdk(log, clock, pkg, Some(&root), "ram")
+                sdk(log, clock, pkg, Some(&root), "ram", online)
                     && matches!(
                         root.resolve("Rust", file::META_READ),
                         Err(Failure::Service(Status::Missing))
@@ -245,7 +269,7 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64) {
             );
             t.check(
                 "std::fs без каталога возвращает PermissionDenied",
-                sdk(log, clock, pkg, None, "unbound"),
+                sdk(log, clock, pkg, None, "unbound", online),
             );
         }
         t.check("клиент RAM-ФС с одной ссылкой завершён успешно", child);
@@ -271,6 +295,7 @@ pub(super) fn media(
     end: u64,
     extended: bool,
     read_only: bool,
+    online: u64,
 ) -> bool {
     let start = |ro| {
         let mode = match (extended, ro) {
@@ -305,9 +330,9 @@ pub(super) fn media(
         if read_only {
             verify_persistent(&root).is_ok()
                 && (!super::has_arg("aid.std_test=1") || verify_std(&root).is_ok())
-                && sdk(log, clock, pkg, Some(&root), "read")
+                && sdk(log, clock, pkg, Some(&root), "read", online)
         } else {
-            write_persistent(&root).is_ok() && sdk(log, clock, pkg, Some(&root), "write")
+            write_persistent(&root).is_ok() && sdk(log, clock, pkg, Some(&root), "write", online)
         }
     });
     let stopped = mount.stop(clock) == Some(0);
