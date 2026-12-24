@@ -109,3 +109,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [100](adr/100-smmu-routing.md) | Independent SMMUv3 controllers | Независимые контроллеры SMMUv3 |
 | [101](adr/101-esp-image.md) | Reproducible ESP and FAT32 disk image | Воспроизводимая ESP и образ FAT32 |
 | [102](adr/102-standalone.md) | Standalone boot and init failure reporting | Загрузка с внешнего носителя и результат init |
+| [103](adr/103-firmware-streams.md) | Firmware-owned stream and memory reservations | Потоки SMMU и память прошивки |

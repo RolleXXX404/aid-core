@@ -12,6 +12,7 @@ use std::{
 const BASE: [u64; 3] = [0x9050000, 0x9100000, 0x9200000];
 #[derive(Default)]
 struct Model {
+    mapped: Vec<u64>,
     reg: [BTreeMap<usize, u64>; 3],
     blocks: BTreeMap<u64, Vec<u64>>,
     next: u64,
@@ -116,6 +117,7 @@ mod mmio {
     pub struct Window(usize);
     impl Window {
         pub fn map(pa: u64, _: u64) -> Option<Self> {
+            BUS.lock().unwrap().mapped.push(pa);
             BASE.iter().position(|&b| b == pa).map(Self)
         }
         pub fn read64(&self, off: usize) -> u64 {
@@ -210,19 +212,46 @@ mod dma {
     }
     pub fn deliver_faults() {}
 }
-mod platform {
-    use super::*;
-    pub const MAX_SMMUS: usize = 4;
-    #[derive(Clone, Copy)]
-    pub struct Smmu {
-        pub base: u64,
-        pub size: u64,
-        pub phandle: u32,
-        pub coherent: bool,
-        pub eventq: u32,
-        pub gerror: u32,
-        pub foreign: bool,
+#[path = "../../../kernel/nucleus/src/platform/smmus.rs"]
+mod discovery;
+
+#[test]
+fn sky1_discovery_keeps_display_owned_even_with_pci() {
+    let Some(path) = std::env::var_os("AID_ACPI_BIN") else {
+        return;
+    };
+    let tables = std::fs::read(path).unwrap();
+    for pci in [false, true] {
+        let a = aid_acpidt::parse_dump(&tables, |_, _, off| {
+            pci.then(|| u8::from(off != 14 && off < 18))
+        })
+        .unwrap();
+        if a.oem() != b"CIXTEKSKY1EDK2" {
+            return;
+        }
+        let mut dt = vec![0; 128 << 10];
+        let n = a.build_dt(&mut dt).unwrap();
+        let fdt = aid_fdt::Fdt::new(&dt[..n]).unwrap();
+        let (all, count) = discovery::find_smmus(&fdt);
+        assert_eq!(count, 1 + usize::from(pci));
+        let display = all[..count].iter().find(|u| u.base == 0x0b1b_0000).unwrap();
+        assert!(display.foreign);
+        assert_eq!(display.size, 0x2_0000);
+        assert_eq!((display.eventq, display.gerror), (0, 0));
+        assert_ne!(display.phandle, 0);
+        if pci {
+            let active = all[..count].iter().find(|u| u.base == 0x0b01_0000).unwrap();
+            assert!(!active.foreign);
+            assert_ne!(active.phandle, display.phandle);
+            assert_ne!(active.eventq, 0);
+            assert_ne!(active.gerror, 0);
+        }
     }
+}
+
+mod platform {
+    pub use super::discovery::{MAX_SMMUS, Smmu};
+    use super::*;
     pub struct Host {
         pub iommu_map: [Mapping; 3],
         pub iommu_count: usize,
@@ -281,12 +310,23 @@ fn same_sid_and_asid_on_distinct_controllers() {
     };
     let mut io = platform::Io(desc, [host]);
     let mut irqs = irq::Setup(Vec::new());
+    // Маршруты от PCI не дают права на контроллер, оставленный прошивке.
+    for d in &mut io.0 {
+        d.foreign = true;
+    }
+    assert!(smmu::init(&io, &mut irqs).unwrap().is_none());
+    assert!(irqs.0.is_empty());
+    assert!(BUS.lock().unwrap().mapped.is_empty());
+    assert!(BUS.lock().unwrap().reg.iter().all(BTreeMap::is_empty));
+    assert!(BUS.lock().unwrap().blocks.is_empty());
+    io.0 = desc;
     io.0[1].phandle = 41;
     assert!(smmu::init(&io, &mut irqs).is_err());
     assert!(BUS.lock().unwrap().reg.iter().all(BTreeMap::is_empty));
     io.0[1].phandle = 42;
     let info = smmu::init(&io, &mut irqs).unwrap().unwrap();
     assert_eq!(info.ready, 2);
+    assert_eq!(BUS.lock().unwrap().mapped, [BASE[0], BASE[1]]);
     assert_eq!(irqs.0, [64, 65, 66, 67]);
     assert!(BUS.lock().unwrap().reg[2].is_empty());
     assert!(!smmu::supports(43, 7));

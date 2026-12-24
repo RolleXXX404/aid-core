@@ -268,7 +268,7 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
             .any(|a| a == "aid.smmu_test=second");
     let mut first = None;
     let mut count = 0;
-    let mut last = "нет выделенных контроллеров SMMU";
+    let mut last = None;
     for (i, &desc) in units.iter().enumerate() {
         let unit = i + usize::from(shifted);
         if desc.foreign
@@ -278,7 +278,12 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
                     .any(|m| m.phandle == desc.phandle)
             })
         {
-            kprintln!("@aid:smmu-unit base={:#x} state=firmware", desc.base);
+            kprintln!(
+                "@aid:smmu-unit base={:#x} state=firmware phandle={} size={:#x}",
+                desc.base,
+                desc.phandle,
+                desc.size
+            );
             continue;
         }
         match init_one(unit, desc, handlers) {
@@ -293,12 +298,13 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
             }
             Err(e) => {
                 kprintln!("SMMU {:#x} пропущена — {e}", desc.base);
-                last = e;
+                last = Some(e);
             }
         }
     }
     let Some(mut info) = first else {
-        return Err(last);
+        // Если контроллеры целиком оставлены прошивке, попыток запуска не было.
+        return last.map_or(Ok(None), Err);
     };
     info.ready = count;
     Ok(Some(info))

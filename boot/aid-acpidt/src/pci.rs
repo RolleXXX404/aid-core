@@ -13,6 +13,8 @@ const MAX_MAP: usize = 4;
 const SMMU_PHANDLE: u32 = 0x20;
 const MAX_NODES: usize = 128;
 const MAX_RMR: usize = 16;
+// Не пересекается с phandle ITS, SMMU и 256 ЦП-ядер.
+const RMR_PHANDLE: u32 = 0x200;
 
 pub(super) struct Root {
     segment: u16,
@@ -268,6 +270,22 @@ impl<'a> Node<'a> {
         SMMU_PHANDLE + self.index as u32
     }
 
+    fn component_name(self) -> Option<&'a [u8]> {
+        let off = u32_at(self.data, 12) as usize;
+        let name = self.data.get(29..off)?;
+        let end = name.iter().position(|&b| b == 0)?;
+        (name.first()? == &b'\\').then_some(&name[..=end])
+    }
+
+    /// У Single Mapping вход игнорируется, а выход задаёт ровно один SID.
+    fn stream(entry: &[u8; 20]) -> Option<[u32; 2]> {
+        if u32_at(entry, 16) == 1 {
+            return Some([u32_at(entry, 8), 1]);
+        }
+        let m = Mapping::read(entry)?;
+        Some([m.output, m.len])
+    }
+
     fn smmu(self) -> Option<Smmu> {
         let d = self.data.get(..68)?;
         let base = u64_at(d, 16);
@@ -447,9 +465,10 @@ impl<'a> Iort<'a> {
             w.cells("#address-cells", &[2]);
             w.cells("#size-cells", &[2]);
             w.prop("ranges", &[]);
-            for range in &ranges[..n] {
+            for (i, range) in ranges[..n].iter().enumerate() {
                 w.begin(Name::new().at("rmr@", range.0).as_str());
                 w.reg(core::slice::from_ref(range));
+                w.cells("phandle", &[RMR_PHANDLE + i as u32]);
                 w.end();
             }
             w.end();
@@ -479,22 +498,14 @@ impl<'a> Iort<'a> {
                     continue;
                 }
                 1 => {
-                    // Имя компонента заканчивается нулём до первой записи ID.
-                    let off = u32_at(node.data, 12) as usize;
-                    let name = node.data.get(29..off)?;
-                    if name.first()? != &b'\\' || !name.contains(&0) {
-                        return None;
-                    }
+                    node.component_name()?;
                     31
                 }
                 6 => 28,
                 _ => return None,
             };
             for entry in node.mappings(min)? {
-                // При Single Mapping не используем поля входного диапазона.
-                if u32_at(entry, 16) != 1 {
-                    Mapping::read(entry)?;
-                }
+                Node::stream(entry)?;
                 let target = self.target(u32_at(entry, 12))?;
                 if target.data[0] != 4 {
                     return None;
@@ -507,6 +518,58 @@ impl<'a> Iort<'a> {
             smmus: bases,
             reserved,
         })
+    }
+
+    /// Контроллер с действующими потребителями передаётся только для
+    /// учёта. Номера потоков из IORT ничего не говорят о текущих STE.
+    /// Поэтому нет совместимости с драйвером arm,smmu-v3 и нет выдачи
+    /// доменов через iommu-map. Храним отдельный список у каждого узла.
+    fn firmware(&self, w: &mut Writer<'_>, index: usize, p: &Protection) -> Option<()> {
+        let s = self.node(index).smmu()?;
+        w.begin(Name::new().at("iommu@", s.base).as_str());
+        w.strs("compatible", &["aid,firmware-smmu-v3"]);
+        w.strs("status", &["reserved"]);
+        w.reg(&[(s.base, 0x2_0000)]);
+        w.cells("phandle", &[s.phandle]);
+        for i in 0..self.n {
+            let node = self.node(i);
+            let min = match node.data[0] {
+                1 => 31,
+                6 => 28,
+                _ => continue,
+            };
+            let mut ids = [[0u32; 2]; 64];
+            let mut n = 0;
+            for entry in node.mappings(min)? {
+                if u32_at(entry, 12) == self.offsets[index] {
+                    ids[n] = Node::stream(entry)?;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            w.begin(Name::new().num("client-", i as u64).as_str());
+            w.cells("aid,stream-ranges", ids[..n].as_flattened());
+            if node.data[0] == 1 {
+                w.prop("aid,acpi-path", node.component_name()?);
+            } else {
+                let mut handles = [0; MAX_RMR];
+                let descriptors = node.rmr()?;
+                for (slot, d) in handles.iter_mut().zip(descriptors) {
+                    let at = p
+                        .reserved
+                        .iter()
+                        .position(|r| r.0 == u64_at(d, 0) && r.1 >= u64_at(d, 8))?;
+                    *slot = RMR_PHANDLE + at as u32;
+                }
+                w.cells("memory-region", &handles[..descriptors.len()]);
+                w.cells("aid,rmr-flags", &[u32_at(node.data, 16)]);
+            }
+            w.end();
+        }
+        w.end();
+        Some(())
     }
 
     fn add_msi(&self, out: &mut Map, m: Mapping, its_ids: &[u32]) -> Option<()> {
@@ -623,7 +686,10 @@ pub(super) fn write(
         root.write(w, ecam, &routes);
     }
     for (i, &enabled) in used[..iort.n].iter().enumerate() {
-        if enabled && let Some(s) = iort.node(i).smmu() {
+        if protection.keep[i] {
+            iort.firmware(w, i, &protection)
+                .ok_or("invalid IORT firmware ownership")?;
+        } else if enabled && let Some(s) = iort.node(i).smmu() {
             s.write(w);
         }
     }

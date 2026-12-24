@@ -908,7 +908,7 @@ impl Name {
 struct Writer<'a> {
     out: &'a mut [u8],
     pos: usize,
-    strings: [u8; 512],
+    strings: [u8; 768],
     slen: usize,
     full: bool,
 }
@@ -921,7 +921,7 @@ impl<'a> Writer<'a> {
         Writer {
             out,
             pos: FDT_HEADER + RSVMAP,
-            strings: [0; 512],
+            strings: [0; 768],
             slen: 0,
             full: false,
         }

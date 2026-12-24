@@ -6,6 +6,8 @@ use aid_fdt::Fdt;
 use std::io::Read;
 use std::path::Path;
 
+mod firmware;
+
 pub fn run(dir: &Path) -> Report {
     let mut r = Report::new("board");
     match inspect(dir, &mut r, false) {
@@ -226,12 +228,31 @@ fn inspect(dir: &Path, r: &mut Report, require_capture: bool) -> Result<Json, St
         .build_dt(&mut dt)
         .map_err(|e| format!("повтор ACPI → DT завершился ошибкой ({e})"))?;
     let replay = roots(&dt[..n])?;
+    let units = firmware::units(&dt[..n])?;
+    data.set(
+        "firmware_smmus",
+        units.iter().map(|u| u.report(r)).collect::<Vec<_>>(),
+    );
     if let Some(s) = &snap
         && s.built_from_acpi()
     {
-        let saved = roots(dtb.as_deref().ok_or("нет BOARD.DTB")?)?;
+        let tree = dtb.as_deref().ok_or("нет BOARD.DTB")?;
+        let saved = roots(tree)?;
         if saved != replay {
             return Err("маршруты PCI в BOARD.DTB отличаются от повтора ACPI".into());
+        }
+        let prior = firmware::units(tree)?;
+        if prior != units {
+            if s.flags() < board::FLAGS && prior.is_empty() {
+                r.warn(
+                    "AID-BRD-0002",
+                    "в старом снимке нет описания SMMU прошивки, показан повтор по IORT",
+                );
+            } else {
+                return Err(
+                    "клиенты или резервы SMMU в BOARD.DTB отличаются от повтора IORT".into(),
+                );
+            }
         }
         if asked[..s.flags()]
             .iter()
@@ -446,9 +467,51 @@ mod tests {
             matches!(data.get("xhci"),Some(Json::Arr(items)) if items.len()==10 && items.iter().all(|u|u.get("status")==Some(&Json::from("enabled"))))
         );
         assert_eq!(data.get("pci_complete"), Some(&Json::from(false)));
+        let Some(Json::Arr(units)) = data.get("firmware_smmus") else {
+            panic!()
+        };
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].get("base"), Some(&Json::from(0x0b1b_0000u64)));
+        let Some(Json::Arr(clients)) = units[0].get("clients") else {
+            panic!()
+        };
+        assert_eq!(clients.len(), 15);
+        let marks = clients
+            .iter()
+            .find(|c| c.get("rmr_flags") == Some(&Json::from(0x11u32)))
+            .unwrap();
+        let Some(Json::Arr(streams)) = marks.get("streams") else {
+            panic!()
+        };
+        let expected = [0, 1, 6, 7, 12, 13, 18, 19, 24, 25]
+            .map(|i| Json::obj().with("first", i as u32).with("count", 1u32));
+        assert_eq!(streams, &expected);
+        let Some(Json::Arr(memory)) = marks.get("memory") else {
+            panic!()
+        };
+        assert_eq!(memory.len(), 1);
+        assert_eq!(memory[0].get("base"), Some(&Json::from(0x8480_0000u64)));
+        assert_eq!(memory[0].get("size"), Some(&Json::from(8u64 << 20)));
+        // Даже при новой согласованной сумме изменение владельца в DT
+        // выявляется сопоставлением с исходной таблицей IORT.
+        let label = b"\\_SB_.DPU0\0";
+        let at = dt.windows(label.len()).position(|v| v == label).unwrap();
+        dt[at + label.len() - 2] = b'9';
+        s.bind_tree(&dt, true);
+        std::fs::write(dir.join("platform.bin"), s.finish(false)).unwrap();
+        std::fs::write(dir.join("BOARD.DTB"), &dt).unwrap();
+        assert!(
+            inspect(&dir, &mut report, false)
+                .unwrap_err()
+                .contains("IORT")
+        );
         dt[12] ^= 1;
         std::fs::write(dir.join("BOARD.DTB"), &dt).unwrap();
-        assert!(inspect(&dir, &mut report, false).is_err());
+        assert!(
+            inspect(&dir, &mut report, false)
+                .unwrap_err()
+                .contains("снимку")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

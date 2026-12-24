@@ -66,6 +66,32 @@ fn rmr_survives_even_without_pci_enumeration() {
         let blob = dt(&firmware(&tables));
         let fdt = Fdt::new(&blob).unwrap();
         assert_eq!(reserved(&fdt), [(0x8480_0000, 0x80_0000)]);
+        let aux = fdt.find_compatible("aid,firmware-smmu-v3").unwrap();
+        assert!(!aux.is_enabled());
+        assert_eq!(aux.reg().next(), Some((0x0b1b_0000, 0x2_0000)));
+        assert!(aux.property("interrupts").is_none());
+        let clients = aux.children().collect::<Vec<_>>();
+        assert_eq!(clients.len(), 2);
+        assert_eq!(
+            clients[0].property("aid,acpi-path").unwrap().as_str(),
+            Some("\\_SB_.DPU0")
+        );
+        for n in &clients {
+            assert!(n.property("aid,stream-ranges").unwrap().cells().eq([0, 1]));
+        }
+        let region = clients[1]
+            .property("memory-region")
+            .unwrap()
+            .as_u32()
+            .unwrap();
+        assert_eq!(
+            fdt.node_by_phandle(region).unwrap().reg().next(),
+            Some((0x8480_0000, 0x80_0000))
+        );
+        assert_eq!(
+            clients[1].property("aid,rmr-flags").unwrap().as_u32(),
+            Some(0x11)
+        );
         let smmus: Vec<_> = fdt
             .nodes()
             .map(|e| e.node)
@@ -85,6 +111,39 @@ fn rmr_survives_even_without_pci_enumeration() {
             include_mcfg
         );
     }
+}
+
+#[test]
+fn shared_controller_has_no_pci_route_and_keeps_each_clients_streams() {
+    let mut t = shared_table();
+    // Оба клиента первой SMMU исключают выдачу её корня PCI.
+    for off in [NAMED + 52, RMR + 40] {
+        t[off..off + 4].copy_from_slice(&72u32.to_le_bytes());
+    }
+    // Named Component использует 0x42..=0x44. RMR привязан только к 0x43.
+    t[NAMED + 44] = 2;
+    t[NAMED + 48] = 0x42;
+    t[NAMED + 56] = 0;
+    t[RMR + 36] = 0x43;
+    fix_sum(&mut t, 9);
+    let mut tables = pci_tables();
+    tables[0] = t;
+    let blob = dt(&firmware(&tables));
+    let fdt = Fdt::new(&blob).unwrap();
+    assert!(fdt.find_compatible("pci-host-ecam-generic").is_none());
+    assert!(fdt.find_compatible("arm,smmu-v3").is_none());
+    let aux = fdt.find_compatible("aid,firmware-smmu-v3").unwrap();
+    assert_eq!(aux.reg().next(), Some((0x905_0000, 0x2_0000)));
+    let list = aux
+        .children()
+        .map(|n| {
+            n.property("aid,stream-ranges")
+                .unwrap()
+                .cells()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(list, [vec![0x42, 3], vec![0x43, 1]]);
 }
 
 #[test]
@@ -169,6 +228,30 @@ fn fuzz_rmr_offsets_and_reservations() {
         let fdt = Fdt::new(&out[..n]).unwrap();
         let ranges = reserved(&fdt);
         assert!(!ranges.is_empty());
+        for n in fdt
+            .nodes()
+            .map(|e| e.node)
+            .filter(|n| n.is_compatible("aid,firmware-smmu-v3"))
+        {
+            assert!(!n.is_enabled());
+            assert!(!n.is_compatible("arm,smmu-v3"));
+            for c in n.children() {
+                let mut ids = c.property("aid,stream-ranges").unwrap().cells();
+                while let Some(sid) = ids.next() {
+                    let len = ids.next().unwrap();
+                    assert!(len > 0 && u64::from(sid) + u64::from(len) <= 1 << 32);
+                }
+                if let Some(regions) = c.property("memory-region") {
+                    for handle in regions.cells() {
+                        assert!(
+                            ranges.contains(
+                                &fdt.node_by_phandle(handle).unwrap().reg().next().unwrap()
+                            )
+                        );
+                    }
+                }
+            }
+        }
         for (base, len) in ranges {
             assert!(len != 0 && base.checked_add(len).is_some_and(|end| end <= 1 << 52));
         }
