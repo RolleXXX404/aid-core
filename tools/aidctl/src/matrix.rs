@@ -1498,6 +1498,27 @@ pub const CASES: &[Case] = &[
     // Журнал на томе загрузки (`aid.log=esp`), после тёплой перезагрузки ядра
     // aid-boot сохраняет вывод в AID/LOG.TXT и выключает машину.
     Case {
+        name: "uefi-platform",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        uefi: true,
+        acpi: true,
+        esp_log: true,
+        smmu: true,
+        append: "aid.log=esp",
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            ("platform", "model", "ACPI: BOCHS BXPC"),
+            SMMU_TEST,
+            DMA_TESTED,
+            INIT_OK,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "uefi-log",
         cpu: "max",
         level: Some(IsaLevel::A2),

@@ -6,6 +6,8 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use aid_bootinfo::board;
+
 pub type Handle = *mut c_void;
 pub type Status = usize;
 
@@ -161,7 +163,8 @@ struct BootServices {
     handle_protocol: extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
     reserved: usize,
     register_protocol_notify: usize,
-    locate_handle: usize,
+    locate_handle:
+        extern "efiapi" fn(u32, *const Guid, *mut c_void, *mut usize, *mut Handle) -> Status,
     locate_device_path: usize,
     install_configuration_table: usize,
     load_image: usize,
@@ -181,6 +184,30 @@ struct BootServices {
     locate_handle_buffer: usize,
     locate_protocol: extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
 }
+
+const PCI_IO: Guid = Guid(
+    0x4cf5_b200,
+    0x68b8,
+    0x4ca5,
+    [0x9e, 0xec, 0xb2, 0x3e, 0x3f, 0x50, 0x02, 0x9a],
+);
+
+/// Префикс EFI_PCI_IO_PROTOCOL до GetLocation включительно.
+/// Из конфигурационного пространства читаем только первые четыре слова.
+#[repr(C)]
+struct PciIo {
+    poll: [usize; 2],
+    mem: [usize; 2],
+    io: [usize; 2],
+    read: extern "efiapi" fn(*mut PciIo, u32, u32, usize, *mut c_void) -> Status,
+    write: usize,
+    copy_map_unmap_alloc_free_flush: [usize; 6],
+    location:
+        extern "efiapi" fn(*mut PciIo, *mut usize, *mut usize, *mut usize, *mut usize) -> Status,
+}
+
+const _: () = assert!(core::mem::offset_of!(PciIo, read) == 6 * size_of::<usize>());
+const _: () = assert!(core::mem::offset_of!(PciIo, location) == 14 * size_of::<usize>());
 
 #[repr(C)]
 struct LoadedImage {
@@ -439,6 +466,67 @@ impl Efi {
             // байт без ссылок на изменяемые данные прошивки.
             Some(unsafe { ptr::read_volatile(addr as *const u8) })
         }
+    }
+
+    /// Только уже известные прошивке функции. Не подключаем драйверы,
+    /// не меняем конфигурацию и не обращаемся к неописанным адресам ECAM.
+    pub fn record_pci(&self, out: &mut board::Snapshot) -> bool {
+        const BY_PROTOCOL: u32 = 2;
+        let mut handles = [ptr::null_mut(); board::CAPACITY];
+        let mut bytes = core::mem::size_of_val(&handles);
+        let status = (self.bs.locate_handle)(
+            BY_PROTOCOL,
+            &PCI_IO,
+            ptr::null_mut(),
+            &mut bytes,
+            handles.as_mut_ptr(),
+        );
+        if status != SUCCESS
+            || bytes == 0
+            || bytes > core::mem::size_of_val(&handles)
+            || !bytes.is_multiple_of(size_of::<Handle>())
+        {
+            return false;
+        }
+        let mut complete = true;
+        for &h in &handles[..bytes / size_of::<Handle>()] {
+            if h.is_null() || !self.pci_info(h).is_some_and(|f| out.push(f)) {
+                complete = false;
+            }
+        }
+        complete
+    }
+
+    fn pci_info(&self, h: Handle) -> Option<board::Function> {
+        const UINT32: u32 = 2;
+        let mut p = ptr::null_mut();
+        if (self.bs.handle_protocol)(h, &PCI_IO, &mut p) != SUCCESS || p.is_null() {
+            return None;
+        }
+        let io = p.cast::<PciIo>();
+        let (mut segment, mut bus, mut dev, mut func) = (0, 0, 0, 0);
+        let mut w = [0u32; 4];
+        // SAFETY: Boot Services ещё доступны. Прошивка вернула протокол
+        // PCI_IO на этом дескрипторе. Указатель не сохраняется. GetLocation
+        // получает четыре UINTN, Pci.Read получает ровно четыре UINT32.
+        let ok = unsafe {
+            ((*io).location)(io, &mut segment, &mut bus, &mut dev, &mut func) == SUCCESS
+                && ((*io).read)(io, UINT32, 0, w.len(), w.as_mut_ptr().cast()) == SUCCESS
+        };
+        if !ok {
+            return None;
+        }
+        Some(board::Function {
+            segment: segment.try_into().ok()?,
+            bus: bus.try_into().ok()?,
+            device: dev.try_into().ok()?,
+            function: func.try_into().ok()?,
+            header: (w[3] >> 16) as u8,
+            command: w[1] as u16,
+            vendor: w[0] as u16,
+            product: (w[0] >> 16) as u16,
+            class_revision: w[2],
+        })
     }
 
     /// Сторож прошивки (5 минут) не перезагрузит машину посреди загрузки.

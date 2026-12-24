@@ -23,7 +23,7 @@ mod uefi;
 
 use aid_acpidt as acpi;
 use aid_bootinfo::memlog::{self, RamTest, parse_hex};
-use aid_bootinfo::{Builder, FLAG_UEFI, HEADER, MemKind, MemRegion, REGION};
+use aid_bootinfo::{Builder, FLAG_UEFI, HEADER, MemKind, MemRegion, REGION, board};
 use uefi::{Efi, Handle, LOAD_ERROR, NOT_FOUND, PAGE, Status, SystemTable};
 
 const KERNEL: &str = "\\AID\\AID.IMG";
@@ -42,6 +42,7 @@ const STOP_TEXT: &[u8] = b"AID: the previous run is over - its report is \\AID\\
 const BOARD_DTB: &str = "\\AID\\BOARD.DTB";
 /// Таблицы ACPI прошивки подряд (XSDT и всё, на что она ссылается) — разбор на хосте.
 const BOARD_ACPI: &str = "\\AID\\ACPI.BIN";
+const PLATFORM: &str = "\\AID\\PLATFORM.BIN";
 /// DT платы с тома — если прошивка своего не дала (режим ACPI): например, DTB из образа ОС
 /// производителя платы.
 const DT_FILE: &str = "\\AID\\DT.DTB";
@@ -170,10 +171,12 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
         );
         ramtest = Some(RamTest::FIRST);
     }
-    if log_mode {
+    let mut snapshot = if log_mode {
         // До выбора DT: таблицы нужнее всего как раз тогда, когда мост из них не сложился.
-        save_acpi(efi, &root);
-    }
+        save_acpi(efi, &root)
+    } else {
+        None
+    };
     let (mut kbase, mut kbuf, klen) = root.read(efi, KERNEL, KERNEL_ALIGN, 0)?;
     let image_size = arm64_image_size(&kbuf[..klen]).ok_or(LOAD_ERROR)?;
     if image_size > kbuf.len() {
@@ -188,7 +191,19 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     });
     let firmware_dt = efi.dtb();
     let file_dt = firmware_dt.is_none() && from_file.is_some();
-    let Some(dtb) = firmware_dt.or(from_file).or_else(|| dt_from_acpi(efi, cmdline)) else {
+    let selected = firmware_dt
+        .or(from_file)
+        .or_else(|| dt_from_acpi(efi, cmdline, snapshot.as_mut()));
+    if let Some(mut out) = snapshot {
+        if let Some(dt) = selected {
+            out.bind_tree(dt, firmware_dt.is_none() && !file_dt);
+        }
+        let complete = efi.record_pci(&mut out);
+        if root.write(PLATFORM, &[out.finish(complete)]).is_err() {
+            efi.print("aid-boot: cannot write \\AID\\PLATFORM.BIN\n");
+        }
+    }
+    let Some(dtb) = selected else {
         efi.print("aid-boot: no device tree from firmware, no \\AID\\DT.DTB and no usable ACPI tables\n");
         efi.print("aid-boot: select Device Tree in the firmware setup (System Table Selection),\n");
         efi.print("aid-boot: or put the board DTB as \\AID\\DT.DTB\n");
@@ -847,13 +862,15 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Line<B> {
 }
 
 /// Таблицы ACPI прошивки — в `\\AID\\ACPI.BIN` (подряд, каждая со своим заголовком).
-fn save_acpi(efi: &Efi, root: &uefi::Dir) {
-    let Some(all) = efi
+fn save_acpi(efi: &Efi, root: &uefi::Dir) -> Option<board::Snapshot> {
+    // Старый снимок нельзя выдавать за результат нового чтения NVS.
+    if root.delete(PLATFORM).is_err() {
+        efi.print("aid-boot: cannot clear old PLATFORM.BIN, skipping ACPI export\n");
+        return None;
+    }
+    let all = efi
         .config_table(&uefi::ACPI_20_TABLE)
-        .and_then(|rsdp| acpi::raw_tables(&Efi::phys, rsdp))
-    else {
-        return;
-    };
+        .and_then(|rsdp| acpi::raw_tables(&Efi::phys, rsdp))?;
     let mut parts: [&[u8]; 64] = [&[]; 64];
     let mut n = 0;
     let mut lost = 0u64;
@@ -873,16 +890,25 @@ fn save_acpi(efi: &Efi, root: &uefi::Dir) {
     }
     if root.write(BOARD_ACPI, &parts[..n]).is_err() {
         efi.print("aid-boot: cannot write \\AID\\ACPI.BIN\n");
+        return None;
     }
+    (lost == 0).then(|| board::Snapshot::new(&parts[..n]))
 }
 
 /// Прошивка в режиме ACPI: дерево для ядра из таблиц ACPI (ADR 044).
-fn dt_from_acpi(efi: &Efi, cmdline: &str) -> Option<&'static [u8]> {
+fn dt_from_acpi(
+    efi: &Efi,
+    cmdline: &str,
+    mut snapshot: Option<&mut board::Snapshot>,
+) -> Option<&'static [u8]> {
     let rsdp = efi.config_table(&uefi::ACPI_20_TABLE)?;
     let mut nvs = efi.nvs_reader();
     let mut skipped = false;
     let parsed = acpi::parse_with_nvs(&Efi::phys, rsdp, |base, len, offset| {
         let flag = nvs(base, len, offset);
+        if let Some(s) = &mut snapshot {
+            s.note(offset, flag);
+        }
         skipped |= flag.is_none();
         flag
     });

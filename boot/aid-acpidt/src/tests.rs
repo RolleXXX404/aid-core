@@ -628,6 +628,71 @@ fn board_firmware(blob: &[u8]) -> Mem {
 }
 
 #[test]
+fn offline_dump_reuses_firmware_decoder_with_no_physical_pointers() {
+    let mut seeds = Vec::new();
+    for parts in [qemu_like(), cix_like(cix_pptt()), devices::pci_tables()] {
+        let mem = firmware(&parts);
+        let blob: Vec<_> = raw_tables(&mem.phys(), RSDP_AT)
+            .unwrap()
+            .flatten()
+            .copied()
+            .collect();
+        let replay = parse_dump(&blob, |_, _, _| None).unwrap();
+        let mut out = vec![0; 128 << 10];
+        let n = replay.build_dt(&mut out).unwrap();
+        assert_eq!(&out[..n], dt(&mem));
+        for i in [0, 1, HEADER, blob.len() - 1] {
+            assert!(parse_dump(&blob[..i], |_, _, _| None).is_err());
+        }
+        let mut bad = blob.clone();
+        bad[9] ^= 1;
+        assert!(parse_dump(&bad, |_, _, _| None).is_err());
+        let mut bad = blob.clone();
+        bad.extend_from_slice(&parts[0]);
+        assert!(parse_dump(&bad, |_, _, _| None).is_err());
+        seeds.push(blob);
+    }
+    if let Ok(path) = std::env::var("AID_ACPI_BIN") {
+        let blob = std::fs::read(path).expect("ACPI.BIN");
+        let replay = parse_dump(&blob, |_, _, _| None).expect("повтор ACPI.BIN");
+        if replay.oem().starts_with(b"CIXTEK") {
+            assert_eq!(replay.cpus().len(), 12);
+            assert_eq!(replay.uart(), Some((0x040d_0000, "DBG2")));
+            assert_eq!(replay.uart_irq(), Some(330));
+            for i in 0..4 {
+                let mut a = parse_dump(&blob, |_, _, _| None).unwrap();
+                a.set_uart(0x040b_0000 + (i << 16));
+                assert_eq!(a.uart_irq(), Some(328 + i as u32));
+            }
+            assert_eq!(
+                replay.watchdog(),
+                Some(Watchdog {
+                    control: 0x1600_3000,
+                    refresh: 0x1600_8000,
+                    gsiv: 408,
+                    flags: 0
+                })
+            );
+        }
+        seeds.push(blob);
+    }
+    aid_mutfuzz::run(
+        "acpi-dump",
+        &seeds,
+        1000,
+        |rng, b| fix_sums(rng, b),
+        |blob| {
+            if let Ok(a) = parse_dump(blob, |_, _, _| None) {
+                let mut out = vec![0; 128 << 10];
+                if let Ok(n) = a.build_dt(&mut out) {
+                    Fdt::new(&out[..n]).unwrap();
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn replay_preserves_the_xsdt_oem_used_for_board_checks() {
     let mem = firmware(&cix_like(cix_pptt()));
     let mut blob: Vec<u8> = raw_tables(&mem.phys(), RSDP_AT)

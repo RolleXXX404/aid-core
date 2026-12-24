@@ -18,6 +18,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod board;
+
 pub const MAGIC: [u8; 8] = *b"AIDBOOT1";
 pub const VERSION: u32 = 2;
 pub const HEADER: usize = 160;

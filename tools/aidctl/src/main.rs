@@ -7,6 +7,7 @@
 //! `target/aidctl/last-report.json`.
 
 mod audit;
+mod board;
 mod catalog;
 mod diag;
 mod doctor;
@@ -46,6 +47,7 @@ const USAGE: &str = "\
                             собрать образы arm64 Image в target/aid/
   run [параметры машины]    собрать и запустить ядро в QEMU virt
   console [--kvm] [--smp N] открыть оболочку на UART, выход через poweroff или Ctrl+A, x
+  board КАТАЛОГ             сверить ACPI.BIN, PLATFORM.BIN и BOARD.DTB из каталога AID
   esp [--level L] [--release] [--out КАТАЛОГ] [--append \"параметры\"]
                             ESP для настоящей платы (UEFI, раздел 5.1): aid-boot, ядро и
                             пакет — скопировать на раздел FAT32 (карта, флешка, NVMe)
@@ -319,6 +321,13 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
         "diag" => {
             let inputs = std::mem::take(&mut args.items);
             diag::run(root, &inputs)
+        }
+        "board" => {
+            let paths = args.finish()?;
+            let [path] = paths.as_slice() else {
+                return Err("команде board нужен один путь к каталогу AID".to_string());
+            };
+            board::run(&root.join(path))
         }
         "esp" => {
             let release = args.flag("--release");

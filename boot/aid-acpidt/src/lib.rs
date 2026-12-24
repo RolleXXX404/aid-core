@@ -13,6 +13,8 @@
 #![forbid(unsafe_code)]
 
 mod aml;
+mod gtdt;
+pub use gtdt::Watchdog;
 mod nvs;
 mod pci;
 mod srat;
@@ -47,7 +49,7 @@ struct Topo {
 }
 
 /// Что загрузчик узнал из таблиц.
-pub struct Acpi {
+pub struct Acpi<'a> {
     oem: [u8; 14],
     cpus: [u64; MAX_CPUS],
     /// ACPI Processor UID каждого ЦП-ядра (GICC): по нему PPTT ссылается на ЦП-ядро.
@@ -71,12 +73,13 @@ pub struct Acpi {
     /// GICv3: итоговый участок редистрибьюторов (из GICR или из GICC).
     redist: (u64, u64),
     timers: [(u32, u32); 4],
+    watchdog: Option<Watchdog>,
     uart: Option<(u64, u32)>,
     uart_from: &'static str,
     devices: aml::Devices,
-    mcfg: Option<&'static [u8]>,
-    iort: Option<&'static [u8]>,
-    srat: Option<&'static [u8]>,
+    mcfg: Option<&'a [u8]>,
+    iort: Option<&'a [u8]>,
+    srat: Option<&'a [u8]>,
     psci: Option<bool>,
     /// PMU из GICC (Performance Interrupt GSIV, смещение 20): `Some(Some(gsiv))` — у всех включённых ЦП-ядер
     /// одно и то же, `Some(None)` — у всех есть, но разные (SPI на ЦП-ядро), `None` — хоть у
@@ -109,7 +112,7 @@ fn table(phys: Phys, addr: u64) -> Option<&'static [u8]> {
 }
 
 /// Разобрать таблицы ACPI от RSDP (ACPI 2.0+: через XSDT).
-pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
+pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi<'static>, &'static str> {
     parse_with_nvs(phys, rsdp, |_, _, _| None)
 }
 
@@ -118,8 +121,8 @@ pub fn parse(phys: Phys, rsdp: u64) -> Result<Acpi, &'static str> {
 pub fn parse_with_nvs(
     phys: Phys,
     rsdp: u64,
-    mut read: impl FnMut(u64, usize, usize) -> Option<u8>,
-) -> Result<Acpi, &'static str> {
+    read: impl FnMut(u64, usize, usize) -> Option<u8>,
+) -> Result<Acpi<'static>, &'static str> {
     let r = phys(rsdp, 36).ok_or("RSDP unreadable")?;
     if &r[..8] != b"RSD PTR " || r[15] < 2 || r.iter().fold(0u8, |s, &b| s.wrapping_add(b)) != 0 {
         return Err("RSDP is not a valid ACPI 2.0+ RSDP");
@@ -128,6 +131,74 @@ pub fn parse_with_nvs(
     if &xsdt[..4] != b"XSDT" || xsdt.len() < HEADER + 8 {
         return Err("bad XSDT signature");
     }
+    let (entries, tail) = xsdt[HEADER..].as_chunks::<8>();
+    if !tail.is_empty() {
+        return Err("bad XSDT length");
+    }
+    let records = entries.iter().filter_map(|entry| {
+        let addr = u64_at(entry, 0);
+        match table(phys, addr) {
+            Some(t) => Some(Ok(t)),
+            // В испорченной IORT могут быть резервы работающих устройств.
+            None if phys(addr, HEADER).is_some_and(|h| h.starts_with(b"IORT")) => {
+                Some(Err("unreadable IORT"))
+            }
+            None => None,
+        }
+    });
+    decode(xsdt, records, |fadt| dsdt(phys, fadt), read)
+}
+
+/// Собранная aid-boot копия XSDT, необязательная DSDT, затем таблицы XSDT.
+/// Физические указатели из файла никогда не используются как адреса хоста.
+pub fn parse_dump(
+    mut data: &[u8],
+    read: impl FnMut(u64, usize, usize) -> Option<u8>,
+) -> Result<Acpi<'_>, &'static str> {
+    let mut parts = [&[][..]; 64];
+    let mut n = 0;
+    while !data.is_empty() {
+        let head = data.get(..HEADER).ok_or("truncated ACPI header")?;
+        let len = u32_at(head, 4) as usize;
+        if !(HEADER..=1 << 20).contains(&len) {
+            return Err("invalid table length");
+        }
+        let t = data.get(..len).ok_or("truncated table")?;
+        if t.iter().fold(0u8, |s, &b| s.wrapping_add(b)) != 0 {
+            return Err("invalid table checksum");
+        }
+        *parts.get_mut(n).ok_or("too many tables")? = t;
+        n += 1;
+        data = &data[len..];
+    }
+    let (xsdt, mut tables) = parts[..n].split_first().ok_or("empty ACPI dump")?;
+    if !xsdt.starts_with(b"XSDT") || xsdt.len() < HEADER + 8 {
+        return Err("missing XSDT");
+    }
+    let mut aml = None;
+    if let Some((first, rest)) = tables.split_first()
+        && first.starts_with(b"DSDT")
+    {
+        aml = Some(*first);
+        tables = rest;
+    }
+    if xsdt.len() != HEADER + tables.len() * 8
+        || tables
+            .iter()
+            .any(|t| t.starts_with(b"DSDT") || t.starts_with(b"XSDT"))
+        || tables.iter().filter(|t| t.starts_with(b"FACP")).count() > 1
+    {
+        return Err("inconsistent table directory");
+    }
+    decode(xsdt, tables.iter().copied().map(Ok), |_| aml, read)
+}
+
+fn decode<'a>(
+    xsdt: &[u8],
+    tables: impl Iterator<Item = Result<&'a [u8], &'static str>>,
+    lookup_dsdt: impl Fn(&[u8]) -> Option<&'a [u8]>,
+    mut read: impl FnMut(u64, usize, usize) -> Option<u8>,
+) -> Result<Acpi<'a>, &'static str> {
     let mut a = Acpi {
         oem: [b' '; 14],
         cpus: [0; MAX_CPUS],
@@ -145,6 +216,7 @@ pub fn parse_with_nvs(
         gicr_span: None,
         redist: (0, 0),
         timers: [(0, 0); 4],
+        watchdog: None,
         pmu: None,
         pmu_seen: false,
         uart: None,
@@ -158,30 +230,24 @@ pub fn parse_with_nvs(
     a.oem[..6].copy_from_slice(&xsdt[10..16]);
     a.oem[6..].copy_from_slice(&xsdt[16..24]);
     let mut madt = false;
+    let mut gtdt_seen = false;
     let mut dbg2 = None;
     let mut pptt = None;
-    let (entries, tail) = xsdt[HEADER..].as_chunks::<8>();
-    if !tail.is_empty() {
-        return Err("bad XSDT length");
-    }
-    for entry in entries {
-        let addr = u64_at(entry, 0);
-        let Some(t) = table(phys, addr) else {
-            // В испорченной IORT могут быть резервы работающих устройств.
-            if phys(addr, HEADER).is_some_and(|h| h.starts_with(b"IORT")) {
-                return Err("unreadable IORT");
-            }
-            continue;
-        };
+    for t in tables {
+        let t = t?;
         match &t[..4] {
             // Вторая MADT — не повод раздвоить ЦП-ядра.
             b"APIC" if !madt => {
                 madt = true;
                 a.madt(t);
             }
-            b"GTDT" if t.len() >= 80 => {
-                for (k, slot) in a.timers.iter_mut().enumerate() {
-                    *slot = (u32_at(t, 48 + 8 * k), u32_at(t, 52 + 8 * k));
+            b"GTDT" => {
+                a.watchdog = if gtdt_seen { None } else { gtdt::watchdog(t) };
+                gtdt_seen = true;
+                if t.len() >= 80 {
+                    for (k, slot) in a.timers.iter_mut().enumerate() {
+                        *slot = (u32_at(t, 48 + 8 * k), u32_at(t, 52 + 8 * k));
+                    }
                 }
             }
             // Интерфейс PL011 (3) или SBSA (0x0d, 0x0e — подмножество PL011); адрес — в
@@ -209,7 +275,7 @@ pub fn parse_with_nvs(
             b"FACP" if t.len() >= 131 => {
                 let arch = u16_at(t, 129);
                 a.psci = (arch & 1 != 0).then_some(arch & 2 != 0);
-                if let Some(t) = dsdt(phys, t) {
+                if let Some(t) = lookup_dsdt(t) {
                     if &t[10..24] == b"CIXTEKSKY1EDK2" {
                         a.devices.read_sky1(&t[HEADER..], &mut read);
                     } else {
@@ -308,7 +374,19 @@ pub fn raw_tables<'a>(
     Some(core::iter::once(xsdt).chain(dsdt).chain(tables(phys, xsdt)))
 }
 
-impl Acpi {
+impl Acpi<'_> {
+    pub fn watchdog(&self) -> Option<Watchdog> {
+        self.watchdog
+    }
+
+    pub fn cpus(&self) -> &[u64] {
+        &self.cpus[..self.ncpus]
+    }
+
+    pub fn oem(&self) -> &[u8; 14] {
+        &self.oem
+    }
+
     fn madt(&mut self, t: &[u8]) {
         let mut off = 44;
         while off + 2 <= t.len() {

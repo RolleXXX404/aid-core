@@ -433,10 +433,13 @@ name = "aidctl"
 version = "0.1.0"
 dependencies = [
  "aid-abi",
+ "aid-acpidt",
+ "aid-bootinfo",
  "aid-bootpkg",
  "aid-diag",
  "aid-elf",
  "aid-fbcon",
+ "aid-fdt",
  "aid-hwgraph",
  "aid-mutfuzz",
 ]

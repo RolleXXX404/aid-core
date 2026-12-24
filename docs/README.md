@@ -97,3 +97,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [088](adr/088-std-threads.md) | Rust threads, TLS and process memory | Потоки Rust и память процесса |
 | [089](adr/089-std-io.md) | Rust standard streams and terminal sessions | Стандартный ввод-вывод Rust и терминал |
 | [090](adr/090-serror.md) | Asynchronous system errors at the EL0 boundary | Ошибки SError при входе из EL0 |
+| [091](adr/091-platform.md) | UEFI platform snapshot and offline replay | Снимок UEFI и разбор на хосте |

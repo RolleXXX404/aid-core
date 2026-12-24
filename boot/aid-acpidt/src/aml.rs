@@ -171,12 +171,42 @@ struct Device<'a> {
     flag: Option<usize>,
 }
 
+/// Обе ветви _STA состоят из Return с целой константой. Условие
+/// тоже константа. Вызовов методов и чтения памяти здесь нет.
+fn conditional_status(mut body: &[u8]) -> Option<u64> {
+    if byte(&mut body)? != 0xa0 {
+        return None;
+    }
+    let mut yes = package(&mut body)?;
+    let predicate = integer(byte(&mut yes)?, &mut yes)?;
+    if byte(&mut body)? != 0xa1 {
+        return None;
+    }
+    let no = package(&mut body)?;
+    let result = |mut branch: &[u8]| {
+        if byte(&mut branch)? != 0xa4 {
+            return None;
+        }
+        let value = integer(byte(&mut branch)?, &mut branch)?;
+        branch.is_empty().then_some(value)
+    };
+    let (a, b) = (result(yes)?, result(no)?);
+    body.is_empty()
+        .then_some(if predicate != 0 { a } else { b })
+}
+
 /// Метод без аргументов с единственным Return(константа). Ещё одна
 /// статическая форма _CRS — Name(RBUF, Buffer(...)) и сразу Return(RBUF).
 fn constant<'a>(name: &[u8], val: Value<'a>) -> Value<'a> {
     let Value::Method(flags, body) = val else {
         return val;
     };
+    if name == b"_STA"
+        && flags & 7 == 0
+        && let Some(n) = conditional_status(body)
+    {
+        return Value::Integer(n);
+    }
     if flags & 7 == 0
         && let Some(mut expr) = body.strip_prefix(b"\xa4")
     {
@@ -280,6 +310,11 @@ pub(super) fn resources(
                 && (sum == 0 || all.iter().fold(0u8, |s, &b| s.wrapping_add(b)) == 0))
                 .then_some(());
         }
+        if tag == 0x55 {
+            // Fixed DMA. Принимающий сам решает, разрешён ли этот ресурс.
+            accept(tag, take(&mut buf, 5)?)?;
+            continue;
+        }
         if tag & 0x80 == 0 {
             return None;
         }
@@ -297,11 +332,39 @@ struct Mmio {
     coherent: bool,
 }
 
+/// Pin Group Function в _CRS портов CIX. Проверяем поля смещений
+/// от начала дескриптора, обе строки и отсутствие данных поставщика.
+/// Назначение выводов UART, подготовленное прошивкой, не меняется.
+fn pin_group_function(data: &[u8]) -> bool {
+    if data.len() < 14
+        || data[0] != 1
+        || u16_at(data, 1) & !3 != 0
+        || u16_at(data, 6) != 17
+        || usize::from(u16_at(data, 10)) != data.len() + 3
+        || u16_at(data, 12) != 0
+    {
+        return false;
+    }
+    let Some(offset) = usize::from(u16_at(data, 8)).checked_sub(3) else {
+        return false;
+    };
+    let Some((head, label)) = data.split_at_checked(offset) else {
+        return false;
+    };
+    let valid = |s: &[u8]| s.len() > 1 && s.last() == Some(&0) && !s[..s.len() - 1].contains(&0);
+    head.get(14..).is_some_and(valid) && valid(label)
+}
+
 impl Device<'_> {
     fn mmio(&self) -> Option<Mmio> {
         let (mut reg, mut spi) = (None, None);
+        let (mut pins, mut dma) = (false, 0u8);
         resources(self.crs, |tag, data| {
             match tag {
+                // Эти дескрипторы только сопутствуют UART. Мост извлекает
+                // GSIV для уже выбранной консоли и не выдаёт права на DMA.
+                0x55 if self.hid == b"ARMH0011" && data[4] <= 5 && dma < 2 => dma += 1,
+                0x91 if self.hid == b"ARMH0011" && !pins && pin_group_function(data) => pins = true,
                 // Memory32Fixed, доступ на чтение и запись.
                 0x86 if data.len() == 9 && data[0] == 1 && reg.is_none() => {
                     let (base, size) = (u32_at(data, 1), u32_at(data, 5));

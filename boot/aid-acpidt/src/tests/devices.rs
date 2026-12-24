@@ -103,6 +103,45 @@ fn pl011_irq_requires_matching_port_and_respects_overrides() {
 }
 
 #[test]
+fn pl011_conditional_status_and_pin_group_are_both_checked() {
+    let port = 0x40d_0000;
+    let mut res = mmio(port, 330, 1);
+    res.truncate(res.len() - 2);
+    res.extend_from_slice(b"\x55\x00\x00\x02\x00\x02");
+    let group = res.len();
+    res.extend_from_slice(
+        b"\x91\x2a\0\x01\x02\0\0\0\0\x11\0\x1b\0\x2d\0\0\0\\_SB.MUX0\0pinctrl_fch_uart2\0\x79\0",
+    );
+    let status = b"\x14\x10_STA\0\xa0\x05\x01\xa4\x0a\x0f\xa1\x03\xa4\0";
+    let irq = |sta: &[u8], r: &[u8]| {
+        let mut t = qemu_like();
+        t[2] = dbg2(port.into());
+        t.push(dsdt(&device(b"COM2", b"ARMH0011", sta, r)));
+        parse(&firmware(&t).phys(), RSDP_AT).unwrap().uart_irq()
+    };
+    assert_eq!(irq(status, &res), Some(330));
+    for (i, v) in [(6, 1), (9, 0), (9, 0x60), (13, 0xa0), (15, 0x70)] {
+        let mut bad = *status;
+        bad[i] = v;
+        assert_eq!(irq(&bad, &res), None, "status {i}");
+    }
+    for i in [1, 3, 9, 11, 13, 15, 26, 44] {
+        let mut bad = res.clone();
+        bad[group + i] = 0xff;
+        assert_eq!(irq(status, &bad), None, "descriptor {i}");
+    }
+    let mut other = qemu_like();
+    other.push(dsdt(&device(b"VR00", b"LNRO0005", status, &res)));
+    let out = dt(&firmware(&other));
+    assert!(
+        Fdt::new(&out)
+            .unwrap()
+            .find_compatible("virtio,mmio")
+            .is_none()
+    );
+}
+
+#[test]
 fn no_devices_from_opaque_aml_disabled_nodes_or_bad_resources() {
     let res = mmio(0xa00_0000, 48, 1);
     let vr = |flags: &[u8], r: &[u8]| device(b"VR00", b"LNRO0005", flags, r);

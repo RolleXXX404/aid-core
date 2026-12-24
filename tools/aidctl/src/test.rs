@@ -307,6 +307,9 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         if case.esp_log {
             run::check_esp_log(&esp, expected, &mut sub);
         }
+        if case.name == "uefi-platform" {
+            crate::board::check_qemu(&esp.join("AID"), &mut sub);
+        }
         if case.ramtest {
             run::check_ramtest(&esp, &mut sub);
         }
