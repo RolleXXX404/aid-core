@@ -244,6 +244,9 @@ aid_resume_\el\()\sfx:
     // До ERET SP временно указывает в TCB, вход исключения недопустим.
     // Прерывания IRQ и FIQ уже замаскированы.
     msr     daifset, #4
+    // Включая быстрый IPC и поток без UCB. TPIDR_EL0 остаётся за TLS.
+    ldr     x2, [x0, #{TCB_UCB}]
+    msr     tpidrro_el0, x2
     mov     sp, x0
     aid_restore_eret \el, \spec
 .endm

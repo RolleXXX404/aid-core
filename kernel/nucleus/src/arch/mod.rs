@@ -93,6 +93,7 @@ global_asm!(
     TF_TLS = const offset_of!(TrapFrame, tpidr_el0),
     TF_FPREC = const offset_of!(TrapFrame, fp_rec),
     TF_KSTACK = const crate::thread::KSTACK_OFFSET,
+    TCB_UCB = const crate::thread::UCB_OFFSET,
     STACK_SHIFT = const aid_mm::layout::STACK_SHIFT,
     MAX_CORES = const crate::smp::MAX_CORES,
 );

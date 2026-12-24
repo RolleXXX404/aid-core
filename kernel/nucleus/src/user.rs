@@ -422,6 +422,7 @@ pub fn features() -> u64 {
         | features::DMA_WATCH
         | features::THREAD_POINTER
         | features::PROCESS_IDENTITY
+        | features::THREAD_UCB
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -814,6 +815,12 @@ fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
     }
     let result = if x8 >> 16 != 0 {
         Err(Error::InvalidArgs)
+    } else if nr == sys::THREAD_UCB {
+        if a != [0; 8] {
+            Err(Error::InvalidArgs)
+        } else {
+            crate::vm::ucb::enable(pid, tid)
+        }
     } else if nr == sys::THREAD_EXIT {
         // Отвечать некому: кадр уходит вместе с потоком.
         sched::exit_current(a[0] as i64);
@@ -1325,7 +1332,7 @@ pub fn ring_op(
         }
         // У операции нет своего потока — выходить некому; подача не входит сама в себя и не
         // меняет свои слоты (`RING_REGISTER` — `BUSY` и вызовом) и режим опроса.
-        sys::THREAD_EXIT | sys::RING_ENTER | sys::RING_REGISTER | sys::RING_POLL => {
+        sys::THREAD_EXIT | sys::THREAD_UCB | sys::RING_ENTER | sys::RING_REGISTER | sys::RING_POLL => {
             Op::fail(Error::NotSupported)
         }
         _ => done(call(pid, nr, a)),

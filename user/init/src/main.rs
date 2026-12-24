@@ -29,6 +29,7 @@ mod pci_bars;
 mod pci_bridge;
 mod rng;
 mod sched_budget;
+mod ucb_pool;
 mod worker_barrier;
 
 use core::arch::asm;
@@ -119,6 +120,38 @@ const W_BARRIER: u64 = 2;
 const W_FP_LOST: u64 = 3;
 const W_FP_DIRTY: u64 = 4;
 const W_TLS: u64 = 5;
+const W_UCB: u64 = 6;
+
+fn prepare_ucb(seed: u64) -> Option<u64> {
+    use aid_abi::ucb::{BASE, IPC_WORDS, STRIDE, VERSION};
+    use aid_sys::{ucb, ucb_address};
+    if ucb_address() != 0 || ucb::load(0).is_some() || !ucb::enable() {
+        return None;
+    }
+    let va = ucb_address();
+    let [version, owner] = ucb::header()?;
+    if version != (VERSION << 32) | u64::from(ABI_VERSION)
+        || va != BASE + u64::from(owner as u32) * STRIDE
+        || owner >> 32 == 0
+        || ucb::load(0) != Some(0)
+        || ucb::load(IPC_WORDS - 1) != Some(0)
+        || ucb::store(IPC_WORDS, seed)
+        || ucb::load(usize::MAX).is_some()
+        || !ucb::store(0, seed)
+        || !ucb::store(IPC_WORDS - 1, !seed)
+        || !ucb::enable()
+        || ucb_address() != va
+    {
+        return None;
+    }
+    Some(va)
+}
+
+fn ucb_intact(addr: Option<u64>, seed: u64) -> bool {
+    addr == Some(aid_sys::ucb_address())
+        && aid_sys::ucb::load(0) == Some(seed)
+        && aid_sys::ucb::load(aid_abi::ucb::IPC_WORDS - 1) == Some(!seed)
+}
 
 fn tls_word() -> u64 {
     let word;
@@ -227,6 +260,7 @@ extern "C" fn worker(index: u64) -> ! {
     let seed = 0x100 + index;
     let clean_tls = tls_word() == 0;
     set_tls_word(seed);
+    let page = prepare_ucb(seed);
     fp_fill(seed);
     let expected = EXPECTED.load(Ordering::Acquire);
     let barrier = WORKERS.wait(expected, || now(clock));
@@ -242,6 +276,8 @@ extern "C" fn worker(index: u64) -> ! {
         W_FP_LOST
     } else if !clean_tls || tls_word() != seed {
         W_TLS
+    } else if !ucb_intact(page, seed) {
+        W_UCB
     } else {
         W_OK
     };
@@ -251,6 +287,29 @@ extern "C" fn worker(index: u64) -> ! {
 /// Потоки и планировщик: рабочих больше, чем ЦП-ядер, барьер без уступок проходится
 /// только при вытеснении по срезу; FP каждого потока переживает вытеснения.
 fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) {
+    t.check(
+        "THREAD_UCB отвергает ненулевой резерв",
+        failed_with(call1(sys::THREAD_UCB, 1), Error::InvalidArgs)
+            && failed_with(
+                syscall8(sys::THREAD_UCB, [0, 0, 0, 0, 0, 0, 0, 1]),
+                Error::InvalidArgs,
+            ),
+    );
+    let pool = ROOT_POOL.load(Ordering::Relaxed);
+    let before = pool_used(pool);
+    let page = prepare_ucb(0x77);
+    let with_ucb = pool_used(pool);
+    t.check(
+        "UCB оплачена пулом и закреплена вне окна объектов",
+        page.is_some_and(|va| {
+            with_ucb > before
+                && failed_with(aspace_unmap(proc_h, va, vm::ALIGN), Error::NotFound)
+                && failed_with(
+                    aspace_protect(proc_h, va, vm::ALIGN, vm::PROT_READ),
+                    Error::NotFound,
+                )
+        }),
+    );
     let workers = (online as usize + 2).clamp(3, WORKERS_MAX);
     CLOCK.store(clock, Ordering::Relaxed);
     EXPECTED.store(workers as u32, Ordering::Release);
@@ -298,6 +357,19 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
     t.check("рабочие завершились", all_dead);
     t.check("FP главного потока цел", fp_intact(0x77));
     t.check("TPIDR_EL0 главного потока цел", tls_word() == 0x77);
+    t.check(
+        "UCB главного потока пережила вытеснение",
+        ucb_intact(page, 0x77),
+    );
+    let since = now(clock);
+    while pool_used(pool) != with_ucb && now(clock).saturating_sub(since) < 1_000_000_000 {
+        call1(sys::THREAD_YIELD, 0);
+    }
+    let returned = pool_used(pool) == with_ucb;
+    t.check(
+        "страницы UCB рабочих и их таблицы возвращены пулу",
+        returned,
+    );
     set_tls_word(0);
     let (mut min_cpu, mut max_cpu, mut bad) = (u64::MAX, 0u64, 0u64);
     for &h in handles {
@@ -316,6 +388,9 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
         write_parts(log, &["истёк срок барьера, успели прийти ", decimal(u64::from(missed_at), &mut n)]);
     }
     t.check("барьер и FP у всех рабочих", bad == 0 && missed_at == 0);
+    if returned && bad == 0 && all_dead && ucb_intact(page, 0x77) {
+        write(log, "@ucb tls=ok switched=ok returned=1");
+    }
     t.check(
         "все рабочие дошли до барьера",
         WORKERS.count() == workers as u32,
@@ -4332,6 +4407,7 @@ fn pool_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, pkg: u64, g: u64
     );
     close(tp_dup);
     close(weak);
+    ucb_pool::check(t, log, clock, pkg, g);
     hog_test(t, log, clock, pkg, g);
 }
 
@@ -10376,6 +10452,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::DMA_WATCH != 0
             && feats & features::THREAD_POINTER != 0
             && feats & features::PROCESS_IDENTITY != 0
+            && feats & features::THREAD_UCB != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0

@@ -57,6 +57,7 @@ const LABEL_TERMINATE_SELF: u32 = 0xffff_000d;
 /// Роли записей стартового сообщения (ADR 063): ответ x1 — сколько записей, x2 — роли словом
 /// (`role::with` по порядку записей), x3 — виды первых четырёх записей по 16 бит.
 const LABEL_ROLES: u32 = 0xffff_000e;
+const LABEL_UCB: u32 = 0xffff_000f;
 /// Попыток после первого отказа (повтор без пополнения бюджета не возвращает).
 const FLOOD_REFUSALS: u64 = 8;
 /// Вызовов не больше: без бюджета флуд кончится здесь.
@@ -148,6 +149,12 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             });
         }
         match r.label() {
+            LABEL_UCB => {
+                let old = aid_sys::ucb_address();
+                let [status, va, size, _] = aid_sys::call1(sys::THREAD_UCB, 0);
+                let after = aid_sys::ucb_address();
+                r = ipc(sys::IPC_REPLY_RECV, ep, LABEL_UCB+1, 5, [status, old, after, va, size, 0, 0]);
+            }
             LABEL_STOP => {
                 ipc(sys::IPC_REPLY, 0, LABEL_STOP, 0, [0; 7]);
                 exit(0)

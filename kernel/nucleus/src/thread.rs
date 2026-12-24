@@ -79,6 +79,9 @@ pub struct Tcb {
     frame: UnsafeCell<TrapFrame>,
     /// Вершина стека ядра домашнего ЦП-ядра (её читает vectors.S); задаётся при запуске.
     kstack: UnsafeCell<u64>,
+    /// Адрес UCB в EL0 или ноль. Публикует только исполняющийся
+    /// поток, забирает завершающее ЦП после возврата всех Claims.
+    pub ucb_va: AtomicU64,
     fp: UnsafeCell<FpState>,
     ent: UnsafeCell<Entity>,
     state: AtomicU32,
@@ -147,6 +150,7 @@ pub const APPLIED_DEFAULT: u64 = u64::MAX;
 
 /// Смещение поля «стек ядра» от начала кадра — для vectors.S.
 pub const KSTACK_OFFSET: usize = offset_of!(Tcb, kstack);
+pub const UCB_OFFSET: usize = offset_of!(Tcb, ucb_va);
 const _: () = assert!(offset_of!(Tcb, frame) == 0);
 const _: () = assert!(KSTACK_OFFSET == size_of::<TrapFrame>());
 
@@ -159,6 +163,7 @@ impl Tcb {
         Tcb {
             frame: UnsafeCell::new(TrapFrame::ZERO),
             kstack: UnsafeCell::new(0),
+            ucb_va: AtomicU64::new(0),
             fp: UnsafeCell::new(FpState::ZERO),
             ent: UnsafeCell::new(Entity::EMPTY),
             state: AtomicU32::new(State::Free as u32),
@@ -340,6 +345,7 @@ fn take_slot(process: u32, refs: u32, start: Start) -> Option<u32> {
             let seq = t.block.load(Ordering::Relaxed) & !0xffff_ffff;
             t.block.store(seq, Ordering::Relaxed);
             t.wait_next.store(0, Ordering::Relaxed);
+            debug_assert_eq!(t.ucb_va.load(Ordering::Relaxed), 0);
             t.wait_timer.store(0, Ordering::Relaxed);
             t.reply_to.store(u64::MAX, Ordering::Relaxed);
             t.donor.store(u64::MAX, Ordering::Relaxed);

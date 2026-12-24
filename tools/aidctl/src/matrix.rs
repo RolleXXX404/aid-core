@@ -278,6 +278,11 @@ pub const CASES: &[Case] = &[
     Case {
         name: "a53-el2-classic",
         expect: &[
+            ("@ucb", "returned", "1"),
+            ("@ucb-pool", "granule", "4096"),
+            ("@ucb-pool", "failures", "4"),
+            ("@ucb-pool", "retry", "ok"),
+            ("@ucb-pool", "used", "0"),
             ("boot", "entry_el", "2"),
             ("boot", "mode", "K"),
             ("boot", "el", "1"),
@@ -462,6 +467,11 @@ pub const CASES: &[Case] = &[
         cpu: "cortex-a76",
         level: Some(IsaLevel::A1),
         expect: &[
+            ("@ucb", "returned", "1"),
+            ("@ucb-pool", "granule", "16384"),
+            ("@ucb-pool", "failures", "3"),
+            ("@ucb-pool", "retry", "ok"),
+            ("@ucb-pool", "used", "0"),
             ("mitigations", "entry", "loop24"),
             ("boot", "image", "A1"),
             ("boot", "mode", "H"),

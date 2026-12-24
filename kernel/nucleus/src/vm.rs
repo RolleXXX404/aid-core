@@ -44,6 +44,7 @@ use crate::process::{self, MAX_PROCESSES};
 use crate::{arch, frames};
 
 pub mod pager;
+pub mod ucb;
 
 struct Index {
     tree: PageTree,

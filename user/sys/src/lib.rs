@@ -8,6 +8,7 @@ pub mod io;
 pub mod message;
 pub mod runtime;
 pub mod session;
+pub mod ucb;
 
 use core::arch::asm;
 
@@ -124,6 +125,15 @@ pub fn ipc_raw(x8: u64, x0: u64, w: [u64; 7]) -> IpcRet {
         x8: r8,
         badge: r9,
     }
+}
+
+/// Ноль до успешного `THREAD_UCB`. Значение обновляет ядро при
+/// каждом возврате в EL0, включая переключение на быстром пути IPC.
+pub fn ucb_address() -> u64 {
+    let va;
+    // SAFETY: читается доступный в EL0 регистр вызывающего потока.
+    unsafe { asm!("mrs {}, tpidrro_el0", out(reg) va, options(nostack, preserves_flags)) }
+    va
 }
 
 /// IPC с меткой `label` и `words` словами.

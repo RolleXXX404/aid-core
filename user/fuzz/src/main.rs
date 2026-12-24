@@ -51,7 +51,7 @@ const ASPACE_SPAN: u64 = 8 << 30;
 /// ожидание снимается в аргументах; `THREAD_START`, `PROCESS_SPAWN`, `DEBUG_WRITE` и ждущие
 /// вызовы (IPC с ответом, `NOTIFY_WAIT`, `WAIT_ADDR`, `CLOCK_SLEEP`, `PORT_WAIT`) не берутся:
 /// первые запустили бы чужой код, последние заняли бы поток навсегда.
-const CALLS: [u64; 79] = [
+const CALLS: [u64; 80] = [
     sys::SYSTEM_INFO,
     sys::CLOCK_READ,
     sys::HANDLE_CLOSE,
@@ -119,6 +119,7 @@ const CALLS: [u64; 79] = [
     sys::DMA_INFO,
     sys::DMA_BIND,
     sys::DMA_WATCH,
+    sys::THREAD_UCB,
     sys::PCI_HOST_INFO,
     sys::PCI_ATTACH,
     sys::MMIO_REGION,
@@ -201,7 +202,7 @@ static N_MADE: AtomicU64 = AtomicU64::new(0);
 static N_ODD: AtomicU64 = AtomicU64::new(0);
 static N_BUG: AtomicU64 = AtomicU64::new(0);
 /// Счёт по номерам вызовов (последняя ячейка — номера вне таблицы): всего и успешных.
-const PER_NR: usize = sys::DMA_WATCH as usize + 2;
+const PER_NR: usize = sys::THREAD_UCB as usize + 2;
 static PER_CALLS: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 static PER_OK: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 
@@ -739,7 +740,7 @@ fn one_call(r: &mut Rng, buf: u64, strict: bool) {
     let nr = CALLS
         .get(i)
         .copied()
-        .unwrap_or(sys::DMA_WATCH + 1 + r.below(64));
+        .unwrap_or(sys::THREAD_UCB + 1 + r.below(64));
     let (a, info) = build_args(r, buf, nr);
     let ret = syscall8(nr | info, a);
     bump(&N_CALLS);

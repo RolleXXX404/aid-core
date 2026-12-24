@@ -529,8 +529,9 @@ pub fn finish_thread(id: u32) {
     let code = t.exit_code.load(Ordering::Acquire);
     ipc::server_died(id);
     crate::excmsg::forget_thread(id);
-    thread::exited(id, code);
     let pid = t.process.load(Ordering::Relaxed);
+    crate::vm::ucb::release(t, pid);
+    thread::exited(id, code);
     // Время ЦП ушедшего потока — процессу (слот потока скоро достанется другому).
     process::add_cpu(pid, t.cpu_ns.load(Ordering::Relaxed));
     thread::release(id);

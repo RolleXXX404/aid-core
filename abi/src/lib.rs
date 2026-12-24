@@ -539,6 +539,9 @@ pub mod sys {
     /// При x1–x3 = 0 снимается только эта привязка. x4–x7 равны нулю.
     /// Цель владельца с MANAGE (`DMA_BIND` или `PORT_BIND`) сохраняется.
     pub const DMA_WATCH: u64 = 104;
+    /// Закрепить UCB вызывающего потока. x0–x7 равны нулю, ответ в x1–x3
+    /// содержит адрес, размер страницы и версию раскладки. Повтор идемпотентен.
+    pub const THREAD_UCB: u64 = 105;
 }
 
 /// Записи загрузочного пакета (`BOOTPKG_LIST`).
@@ -936,6 +939,19 @@ pub mod exception {
     pub const TERMINATE: u32 = 1;
 }
 
+/// Страница управления потока (8.5). Ядро хранит собственную копию адреса.
+/// Все поля в EL0 изменяемы. Записанные туда значения не дают прав ядру.
+pub mod ucb {
+    pub const VERSION: u64 = 1;
+    /// Выше обычных отображений, ниже стека. В каждом окне доступна
+    /// лишь первая аппаратная страница, остальное остаётся пустым.
+    pub const BASE: u64 = super::vm::MAP_END;
+    pub const STRIDE: u64 = super::vm::ALIGN;
+    pub const IPC_OFFSET: usize = 64;
+    pub const IPC_WORDS: usize = 256;
+    const _: () = assert!(IPC_OFFSET + 8 * IPC_WORDS <= 4096);
+}
+
 /// Сообщения синхронного IPC (раздел 11.1).
 pub mod ipc {
     /// Слов данных в регистрах x1–x7.
@@ -1226,6 +1242,8 @@ pub mod features {
     pub const THREAD_POINTER: u64 = 1 << 49;
     /// HANDLE_INSPECT различает текущий и другой процесс без выдачи номера слота.
     pub const PROCESS_IDENTITY: u64 = 1 << 50;
+    /// Закреплённая страница потока, доступная через TPIDRRO_EL0.
+    pub const THREAD_UCB: u64 = 1 << 51;
 }
 
 /// Соглашение о кодах завершения программ (Э3, ADR 062; концепт TTY 6.6). Ядро их не толкует;
