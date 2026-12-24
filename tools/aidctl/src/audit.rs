@@ -35,7 +35,7 @@ const CRATES: [(&str, bool); 18] = [
 /// безопасные обёртки). Любой другой модуль `kernel/nucleus` обязан нести
 /// `#![forbid(unsafe_code)]`: новый модуль по умолчанию безопасен, а расширение списка
 /// видно в ревью.
-const NUCLEUS_UNSAFE: [&str; 25] = [
+const NUCLEUS_UNSAFE: [&str; 23] = [
     "arch/mod.rs",
     "arch/exception.rs",
     "arch/psci.rs",
@@ -44,7 +44,6 @@ const NUCLEUS_UNSAFE: [&str; 25] = [
     "frames.rs",
     "mmio.rs",
     "console.rs",
-    "dev.rs",
     "lock.rs",
     "racy.rs",
     "percore.rs",
@@ -54,7 +53,6 @@ const NUCLEUS_UNSAFE: [&str; 25] = [
     "handoff.rs",
     "panic.rs",
     "selftest.rs",
-    "irq/mod.rs",
     "vm.rs",
     "channel.rs",
     "ring.rs",

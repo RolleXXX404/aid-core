@@ -231,7 +231,7 @@ fn set_gbpa_abort(regs: &Window) -> Result<(), &'static str> {
 
 /// Запустить первую SMMU из DT: всё заблокировано, пока поток не привязан к домену.
 /// `Ok(None)` — SMMU нет.
-pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
+pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static str> {
     let Some(desc) = io.smmus().first().copied() else {
         return Ok(None);
     };
@@ -367,6 +367,7 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
     };
     // С момента первой записи CR0 ресурсы принадлежат контроллеру
     // вплоть до подтверждённого останова. В том числе при тайм-ауте.
+    let mark = handlers.checkpoint();
     let mut begin = || -> Result<(), &'static str> {
         write_cr0(&s.regs, CR0_CMDQEN)?;
         #[cfg(debug_assertions)]
@@ -392,7 +393,11 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
             (desc.eventq, IRQ_EVTQ, on_eventq as fn(u32)),
             (desc.gerror, IRQ_GERROR, on_gerror as fn(u32)),
         ] {
-            if intid != 0 && irq::register_spi(intid, true, handler, IRQ_PRIORITY).is_ok() {
+            if intid != 0
+                && handlers
+                    .register_spi(intid, true, handler, IRQ_PRIORITY)
+                    .is_ok()
+            {
                 irqs |= bit;
             }
         }
@@ -422,6 +427,7 @@ pub fn init(io: &Io) -> Result<Option<Info>, &'static str> {
                 .split_ascii_whitespace()
                 .any(|a| a == "aid.smmu_test=init-hold");
         let retained = !settled || !masked || !stopped || injection;
+        handlers.rollback(mark, retained);
         let blocks = (s.cmdq.mem.bytes() + s.evtq.mem.bytes() + s.strtab.base.bytes()) as u64
             / mm::state().granule.size();
         if retained {

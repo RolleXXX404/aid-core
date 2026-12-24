@@ -5,7 +5,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arch::{self, icc};
-use crate::mmio::Mmio;
+use crate::mmio::Window;
 use crate::percore;
 use crate::smp::MAX_CORES;
 
@@ -54,7 +54,7 @@ const SPIN: u32 = 1_000_000;
 
 /// До включения LPI таблицы принадлежат только ядру.
 pub(super) struct LpiTarget {
-    rd: Mmio,
+    rd: Window,
     pub processor: u64,
     pub pa: u64,
 }
@@ -74,8 +74,8 @@ impl LpiTarget {
 }
 
 pub struct GicV3 {
-    dist: Mmio,
-    redist: Mmio,
+    dist: Window,
+    redist: Window,
     /// Физический адрес окна редистрибьюторов (ITS с GITS_TYPER.PTA адресует их так).
     redist_pa: u64,
     redist_size: usize,
@@ -85,7 +85,7 @@ pub struct GicV3 {
     pub lines: u32,
 }
 
-fn wait_clear(m: Mmio, off: usize, bit: u32, what: &'static str) -> Result<(), &'static str> {
+fn wait_clear(m: Window, off: usize, bit: u32, what: &'static str) -> Result<(), &'static str> {
     for _ in 0..SPIN {
         if m.read32(off) & bit == 0 {
             return Ok(());
@@ -97,8 +97,8 @@ fn wait_clear(m: Mmio, off: usize, bit: u32, what: &'static str) -> Result<(), &
 
 impl GicV3 {
     pub fn new(
-        dist: Mmio,
-        redist: Mmio,
+        dist: Window,
+        redist: Window,
         redist_pa: u64,
         redist_size: usize,
         stride: usize,
@@ -149,7 +149,10 @@ impl GicV3 {
         let index = percore::current_index().ok_or("GICv3: номер ЦП-ядра не задан")?;
         let off = self.find_redist(arch::mpidr())?;
         self.rds[index].store(off + 1, Ordering::Release);
-        let rd = self.redist.offset(off);
+        let rd = self
+            .redist
+            .subwindow(off as u64, 0x2_0000)
+            .ok_or("GICR вне окна")?;
         rd.write32(GICR_WAKER, rd.read32(GICR_WAKER) & !WAKER_SLEEP);
         wait_clear(
             rd,
@@ -157,7 +160,9 @@ impl GicV3 {
             WAKER_CHILDREN_ASLEEP,
             "GICR: редистрибьютор не проснулся",
         )?;
-        let sgi = rd.offset(SGI_FRAME);
+        let sgi = rd
+            .subwindow(SGI_FRAME as u64, SGI_FRAME as u64)
+            .ok_or("GICR SGI вне окна")?;
         sgi.write32(GICR_ICENABLER0, !0);
         sgi.write32(GICR_ICPENDR0, !0);
         sgi.write32(GICR_IGROUPR0, !0);
@@ -210,7 +215,10 @@ impl GicV3 {
             .map(|r| r.load(Ordering::Acquire))
             .and_then(|o| o.checked_sub(1))
             .ok_or("GICv3: редистрибьютор не найден")?;
-        let rd = self.redist.offset(off);
+        let rd = self
+            .redist
+            .subwindow(off as u64, 0x2_0000)
+            .ok_or("GICR вне окна")?;
         let typer = rd.read64(GICR_TYPER);
         if typer & TYPER_PLPIS == 0 {
             return Err("редистрибьютор без физических LPI");
@@ -243,20 +251,30 @@ impl GicV3 {
     }
 
     /// Редистрибьютор текущего ЦП-ядра.
-    fn rd(&self) -> Option<Mmio> {
+    fn rd(&self) -> Option<Window> {
         let off = self
             .rds
             .get(percore::current_index()?)?
             .load(Ordering::Acquire);
-        off.checked_sub(1).map(|o| self.redist.offset(o))
+        off.checked_sub(1)
+            .and_then(|o| self.redist.subwindow(o as u64, 0x2_0000))
     }
 
     /// Смещение редистрибьютора с аффинитетом `mpidr` в окне.
     fn find_redist(&self, mpidr: u64) -> Result<usize, &'static str> {
         let want = (((mpidr >> 32) & 0xff) << 24) | (mpidr & 0xff_ffff);
         let mut off = 0usize;
-        while off + SGI_FRAME < self.redist_size {
-            let rd = self.redist.offset(off);
+        while off
+            .checked_add(2 * SGI_FRAME)
+            .is_some_and(|end| end <= self.redist_size)
+        {
+            if !off.is_multiple_of(SGI_FRAME) {
+                return Err("GICR: смещение не кратно размеру кадра");
+            }
+            let rd = self
+                .redist
+                .subwindow(off as u64, 0x2_0000)
+                .ok_or("GICR вне окна")?;
             let typer = rd.read64(GICR_TYPER);
             if typer >> 32 == want {
                 return Ok(off);
@@ -282,7 +300,9 @@ impl GicV3 {
         let i = intid as usize;
         if i < 32 {
             let Some(rd) = self.rd() else { return };
-            let sgi = rd.offset(SGI_FRAME);
+            let Some(sgi) = rd.subwindow(SGI_FRAME as u64, SGI_FRAME as u64) else {
+                return;
+            };
             sgi.write8(GICR_IPRIORITYR + i, priority);
             sgi.write32(GICR_ISENABLER0, 1 << i);
         } else {

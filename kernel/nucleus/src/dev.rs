@@ -26,6 +26,7 @@
 //! `Dma` даёт устройствам вне SMMU физические адреса страниц объектов памяти: драйвер с
 //! этой capability входит в TCB («доверенный DMA», 12.5).
 
+#![forbid(unsafe_code)]
 mod bridge;
 mod messages;
 pub use messages::Request as IrqRequest;
@@ -38,12 +39,12 @@ use aid_abi::device::{PCI, PCI_HOST, REGION_SHIFT};
 use crate::irq::its;
 use crate::kprintln;
 use crate::lock::SpinLock;
-use crate::mmio::{Mmio, Window};
+use crate::mmio::Window;
 use crate::pcie::{self, Bdf, Ecam};
 use crate::platform::{Device, Io, MAX_PCI_HOSTS, PciHost, PciWindow, Platform};
 use crate::port::Target;
 use crate::racy::InitCell;
-use crate::{dma, irq, mm, smmu};
+use crate::{dma, irq, smmu};
 
 /// Устройств в списке: из DT (`platform::MAX_DEVICES`), мосты и функции PCIe.
 pub const MAX: usize = 64;
@@ -54,14 +55,14 @@ const REGIONS: usize = aid_abi::device::REGIONS as usize;
 pub struct Region {
     pub base: u64,
     pub size: u64,
-    va: usize,
+    window: Option<Window>,
 }
 
 impl Region {
     const NONE: Region = Region {
         base: 0,
         size: 0,
-        va: 0,
+        window: None,
     };
 }
 
@@ -267,7 +268,7 @@ pub fn init(p: &Platform, io: &Io) -> usize {
         regions[0] = Region {
             base: d.base,
             size: d.size,
-            va: mm::ioremap(d.base, d.size).unwrap_or(0),
+            window: Window::map(d.base, d.size),
         };
         let _ = publish(Entry {
             dev: *d,
@@ -324,7 +325,7 @@ pub fn init(p: &Platform, io: &Io) -> usize {
         regions[0] = Region {
             base: host.ecam,
             size: ecam.size(),
-            va: 0,
+            window: None,
         };
         let _ = publish(Entry {
             dev: Device {
@@ -491,7 +492,7 @@ pub fn pci_attach(i: u32, rid: u32, fault: bool) -> Result<u32, Error> {
         regions[b] = Region {
             base,
             size: bar.size,
-            va: view.base(),
+            window: Some(view),
         };
     }
     let e = Entry {
@@ -564,7 +565,7 @@ pub fn claim(i: u32, trusted: bool, by: crate::process::Ident) -> Result<Option<
     let e = info(i).ok_or(Error::NotFound)?;
     // Область без окна в ядре (не отобразилась) — брать нечего. У моста конфигурация идёт
     // через `Ecam`.
-    if e.bridge.is_none() && e.regions.iter().any(|r| r.size != 0 && r.va == 0) {
+    if e.bridge.is_none() && e.regions.iter().any(|r| r.size != 0 && r.window.is_none()) {
         return Err(Error::NotSupported);
     }
     let slot = crate::arch::index_nospec(u64::from(i), CLAIMS.len()).ok_or(Error::NotFound)?;
@@ -773,7 +774,7 @@ fn teardown_irq(i: u32) {
 
 /// Окно области устройства для доступа `width` байт по смещению `off` (номер области — в
 /// старших битах): (окно, смещение в нём).
-fn window(e: &Entry, off: u64, width: u64) -> Result<(Mmio, usize), Error> {
+fn window(e: &Entry, off: u64, width: u64) -> Result<(Window, usize), Error> {
     let r = crate::arch::index_nospec(off >> REGION_SHIFT, e.regions.len())
         .and_then(|i| e.regions.get(i))
         .ok_or(Error::OutOfRange)?;
@@ -781,13 +782,10 @@ fn window(e: &Entry, off: u64, width: u64) -> Result<(Mmio, usize), Error> {
     if !matches!(width, 1 | 2 | 4 | 8) || !off.is_multiple_of(width) || !r.base.is_multiple_of(width) {
         return Err(Error::InvalidArgs);
     }
-    if off.checked_add(width).is_none_or(|end| end > r.size) || r.va == 0 {
+    if off.checked_add(width).is_none_or(|end| end > r.size) {
         return Err(Error::OutOfRange);
     }
-    // SAFETY: va — окно ioremap всей области (или окна памяти моста, частью которого она
-    // является), отображённое на всё время жизни ядра; смещение проверено по размеру
-    // области выше.
-    Ok((unsafe { Mmio::new(r.va) }, off as usize))
+    Ok((r.window.ok_or(Error::OutOfRange)?, off as usize))
 }
 
 /// Слово конфигурации моста: смещение в окне ECAM, словами по 4 байта.

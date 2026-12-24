@@ -4,6 +4,8 @@
 //! драйверов пространства пользователя доставляются в уведомления и порты.
 //! У SPI деактивацию откладывает драйвер, у LPI достаточно EOIR.
 
+#![forbid(unsafe_code)]
+
 mod gicv2;
 mod gicv3;
 pub mod its;
@@ -11,10 +13,10 @@ pub mod its;
 use aid_abi::Error;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::mmio::Mmio;
+use crate::kprintln;
+use crate::mmio::Window;
 use crate::platform::Platform;
-use crate::racy::RacyCell;
-use crate::{kprintln, mm};
+use crate::racy::InitCell;
 
 pub const MAX_HANDLERS: usize = 16;
 /// INTID ≥ 1020 — служебные (1023 — «ложное» прерывание).
@@ -31,12 +33,9 @@ enum Driver {
 struct Irq {
     driver: Driver,
     version: u8,
-    handlers: [(u32, fn(u32)); MAX_HANDLERS],
-    priorities: [u8; MAX_HANDLERS],
-    count: usize,
+    handlers: InitCell<Setup>,
 }
-
-static IRQ: RacyCell<Option<Irq>> = RacyCell::new(None);
+static IRQ: InitCell<Irq> = InitCell::new();
 static HANDLED: AtomicU64 = AtomicU64::new(0);
 static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 /// Срабатываний линий SPI у обработчиков ядра (по слоту `handlers`): у SGI и PPI ядра — свои
@@ -44,26 +43,26 @@ static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 static KERNEL_FIRED: [AtomicU64; MAX_HANDLERS] = [const { AtomicU64::new(0) }; MAX_HANDLERS];
 
 fn irq() -> Option<&'static Irq> {
-    // SAFETY: IRQ пишут init и register только на загрузочном ЦП-ядре до запуска
-    // остальных и до разрешения прерываний; дальше все только читают.
-    unsafe { (*IRQ.get()).as_ref() }
+    IRQ.get()
 }
 
-fn irq_mut() -> Option<&'static mut Irq> {
-    // SAFETY: см. irq(): зовётся только в однопоточной фазе загрузки.
-    unsafe { (*IRQ.get()).as_mut() }
+fn map(pa: u64, size: u64) -> Result<Window, &'static str> {
+    if !pa.is_multiple_of(8) || pa == 0 || size == 0 {
+        return Err("GIC: неверный адрес окна");
+    }
+    Window::map(pa, size).ok_or("GIC: нет места в окне MMIO")
 }
 
-fn map(pa: u64, size: u64) -> Result<Mmio, &'static str> {
-    let va = mm::ioremap(pa, size).ok_or("GIC: нет места в окне MMIO")?;
-    // SAFETY: ioremap отобразил окно целиком, оно живёт до конца работы ядра.
-    Ok(unsafe { Mmio::new(va) })
-}
-
-/// Найти и настроить GIC загрузочного ЦП-ядра; версия GIC.
-pub fn init(p: &Platform) -> Result<u8, &'static str> {
+pub fn init(p: &Platform) -> Result<Setup, &'static str> {
+    if irq().is_some() {
+        return Err("повторная инициализация GIC");
+    }
     let gic = p.gic.ok_or("в DT нет GIC")?;
-    let dist = map(gic.dist, gic.dist_size.max(0x1_0000))?;
+    let min_dist = if gic.version == 2 { 0x1000 } else { 0x1_0000 };
+    if gic.dist_size < min_dist {
+        return Err("сокращённое окно GICD");
+    }
+    let dist = map(gic.dist, gic.dist_size)?;
     let driver = match gic.version {
         3 => {
             let size = gic.cpu_or_redist_size;
@@ -77,7 +76,10 @@ pub fn init(p: &Platform) -> Result<u8, &'static str> {
             )?)
         }
         2 => {
-            let cpu = map(gic.cpu_or_redist, gic.cpu_or_redist_size.max(0x2000))?;
+            if gic.cpu_or_redist_size < 0x1004 {
+                return Err("окно GICC не содержит DIR");
+            }
+            let cpu = map(gic.cpu_or_redist, gic.cpu_or_redist_size)?;
             Driver::V2(gicv2::GicV2::new(dist, cpu)?)
         }
         _ => return Err("неизвестная версия GIC"),
@@ -85,56 +87,144 @@ pub fn init(p: &Platform) -> Result<u8, &'static str> {
     let irq = Irq {
         driver,
         version: gic.version,
-        handlers: [(0, |_| {}); MAX_HANDLERS],
-        priorities: [0; MAX_HANDLERS],
-        count: 0,
+        handlers: InitCell::new(),
     };
-    // SAFETY: единственная запись, прерывания ещё запрещены.
-    unsafe { *IRQ.get() = Some(irq) };
-    Ok(gic.version)
+    IRQ.set(irq).map_err(|_| "повторная публикация GIC")?;
+    Ok(Setup {
+        table: [Handler {
+            intid: 0,
+            call: |_| {},
+            priority: 0,
+            edge: false,
+            enabled: false,
+        }; MAX_HANDLERS],
+        len: 0,
+    })
 }
 
-/// Назначить обработчик ядра и разрешить прерывание. SGI и PPI (INTID < 32) —
-/// свои у каждого ЦП-ядра: на остальных их включит `init_cpu`. Звать до запуска
-/// вторичных ЦП-ядер.
-pub fn register(intid: u32, handler: fn(u32), priority: u8) -> Result<(), &'static str> {
-    let irq = irq_mut().ok_or("GIC не настроен")?;
-    let slot = irq
-        .handlers
-        .get_mut(irq.count)
-        .ok_or("таблица обработчиков заполнена")?;
-    *slot = (intid, handler);
-    irq.priorities[irq.count] = priority;
-    irq.count += 1;
-    match &irq.driver {
-        Driver::V2(g) => g.enable(intid, priority),
-        Driver::V3(g) => g.enable(intid, priority),
-    }
-    Ok(())
-}
-
-/// Как `register`, для SPI с типом срабатывания из DT (фронт или уровень).
-pub fn register_spi(
+#[derive(Clone, Copy)]
+struct Handler {
     intid: u32,
-    edge: bool,
-    handler: fn(u32),
+    call: fn(u32),
     priority: u8,
-) -> Result<(), &'static str> {
-    if !(32..SPECIAL).contains(&intid) {
-        return Err("не SPI");
+    edge: bool,
+    enabled: bool,
+}
+
+/// Список обработчиков строится только загрузочным ЦП-ядром. Публикация
+/// потребляет владельца до разрешения линий и до запуска вторичных.
+pub struct Setup {
+    table: [Handler; MAX_HANDLERS],
+    len: usize,
+}
+
+impl Setup {
+    fn entries(&self) -> &[Handler] {
+        &self.table[..self.len]
     }
-    // Линия, уже отданная драйверу, ядру не достаётся (AUD2-01).
-    if USER.lock().iter().flatten().any(|u| u.intid == intid) {
-        return Err("линия привязана драйвером");
+    pub fn checkpoint(&self) -> usize {
+        self.len
     }
-    {
-        let _config = CONFIG.lock();
-        match &irq().ok_or("GIC не настроен")?.driver {
-            Driver::V2(g) => g.set_edge(intid, edge),
-            Driver::V3(g) => g.set_edge(intid, edge),
+    /// Линия, для которой остановка не подтверждена, остаётся
+    /// занятой и замаскированной. В остальных случаях слот возвращается.
+    pub fn rollback(&mut self, mark: usize, hold: bool) {
+        assert!(mark <= self.len);
+        if hold {
+            for h in &mut self.table[mark..self.len] {
+                h.enabled = false;
+            }
+        } else {
+            self.len = mark;
         }
     }
-    register(intid, handler, priority)
+
+    fn add(
+        &mut self,
+        intid: u32,
+        call: fn(u32),
+        priority: u8,
+        edge: bool,
+    ) -> Result<(), &'static str> {
+        if intid >= lines() || self.entries().iter().any(|h| h.intid == intid) {
+            return Err("нет отдельной линии прерывания");
+        }
+        let slot = self
+            .table
+            .get_mut(self.len)
+            .ok_or("таблица обработчиков заполнена")?;
+        *slot = Handler {
+            intid,
+            call,
+            priority,
+            edge,
+            enabled: true,
+        };
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn register(
+        &mut self,
+        intid: u32,
+        handler: fn(u32),
+        priority: u8,
+    ) -> Result<(), &'static str> {
+        if intid >= 32 {
+            return Err("ожидается SGI или PPI");
+        }
+        self.add(intid, handler, priority, false)
+    }
+
+    pub fn register_spi(
+        &mut self,
+        intid: u32,
+        edge: bool,
+        handler: fn(u32),
+        priority: u8,
+    ) -> Result<(), &'static str> {
+        if !(32..SPECIAL).contains(&intid) {
+            return Err("не SPI");
+        }
+        if USER.lock().iter().flatten().any(|u| u.intid == intid) {
+            return Err("линия привязана драйвером");
+        }
+        self.add(intid, handler, priority, edge)
+    }
+
+    pub fn publish(self) -> Result<(), &'static str> {
+        let irq = irq().ok_or("GIC не настроен")?;
+        irq.handlers
+            .set(self)
+            .map_err(|_| "обработчики уже опубликованы")?;
+        let entries = irq
+            .handlers
+            .get()
+            .ok_or("обработчики не опубликованы")?
+            .entries();
+        let mut active = 0;
+        for h in entries.iter().filter(|h| h.enabled) {
+            match &irq.driver {
+                Driver::V2(g) => {
+                    if h.intid >= 32 {
+                        g.set_edge(h.intid, h.edge);
+                    }
+                    g.enable(h.intid, h.priority);
+                }
+                Driver::V3(g) => {
+                    if h.intid >= 32 {
+                        g.set_edge(h.intid, h.edge);
+                    }
+                    g.enable(h.intid, h.priority);
+                }
+            }
+            active += 1;
+        }
+        kprintln!(
+            "@aid:irq-lines active={active} held={}",
+            entries.len() - active
+        );
+        Ok(())
+    }
 }
 
 /// Смена типа линии (MDI-11): `GICD_ICFGR` — 16 линий на регистр, чтение-изменение-запись
@@ -178,12 +268,16 @@ impl From<&UserIrq> for Line {
 
 /// Привязка SPI `i` таблицы драйверов (снимок); на аварийном пути таблица не ждётся.
 pub fn user_line(i: usize, crash: bool) -> Result<Option<Line>, crate::lock::Busy> {
-    USER.peek(crash, |t| t.get(i).copied().flatten().as_ref().map(Line::from))
+    USER.peek(crash, |t| {
+        t.get(i).copied().flatten().as_ref().map(Line::from)
+    })
 }
 
 /// Привязка LPI `i` (снимок).
 pub fn lpi_line(i: usize, crash: bool) -> Result<Option<Line>, crate::lock::Busy> {
-    LPIS.peek(crash, |t| t.get(i).copied().flatten().as_ref().map(Line::from))
+    LPIS.peek(crash, |t| {
+        t.get(i).copied().flatten().as_ref().map(Line::from)
+    })
 }
 
 /// Привязанных линий SPI и LPI драйверов (снимок).
@@ -197,7 +291,7 @@ pub fn user_lines(crash: bool) -> Result<(usize, usize), crate::lock::Busy> {
 /// PPI — 0, их считают ЦП-ядра).
 pub fn kernel_handler(k: usize) -> Option<(u32, u64)> {
     let irq = irq()?;
-    let &(intid, _) = irq.handlers[..irq.count].get(k)?;
+    let intid = irq.handlers.get()?.entries().get(k)?.intid;
     Some((intid, KERNEL_FIRED[k].load(Ordering::Relaxed)))
 }
 
@@ -210,16 +304,20 @@ pub fn kernel_lines(out: &mut [u32]) -> usize {
     let Some(irq) = irq() else {
         return 0;
     };
-    let n = irq.count.min(out.len());
-    for (o, &(intid, _)) in out.iter_mut().zip(&irq.handlers[..n]) {
-        *o = intid;
+    let Some(setup) = irq.handlers.get() else {
+        return 0;
+    };
+    let n = setup.len.min(out.len());
+    for (o, h) in out.iter_mut().zip(setup.entries()) {
+        *o = h.intid;
     }
     n
 }
 
-/// Линия у ядра: её прерывания разбирает обработчик ядра.
 fn kernel_line(irq: &Irq, intid: u32) -> bool {
-    irq.handlers[..irq.count].iter().any(|&(id, _)| id == intid)
+    irq.handlers
+        .get()
+        .is_none_or(|s| s.entries().iter().any(|h| h.intid == intid))
 }
 
 /// Привязать SPI устройства `owner` к цели: срабатывание шлёт ей событие, а деактивирует
@@ -246,8 +344,17 @@ pub fn user_bind(
             Some(Some(u)) if u.owner == owner => u.target = target,
             Some(_) => return Err(Error::Busy),
             None => {
-                let e = t.iter_mut().find(|e| e.is_none()).ok_or(Error::NoResources)?;
-                *e = Some(UserIrq { intid, target, owner, fired: 0, last_cpu: 0 });
+                let e = t
+                    .iter_mut()
+                    .find(|e| e.is_none())
+                    .ok_or(Error::NoResources)?;
+                *e = Some(UserIrq {
+                    intid,
+                    target,
+                    owner,
+                    fired: 0,
+                    last_cpu: 0,
+                });
             }
         }
     }
@@ -349,7 +456,11 @@ fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
 
 /// У каждого LPI своё место. Привязка владеет ссылкой на цель до
 /// замены или снятия. Прежняя ссылка возвращается для освобождения.
-pub fn lpi_bind(lpi: u32, target: crate::port::Target, owner: u32) -> Result<Option<crate::port::Target>, Error> {
+pub fn lpi_bind(
+    lpi: u32,
+    target: crate::port::Target,
+    owner: u32,
+) -> Result<Option<crate::port::Target>, Error> {
     let i = lpi.checked_sub(LPI_BASE).ok_or(Error::OutOfRange)? as usize;
     let mut t = LPIS.lock();
     let entry = t.get_mut(i).ok_or(Error::OutOfRange)?;
@@ -361,7 +472,13 @@ pub fn lpi_bind(lpi: u32, target: crate::port::Target, owner: u32) -> Result<Opt
         u.last_cpu = 0;
         return Ok(Some(old));
     }
-    *entry = Some(UserIrq { intid: lpi, target, owner, fired: 0, last_cpu: 0 });
+    *entry = Some(UserIrq {
+        intid: lpi,
+        target,
+        owner,
+        fired: 0,
+        last_cpu: 0,
+    });
     Ok(None)
 }
 
@@ -443,15 +560,17 @@ pub fn handle() {
             return;
         }
     }
-    match irq.handlers[..irq.count]
-        .iter()
-        .position(|(id, _)| *id == intid)
-    {
-        Some(k) => {
+    match irq.handlers.get().and_then(|s| {
+        s.entries()
+            .iter()
+            .enumerate()
+            .find(|(_, h)| h.intid == intid && h.enabled)
+    }) {
+        Some((k, h)) => {
             if intid >= 32 {
                 KERNEL_FIRED[k].fetch_add(1, Ordering::Relaxed);
             }
-            (irq.handlers[k].1)(intid)
+            (h.call)(intid)
         }
         None => kprintln!("Предупреждение: прерывание {intid} без обработчика"),
     }
@@ -470,8 +589,18 @@ pub fn init_cpu() -> Result<(), &'static str> {
         Driver::V2(g) => g.init_cpu(),
         Driver::V3(g) => g.init_cpu()?,
     }
-    for (&(intid, _), &priority) in irq.handlers[..irq.count].iter().zip(&irq.priorities) {
-        if intid < 32 {
+    let setup = irq
+        .handlers
+        .get()
+        .ok_or("ядро запущено до публикации линий GIC")?;
+    for &Handler {
+        intid,
+        priority,
+        enabled,
+        ..
+    } in setup.entries()
+    {
+        if intid < 32 && enabled {
             match &irq.driver {
                 Driver::V2(g) => g.enable(intid, priority),
                 Driver::V3(g) => g.enable(intid, priority),

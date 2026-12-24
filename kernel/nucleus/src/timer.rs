@@ -94,7 +94,7 @@ static INTID: AtomicU64 = AtomicU64::new(0);
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-pub fn init(p: &Platform, vhe: bool) -> Result<u32, &'static str> {
+pub fn init(p: &Platform, vhe: bool, handlers: &mut irq::Setup) -> Result<u32, &'static str> {
     let intid = if vhe {
         p.timer_irqs.hyp_phys
     } else {
@@ -106,7 +106,7 @@ pub fn init(p: &Platform, vhe: bool) -> Result<u32, &'static str> {
     // Повторный вызов часы не меняет.
     let _ = CLOCK.set(Clock::new(arch::counter_freq()));
     disarm();
-    irq::register(intid, on_irq, PRIORITY)?;
+    handlers.register(intid, on_irq, PRIORITY)?;
     INTID.store(u64::from(intid), Ordering::Relaxed);
     Ok(intid)
 }

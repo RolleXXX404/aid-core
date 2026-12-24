@@ -139,9 +139,9 @@ impl Message {
     }
 }
 
-pub fn init() -> Result<(), &'static str> {
-    irq::register(DOORBELL_SGI, on_doorbell, PRIORITY)?;
-    irq::register(STOP_SGI, on_stop, STOP_PRIORITY)
+pub fn init(handlers: &mut irq::Setup) -> Result<(), &'static str> {
+    handlers.register(DOORBELL_SGI, on_doorbell, PRIORITY)?;
+    handlers.register(STOP_SGI, on_stop, STOP_PRIORITY)
 }
 
 /// Положить сообщение в ящик ЦП-ядра `to` и позвонить, если звонок ещё не висит.

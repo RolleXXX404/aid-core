@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::mmio::Mmio;
+use crate::mmio::Window;
 use crate::smp::MAX_CORES;
 use crate::{arch, percore};
 
@@ -31,15 +31,15 @@ const GICC_CTLR_ON: u32 = 1 | (1 << 9);
 pub const DEFAULT_PRIORITY: u8 = 0xa0;
 
 pub struct GicV2 {
-    dist: Mmio,
-    cpu: Mmio,
+    dist: Window,
+    cpu: Window,
     /// Маска интерфейса ЦП каждого ЦП-ядра (для GICD_SGIR).
     targets: [AtomicU8; MAX_CORES],
     pub lines: u32,
 }
 
 impl GicV2 {
-    pub fn new(dist: Mmio, cpu: Mmio) -> Result<GicV2, &'static str> {
+    pub fn new(dist: Window, cpu: Window) -> Result<GicV2, &'static str> {
         let lines = (32 * ((dist.read32(GICD_TYPER) & 0x1f) + 1)).min(1020);
         dist.write32(GICD_CTLR, 0);
         // ITARGETSR0 банкован: читается маска текущего интерфейса ЦП.

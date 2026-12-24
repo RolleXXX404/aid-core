@@ -36,7 +36,7 @@ pub(super) fn check_access(e: &Entry, offset: u64, width: u64) -> Result<(), Err
     Ok(())
 }
 
-fn entry(e: &Entry, table: Msix, event: u16) -> Result<(crate::mmio::Mmio, usize), Error> {
+fn entry(e: &Entry, table: Msix, event: u16) -> Result<(crate::mmio::Window, usize), Error> {
     let (bar, offset) = table.entry(event).ok_or(Error::OutOfRange)?;
     // При PCI_ATTACH проверен весь диапазон по размеру этого же BAR.
     window(e, ((bar as u64) << REGION_SHIFT) | offset, 4)

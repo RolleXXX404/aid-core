@@ -1052,6 +1052,8 @@ pub const CASES: &[Case] = &[
         append: "aid.smmu_test=init-abort",
         expect: &[
             ("smmu-init", "held", "0"),
+            ("irq-lines", "held", "0"),
+            ("irq-lines", "active", "3"),
             ("smmu-init", "frames", "0"),
             ("smmu-init", "exact", "1"),
             (
@@ -1078,6 +1080,8 @@ pub const CASES: &[Case] = &[
         append: "aid.smmu_test=init-hold",
         expect: &[
             ("smmu-init", "held", "1"),
+            ("irq-lines", "held", "2"),
+            ("irq-lines", "active", "3"),
             ("smmu-init", "exact", "1"),
             G16K,
             (

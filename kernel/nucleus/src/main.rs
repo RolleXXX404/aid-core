@@ -419,10 +419,11 @@ fn kmain_va() -> ! {
     // Журнал ядра для EL0 (ADR 060): строки до него (адреса KASLR в `@aid:mm`) в кольцо не идут.
     klog::init(bootargs::klog_bytes());
     let vhe = state.mode == BootMode::Vhe;
-    if let Err(e) = irq::init(&state.platform).and_then(|_| timer::init(&state.platform, vhe)) {
+    let mut handlers = irq::init(&state.platform).unwrap_or_else(|e| panic!("GIC: {e}"));
+    if let Err(e) = timer::init(&state.platform, vhe, &mut handlers) {
         panic!("прерывания: {e}");
     }
-    if let Err(e) = ipi::init() {
+    if let Err(e) = ipi::init(&mut handlers) {
         panic!("почтовые ящики: {e}");
     }
     // ITS — до устройств: MSI функций PCI идут через него (ADR 034).
@@ -448,7 +449,7 @@ fn kmain_va() -> ! {
         Err(e) => kprintln!("ITS: не запущен — {e}; MSI нет"),
     }
     // SMMU — до устройств: StreamID функций PCI — только у запущенной SMMU.
-    match smmu::init(&io) {
+    match smmu::init(&io, &mut handlers) {
         Ok(Some(i)) => {
             kprintln!(
                 "SMMUv3 {:#x}: StreamID до 2^{}, таблица потоков {}, гранула доменов {}, OAS {} бит{}; DMA без домена блокируется",
@@ -479,6 +480,9 @@ fn kmain_va() -> ! {
         Ok(None) => {}
         Err(e) => kprintln!("SMMUv3: не запущена — {e}; DMA через неё запрещён"),
     }
+    handlers
+        .publish()
+        .unwrap_or_else(|e| panic!("обработчики IRQ: {e}"));
     let devices = dev::init(&state.platform, &io);
     kprintln!("Устройства для драйверов EL0: {devices} (virtio-mmio и мосты PCIe)");
     kprintln!("@aid:devices count={devices}");
