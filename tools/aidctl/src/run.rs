@@ -338,8 +338,12 @@ pub const SERVICE_STD: Service = Service {
     steps: &[
         Step::shell("run stdcheck interactive +std\n"),
         Step { after: qemu::Trigger::Line("std reader ready"), send: qemu::Send::Text("aid\n") },
-        Step { after: qemu::Trigger::Line("std received AID"), send: qemu::Send::Text("run stdcheck send +std | run stdcheck receive +std\n") },
-        Step { after: qemu::Trigger::Line("std pipe 100000"), send: qemu::Send::Text("poweroff\n") },
+        // После ответа клиент ещё владеет вводом до POPPED. Только
+        // приглашение подтверждает возврат терминала оболочке.
+        Step { after: qemu::Trigger::Line("std received AID"), send: qemu::Send::Text("") },
+        Step { after: qemu::Trigger::Typed("aid> "), send: qemu::Send::Text("run stdcheck send +std | run stdcheck receive +std\n") },
+        Step { after: qemu::Trigger::Line("std pipe 100000"), send: qemu::Send::Text("") },
+        Step { after: qemu::Trigger::Typed("aid> "), send: qemu::Send::Text("poweroff\n") },
     ],
     markers: &["std received AID", "std pipe 100000", "std stderr ready", "система: poweroff"],
     absent: &[LOST_OUTPUT, "stdcheck: код", "run: неизвестная capability"],
