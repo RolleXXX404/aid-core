@@ -425,6 +425,7 @@ pub fn features() -> u64 {
         | features::THREAD_UCB
         | features::IPC_EXTENDED
         | features::IRQ_VECTOR_ROUTE
+        | features::PAGER_EVICT
 }
 
 /// Отказов `DEBUG_WRITE` по бюджету журнала (ADR 059).
@@ -1086,6 +1087,18 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         }
         sys::MEMOBJ_REQUEST => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
             .and_then(|c| crate::vm::pager::request(c.obj.id)),
+        sys::MEMOBJ_EVICT => {
+            let mo = lookup(
+                pid,
+                a[0],
+                ObjKind::MemObj,
+                Rights::MANAGE.union(Rights::WRITE),
+            )?;
+            if a[3..].iter().any(|&v| v != 0) {
+                return Err(Error::InvalidArgs);
+            }
+            crate::vm::pager::evict(mo.obj.id, a[1], a[2])
+        }
         sys::MEMOBJ_SUPPLY => {
             let dst = lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE.union(Rights::WRITE))?;
             let src = lookup(pid, a[2], ObjKind::MemObj, PIN_RIGHTS)?;

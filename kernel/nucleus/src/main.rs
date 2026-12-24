@@ -393,11 +393,16 @@ fn kmain_va() -> ! {
     // и данные загрузочного ЦП-ядра.
     console::enable_lock();
     percore::set_current(smp::boot_index(), arch::boot_stack());
-    percore::paint_own_stack();
     arch::set_vbar(arch::vectors(mode == BootMode::Vhe, smp::boot_index()));
+    percore::check_stack_end();
+    percore::measure_stack(0);
     mm::finish_switch();
     arch::enable_serror();
     let (io, early_watchdog) = publish_platform(mode, dtb, handoff);
+    if let Some(core) = percore::current() {
+        let used = core.stack_peak.load(core::sync::atomic::Ordering::Relaxed);
+        kprintln!("@aid:stack-bsp used={used} size={}", arch::BOOT_STACK_SIZE);
+    }
     summary::stage("mmu");
     let state = boot_state();
     summary::print_mm();

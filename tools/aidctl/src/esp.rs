@@ -3,8 +3,9 @@
 use crate::{json::Json, report::Report};
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 mod disk;
+pub(crate) use disk::collect_reports;
 
 pub(super) const FILES: [&str; 5] = [
     "EFI/BOOT/BOOTAA64.EFI",
@@ -17,6 +18,23 @@ const DIRS: [&str; 4] = ["", "EFI", "EFI/BOOT", "AID"];
 
 fn invalid(why: impl Into<String>) -> io::Error {
     io::Error::other(why.into())
+}
+
+/// Для проверок со сбросом важна длина файла именно в FAT32.
+/// Виртуальный каталог vvfat может сохранить на хосте хвост
+/// предыдущего LOG.TXT после удаления и создания меньшего файла.
+pub(crate) fn log_disk(esp: &Path) -> PathBuf {
+    esp.join("media.img")
+}
+
+pub(crate) fn prepare_log_disk(esp: &Path, root: &Path) -> io::Result<()> {
+    let license = fs::read(root.join("kernel/fbcon/FONT-LICENSE.txt"))?;
+    let mut font = fs::File::create_new(esp.join(FILES[4]))?;
+    std::io::Write::write_all(&mut font, &license)?;
+    drop(font);
+    layout(esp, true)?;
+    disk::build(esp, &log_disk(esp))?;
+    Ok(())
 }
 
 /// Рабочий каталог не должен быть старой флешкой с результатами.
@@ -265,6 +283,27 @@ mod tests {
             assert_eq!(fs::read(a.join(FILES[3])).unwrap(), b"abc");
         });
     }
+    #[test]
+    fn reports_follow_guest_file_lengths_and_leave_other_files_alone() {
+        trial("reboot", |root| {
+            let esp = root.join("esp");
+            sample(&esp, "aid.log=esp").unwrap();
+            let image = log_disk(&esp);
+            disk::build(&esp, &image).unwrap();
+            disk::write_test_reports(&image);
+            collect_reports(&esp).unwrap();
+            let log = esp.join("AID/LOG.TXT");
+            assert_eq!(fs::read(&log).unwrap(), b"second");
+            assert!(!esp.join("AID/EXTRA.TXT").exists());
+            fs::write(&log, b"saved").unwrap();
+            assert!(collect_reports(&esp).is_err());
+            assert_eq!(fs::read(&log).unwrap(), b"saved");
+            fs::remove_file(log).unwrap();
+            fs::OpenOptions::new().write(true).open(image).unwrap().set_len(512).unwrap();
+            assert!(collect_reports(&esp).is_err());
+        });
+    }
+
     #[test]
     fn raw_image_never_overwrites_an_existing_file() {
         trial("image", |root| {

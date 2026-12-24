@@ -139,7 +139,18 @@ aid_primary_entry:
 6:  wfe                                 // чужой тип релокации: aidctl ловит это при сборке
     b       6b
 7:
+    // Весь стек BSP пока свободен. После входа в Rust даже под
+    // локальной переменной могут находиться живые данные кадра.
+    // Защитная половина кончается перед aid_boot_stack.
     aid_adr x1, __boot_stack_top
+    aid_adr x2, aid_boot_stack
+    aid_mov64 x3, {STACK_END}
+    aid_mov64 x4, {STACK_PAINT}
+    stp     x3, x4, [x2], #16
+.Lboot_paint:
+    stp     x4, x4, [x2], #16
+    cmp     x2, x1
+    b.lo    .Lboot_paint
     mov     sp, x1
     mov     x29, xzr                    // конец цепочки кадров для бэктрейса
     mov     x30, xzr

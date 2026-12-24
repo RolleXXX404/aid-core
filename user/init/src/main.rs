@@ -10394,7 +10394,7 @@ fn block_service_test(
     // После прямых проверок единственный канал переходит к сервису, который
     // откроет два раздела. Драйвер завершится после закрытия этого канала.
     syscall(sys::PORT_BIND, [0, c, 0, 0]);
-    block::test(t, (log, clock, pkg), c, [window, second], online);
+    block::test(t, (log, clock, pkg, proc_h), c, [window, second], online);
     let code = process_code(clock, drv.process, drv.thread);
     t.check("драйвер завершился за клиентом", code == Some(0));
     free_queues(drv.memory, reset_exit(code));
@@ -10525,6 +10525,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             && feats & features::THREAD_UCB != 0
             && feats & features::IPC_EXTENDED != 0
             && feats & features::IRQ_VECTOR_ROUTE != 0
+            && feats & features::PAGER_EVICT != 0
             && feats & features::IPC_CAPS != 0
             && feats & features::PORTS != 0
             && feats & features::SYSTEM != 0

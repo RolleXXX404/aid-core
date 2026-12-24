@@ -570,6 +570,13 @@ fn unmap_everywhere(id: u32, off: u64, len: u64, pause: bool) {
         let Ok(lock) = regions(pid) else {
             continue;
         };
+        // Кадры диапазона уже убраны из выдачи. Если под блокировкой
+        // региона их нет у процесса, последующие отображения прежних
+        // кадров не получат. При повторной записи Paged после очистки
+        // отметок будет поставлен новый запрос записи.
+        if !lock.lock().iter().any(|r| r.used && r.obj == id) {
+            continue;
+        }
         let mut hit = false;
         for k in 0..MAX_REGIONS {
             // Порциями по `STEP_BUDGET` шагов (AUD-03): между ними регион могли снять (или

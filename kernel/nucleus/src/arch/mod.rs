@@ -24,6 +24,10 @@ pub const SCTLR_EL1_INIT: u32 = 0x30d0_1800;
 pub const SCTLR_EL2_INIT: u32 = 0x30c5_1830;
 /// Размер стека ЦП-ядра (и загрузочного): он же — размер защитной половины под ним.
 pub const BOOT_STACK_SIZE: usize = aid_mm::layout::STACK_SIZE as usize;
+const _: () = assert!(BOOT_STACK_SIZE >= 32 && BOOT_STACK_SIZE.is_multiple_of(16));
+/// Маркеры общие у входа до Rust и подготовки стека вторичного ЦП.
+pub const STACK_PAINT: u64 = 0x57ac_57ac_57ac_57ac;
+pub const STACK_END: u64 = 0x57ac_e2d0_57ac_e2d0;
 /// Запасной стек ЦП-ядра: на нём вход исключения сообщает о переполнении стека.
 pub const OVERFLOW_STACK_SIZE: usize = 16 << 10;
 
@@ -40,6 +44,8 @@ global_asm!(
     SCTLR_EL2_INIT = const SCTLR_EL2_INIT,
     R_AARCH64_RELATIVE = const 1027,
     BOOT_STACK_SIZE = const BOOT_STACK_SIZE,
+    STACK_PAINT = const STACK_PAINT,
+    STACK_END = const STACK_END,
     BOOT_STACK_ALIGN = const 2 * BOOT_STACK_SIZE,
     OVERFLOW_STACK_SIZE = const OVERFLOW_STACK_SIZE,
     IR_MIDR = const offset_of!(IdRegs, midr),
@@ -363,6 +369,44 @@ pub fn boot_stack() -> (usize, usize) {
         (&raw const aid_boot_stack) as usize,
         (&raw const __boot_stack_top) as usize,
     )
+}
+
+/// Глубина от вершины стека до первого изменённого слова. Сам SP
+/// ограничивает чтение, включая случай встраивания в большой кадр.
+///
+/// # Safety
+/// [lo, hi) — выровненный на 16 стек текущего ЦП, целиком доступный
+/// для чтения. IRQ закрыты. Содержимое стека остаётся внутри asm.
+pub unsafe fn stack_used(lo: usize, hi: usize) -> usize {
+    let at: usize;
+    // SAFETY: границы и исключительность — в контракте. Идём от lo
+    // восьмибайтовыми словами строго ниже min(hi, SP). При стёртой
+    // метке или выходе SP ниже lo результат равен полному размеру.
+    unsafe {
+        asm!(
+            "mov {limit}, sp",
+            "cmp {limit}, {hi}",
+            "csel {limit}, {limit}, {hi}, lo",
+            "mov {at}, {lo}",
+            "cmp {at}, {limit}",
+            "b.hs 3f",
+            "ldr {word}, [{at}]",
+            "cmp {word}, {end}",
+            "b.ne 3f",
+            "2: add {at}, {at}, #8",
+            "cmp {at}, {limit}",
+            "b.hs 3f",
+            "ldr {word}, [{at}]",
+            "cmp {word}, {paint}",
+            "b.eq 2b",
+            "3:",
+            lo = in(reg) lo, hi = in(reg) hi,
+            end = in(reg) STACK_END, paint = in(reg) STACK_PAINT,
+            at = out(reg) at, word = out(reg) _, limit = out(reg) _,
+            options(nostack, readonly)
+        )
+    }
+    hi - at
 }
 
 /// Защитная половина под загрузочным стеком — таблицы ядра её не отображают.

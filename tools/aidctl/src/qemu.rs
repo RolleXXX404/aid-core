@@ -328,7 +328,8 @@ pub fn needs_mux(steps: &[Step]) -> bool {
     steps.iter().any(|s| s.send == Send::Break)
 }
 
-/// Загрузка через UEFI: прошивка EDK2 и каталог, который QEMU отдаёт ей как диск FAT.
+/// Загрузка через UEFI. При проверке журнала в каталоге ESP лежит
+/// также образ диска с настоящей FAT32 для записи при перезагрузке.
 #[derive(Clone, Debug)]
 pub struct Uefi {
     pub firmware: PathBuf,
@@ -527,7 +528,12 @@ impl Machine {
             // диск на дополнительный корень, где допустимы только мосты.
             let pxb = self.four_pci_roots || self.pci_port == Some(PciPort::HighBus);
             let drive = if pxb { "if=none,id=esp" } else { "if=virtio" };
-            args.push(format!("{drive},format=raw,file=fat:rw:{}", uefi.esp.display()));
+            let media = if self.reboot {
+                crate::esp::log_disk(&uefi.esp).display().to_string()
+            } else {
+                format!("fat:rw:{}", uefi.esp.display())
+            };
+            args.push(format!("{drive},format=raw,file={}", media.replace(',', ",,")));
             if pxb {
                 args.extend(["-device", "virtio-blk-pci,bus=pcie.0,drive=esp,addr=7.0"].map(String::from));
             }
@@ -1213,6 +1219,24 @@ mod tests {
         assert_eq!(p.get("line"), Some("7"));
         assert_eq!(Event::parse("@aid:done").unwrap().fields.len(), 0);
         assert!(Event::parse("обычная строка").is_none());
+    }
+
+    #[test]
+    fn reboot_uses_a_raw_esp_and_keeps_paths_in_one_drive_option() {
+        let mut machine = Machine {
+            uefi: Some(Uefi {
+                firmware: "efi.fd".into(),
+                esp: "путь, с пробелами".into(),
+            }),
+            ..Machine::default()
+        };
+        let disk = |m: &Machine| {
+            let args = m.args(Path::new("aid.img"));
+            args.windows(2).find(|p| p[0] == "-drive").unwrap()[1].clone()
+        };
+        assert_eq!(disk(&machine), "if=virtio,format=raw,file=fat:rw:путь,, с пробелами");
+        machine.reboot = true;
+        assert_eq!(disk(&machine), "if=virtio,format=raw,file=путь,, с пробелами/media.img");
     }
 
     #[test]

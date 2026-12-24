@@ -93,6 +93,8 @@ impl Root<'_> {
                 // Ещё один fs и два его открытых объекта. В бюджете
                 // трёх терминалов есть место для канала управления.
                 quota[aid_abi::pool::CHANNEL] += 2;
+                quota[aid_abi::pool::PORT] += 1;
+                quota[aid_abi::pool::MEMOBJ] += 1;
                 limit += DAEMON_LIMIT;
             }
             let (r, tree) = spawn_tree(

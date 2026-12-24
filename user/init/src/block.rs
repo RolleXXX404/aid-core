@@ -263,7 +263,7 @@ pub(super) fn test_sectors() -> u64 {
 /// Поглощает клиентский канал запущенного vblk даже при отказе запуска сервиса.
 pub(super) fn test(
     t: &mut Checks,
-    (log, clock, pkg): (u64, u64, u64),
+    (log, clock, pkg, owner): (u64, u64, u64, u64),
     driver: u64,
     windows: [u64; 2],
     online: u64,
@@ -335,7 +335,7 @@ pub(super) fn test(
                 }
             };
             let ok = session.is_some_and(|c| {
-                super::files::media(log, clock, pkg, c.end, extended, read_only, online)
+                super::files::media((log, clock, pkg, owner), c.end, extended, read_only, online)
             });
             t.check(
                 if read_only {

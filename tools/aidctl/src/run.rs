@@ -1115,6 +1115,12 @@ pub fn setup_uefi(
         r.error("AID-RUN-0004", format!("ESP {}: {e}", esp.display()));
         return false;
     }
+    if machine.reboot
+        && let Err(e) = crate::esp::prepare_log_disk(esp, root)
+    {
+        r.error("AID-RUN-0004", format!("диск ESP {}: {e}", esp.display()));
+        return false;
+    }
     machine.uefi = Some(qemu::Uefi {
         firmware,
         esp: esp.to_path_buf(),
@@ -1277,11 +1283,29 @@ fn find_ci(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
         })
 }
 
-/// Журнал ядра, который `aid-boot` сохранил на ESP после тёплой перезагрузки
-/// (`aid.log=esp`): итог ядра «done», контрольная сумма сошлась, копия DT платы записана;
-/// `PENDING.TXT` удалён — или его метка уже в первой строке `LOG.TXT` (vvfat QEMU удаления
-/// гостя на хост не переносит) (`AID-TST-0009`).
+/// Весь файл строго по длине из заголовка загрузчика. Перед телом
+/// идут две строки и пустая строка. Даже при совпадении контрольной
+/// суммы в ОЗУ после записи на диск мог остаться чужой хвост.
+fn esp_log_body(log: &str) -> Option<&str> {
+    let (meta, data) = log.split_once("\n\n")?;
+    let (head, retention) = meta.split_once('\n')?;
+    if !head.starts_with("aid-boot: id=0x")
+        || retention.contains('\n')
+        || !retention.starts_with("aid-boot: RAM retention ")
+    {
+        return None;
+    }
+    let len = head.split_once(", bytes=")?.1.split_once(',')?.0;
+    (!data.is_empty() && len == data.len().to_string()).then_some(data)
+}
+
+/// Журнал на FAT32 после сброса. Загрузчик сохранил ровно один
+/// запуск, оставил STOP.TXT и удалил PENDING.TXT (ADR 120).
 pub fn check_esp_log(esp: &Path, expected: Expected, r: &mut Report) {
+    if let Err(e) = crate::esp::collect_reports(esp) {
+        r.error("AID-TST-0009", format!("чтение отчётов с FAT32: {e}"));
+        return;
+    }
     // Чем кончился прогон, тем и помечен журнал: паника — `state=panic` и `@aid:done status=panic`.
     let (state, status) = match expected {
         Expected::Panic | Expected::Exception => ("panic", "panic"),
@@ -1289,22 +1313,35 @@ pub fn check_esp_log(esp: &Path, expected: Expected, r: &mut Report) {
         _ => ("done", "ok"),
     };
     let aid = esp.join("AID");
-    let read = |name: &str| {
-        find_ci(&aid, name)
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-    };
-    let log = read("LOG.TXT").unwrap_or_default();
+    let log = find_ci(&aid, "LOG.TXT")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
     let head = log.lines().next().unwrap_or("");
     let mut problems = Vec::new();
     if log.is_empty() {
-        problems.push("нет AID/LOG.TXT".to_string());
+        problems.push("нет непустого AID/LOG.TXT в UTF-8".to_string());
     } else {
         if !head.contains(&format!("state={state}")) || !head.contains("checksum=ok") {
             problems.push(format!("заголовок: {head}"));
         }
         // Итог — только событием ядра: строку `@aid:done …` в тексте программы (S3) не считать.
-        let done = log
+        let body = esp_log_body(&log).unwrap_or_else(|| {
+            problems.push("длина или структура LOG.TXT расходится с заголовком".into());
+            ""
+        });
+        if expected == Expected::Service(&SERVICE_REBOOT) {
+            let mut power = body
+                .lines()
+                .filter_map(Event::parse)
+                .filter(|e| e.name == "power");
+            if !head.starts_with("aid-boot: id=0x2 ")
+                || !power.next().is_some_and(|e| e.get("op") == Some("off"))
+                || power.next().is_some()
+            {
+                problems.push("на ESP нужен журнал второго запуска с единственным poweroff".into());
+            }
+        }
+        let done = body
             .lines()
             .filter_map(Event::parse)
             .filter(|e| e.name == "done")
@@ -1322,11 +1359,8 @@ pub fn check_esp_log(esp: &Path, expected: Expected, r: &mut Report) {
             problems.push(format!("строка сохранности ОЗУ: «{retention}»"));
         }
     }
-    if let Some(pending) = read("PENDING.TXT") {
-        let id = pending.split_whitespace().nth(2).unwrap_or("?");
-        if !head.contains(&format!("id={id} ")) {
-            problems.push(format!("AID/PENDING.TXT (метка {id}) остался без сохранённого журнала"));
-        }
+    if find_ci(&aid, "PENDING.TXT").is_some() || find_ci(&aid, "STOP.TXT").is_none() {
+        problems.push("загрузчик должен удалить PENDING.TXT и создать STOP.TXT".into());
     }
     if find_ci(&aid, "BOARD.DTB").is_none() {
         problems.push("нет AID/BOARD.DTB".to_string());
@@ -1390,7 +1424,7 @@ pub fn ramtest_problems(text: &str) -> Vec<String> {
 }
 
 /// Файлы отчёта проверки ОЗУ: пояснение, по файлу на этап, конец цепочки.
-const RAMTEST_FILES: [&str; 6] = [
+pub(crate) const RAMTEST_FILES: [&str; 6] = [
     "RAMTEST.TXT",
     "RT-WARM.TXT",
     "RT-RST2.TXT",
@@ -2760,6 +2794,37 @@ mod tests {
         );
         assert!(buffer_intact("x: id=0x1 buffer 0x1000: n/a (nothing left to check); probe 0x2: 5% intact"));
         assert!(!buffer_intact("x: id=0x1 buffer 0x1000: 37% intact (zero words 63%); probe 0x2: 100% intact"));
+    }
+
+    #[test]
+    fn esp_log_is_exact_even_after_a_shorter_second_boot() {
+        let body = "\nЯдро\n\n@aid:power op=off pid=5\n@aid:done status=ok\n";
+        let size = format!("bytes={}", body.len());
+        let good = format!(
+            "aid-boot: id=0x2 kernel log of the previous boot: state=done, {size}, checksum=ok, region 0x200000\naid-boot: RAM retention after the reset\n\n{body}"
+        );
+        assert_eq!(esp_log_body(&good), Some(body));
+        for bad in [
+            format!("{good}tail"),
+            format!("{good}@aid:power op=reboot pid=5\n@aid:done status=ok\n"),
+            good.trim_end().to_owned(),
+            good.replace(&size, "bytes=18446744073709551616"),
+            good.replace(&size, "bytes=-1"),
+            good.replace(&size, &format!("bytes=0{}", body.len())),
+            good.replace(&size, "length=1"),
+            good.replace("RAM retention", "other"),
+            good.replacen("\n\n", "\nextra\n\n", 1),
+        ] {
+            assert!(esp_log_body(&bad).is_none());
+        }
+        aid_mutfuzz::run("esp-log", &[good.into_bytes()], 1500, aid_mutfuzz::as_is, |b| {
+            if let Ok(s) = std::str::from_utf8(b)
+                && let Some(data) = esp_log_body(s)
+            {
+                assert!(s.ends_with(data));
+                assert!(s.lines().next().unwrap().contains(&format!(", bytes={},", data.len())));
+            }
+        });
     }
 
     #[test]

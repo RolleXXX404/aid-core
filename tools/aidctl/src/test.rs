@@ -357,7 +357,13 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         if let Err(why) = check_smp(&outcome.events) {
             failures.push(why.into());
         }
+        if let Err(why) = check_boot_stack(&outcome.events) {
+            sub.error("AID-RUN-0006", why);
+        }
         if let Err(why) = check_vm_steps(case.name, &outcome.events) {
+            failures.push(why.into());
+        }
+        if let Err(why) = check_file_views(case.name, &outcome.events) {
             failures.push(why.into());
         }
         for f in sub
@@ -614,6 +620,46 @@ fn check_services(name: &str, events: &[qemu::Event]) -> Result<(), &'static str
     Ok(())
 }
 
+/// Ранний замер должен предшествовать запуску вторичных ЦП.
+/// Сводка при выходе init учитывает и его (ADR 119).
+fn check_boot_stack(events: &[qemu::Event]) -> Result<(), &'static str> {
+    let mut early = None;
+    let mut measured = false;
+    for event in events {
+        let num = |key| event.get(key).and_then(|v| v.parse::<u64>().ok());
+        match event.name.as_str() {
+            "stack-bsp" => {
+                let used = num("used").ok_or("нет глубины загрузочного стека")?;
+                let size = num("size").ok_or("нет размера загрузочного стека")?;
+                if early.is_some() || used == 0 || used >= size {
+                    return Err("некорректный или повторный замер стека BSP");
+                }
+                early = Some((used, size));
+            }
+            "smp-plan" if early.is_none() => return Err("подготовка SMP без замера стека BSP"),
+            "stack" => {
+                let (used, size) = early.ok_or("нет раннего замера стека BSP")?;
+                if measured
+                    || num("size") != Some(size)
+                    || num("peak").is_none_or(|p| p < used || p >= size)
+                {
+                    return Err("пик стека расходится с ранним замером BSP");
+                }
+                measured = true;
+            }
+            "init" if event.get("exit").is_some() && !measured => {
+                return Err("нет сводки стеков при выходе init");
+            }
+            "done" => {
+                early = None;
+                measured = false;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Независимая сверка журналов обеих фаз S9, включая повторную
 /// загрузку. Отказ до CPU_ON не может увеличить число удержанных стеков.
 fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
@@ -669,6 +715,53 @@ fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
     }
     if rolled != 0 || plan.is_some() {
         return Err("SMP: нет итога запуска");
+    }
+    Ok(())
+}
+
+fn check_file_views(name: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
+    if !events
+        .iter()
+        .any(|e| e.name == "init" && e.get("exit").is_some())
+    {
+        return Ok(());
+    }
+    let mut evict = events.iter().filter(|e| e.name == "@pager-evict");
+    let event = evict
+        .next()
+        .ok_or("нет результата вытеснения чистых страниц")?;
+    if evict.next().is_some()
+        || event.get("readers") != Some("2")
+        || ["ring", "dirty_busy", "retry"]
+            .iter()
+            .any(|k| event.get(k) != Some("1"))
+    {
+        return Err("нет подтверждения повторного чтения или сохранности грязной страницы");
+    }
+    let disk = match name {
+        "fat32-write" => Some("fat32"),
+        "exfat-write" => Some("exfat"),
+        _ => None,
+    };
+    let mut seen = [false; 2];
+    for event in events.iter().filter(|e| e.name == "@file-view") {
+        let index = match event.get("volume") {
+            Some("ram") => 0,
+            Some(v) if Some(v) == disk => 1,
+            _ => return Err("неожиданный том проверки файловых отображений"),
+        };
+        if seen[index]
+            || event.get("readers") != Some("2")
+            || ["write", "window", "resize", "append", "rename"]
+                .iter()
+                .any(|k| event.get(k) != Some("1"))
+        {
+            return Err("неполный или повторный отчёт файловых отображений");
+        }
+        seen[index] = true;
+    }
+    if seen != [true, disk.is_some()] {
+        return Err("не проверены все изменяемые тома");
     }
     Ok(())
 }
@@ -864,6 +957,39 @@ mod tests {
     }
 
     #[test]
+    fn file_views_require_each_volume_and_the_real_pager() {
+        let init = qemu::Event::parse("@aid:init exit=0").unwrap();
+        let user = |s: &str| {
+            qemu::Event::parse_all(&format!("@aid:user name=init text=\"{s}\""))
+                .pop()
+                .unwrap()
+        };
+        let evict = user("@pager-evict readers=2 ring=1 dirty_busy=1 retry=1");
+        let ram = "@file-view volume=ram readers=2 write=1 window=1 resize=1 append=1 rename=1";
+        let disk = user(&ram.replace("ram", "fat32"));
+        let event = [init.clone(), evict.clone(), user(ram), disk.clone()];
+        assert!(check_file_views("fat32-write", &event).is_ok());
+        assert!(check_file_views("exfat-write", &event).is_err());
+        assert!(check_file_views("fat32-write", &event[..3]).is_err());
+        assert!(check_file_views("qemu", &event[..3]).is_ok());
+        assert!(check_file_views("qemu", &[init.clone(), user(ram)]).is_err());
+        assert!(
+            check_file_views(
+                "fat32-write",
+                &[init.clone(), evict.clone(), disk.clone(), disk]
+            )
+            .is_err()
+        );
+        assert!(
+            check_file_views(
+                "qemu",
+                &[init, evict, user(&ram.replace("resize=1", "resize=0"))]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn vm_reclaim_accounts_for_every_process_and_timer() {
         let line = "@aid:vm-reap started=2 completed=2 steps=18 windows=16 peak_ns=15201 over_10us=1 returns=8 armed=6 fired=5 cancelled=1";
         let check = |s: &str| check_reclaim(true, &[qemu::Event::parse(s).unwrap()]);
@@ -922,6 +1048,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn boot_stack_peak_includes_early_frames_per_boot() {
+        let line = |s: &str| qemu::Event::parse(s).unwrap();
+        let boot = [
+            line("@aid:stack-bsp used=22000 size=65536"),
+            line("@aid:smp-plan sealed=1"),
+            line("@aid:stack peak=23000 size=65536 core=1"),
+            line("@aid:init exit=0"),
+            line("@aid:done status=ok"),
+        ];
+        assert_eq!(
+            check_boot_stack(&[boot.clone(), boot.clone()].concat()),
+            Ok(())
+        );
+        assert_eq!(check_boot_stack(&boot[..2]), Ok(())); // служба без выхода init
+        assert!(check_boot_stack(&boot[1..]).is_err());
+        assert!(check_boot_stack(&[boot[0].clone(), boot[3].clone()]).is_err());
+        for (i, text) in [
+            (0, "@aid:stack-bsp used=0 size=65536"),
+            (0, "@aid:stack-bsp used=65536 size=65536"),
+            (2, "@aid:stack peak=21992 size=65536"),
+            (2, "@aid:stack peak=23000 size=32768"),
+            (2, "@aid:stack peak=65536 size=65536"),
+            (2, "@aid:stack size=65536"),
+        ] {
+            let mut bad = boot.clone();
+            bad[i] = line(text);
+            assert!(check_boot_stack(&bad).is_err(), "{text}");
+        }
     }
 
     #[test]

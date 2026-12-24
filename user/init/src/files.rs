@@ -12,6 +12,7 @@ use aid_sys::runtime::Setup;
 use aidfs_client::{Failure, Reference};
 
 mod stdio;
+mod views;
 
 const APP_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const SDK_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 8, 24, 0, 2, 0, 0, 0, 1, 0, 0, 0];
@@ -278,9 +279,14 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64, o
         t.check("клиент RAM-ФС с одной ссылкой завершён успешно", child);
         let mapped = window(t, owner, &root);
         t.check("RAM-ФС записала и вернула через окно 65533 байта", mapped);
+        let coherent = views::check(log, &root, owner, "ram").is_ok();
+        t.check(
+            "RAM-ФС — два отображения согласованы с записью, усечением и дополнением",
+            coherent,
+        );
         let rights = permissions(t, clock, &mount, &root);
         t.check("новая ссылка после отзыва ведёт к тому же файлу", rights);
-        passed = child && mapped && rights;
+        passed = child && mapped && rights && coherent;
     }
     let stopped = mount.stop(clock) == Some(0);
     t.check("RAM-ФС завершилась за супервизором", stopped);
@@ -292,9 +298,7 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, pkg: u64, owner: u64, o
 /// Следует сначала дождаться закрытия прежнего процесса fs. Каждая
 /// проверка получает новый канал раздела и собственный объект окна.
 pub(super) fn media(
-    log: u64,
-    clock: u64,
-    pkg: u64,
+    (log, clock, pkg, owner): (u64, u64, u64, u64),
     end: u64,
     extended: bool,
     read_only: bool,
@@ -335,7 +339,9 @@ pub(super) fn media(
                 && (!super::has_arg("aid.std_test=1") || verify_std(&root).is_ok())
                 && sdk(log, clock, pkg, Some(&root), "read", online)
         } else {
-            write_persistent(&root).is_ok() && sdk(log, clock, pkg, Some(&root), "write", online)
+            write_persistent(&root).is_ok()
+                && views::check(log, &root, owner, if extended { "exfat" } else { "fat32" }).is_ok()
+                && sdk(log, clock, pkg, Some(&root), "write", online)
         }
     });
     let stopped = mount.stop(clock) == Some(0);

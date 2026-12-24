@@ -169,16 +169,13 @@ fn assemble(t: &mut CpuTable, fdt: &Fdt<'static>, entry_el: u8) -> (FeatureSet, 
     probe(t, entry_el);
     crate::summary::stage("probe");
 
-    let mut regs = [IdRegs::ZERO; MAX_CORES];
-    let mut n = 0;
-    for cpu in t.cpus().iter().filter(|c| c.state.ok()) {
-        regs[n] = cpu.regs;
-        n += 1;
-    }
-    let system = aid_hwgraph::system_features(&regs[..n]);
+    // Вторая таблица снимков заняла бы 22 КиБ загрузочного стека.
+    // Оба обхода и set_classes используют один порядок опрошенных ЦП.
+    let regs = t.cpus().iter().filter(|c| c.state.ok()).map(|c| &c.regs);
+    let system = aid_hwgraph::system_features(regs.clone());
     let mut class_of = [0u8; MAX_CORES];
-    let classes = aid_hwgraph::classify(&regs[..n], &mut class_of);
-    set_classes(t, &class_of[..n]);
+    let classes = aid_hwgraph::classify(regs, &mut class_of);
+    set_classes(t, &class_of);
     (system, classes)
 }
 
@@ -538,7 +535,7 @@ fn reserve_cpu(
         }
         frames::Block::for_bytes(bytes).ok_or_else(|| fail(stage))
     };
-    let stack = reserve(Failure::Stack, STACK_BYTES as usize)?;
+    let mut stack = reserve(Failure::Stack, STACK_BYTES as usize)?;
     let spare = reserve(Failure::Spare, arch::OVERFLOW_STACK_SIZE)?;
     if fault == Some(Failure::Data) {
         return Err(fail(Failure::Data));
@@ -551,11 +548,11 @@ fn reserve_cpu(
     // После публикации дескрипторов стек удерживается даже при отказе
     // PSCI. Ядро ещё может запуститься и прочитать блок параметров.
     let top = spare.pa().wrapping_add(builder.linear_offset()) as usize + arch::OVERFLOW_STACK_SIZE;
+    percore::paint_secondary(&mut stack);
     core::mem::forget(stack);
     core::mem::forget(spare);
     data.install();
     arch::set_overflow_stack(i, top);
-    percore::paint_stack(lo, hi);
     core.stack_lo.store(lo, Ordering::Relaxed);
     core.stack_hi.store(hi, Ordering::Relaxed);
     core.online.store(0, Ordering::Release);

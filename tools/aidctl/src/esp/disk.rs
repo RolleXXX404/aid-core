@@ -5,7 +5,7 @@ use super::{FILES, invalid};
 use aid_abi::file::{self, Kind, Status};
 use aid_storage::{
     fat::{
-        Disk, SECTOR,
+        Disk, Fat, SECTOR,
         volume::{Access, Format, Mounted, Workspace},
     },
     fs::Volume,
@@ -219,4 +219,69 @@ pub(super) fn build(dir: &Path, out: &Path) -> io::Result<u64> {
         let _ = std::fs::remove_file(out);
     }
     result
+}
+
+/// Отчёты загружаются только после завершения QEMU. Имена на хосте
+/// задаёт этот список. Ни один путь не берётся с гостевого диска.
+pub(crate) fn collect_reports(esp: &Path) -> io::Result<()> {
+    let mut f = File::open(super::log_disk(esp))?;
+    let mut sector = [0; SECTOR];
+    f.read_exact(&mut sector)?;
+    if f.metadata()?.len() != TOTAL || sector != mbr() {
+        return Err(invalid("изменились длина образа или таблица разделов ESP"));
+    }
+    let mut vol = Fat::mount(Partition(&mut f)).map_err(fs_error)?;
+    let aid = vol.lookup(file::ROOT, "AID").map_err(fs_error)?;
+    let reports = [
+        "LOG.TXT", "STOP.TXT", "PENDING.TXT", "MEMMAP.TXT", "MEMMAP2.TXT",
+        "BOARD.DTB", "ACPI.BIN", "PLATFORM.BIN",
+    ];
+    for name in reports.into_iter().chain(crate::run::RAMTEST_FILES) {
+        let id = match vol.lookup(aid, name) {
+            Ok(id) => id,
+            Err(Status::Missing) => continue,
+            Err(e) => return Err(fs_error(e)),
+        };
+        let info = vol.info(id).map_err(fs_error)?;
+        let limit = if name == "ACPI.BIN" { 64 << 20 } else { 4 << 20 };
+        if info.kind != Kind::File || info.size == 0 || info.size > limit {
+            return Err(invalid(format!("тип или длина файла AID/{name}")));
+        }
+        let mut data = vec![0; info.size as usize];
+        if vol.read(id, 0, &mut data).map_err(fs_error)? != data.len() {
+            return Err(invalid(format!("неполный файл AID/{name}")));
+        }
+        File::create_new(esp.join("AID").join(name))?.write_all(&data)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn write_test_reports(image: &Path) {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(32 << 20)
+            .spawn_scoped(s, || {
+                let mut f = OpenOptions::new().read(true).write(true).open(image).unwrap();
+                let mut w = Workspace::EMPTY;
+                let mut v = Mounted::mount(
+                    Partition(&mut f),
+                    Format::Fat32,
+                    Access::ReadWrite,
+                    &mut w,
+                )
+                .unwrap();
+                let aid = v.lookup(file::ROOT, "AID").unwrap();
+                let id = v.create(aid, "LOG.TXT", Kind::File).unwrap();
+                v.write(id, 0, &[b'x'; 4111]).unwrap();
+                v.resize(id, 0).unwrap();
+                v.write(id, 0, b"second").unwrap();
+                let extra = v.create(aid, "EXTRA.TXT", Kind::File).unwrap();
+                v.write(extra, 0, b"guest").unwrap();
+                v.sync(file::ROOT).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
 }

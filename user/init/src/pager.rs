@@ -112,6 +112,25 @@ fn create(port: u64) -> u64 {
     new_handle(syscall(sys::MEMOBJ_PAGED, [pool(), SIZE, port, 1]))
 }
 
+fn evict(mo: u64, off: u64, len: u64) -> [u64; 4] {
+    syscall(sys::MEMOBJ_EVICT, [mo, off, len, 0])
+}
+
+fn evict_ring(owner: u64, mo: u64, g: u64) -> bool {
+    let base = BASE + 3 * SIZE;
+    let Some((rh, w, mut r)) = super::ring_at(owner, base, 8) else {
+        return false;
+    };
+    let op = super::sqe(sys::MEMOBJ_EVICT, 0, 0x107, [mo, 0, g, 0, 0, 0]);
+    let done = r.push(&op)
+        && ok(r.enter(1, 1, 0))
+        && r.pop()
+            .is_some_and(|c| c.status == 0 && c.user_data == 0x107 && c.values[..2] == [g, 0])
+        && r.pop().is_none();
+    super::ring_drop(owner, base, 8, rh, w);
+    done
+}
+
 struct Fixture {
     port: u64,
     file: u64,
@@ -158,6 +177,25 @@ impl Fixture {
             ) && committed(mo) == 0,
         );
         let weak = new_handle(dup(mo, rights::READ | rights::WRITE | rights::MAP));
+        let manager = new_handle(dup(mo, rights::MANAGE));
+        t.check(
+            "вытеснение требует Paged, MANAGE и WRITE, диапазон до 16 целых гранул",
+            manager != 0
+                && failed_with(evict(weak, 0, g), Error::AccessDenied)
+                && failed_with(evict(manager, 0, g), Error::AccessDenied)
+                && failed_with(evict(src, 0, g), Error::BadState)
+                && failed_with(evict(mo, 0, 0), Error::InvalidArgs)
+                && failed_with(evict(mo, 1, g), Error::InvalidArgs)
+                && failed_with(evict(mo, 0, g - 1), Error::InvalidArgs)
+                && failed_with(evict(mo, SIZE, g), Error::OutOfRange)
+                && failed_with(evict(mo, 0, 17 * g), Error::OutOfRange)
+                && failed_with(
+                    syscall8(sys::MEMOBJ_EVICT, [mo, 0, g, 0, 0, 0, 0, 1]),
+                    Error::InvalidArgs,
+                )
+                && evict(mo, 0, g) == [0; 4],
+        );
+        close(manager);
         t.check(
             "полномочия пейджера отделены от доступа к данным",
             weak != 0
@@ -189,6 +227,7 @@ impl Fixture {
             || !b.begin(0, 0)
             || !wait_blocked(self.clock, a.thread)
             || !wait_blocked(self.clock, b.thread)
+            || evict(mo, 0, g) != [0; 4]
         {
             return false;
         }
@@ -202,6 +241,7 @@ impl Fixture {
                 && r.offset == 0
                 && r.len == g
                 && r.ahead > 0
+                && failed_with(evict(mo, 0, g), Error::Busy)
                 && failed_with(call1(sys::MEMOBJ_REQUEST, mo), Error::Busy),
         );
         let bad = Request {
@@ -240,6 +280,58 @@ impl Fixture {
             moved,
         );
         if !moved {
+            return false;
+        }
+
+        // Запись в последнюю из двух страниц не позволяет частично
+        // сбросить чистую первую. С выданным билетом сброс также запрещён.
+        if !b.begin(g, 0x7766)
+            || !b.reply(0x7766)
+            || !failed_with(evict(mo, 0, 2 * g), Error::Busy)
+            || committed(mo) != 2 * g
+            || peek(BASE, 0) != 0xabad1dea
+        {
+            return false;
+        }
+        let Some(dirty) = receive(p, mo) else {
+            return false;
+        };
+        if !dirty.dirty
+            || dirty.offset != g
+            || !failed_with(evict(mo, 0, 2 * g), Error::Busy)
+            || !ok(complete(sys::MEMOBJ_MARK_CLEAN, mo, dirty))
+        {
+            return false;
+        }
+        // В двух процессах и у пейджера есть PTE страницы 0. После
+        // снятия все трое должны получить новый кадр. Страница g цела.
+        if !evict_ring(self.owner, mo, g)
+            || call1(sys::MEMOBJ_INFO, mo) != [0, SIZE, g, SIZE]
+            || !failed_with(
+                syscall(sys::DEBUG_WRITE, [log, BASE, 4, 0]),
+                Error::WouldFault,
+            )
+            || peek(BASE + g, 0) != 0x7766
+            || !a.begin(0, 0)
+            || !b.begin(0, 0)
+            || !wait_blocked(self.clock, a.thread)
+            || !wait_blocked(self.clock, b.thread)
+        {
+            return false;
+        }
+        let Some(again) = receive(p, mo) else {
+            return false;
+        };
+        poke(DONOR, 0, 0xface);
+        if again.dirty
+            || again.offset != 0
+            || again.ticket == r.ticket
+            || !ok(supply(mo, again, src, g))
+            || !a.reply(0xface)
+            || !b.reply(0xface)
+            || peek(BASE, 0) != 0xface
+            || committed(mo) != 2 * g
+        {
             return false;
         }
 
@@ -308,6 +400,9 @@ impl Fixture {
         let Some(need) = receive(p, mo) else {
             return false;
         };
+        // Первая страница донора уже перешла к получателю при
+        // повторной поставке после вытеснения. Подготовить её заново.
+        poke(DONOR, 0, 0x7700);
         let written = need.write
             && !need.dirty
             && need.offset == 2 * vm::ALIGN
@@ -338,7 +433,21 @@ impl Fixture {
             "отказ поставки завершает только обратившийся процесс",
             failed,
         );
-        failed && b.finish() == Some(0)
+        if !failed || evict(mo, missing.offset, g) != [0, 0, 1, 0] || !b.begin(missing.offset, 0) {
+            return false;
+        }
+        let Some(recovered) = receive(p, mo) else {
+            return false;
+        };
+        poke(DONOR, 0, 0x7799);
+        let reloaded = !recovered.dirty
+            && recovered.offset == missing.offset
+            && ok(supply(mo, recovered, src, g))
+            && b.reply(0x7799);
+        if reloaded {
+            write(log, "@pager-evict readers=2 ring=1 dirty_busy=1 retry=1");
+        }
+        reloaded && b.finish() == Some(0)
     }
 }
 

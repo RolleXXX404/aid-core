@@ -273,8 +273,8 @@ pub const CATALOG: &[Entry] = &[
     Entry {
         code: "AID-TST-0009",
         title: "журнал ядра на ESP не сохранён",
-        why: "С aid.log=esp ядро пишет вывод в буфер в ОЗУ и в конце делает тёплую перезагрузку; при следующем запуске aid-boot сохраняет буфер в AID/LOG.TXT, удаляет AID/PENDING.TXT и выключает машину. Файла нет, итог не «done», контрольная сумма не сошлась, узор загрузчика за текстом ядра не уцелел (строка RAM retention), PENDING.TXT остался или нет копии DT (AID/BOARD.DTB) и карты памяти (AID/MEMMAP.TXT).",
-        fix: "cargo aidctl run --esp-log и смотреть target/aidctl/esp/AID; проверить console::memlog_append, panic::finish (system_reset_warm) и rescue в boot/aid-boot.",
+        why: "После сброса aid-boot сохраняет буфер ОЗУ в AID/LOG.TXT на FAT32. Проверяются точная длина, итог последнего запуска, контрольная сумма, сохранность ОЗУ, копия дерева, карты памяти, появление STOP.TXT и удаление PENDING.TXT.",
+        fix: "Запустить cargo aidctl run --esp-log. Сверить target/aidctl/esp/media.img и извлечённые файлы в target/aidctl/esp/AID. Проверить console::memlog_append, panic::finish и settle_pending в aid-boot.",
     },
     Entry {
         code: "AID-RUN-0001",

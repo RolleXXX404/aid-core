@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 
 use crate::smp::MAX_CORES;
+use crate::arch::{STACK_END, STACK_PAINT};
 use crate::{arch, frames, mm, sched, timer};
 
 pub const START_WAIT: u32 = 0;
@@ -143,28 +144,13 @@ pub fn total(counter: impl Fn(&PerCore) -> &AtomicU64) -> u64 {
         .sum()
 }
 
-/// Узор незанятого стека ядра: глубину стека меряют по самому нижнему слову без него.
-/// Замер (`stack_peaks`, `@aid:stack`) показывает запас до защитной страницы.
-const PAINT: u64 = 0x57ac_57ac_57ac_57ac;
-/// Метка в нижнем слове стека (как `CONFIG_SCHED_STACK_END_CHECK` в Linux): стёрта — стек
-/// исчерпан, и переполнение уже портит соседние кадры. Сверяет планировщик
-/// (`check_stack_end`) — так исчерпание даёт внятную панику, а не тихую порчу памяти.
-const STACK_END: u64 = 0x57ac_e2d0_57ac_e2d0;
-/// Запас ниже текущего кадра, который закраска своего стека не трогает.
-const PAINT_GAP: usize = 4096;
-
-/// Закрасить узором стек `[lo, hi)`, на котором ещё никто не исполняется (стек вторичного
-/// ЦП-ядра до его запуска); в нижнее слово — метку конца.
-pub fn paint_stack(lo: usize, hi: usize) {
-    let lo = lo.next_multiple_of(8);
-    let mut p = lo;
-    while p + 8 <= hi {
-        let v = if p == lo { STACK_END } else { PAINT };
-        // SAFETY: [lo, hi) — блок стека, только что выданный под это ЦП-ядро и отображённый
-        // линейно на запись (или часть своего стека ниже текущего кадра); на нём никто не
-        // исполняется, слово выровнено на 8.
-        unsafe { (p as *mut u64).write_volatile(v) };
-        p += 8;
+/// Только свежий блок до публикации стека и CPU_ON. Для собственного
+/// стека BSP эту работу выполняет boot.S до установки SP.
+pub fn paint_secondary(stack: &mut frames::Block) {
+    assert_eq!(stack.bytes(), arch::BOOT_STACK_SIZE);
+    stack.write(0, STACK_END);
+    for i in 1..stack.words() {
+        stack.write(i, STACK_PAINT);
     }
 }
 
@@ -175,7 +161,7 @@ pub fn check_stack_end() {
     let Some((lo, _)) = current().and_then(PerCore::stack) else {
         return;
     };
-    // SAFETY: нижнее слово стека этого ЦП-ядра, выровнено на 8 (`paint_stack`); ниже своего
+    // SAFETY: нижнее слово стека этого ЦП-ядра, выровнено на 8; ниже своего
     // кадра его пишет только само ЦП-ядро, а оно исполняет эту проверку.
     let end = unsafe { (lo.next_multiple_of(8) as *const u64).read_volatile() };
     if end != STACK_END {
@@ -188,7 +174,7 @@ pub fn check_stack_end() {
 pub fn clobber_stack_end() {
     if let Some((lo, _)) = current().and_then(PerCore::stack) {
         // SAFETY: нижнее слово своего стека, ниже текущего кадра; пишет только это ЦП-ядро.
-        unsafe { (lo.next_multiple_of(8) as *mut u64).write_volatile(PAINT) };
+        unsafe { (lo.next_multiple_of(8) as *mut u64).write_volatile(STACK_PAINT) };
     }
 }
 
@@ -196,19 +182,6 @@ pub fn clobber_stack_end() {
 #[inline(never)]
 fn stack_exhausted() -> ! {
     panic!("стек ядра этого ЦП-ядра исчерпан: метка конца стёрта — переполнение");
-}
-
-/// Закрасить свободную часть стека текущего ЦП-ядра — ниже текущего кадра с запасом
-/// (загрузочное ЦП-ядро: его стек уже в работе). Звать с замаскированными IRQ.
-pub fn paint_own_stack() {
-    let Some((lo, _)) = current().and_then(PerCore::stack) else {
-        return;
-    };
-    let here = 0u8;
-    let sp = core::hint::black_box(core::ptr::addr_of!(here)) as usize;
-    if let Some(top) = sp.checked_sub(PAINT_GAP).filter(|&t| t > lo) {
-        paint_stack(lo, top);
-    }
 }
 
 /// Замерить глубину стека текущего ЦП-ядра: от вершины до самого нижнего слова без узора.
@@ -222,21 +195,9 @@ pub fn measure_stack(_: u32) {
     let Some((lo, hi)) = core.stack() else {
         return;
     };
-    let here = 0u8;
-    let sp = core::hint::black_box(core::ptr::addr_of!(here)) as usize;
-    // Нижнее слово — метка конца (`STACK_END`), узор — над ней; стёртая метка — весь стек.
-    let mut p = lo.next_multiple_of(8) + 8;
-    while p + 8 <= sp.min(hi) {
-        // SAFETY: p — в стеке этого ЦП-ядра, ниже текущего кадра и выровнен на 8; ниже
-        // кадра никто, кроме этого ЦП-ядра, не пишет, а оно исполняет этот цикл.
-        if unsafe { (p as *const u64).read_volatile() } != PAINT {
-            break;
-        }
-        p += 8;
-    }
-    // SAFETY: как в цикле выше — нижнее слово своего стека.
-    let end = unsafe { (lo.next_multiple_of(8) as *const u64).read_volatile() };
-    let peak = if end == STACK_END { hi - p } else { hi - lo };
+    // SAFETY: только свой стек, опубликованный до старта ЦП.
+    // Прерывания замаскированы входом в ядро или вызывающим.
+    let peak = unsafe { arch::stack_used(lo, hi) };
     core.stack_peak.fetch_max(peak, Ordering::Relaxed);
     core.stack_marks.fetch_add(1, Ordering::Release);
 }

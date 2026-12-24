@@ -293,6 +293,80 @@ fn check(
         .ok_or(Error::BadState)
 }
 
+/// Сброс чистых страниц без изменения обязательства пула (ADR 118).
+/// Владелец держит ссылку на Paged. Пока занят busy, поставка и выдача
+/// билета невозможны. Пришедшее чтение ставится в обычную очередь.
+pub fn evict(id: u32, off: u64, len: u64) -> Result<[u64; 4], Error> {
+    let o = obj(id)?;
+    if !o.paged.load(Ordering::Acquire) || o.pool() == pool::NONE {
+        return Err(Error::BadState);
+    }
+    let result = exclusive(o, || {
+        let mut frames = [0; MAX_PAGES as usize];
+        let mut used = 0usize;
+        let mut errors = 0;
+        {
+            let mut guard = o.tree.lock();
+            let Index { tree, pager } = guard.as_mut().ok_or(Error::BadState)?;
+            let p = pager.as_ref().ok_or(Error::BadState)?;
+            p.target()?;
+            let (start, count) = range(tree.pages(), off, len)?;
+            if p.queue.issued().is_some() {
+                return Err(Error::Busy);
+            }
+            let mut nodes = Nodes::of(o);
+            // Сначала проверяем весь диапазон. У грязной страницы
+            // либо PENDING, либо незавершённый билет записи.
+            for i in start..start + count {
+                let e = tree.get(&nodes, i).ok_or(Error::OutOfRange)?;
+                if e & (GONE | DYING_BIT) != 0 || (frame_of(e) != 0 && e & PENDING != 0) {
+                    return Err(Error::Busy);
+                }
+            }
+            tree.update(&mut nodes, start, start + count, |_, e| {
+                let pa = frame_of(e);
+                if pa != 0 {
+                    frames[used] = pa;
+                    used += 1;
+                    0
+                } else if e & FAILED != 0 {
+                    errors += 1;
+                    0
+                } else {
+                    // Запрос без кадра уже мог поставить поток в ожидание.
+                    e
+                }
+            });
+            let was = o.present.fetch_sub(used as u64, Ordering::Relaxed);
+            assert!(was >= used as u64);
+        }
+        if used != 0 {
+            // В индексе уже нет старых адресов. Установка PTE,
+            // успевшая прочесть адрес, держит блокировку региона.
+            // После её возврата снятие видит и эту PTE. Только после
+            // сброса TLB всех клиентов кадры вновь доступны аллокатору.
+            unmap_everywhere(id, off, len, false);
+            assert_eq!(crate::frames::free_paid_batch(&frames[..used]), used);
+        }
+        Ok([used as u64 * granule(), errors, 0, 0])
+    });
+    if result.is_ok() {
+        // Если чтение пришло между снятием и возвратом busy, другой
+        // исполнитель уже мог забрать пакет и получить BUSY.
+        let notify = {
+            let guard = o.tree.lock();
+            guard
+                .as_ref()
+                .and_then(|i| i.pager.as_ref())
+                .and_then(|p| p.watch.filter(|_| p.queue.ready()))
+        };
+        if let Some(w) = notify {
+            signal(w);
+        }
+    }
+    result
+}
+
 /// До снятия хотя бы одного отображения проверяются все страницы донора.
 /// Пока они помечены DYING, новые отображения и закрепления их не получат.
 fn take_frames(

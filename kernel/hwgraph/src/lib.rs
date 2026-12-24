@@ -27,8 +27,9 @@ pub use level::{BootMode, IsaLevel};
 pub use midr::Midr;
 
 /// Функции, общие для всех ЦП-ядер: пересечение наборов (раздел 2.2).
-pub fn system_features(cores: &[IdRegs]) -> FeatureSet {
-    let mut iter = cores.iter();
+/// Снимки можно брать по ссылке прямо из таблицы опроса (ADR 119).
+pub fn system_features<'a>(cores: impl IntoIterator<Item = &'a IdRegs>) -> FeatureSet {
+    let mut iter = cores.into_iter();
     let Some(first) = iter.next() else {
         return FeatureSet::EMPTY;
     };
@@ -40,10 +41,10 @@ pub fn system_features(cores: &[IdRegs]) -> FeatureSet {
 /// Классы ЦП-ядер по декларации — модель MIDR и конфигурация L2 (раздел 4.4). Классы по
 /// замерам — `calib::measured_classes` (ADR 052); при шумном замере остаются эти. Пишет номер
 /// класса каждого ЦП-ядра в `out` и возвращает число классов.
-pub fn classify(cores: &[IdRegs], out: &mut [u8]) -> usize {
+pub fn classify<'a>(cores: impl IntoIterator<Item = &'a IdRegs>, out: &mut [u8]) -> usize {
     let mut keys: [(u32, u64); 16] = [(0, 0); 16];
     let mut count = 0usize;
-    for (i, regs) in cores.iter().enumerate() {
+    for (i, regs) in cores.into_iter().enumerate() {
         let key = (Midr(regs.midr).model(), regs.ccsidr[2]);
         let class = match keys[..count].iter().position(|k| *k == key) {
             Some(c) => c,
@@ -124,6 +125,22 @@ mod tests {
         let n = classify(&[a53, a53, a76, a76], &mut out);
         assert_eq!(n, 2);
         assert_eq!(out, [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn sparse_probe_keeps_table_order_and_skips_missing_cpus() {
+        let a53 = samples::cortex_a53();
+        let a76 = samples::cortex_a76();
+        let table = [None, Some(a76), None, Some(a53), Some(a76), None];
+        let probed = table.iter().flatten();
+        assert_eq!(system_features(probed.clone()), system_features(&[a76, a53]));
+        let mut out = [u8::MAX; 4];
+        assert_eq!(classify(probed, &mut out), 2);
+        assert_eq!(out, [0, 1, 0, u8::MAX]);
+        let empty = table[..1].iter().flatten();
+        assert_eq!(system_features(empty.clone()), FeatureSet::EMPTY);
+        assert_eq!(classify(empty, &mut out), 0);
+        assert_eq!(out, [0, 1, 0, u8::MAX]);
     }
 
     #[test]

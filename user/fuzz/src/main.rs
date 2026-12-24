@@ -93,6 +93,7 @@ const CALLS: &[u64] = &[
     sys::MEMOBJ_MARK_CLEAN,
     sys::MEMOBJ_FAIL,
     sys::MEMOBJ_DETACH,
+    sys::MEMOBJ_EVICT,
     sys::FB_CLAIM,
     sys::FB_INFO,
     sys::FB_PRESENT,
@@ -203,7 +204,7 @@ static N_MADE: AtomicU64 = AtomicU64::new(0);
 static N_ODD: AtomicU64 = AtomicU64::new(0);
 static N_BUG: AtomicU64 = AtomicU64::new(0);
 /// Счёт по номерам вызовов (последняя ячейка — номера вне таблицы): всего и успешных.
-const PER_NR: usize = sys::IRQ_VECTOR_ROUTE as usize + 2;
+const PER_NR: usize = sys::MEMOBJ_EVICT as usize + 2;
 static PER_CALLS: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 static PER_OK: [AtomicU64; PER_NR] = [const { AtomicU64::new(0) }; PER_NR];
 
@@ -390,7 +391,7 @@ fn primary(nr: u64) -> u16 {
         sys::NOTIFY_SIGNAL => obj::NOTIFICATION,
         sys::MEMOBJ_INFO | sys::MEMOBJ_DECOMMIT | sys::MEMOBJ_COMMIT | sys::MEMOBJ_RESIZE
         | sys::MEMOBJ_REQUEST | sys::MEMOBJ_SUPPLY | sys::MEMOBJ_MARK_CLEAN | sys::MEMOBJ_FAIL
-        | sys::MEMOBJ_DETACH => {
+        | sys::MEMOBJ_DETACH | sys::MEMOBJ_EVICT => {
             obj::MEMOBJ
         }
         sys::CHANNEL_WRITE | sys::CHANNEL_READ | sys::CHANNEL_BIND => obj::CHANNEL,
@@ -500,6 +501,13 @@ fn build_args(r: &mut Rng, buf: u64, nr: u64) -> ([u64; 8], u64) {
             }
         }
         sys::MEMOBJ_RESIZE => a[1] = r.size(),
+        sys::MEMOBJ_EVICT => {
+            a[1] = r.below(32) * 4096;
+            a[2] = r.below(19) * 4096;
+            if r.below(8) != 0 {
+                a[3..].fill(0);
+            }
+        }
         sys::MEMOBJ_PAGED => {
             a[1] = r.size();
             a[2] = pick_kind(r, obj::PORT);
@@ -741,7 +749,7 @@ fn one_call(r: &mut Rng, buf: u64, strict: bool) {
     let nr = CALLS
         .get(i)
         .copied()
-        .unwrap_or(sys::IRQ_VECTOR_ROUTE + 1 + r.below(64));
+        .unwrap_or(sys::MEMOBJ_EVICT + 1 + r.below(64));
     let (a, info) = build_args(r, buf, nr);
     let ret = syscall8(nr | info, a);
     bump(&N_CALLS);

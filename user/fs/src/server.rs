@@ -37,7 +37,7 @@ struct Server<'a, V, const N: usize> {
     ep: u64,
     revoker: u64,
     port: u64,
-    pages: Option<u64>,
+    pages: u64,
     aliases: &'a mut Aliases<N>,
     leases: [Option<Lease>; LEASES],
 }
@@ -121,6 +121,20 @@ impl<V: Volume, const N: usize> Server<'_, V, N> {
         Ok((info, h))
     }
 
+    /// Все ссылки на один узел видят одно содержимое. Сравнение по
+    /// номеру объекта сохраняется при переименовании и смене бэджа.
+    fn invalidate(&self, node: u64, at: u64, len: u64) -> Result<()> {
+        let end = at.checked_add(len).ok_or(Status::Range)?;
+        for lease in self.leases.iter().flatten() {
+            if lease.grant.node == node
+                && let Some(view) = &lease.view
+            {
+                view.invalidate(at, end)?;
+            }
+        }
+        Ok(())
+    }
+
     fn command(&mut self, index: usize, cmd: Command<'_>, out: &mut [u8]) -> Result<Answer> {
         use Command::*;
         let g = self.leases[index].as_ref().ok_or(Status::Closed)?.grant;
@@ -175,15 +189,19 @@ impl<V: Volume, const N: usize> Server<'_, V, N> {
             }
             Write(at, b) => {
                 g.require(file::WRITE)?;
+                self.invalidate(g.node, at, b.len() as u64)?;
                 self.volume.write(g.node, at, b)?;
             }
             Append(b) => {
                 g.require(file::APPEND)?;
                 r.a = self.volume.info(g.node)?.size;
+                self.invalidate(g.node, r.a, b.len() as u64)?;
                 self.volume.write(g.node, r.a, b)?;
             }
             Resize(n) => {
                 g.require(file::RESIZE)?;
+                let old = self.volume.info(g.node)?.size;
+                self.invalidate(g.node, old.min(n), old.abs_diff(n))?;
                 self.volume.resize(g.node, n)?;
             }
             Window => {
@@ -203,6 +221,10 @@ impl<V: Volume, const N: usize> Server<'_, V, N> {
             ReadWindow(at, pos, len) | WriteWindow(at, pos, len) => {
                 let slot = self.leases[index].as_ref().ok_or(Status::Closed)?;
                 let window = slot.window.as_ref().ok_or(Status::Invalid)?;
+                if matches!(cmd, WriteWindow(..)) {
+                    g.require(file::WRITE)?;
+                    self.invalidate(g.node, at, len as u64)?;
+                }
                 let b = self.scratch.get_mut(..len).ok_or(Status::Range)?;
                 if matches!(cmd, ReadWindow(..)) {
                     g.require(file::READ)?;
@@ -210,7 +232,6 @@ impl<V: Volume, const N: usize> Server<'_, V, N> {
                     window.store(pos, &b[..n])?;
                     r.a = n as u64;
                 } else {
-                    g.require(file::WRITE)?;
                     window.load(pos, b)?;
                     self.volume.write(g.node, at, b)?;
                 }
@@ -221,7 +242,7 @@ impl<V: Volume, const N: usize> Server<'_, V, N> {
             }
             View(at) => {
                 g.require(file::READ | file::META_READ)?;
-                let port = self.pages.ok_or(Status::Unsupported)?;
+                let port = self.pages;
                 let info = self.volume.info(g.node)?;
                 if info.kind != Kind::File {
                     return Err(Status::IsDirectory);
@@ -236,7 +257,6 @@ impl<V: Volume, const N: usize> Server<'_, V, N> {
                         port,
                         index as u64,
                         at,
-                        info.size,
                     )?);
                 }
                 let mapping = lease.view.as_ref().ok_or(Status::Limit)?;
@@ -298,9 +318,7 @@ impl<V: Volume, const N: usize> Server<'_, V, N> {
         bind(self.port, admin, ADMIN)?;
         events.receive(self.ep)?;
         events.listen(self.port)?;
-        if let Some(port) = self.pages {
-            events.pages(port)?;
-        }
+        events.pages(self.pages)?;
         let root = self.reference(Grant {
             node: file::ROOT,
             rights: root_rights,
@@ -344,7 +362,7 @@ impl<V: Volume, const N: usize> Server<'_, V, N> {
                     {
                         view.serve(self.volume, lease.grant.node, self.scratch, self.memory)?;
                     }
-                    events.pages(self.pages.ok_or(Status::Invalid)?)?;
+                    events.pages(self.pages)?;
                 }
                 platform::WAIT if c.status == 0 => {
                     if c.values[0] == ADMIN {
@@ -398,11 +416,7 @@ pub fn run<V: Volume, const N: usize>(
         ep: handle(call1(sys::ENDPOINT_CREATE, 0))?,
         revoker: handle(call1(sys::REVOKER_CREATE, 0))?,
         port: handle(call1(sys::PORT_CREATE, 0))?,
-        pages: if root_rights & !file::READ_ONLY == 0 {
-            Some(handle(call1(sys::PORT_CREATE, 0))?)
-        } else {
-            None
-        },
+        pages: handle(call1(sys::PORT_CREATE, 0))?,
         aliases,
         leases: [const { None }; LEASES],
     };
