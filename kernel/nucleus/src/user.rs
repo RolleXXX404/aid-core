@@ -365,6 +365,7 @@ pub fn run_init(initrd: Option<(u64, u64)>, exit: fn(i64) -> !) -> ! {
         kprintln!("init: главный поток не запущен");
         exit(-4);
     }
+    crate::watchdog::end_boot();
     sched::idle()
 }
 

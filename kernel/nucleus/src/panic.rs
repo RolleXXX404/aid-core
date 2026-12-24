@@ -60,6 +60,7 @@ fn enter() -> Entered {
         0 => {
             // Отчёт о панике — только с этого ЦП-ядра: вывод других его не перемешает.
             crate::console::freeze();
+            crate::watchdog::end_boot();
             // Остальные — стоп: сводка снимает неподвижную систему (до MMU других ЦП-ядер нет).
             if mmu {
                 crate::ipi::stop_others();

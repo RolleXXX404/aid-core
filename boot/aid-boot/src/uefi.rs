@@ -953,13 +953,26 @@ pub fn current_el() -> u32 {
     ((el >> 2) & 3) as u32
 }
 
+pub fn counter_freq() -> u64 {
+    let hz: u64;
+    // SAFETY: чтение частоты системного счётчика не изменяет состояние.
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz,options(nomem,nostack,preserves_flags))
+    };
+    hz
+}
+
 core::arch::global_asm!(
+    include_str!("sbsa.S"),
     ".global aid_boot_enter",
     "aid_boot_enter:",
     // x0 — вход ядра, x1 — BootInfo. Выключить MMU и кэш данных на своём уровне (протокол
     // arm64 Image: MMU выключен, образ очищен до точки когерентности).
+    "    msr daifset, #0xf",
     "    mov x19, x0",
     "    mov x20, x1",
+    "    mov x21, x2",
+    "    mov x22, x3",
     "    mrs x2, CurrentEL",
     "    cmp x2, #8",
     "    b.ne 1f",
@@ -976,15 +989,17 @@ core::arch::global_asm!(
     "    ic iallu",
     "    dsb sy",
     "    isb",
+    "    aid_arm_sbsa {marker}",
     "    mov x0, x20",
     "    mov x1, xzr",
     "    mov x2, xzr",
     "    mov x3, xzr",
     "    br x19",
+    marker = const aid_bootinfo::early::MARKER,
 );
 
 unsafe extern "C" {
-    fn aid_boot_enter(entry: u64, info: u64) -> !;
+    fn aid_boot_enter(entry: u64, info: u64, control: u64, ticks: u64) -> !;
 }
 
 /// Перейти в ядро: `entry` — начало образа, в `x0` — BootInfo.
@@ -992,8 +1007,15 @@ unsafe extern "C" {
 /// # Safety
 /// Boot Services закрыты; образ ядра, блок BootInfo и загрузочный пакет очищены из кэшей
 /// (`flush_range`); код загрузчика — в тождественной карте (UEFI), так что выключение MMU
-/// не меняет адресов исполняемых инструкций.
-pub unsafe fn enter(entry: u64, info: u64) -> ! {
+/// не меняет адресов исполняемых инструкций. При ненулевом ticks контроллер
+/// Sky1 подтверждён по GTDT и карте UEFI. Блок принадлежит загрузчику
+/// до передачи управления ядру, смещение MARKER находится в заголовке.
+pub unsafe fn enter(entry: u64, info: u64, ticks: u64) -> ! {
+    let control = if ticks != 0 {
+        aid_bootinfo::early::CONTROL
+    } else {
+        0
+    };
     // SAFETY: контракт функции.
-    unsafe { aid_boot_enter(entry, info) }
+    unsafe { aid_boot_enter(entry, info, control, ticks) }
 }

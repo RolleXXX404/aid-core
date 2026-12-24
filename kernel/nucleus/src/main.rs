@@ -337,7 +337,11 @@ extern "C" fn secondary_main(index: usize) -> ! {
 /// Временные копии Platform и результат InitCell::set должны покинуть
 /// загрузочный стек до запуска аллокатора, вторичных ЦП-ядер и init.
 #[inline(never)]
-fn publish_platform(mode: BootMode, dtb: usize, handoff: Option<(u64, u64)>) -> platform::Io {
+fn publish_platform(
+    mode: BootMode,
+    dtb: usize,
+    handoff: Option<(u64, u64)>,
+) -> (platform::Io, bool) {
     // Старые ссылки в DTB были физическими — перечитать через линейное отображение.
     // SAFETY: DTB лежит в ОЗУ, а ОЗУ отображено линейно; содержимое не менялось.
     match unsafe { Fdt::from_raw(mm::phys_to_virt(dtb) as *const u8) } {
@@ -347,6 +351,7 @@ fn publish_platform(mode: BootMode, dtb: usize, handoff: Option<(u64, u64)>) -> 
             let info = handoff.and_then(|(start, size)| {
                 handoff::at(mm::phys_to_virt(start as usize), size as usize)
             });
+            let armed = info.as_ref().is_some_and(|b| b.early_watchdog());
             if let Some(info) = info {
                 platform.apply_boot_info(&info);
             }
@@ -358,7 +363,7 @@ fn publish_platform(mode: BootMode, dtb: usize, handoff: Option<(u64, u64)>) -> 
                 panic!("повторная публикация состояния загрузки");
             }
             summary::print_numa(&fdt);
-            platform::discover_io(&fdt)
+            (platform::discover_io(&fdt), armed)
         }
         Err(e) => panic!("DTB по линейному адресу: {e}"),
     }
@@ -400,11 +405,12 @@ fn kmain_va() -> ! {
     arch::set_vbar(arch::vectors(mode == BootMode::Vhe, smp::boot_index()));
     mm::finish_switch();
     arch::enable_serror();
-    let io = publish_platform(mode, dtb, handoff);
+    let (io, early_watchdog) = publish_platform(mode, dtb, handoff);
     summary::stage("mmu");
     let state = boot_state();
     summary::print_mm();
     frames::init();
+    watchdog::adopt(early_watchdog, state.platform.bootargs);
     percore::reserve_data(smp::boot_index())
         .unwrap_or_else(|e| panic!("данные ядра: {e}"))
         .install();
@@ -478,11 +484,13 @@ fn kmain_va() -> ! {
     }
     summary::print_irq();
     summary::stage("irq");
+    watchdog::progress();
     // Самописец (ADR 053) — до вторичных ЦП-ядер: их прерывания и просьбы тоже в нём.
     trace::init();
     let prepared = smp::prepare_secondaries(state.mode, secondary_main);
     let smp = smp::start_secondaries(prepared);
     summary::stage("smp");
+    watchdog::progress();
     summary::print_smp(&smp);
     if irq::its::running() {
         kprintln!("@aid:lpi targets={} online={} vectors={}", irq::its::count(), smp.online, irq::LPI_MAX);
@@ -491,6 +499,7 @@ fn kmain_va() -> ! {
     // Классы ЦП-ядер по измерениям (ADR 052): вторичные ЦП-ядра в сети и принимают просьбы.
     calib::run_all(state.platform.pmu);
     summary::stage("calib");
+    watchdog::progress();
     // Эрраты ЦП-ядер (aid_hwgraph::errata): на плате с Cortex-A520 видно, затронута ли
     // ревизия, — обход выбирает себе каждое ЦП-ядро (arch::vectors).
     let spec_unpriv = smp::table()
@@ -511,9 +520,9 @@ fn kmain_va() -> ! {
     summary::stage("selftests");
     // После самопроверок: `timers` сверяет пустую очередь таймеров, а раньше сторож и не
     // сработал бы — на загрузочном ЦП-ядре до них прерывания замаскированы (открывают их только
-    // `selftest::wait_irq` и простой планировщика). Зависание до этой точки сторож журнала не
-    // ловит — нужен аппаратный сторож (SBSA из GTDT; прошивка CIX свой снимает на выходе из
-    // Boot Services).
+    // `selftest::wait_irq` и простой планировщика). Ранний аппаратный
+    // сторож, если его взвёл загрузчик, остаётся до старта init.
+    watchdog::progress();
     arm_memlog_watchdog();
     user::run_init(state.platform.initrd, after_init)
 }

@@ -1505,11 +1505,14 @@ pub const CASES: &[Case] = &[
         acpi: true,
         esp_log: true,
         smmu: true,
-        append: "aid.log=esp",
+        // На virt нет подтверждённого сторожа Sky1. Никаких обращений
+        // по его адресу при одной лишь опции быть не должно.
+        append: "aid.log=esp aid.sbsa=120",
         selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
         expect: &[
             ("handoff", "kind", "uefi"),
             ("platform", "model", "ACPI: BOCHS BXPC"),
+            ("bootwatch", "state", "unavailable"),
             SMMU_TEST,
             DMA_TESTED,
             INIT_OK,

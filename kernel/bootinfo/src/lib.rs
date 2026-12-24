@@ -9,7 +9,7 @@
 //! Заголовок: `magic: [u8; 8]`, `version: u32`, `size: u32` (весь блок), `flags: u64`,
 //! `dtb: u64`, `acpi_rsdp: u64` (физические адреса, 0 — нет), `mem_offset: u32`,
 //! `mem_count: u32`, `bundle: u64`, `bundle_size: u64`, `cmdline_offset: u32`,
-//! `cmdline_len: u32`, `rng_seed: [u8; 32]`, `entry_el: u32`, резерв `u32`, `log: u64`,
+//! `cmdline_len: u32`, `rng_seed: [u8; 32]`, `entry_el: u32`, `early_watchdog: u32`, `log: u64`,
 //! `log_size: u64` (буфер журнала ядра, `memlog`; 0 — нет); с версии 2 — кадровый буфер GOP
 //! (ADR 046): `fb: u64`, `fb_size: u64`, `fb_width: u32`, `fb_height: u32`, `fb_stride: u32`
 //! (пикселей в строке), `fb_format: u32` (`FB_RGBX`/`FB_BGRX`; 0 — нет). Загрузчик и ядро
@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod board;
+pub mod early;
 
 pub const MAGIC: [u8; 8] = *b"AIDBOOT1";
 pub const VERSION: u32 = 2;

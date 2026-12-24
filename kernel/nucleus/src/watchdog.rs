@@ -13,9 +13,81 @@
 //! это дело аппаратного сторожа (раздел 23).
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::{arch, bootargs, kprintln, timer};
+use crate::{arch, bootargs, kprintln, mmio::Window, racy::InitCell, timer};
+use aid_bootinfo::early;
+
+struct Early {
+    control: Window,
+    refresh: Window,
+    active: AtomicBool,
+}
+
+static EARLY: InitCell<Early> = InitCell::new();
+
+/// Вызывается после frames::init, пока окно устройств ещё можно расширять.
+/// Владелец — только загрузчик, подтвердивший собственное включение WCS.EN.
+pub fn adopt(armed: bool, args: &str) {
+    let Some(seconds) = early::seconds(args) else {
+        return;
+    };
+    if !armed {
+        kprintln!("@aid:bootwatch state=unavailable");
+        return;
+    }
+    let Some(control) = Window::map(early::CONTROL, early::FRAME) else {
+        panic!("не удалось отобразить управление ранним сторожем SBSA");
+    };
+    if control.read32(0) & 1 == 0 {
+        kprintln!("@aid:bootwatch state=inactive");
+        return;
+    }
+    let Some(refresh) = Window::map(early::REFRESH, early::FRAME) else {
+        control.write32(0, 0);
+        arch::dsb_sy();
+        panic!("не удалось отобразить обновление раннего сторожа SBSA");
+    };
+    if EARLY
+        .set(Early {
+            control,
+            refresh,
+            active: AtomicBool::new(true),
+        })
+        .is_err()
+    {
+        panic!("повторный приём сторожа SBSA");
+    }
+    progress();
+    kprintln!("@aid:bootwatch state=armed stage_s={seconds}");
+}
+
+/// Только явные точки прогресса BSP. Обновление через WRR не может
+/// снова запустить таймер, выключенный на другом ЦП-ядре при панике.
+pub fn progress() {
+    if let Some(w) = EARLY.get()
+        && w.active.load(Ordering::Acquire)
+    {
+        w.refresh.write32(0, 0);
+        arch::dsb_sy();
+    }
+}
+
+/// При панике до приёма управления метка EARLY пуста. В частности,
+/// до MMU нет обращения к виртуальному адресу или к RMW-атомику.
+pub fn end_boot() {
+    if let Some(w) = EARLY.get()
+        && w.active.swap(false, Ordering::AcqRel)
+    {
+        w.control.write32(0, 0);
+        arch::dsb_sy();
+        if w.control.read32(0) & 1 != 0 {
+            kprintln!("@aid:bootwatch state=disable_failed");
+        } else {
+            kprintln!("@aid:bootwatch state=disarmed");
+        }
+    }
+}
 
 /// Срок сторожа, такты счётчика (0 — не взведён).
 static PERIOD: AtomicU64 = AtomicU64::new(0);

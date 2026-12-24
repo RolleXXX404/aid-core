@@ -23,7 +23,7 @@ mod uefi;
 
 use aid_acpidt as acpi;
 use aid_bootinfo::memlog::{self, RamTest, parse_hex};
-use aid_bootinfo::{Builder, FLAG_UEFI, HEADER, MemKind, MemRegion, REGION, board};
+use aid_bootinfo::{Builder, FLAG_UEFI, HEADER, MemKind, MemRegion, REGION, board, early};
 use uefi::{Efi, Handle, LOAD_ERROR, NOT_FOUND, PAGE, Status, SystemTable};
 
 const KERNEL: &str = "\\AID\\AID.IMG";
@@ -127,6 +127,8 @@ extern "efiapi" fn efi_main(image: Handle, st: *const SystemTable) -> Status {
 
 /// Всё прочитано и собрано: остаётся карта памяти, выход из Boot Services и переход.
 struct Ready {
+    /// Такты одного этапа SBSA, только по явной просьбе на Sky1.
+    early_ticks: Option<u64>,
     kernel: (u64, usize),
     bundle: (u64, usize),
     /// Буфер журнала и проверочные участки (если они есть) — очистить из кэшей вместе с
@@ -191,9 +193,10 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     });
     let firmware_dt = efi.dtb();
     let file_dt = firmware_dt.is_none() && from_file.is_some();
+    let mut sky1_watchdog = false;
     let selected = firmware_dt
         .or(from_file)
-        .or_else(|| dt_from_acpi(efi, cmdline, snapshot.as_mut()));
+        .or_else(|| dt_from_acpi(efi, cmdline, snapshot.as_mut(), &mut sky1_watchdog));
     if let Some(mut out) = snapshot {
         if let Some(dt) = selected {
             out.bind_tree(dt, firmware_dt.is_none() && !file_dt);
@@ -226,6 +229,21 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     } else {
         None
     };
+    // PENDING.TXT прерывает повтор загрузки после сброса. Без него
+    // аппаратный сторож мог бы создать бесконечный цикл перезагрузок.
+    let early_ticks = if sky1_watchdog && memlog.is_some() {
+        early::ticks(cmdline, uefi::counter_freq())
+    } else {
+        None
+    };
+    if early_ticks.is_some() {
+        efi.print("aid-boot: Sky1 SBSA watchdog requested for early boot\n");
+    } else if cmdline
+        .split_ascii_whitespace()
+        .any(|t| t.starts_with("aid.sbsa=") && t != "aid.sbsa=off")
+    {
+        efi.print("aid-boot: early watchdog unavailable or interval invalid, skipping\n");
+    }
     let len = HEADER + dtb.len() + cmdline.len() + 16 + MAP_ROOM * REGION;
     let (bbase, block) = efi.allocate(len, PAGE)?;
     let mut b = Builder::new(block, bbase).map_err(|_| LOAD_ERROR)?;
@@ -265,6 +283,7 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
     let (_, map) = efi.allocate(efi.memory_map_size() + MAP_SLACK, PAGE)?;
     efi.print("aid-boot: kernel, boot package and device tree loaded; starting the kernel\n");
     Ok(Ready {
+        early_ticks,
         kernel: (kbase, kbuf.len()),
         bundle: (pbase, plen),
         memlog,
@@ -278,6 +297,7 @@ fn prepare(efi: &Efi) -> Result<Ready, Status> {
 impl Ready {
     fn start(self, efi: Efi) -> Status {
         let Ready {
+            early_ticks,
             kernel,
             bundle,
             memlog,
@@ -289,10 +309,14 @@ impl Ready {
         // Карта памяти — последней: после неё ничего не выделяется, а при повторе (карта
         // изменилась) записи переписываются на том же месте.
         let mut ok = false;
+        let mut ticks = 0;
         let exited = efi.exit(map, |m, stride| {
             ok = stride >= 40
                 && sort_descriptors(m, stride)
                 && builder.set_regions(Merge::new(regions(m, stride))).is_ok();
+            ticks = early_ticks
+                .filter(|_| ok && early::separate(regions(m, stride)))
+                .unwrap_or(0);
         });
         if exited.is_err() {
             return LOAD_ERROR;
@@ -315,7 +339,7 @@ impl Ready {
         }
         // SAFETY: Boot Services закрыты, образ ядра, BootInfo и пакет очищены из кэшей, код
         // загрузчика — в тождественной карте UEFI.
-        unsafe { uefi::enter(kernel.0, block) }
+        unsafe { uefi::enter(kernel.0, block, ticks) }
     }
 }
 
@@ -900,6 +924,7 @@ fn dt_from_acpi(
     efi: &Efi,
     cmdline: &str,
     mut snapshot: Option<&mut board::Snapshot>,
+    sky1_watchdog: &mut bool,
 ) -> Option<&'static [u8]> {
     let rsdp = efi.config_table(&uefi::ACPI_20_TABLE)?;
     let mut nvs = efi.nvs_reader();
@@ -924,6 +949,13 @@ fn dt_from_acpi(
             return None;
         }
     };
+    *sky1_watchdog = tables.oem() == b"CIXTEKSKY1EDK2"
+        && tables.watchdog() == Some(acpi::Watchdog {
+            control: early::CONTROL,
+            refresh: early::REFRESH,
+            gsiv: 408,
+            flags: 0,
+        });
     match cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix("aid.uart=")) {
         Some("off") => tables.clear_uart(),
         Some(v) => match parse_hex(v).filter(|&b| b != 0) {
