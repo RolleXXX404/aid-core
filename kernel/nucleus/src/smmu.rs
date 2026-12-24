@@ -8,7 +8,7 @@
 //! По умолчанию всё заблокировано: поток без домена отвергается (STE пуст или «abort»),
 //! а пока SMMU выключена — глобальный обход тоже «abort» (GBPA).
 //!
-//! Ограничения (M3): одна SMMU на платформу (первая в DT); этап 1 без подпотоков (один CD
+//! До четырёх выделенных SMMUv3 на платформу. Этап 1 без подпотоков (один CD
 //! на домен); таблицы и очереди SMMU читает когерентно (`dma-coherent` и IDR0.COHACC);
 //! завершение команд — опросом CMDQ_CONS. События разбирает `drain` — из прерывания
 //! очереди событий и по требованию: отказы идут доменам (`dma::on_fault`) и в сводку.
@@ -23,7 +23,7 @@ use crate::frames::{self, Block};
 use crate::lock::SpinLock;
 use crate::mm::{self, FrameStore};
 use crate::mmio::Window;
-use crate::platform::Io;
+use crate::platform::{Io, Smmu, MAX_SMMUS};
 use crate::{arch, irq, kprintln, timer};
 
 const IDR0: usize = 0x0;
@@ -160,6 +160,7 @@ struct State {
     asids: [u64; ASIDS / 64],
     /// Событий, потерянных при переполнении очереди.
     overflows: u32,
+    faults: (u64, u32, u64),
 }
 
 /// Массив владельцев таблиц второго уровня сразу живёт в статической
@@ -173,18 +174,23 @@ struct Controller {
     l2: L2Tables,
 }
 
-static SMMU: SpinLock<Controller> = SpinLock::ranked(
+// Одна блокировка сохраняет порядок с доставкой ошибок, но таблицы,
+// очереди, занятые ASID и удержанные ресурсы принадлежат конкретной SMMU.
+static SMMU: SpinLock<[Controller; MAX_SMMUS]> = SpinLock::ranked(
     crate::lock::rank::SMMU,
-    Controller {
-        state: None,
-        held: None,
-        l2: [const { None }; L1_MAX],
-    },
+    [const {
+        Controller {
+            state: None,
+            held: None,
+            l2: [const { None }; L1_MAX],
+        }
+    }; MAX_SMMUS],
 );
-
 /// Сведения о запущенной SMMU.
 #[derive(Clone, Copy, Debug)]
 pub struct Info {
+    pub unit: usize,
+    pub ready: usize,
     pub base: u64,
     pub sid_bits: u32,
     pub two_level: bool,
@@ -229,18 +235,76 @@ fn set_gbpa_abort(regs: &Window) -> Result<(), &'static str> {
     }
 }
 
-/// Запустить первую SMMU из DT: всё заблокировано, пока поток не привязан к домену.
-/// `Ok(None)` — SMMU нет.
+/// Каждый контроллер получает отдельную таблицу. Устройства с
+/// неизвестным или неоднозначным владельцем не получают DMA.
 pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static str> {
-    let Some(desc) = io.smmus().first().copied() else {
+    let units = io.smmus();
+    if units.is_empty() {
         return Ok(None);
-    };
+    }
+    if SMMU
+        .lock()
+        .iter()
+        .any(|c| c.state.is_some() || c.held.is_some())
     {
-        let c = SMMU.lock();
-        if c.state.is_some() || c.held.is_some() {
-            return Err("повторная инициализация SMMU");
+        return Err("повторная инициализация SMMU");
+    }
+    for (i, u) in units.iter().enumerate() {
+        if matches!(u.phandle, 0 | u32::MAX)
+            || u.base == 0
+            || u.base.checked_add(u.size).is_none()
+            || !u.base.is_multiple_of(0x1_0000)
+            || units[..i].iter().any(|v| {
+                v.phandle == u.phandle || (v.base + v.size > u.base && u.base + u.size > v.base)
+            })
+        {
+            return Err("неоднозначная топология SMMU");
         }
     }
+    let shifted = cfg!(debug_assertions)
+        && units.len() == 1
+        && crate::bootargs::cmdline()
+            .split_ascii_whitespace()
+            .any(|a| a == "aid.smmu_test=second");
+    let mut first = None;
+    let mut count = 0;
+    let mut last = "нет выделенных контроллеров SMMU";
+    for (i, &desc) in units.iter().enumerate() {
+        let unit = i + usize::from(shifted);
+        if desc.foreign
+            || !io.pci_hosts().iter().any(|p| {
+                p.iommu_map[..p.iommu_count]
+                    .iter()
+                    .any(|m| m.phandle == desc.phandle)
+            })
+        {
+            kprintln!("@aid:smmu-unit base={:#x} state=firmware", desc.base);
+            continue;
+        }
+        match init_one(unit, desc, handlers) {
+            Ok(info) => {
+                kprintln!(
+                    "@aid:smmu-unit base={:#x} state=active slot={unit} phandle={}",
+                    desc.base,
+                    desc.phandle
+                );
+                first.get_or_insert(info);
+                count += 1;
+            }
+            Err(e) => {
+                kprintln!("SMMU {:#x} пропущена — {e}", desc.base);
+                last = e;
+            }
+        }
+    }
+    let Some(mut info) = first else {
+        return Err(last);
+    };
+    info.ready = count;
+    Ok(Some(info))
+}
+
+fn init_one(unit: usize, desc: Smmu, handlers: &mut irq::Setup) -> Result<Info, &'static str> {
     if desc.size < REGS_SIZE {
         return Err("окно регистров SMMU меньше двух страниц");
     }
@@ -364,6 +428,7 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
         phandle: desc.phandle,
         asids: [1, 0, 0, 0],
         overflows: 0,
+        faults: (0, 0, 0),
     };
     // С момента первой записи CR0 ресурсы принадлежат контроллеру
     // вплоть до подтверждённого останова. В том числе при тайм-ауте.
@@ -431,7 +496,7 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
         let blocks = (s.cmdq.mem.bytes() + s.evtq.mem.bytes() + s.strtab.base.bytes()) as u64
             / mm::state().granule.size();
         if retained {
-            SMMU.lock().held = Some(s);
+            SMMU.lock()[unit].held = Some(s);
         } else {
             arch::dsb_sy();
             drop(s);
@@ -448,6 +513,8 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
         return Err(why);
     }
     let info = Info {
+        unit,
+        ready: 1,
         base: desc.base,
         sid_bits,
         two_level,
@@ -455,8 +522,8 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
         oas_bits,
         stage2: idr0 & 1 != 0,
     };
-    SMMU.lock().state = Some(s);
-    Ok(Some(info))
+    SMMU.lock()[unit].state = Some(s);
+    Ok(info)
 }
 
 /// Сбой SMMU — в журнал; вызывающему — `INTERNAL`.
@@ -604,50 +671,59 @@ impl State {
     }
 }
 
-fn with<R>(f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
-    match SMMU.lock().state.as_mut() {
-        Some(s) => f(s),
-        None => Err(Error::NotSupported),
-    }
+fn with<R>(owner: u32, f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
+    let mut g = SMMU.lock();
+    let s = g
+        .iter_mut()
+        .filter_map(|c| c.state.as_mut())
+        .find(|s| s.phandle == owner)
+        .ok_or(Error::NotSupported)?;
+    f(s)
 }
 
-fn write_ste(sid: u32, words: [u64; STE_WORDS]) -> Result<(), Error> {
+fn write_ste(owner: u32, sid: u32, words: [u64; STE_WORDS]) -> Result<(), Error> {
     let mut guard = SMMU.lock();
-    let Controller { state, l2, .. } = &mut *guard;
-    state.as_mut().ok_or(Error::NotSupported)?.write_ste(l2, sid, words)
+    for Controller { state, l2, .. } in guard.iter_mut() {
+        if let Some(s) = state.as_mut().filter(|s| s.phandle == owner) {
+            return s.write_ste(l2, sid, words);
+        }
+    }
+    Err(Error::NotSupported)
 }
 
-/// Проверяем до выделения домена. При неподдержанном SID даже запись
-/// ABORT невозможна, поэтому начинать привязку такого потока нельзя.
 pub fn supports(owner: u32, sid: u32) -> bool {
-    SMMU.lock().state.as_ref().is_some_and(|s| s.phandle == owner && sid >> s.sid_bits == 0)
+    with(owner, |s| Ok(sid >> s.sid_bits == 0)).unwrap_or(false)
 }
 
-/// `phandle` запущенной SMMU (для `iommu-map`).
-pub fn phandle() -> Option<u32> {
-    SMMU.lock().state.as_ref().map(|s| s.phandle)
-}
-
-/// ASID занят (домен жив или удержан после неподтверждённого разбора).
 #[cfg(debug_assertions)]
-pub fn asid_used(asid: u16) -> bool {
-    with(|s| Ok(s.asids[asid as usize / 64] & (1 << (asid % 64)) != 0)).unwrap_or(false)
+pub fn asid_used(owner: u32, asid: u16) -> bool {
+    with(owner, |s| {
+        Ok(s.asids[asid as usize / 64] & (1 << (asid % 64)) != 0)
+    })
+    .unwrap_or(false)
 }
 
-/// Занятых ASID — по ним видно, что удержанные домены не множатся (самопроверка удержания).
 #[cfg(debug_assertions)]
 pub fn asids_in_use() -> usize {
-    with(|s| Ok(s.asids.iter().map(|w| w.count_ones() as usize).sum())).unwrap_or(0)
+    SMMU.lock()
+        .iter()
+        .filter_map(|c| c.state.as_ref())
+        .flat_map(|s| s.asids.iter())
+        .map(|w| w.count_ones() as usize)
+        .sum()
 }
 
-/// Событий, потерянных при переполнении очереди (сколько раз она переполнялась).
 pub fn overflows() -> u32 {
-    SMMU.lock().state.as_ref().map_or(0, |s| s.overflows)
+    SMMU.lock()
+        .iter()
+        .filter_map(|c| c.state.as_ref())
+        .fold(0u32, |n, s| n.saturating_add(s.overflows))
 }
 
 /// Домен трансляции: своё пространство IOVA (таблицы страниц этапа 1) и ASID. Кадры,
 /// отображённые в домен, ему не принадлежат: их держит объект памяти.
 pub struct Domain {
+    owner: u32,
     asid: u16,
     mapper: Mapper,
     cd: Block,
@@ -661,8 +737,8 @@ pub struct Domain {
 }
 
 impl Domain {
-    pub fn new() -> Result<Domain, Error> {
-        let (granule, ips, asid) = with(|s| {
+    pub fn new(owner: u32) -> Result<Domain, Error> {
+        let (granule, ips, asid) = with(owner, |s| {
             let i = (1..ASIDS)
                 .find(|&i| s.asids[i / 64] & (1 << (i % 64)) == 0)
                 .ok_or(Error::NoResources)?;
@@ -670,7 +746,7 @@ impl Domain {
             Ok((s.granule, s.ips, i as u16))
         })?;
         let release_asid = || {
-            let _ = with(|s| {
+            let _ = with(owner, |s| {
                 s.asids[asid as usize / 64] &= !(1 << (asid % 64));
                 Ok(())
             });
@@ -708,6 +784,7 @@ impl Domain {
         cd.write(0, w0);
         arch::dma_wmb();
         Ok(Domain {
+            owner,
             asid,
             mapper,
             cd,
@@ -715,6 +792,10 @@ impl Domain {
             tables: store.count,
             retired: Retired::new(),
         })
+    }
+
+    pub const fn owner(&self) -> u32 {
+        self.owner
     }
 
     pub const fn asid(&self) -> u16 {
@@ -771,7 +852,7 @@ impl Domain {
         // Обнулённые записи видны SMMU раньше команды сброса.
         arch::dma_wmb();
         let asid = self.asid;
-        with(|s| s.invalidate_asid(asid))?;
+        with(self.owner, |s| s.invalidate_asid(asid))?;
         self.free_retired(&mut store);
         r.map_err(|_| Error::InvalidArgs)
     }
@@ -801,7 +882,7 @@ impl Domain {
             return Err(self);
         }
         let asid = self.asid;
-        let flushed = with(|s| {
+        let flushed = with(self.owner, |s| {
             s.invalidate_asid(asid)?;
             s.asids[asid as usize / 64] &= !(1 << (asid % 64));
             Ok(())
@@ -830,7 +911,7 @@ impl Domain {
 /// При отказе поток возвращается в «abort»; не подтвердилось и это — домен остаётся
 /// привязанным (`attached`), и разобрать его нельзя.
 pub fn attach(sid: u32, d: &mut Domain) -> Result<(), Error> {
-    if !with(|s| Ok(sid >> s.sid_bits == 0))? {
+    if !with(d.owner, |s| Ok(sid >> s.sid_bits == 0))? {
         return Err(Error::OutOfRange);
     }
     let words = [
@@ -844,10 +925,10 @@ pub fn attach(sid: u32, d: &mut Domain) -> Result<(), Error> {
         0,
     ];
     d.attached += 1;
-    let Err(e) = write_ste(sid, words) else {
+    let Err(e) = write_ste(d.owner, sid, words) else {
         return Ok(());
     };
-    if write_ste(sid, ABORT).is_ok() {
+    if write_ste(d.owner, sid, ABORT).is_ok() {
         d.attached -= 1;
     } else {
         kprintln!("SMMU: поток {sid} не вернулся в abort — домен удержан");
@@ -860,7 +941,7 @@ const ABORT: [u64; STE_WORDS] = [STE_V | STE_CFG_ABORT, 0, 0, 0, 0, 0, 0, 0];
 
 /// Отвязать поток `sid` от домена `d`: дальше его транзакции отвергаются.
 pub fn detach(sid: u32, d: &mut Domain) -> Result<(), Error> {
-    write_ste(sid, ABORT)?;
+    write_ste(d.owner, sid, ABORT)?;
     d.attached = d.attached.saturating_sub(1);
     Ok(())
 }
@@ -868,6 +949,7 @@ pub fn detach(sid: u32, d: &mut Domain) -> Result<(), Error> {
 /// Событие SMMU (запись очереди событий).
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
+    pub owner: u32,
     /// Тип: 0x10 — отказ трансляции, 0x13 — нарушение прав, 0x04 — недействительный STE…
     pub kind: u8,
     pub sid: u32,
@@ -898,22 +980,13 @@ pub const fn event_name(kind: u8) -> &'static str {
     }
 }
 
-/// Отказы (трансляции, прав, размера адреса, флага доступа) с загрузки; поток и IOVA
-/// последнего.
-static FAULTS: AtomicU64 = AtomicU64::new(0);
-static LAST_SID: AtomicU32 = AtomicU32::new(0);
-static LAST_ADDR: AtomicU64 = AtomicU64::new(0);
 /// Событий в журнале — не больше `LOG_MAX` за загрузку: QEMU пишет событие на каждое слово.
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 const LOG_MAX: u32 = 8;
 
 /// (отказов с загрузки, поток и IOVA последнего).
-pub fn faults() -> (u64, u32, u64) {
-    (
-        FAULTS.load(Ordering::Acquire),
-        LAST_SID.load(Ordering::Relaxed),
-        LAST_ADDR.load(Ordering::Relaxed),
-    )
+pub fn faults(owner: u32) -> (u64, u32, u64) {
+    with(owner, |s| Ok(s.faults)).unwrap_or_default()
 }
 
 /// Извлечь число отказов и адрес из одного состояния очереди.
@@ -927,19 +1000,18 @@ pub fn fault_pair(count: &AtomicU64, last: &AtomicU64) -> (u64, u64) {
 /// Разобрать очередь событий: отказы — доменам и в сводку, первые — в журнал; затем —
 /// сигналы привязанным уведомлениям (уже без блокировки SMMU). Сколько событий разобрано.
 pub fn drain() -> usize {
-    let n = take_events(|e| {
+    let n = take_events(|s, e| {
         if matches!(
             e.kind,
             EVT_TRANSLATION | EVT_ADDR_SIZE | EVT_ACCESS | EVT_PERMISSION
         ) {
-            LAST_SID.store(e.sid, Ordering::Relaxed);
-            LAST_ADDR.store(e.addr, Ordering::Relaxed);
-            FAULTS.fetch_add(1, Ordering::Release);
+            s.faults = (s.faults.0.saturating_add(1), e.sid, e.addr);
             crate::dma::on_fault(&e);
         }
         if LOGGED.fetch_add(1, Ordering::Relaxed) < LOG_MAX {
             kprintln!(
-                "SMMU: событие {} ({:#x}) StreamID {} IOVA {:#x}, признаки {:#x}",
+                "SMMU {:#x}: событие {} ({:#x}) StreamID {} IOVA {:#x}, признаки {:#x}",
+                e.owner,
                 event_name(e.kind),
                 e.kind,
                 e.sid,
@@ -960,24 +1032,28 @@ fn on_eventq(_: u32) {
 
 fn on_gerror(_: u32) {
     let mut g = SMMU.lock();
-    let Some(s) = g.state.as_mut() else {
-        return;
-    };
-    let active = s.regs.read32(GERROR) ^ s.regs.read32(GERRORN);
-    if active != 0 {
-        kprintln!("SMMU: глобальная ошибка {active:#x}");
-        // Ошибку очереди команд подтверждает `sync`, остальные — здесь.
-        let ack = s.regs.read32(GERRORN) ^ (active & !GERROR_CMDQ_ERR);
-        s.regs.write32(GERRORN, ack);
+    for s in g.iter_mut().filter_map(|c| c.state.as_mut()) {
+        let active = s.regs.read32(GERROR) ^ s.regs.read32(GERRORN);
+        if active != 0 {
+            kprintln!("SMMU {:#x}: глобальная ошибка {active:#x}", s.phandle);
+            // Ошибку очереди команд подтверждает `sync`, остальные — здесь.
+            let ack = s.regs.read32(GERRORN) ^ (active & !GERROR_CMDQ_ERR);
+            s.regs.write32(GERRORN, ack);
+        }
     }
 }
 
-/// Забрать накопленные события; сколько забрано.
-fn take_events(mut f: impl FnMut(Event)) -> usize {
+/// События считываются под той же блокировкой, что и пара счётчик/IOVA.
+fn take_events(mut f: impl FnMut(&mut State, Event)) -> usize {
     let mut g = SMMU.lock();
-    let Some(s) = g.state.as_mut() else {
-        return 0;
-    };
+    let mut count = 0;
+    for s in g.iter_mut().filter_map(|c| c.state.as_mut()) {
+        count += take_from(s, &mut f);
+    }
+    count
+}
+
+fn take_from(s: &mut State, f: &mut impl FnMut(&mut State, Event)) -> usize {
     let prod = s.regs.read32(EVTQ_PROD);
     arch::dma_rmb();
     let mask = s.evtq.mask();
@@ -985,12 +1061,14 @@ fn take_events(mut f: impl FnMut(Event)) -> usize {
     while s.evtq.pos != prod & mask {
         let i = s.evtq.index(s.evtq.pos) * 4;
         let w0 = s.evtq.mem.read(i);
-        f(Event {
+        let event = Event {
+            owner: s.phandle,
             kind: w0 as u8,
             sid: (w0 >> 32) as u32,
             flags: s.evtq.mem.read(i + 1),
             addr: s.evtq.mem.read(i + 2),
-        });
+        };
+        f(s, event);
         s.evtq.pos = s.evtq.next(s.evtq.pos);
         n += 1;
     }

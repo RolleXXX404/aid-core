@@ -19,4 +19,5 @@ aid-diag = { path = "../../kernel/diag" }
 aid-fbcon = { path = "../../kernel/fbcon" }
 
 [dev-dependencies]
+aid-mm = { path = "../../kernel/mm" }
 aid-mutfuzz = { path = "../mutfuzz" }

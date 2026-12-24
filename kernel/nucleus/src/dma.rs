@@ -8,7 +8,7 @@
 //! SMMU сброшен), объекты памяти отпускаются, и только тогда устройство можно взять снова.
 //!
 //! Отказы трансляции считаются по домену без блокировок (`on_fault` зовёт разбор очереди
-//! событий SMMU, и из прерывания тоже): поток → домен по атомарному `Slot::sid`.
+//! событий SMMU, и из прерывания тоже): поток → домен по атомарному `Slot::stream`.
 //! Цели владельца (MANAGE) и драйвера (WAIT) независимы. Обе получают отказ
 //! уже после разбора, вне блокировки SMMU, под защитой ссылок (ADR 081).
 //!
@@ -40,7 +40,13 @@ const MAX_MAPS: usize = 32;
 const FREE: u32 = 0;
 const LIVE: u32 = 1;
 /// Нет потока (домен свободен или разбирается).
-const NO_SID: u32 = u32::MAX;
+const NO_STREAM: u64 = u64::MAX;
+
+/// Запись и сопоставление одним атомарным словом. Два одинаковых SID
+/// из разных пространств SMMU обозначают разные источники ошибок.
+const fn stream(owner: u32, sid: u32) -> u64 {
+    ((owner as u64) << 32) | sid as u64
+}
 
 #[derive(Clone, Copy)]
 struct Map {
@@ -73,7 +79,7 @@ struct Slot {
     state: AtomicU32,
     refs: AtomicU32,
     /// StreamID устройства — для учёта отказов без блокировки.
-    sid: AtomicU32,
+    stream: AtomicU64,
     faults: AtomicU64,
     last_fault: AtomicU64,
     /// Был отказ, о котором уведомление ещё не знает.
@@ -88,7 +94,7 @@ impl Slot {
         Slot {
             state: AtomicU32::new(FREE),
             refs: AtomicU32::new(0),
-            sid: AtomicU32::new(NO_SID),
+            stream: AtomicU64::new(NO_STREAM),
             faults: AtomicU64::new(0),
             last_fault: AtomicU64::new(0),
             pending: AtomicBool::new(false),
@@ -129,11 +135,14 @@ fn hold(h: Held) {
 /// Удержанный домен потока `sid` — довести разбор до конца: «abort» с подтверждением,
 /// снятие отображений (объекты отпускаются после подтверждённого), домен. Не вышло —
 /// домен снова удержан (с тем, что не отпущено), `BAD_STATE`.
-fn recover(sid: u32) -> Result<(), Error> {
+fn recover(owner: u32, sid: u32) -> Result<(), Error> {
     let found = HELD
         .lock()
         .iter_mut()
-        .find(|x| x.as_ref().is_some_and(|h| h.sid == sid))
+        .find(|x| {
+            x.as_ref()
+                .is_some_and(|h| h.domain.owner() == owner && h.sid == sid)
+        })
         .and_then(Option::take);
     let Some(mut h) = found else {
         return Ok(());
@@ -178,9 +187,9 @@ fn slot(id: u32) -> Result<&'static Slot, Error> {
 
 /// Домен для устройства `dev` с потоком `sid`: поток привязан, отображений нет. Одна ссылка
 /// — у capability.
-pub fn create(dev: u32, sid: u32) -> Result<u32, Error> {
+pub fn create(dev: u32, owner: u32, sid: u32) -> Result<u32, Error> {
     // Поток с удержанным доменом — сначала довести его разбор: не вышло — ничего не выделять.
-    recover(sid)?;
+    recover(owner, sid)?;
     let (id, s) = DOMAINS
         .iter()
         .enumerate()
@@ -190,7 +199,7 @@ pub fn create(dev: u32, sid: u32) -> Result<u32, Error> {
                 .is_ok()
         })
         .ok_or(Error::NoResources)?;
-    let mut domain = match smmu::Domain::new() {
+    let mut domain = match smmu::Domain::new(owner) {
         Ok(d) => d,
         Err(e) => {
             s.state.store(FREE, Ordering::Release);
@@ -222,7 +231,7 @@ pub fn create(dev: u32, sid: u32) -> Result<u32, Error> {
     s.last_fault.store(0, Ordering::Relaxed);
     // Отказ прежнего домена, не доставленный до его разбора, — не новому владельцу слота (N5).
     s.pending.store(false, Ordering::Relaxed);
-    s.sid.store(sid, Ordering::Release);
+    s.stream.store(stream(owner, sid), Ordering::Release);
     s.refs.store(1, Ordering::Release);
     Ok(id as u32)
 }
@@ -268,7 +277,7 @@ pub fn teardown() {
 fn teardown_one(id: u32, s: &Slot) {
     let old = {
         let mut routes = s.bind.lock();
-        s.sid.store(NO_SID, Ordering::Release);
+        s.stream.store(NO_STREAM, Ordering::Release);
         s.pending.store(false, Ordering::Release);
         core::mem::take(&mut *routes)
     };
@@ -471,9 +480,12 @@ pub fn info(id: u32) -> Result<(u64, u64, u64), Error> {
 /// Отказ из очереди событий SMMU — домену его потока (без блокировок: зовётся и из
 /// прерывания, под блокировкой SMMU).
 pub fn on_fault(e: &smmu::Event) {
-    if e.sid == NO_SID { return; }
+    let key = stream(e.owner, e.sid);
+    if key == NO_STREAM {
+        return;
+    }
     for s in &DOMAINS {
-        if s.sid.load(Ordering::Acquire) == e.sid {
+        if s.stream.load(Ordering::Acquire) == key {
             s.faults.fetch_add(1, Ordering::Relaxed);
             s.last_fault.store(e.addr, Ordering::Relaxed);
             s.pending.store(true, Ordering::Release);
@@ -494,7 +506,8 @@ pub fn deliver_faults() {
         // Иначе между swap и lock можно разобрать домен, занять слот
         // заново и разбудить уже следующее поколение устройства.
         let routes = s.bind.lock();
-        if s.pending.swap(false, Ordering::AcqRel) && s.sid.load(Ordering::Acquire) != NO_SID {
+        if s.pending.swap(false, Ordering::AcqRel) && s.stream.load(Ordering::Acquire) != NO_STREAM
+        {
             let addr = s.last_fault.load(Ordering::Relaxed);
             for target in routes.iter().flatten() {
                 target.fire(aid_abi::port::DMA_FAULT, addr);
@@ -508,7 +521,7 @@ pub fn deliver_faults() {
 pub fn bind(id: u32, who: Recipient, target: Option<Target>) -> Result<Option<Target>, Error> {
     let s = slot(id)?;
     let mut routes = s.bind.lock();
-    if s.sid.load(Ordering::Acquire) == NO_SID {
+    if s.stream.load(Ordering::Acquire) == NO_STREAM {
         return Err(Error::BadState);
     }
     Ok(core::mem::replace(&mut routes[who as usize], target))
@@ -518,15 +531,15 @@ pub fn bind(id: u32, who: Recipient, target: Option<Target>) -> Result<Option<Ta
 /// вернулся в «abort», удержан; повторные взятия того же потока отказывают, не выделяя ни
 /// доменов, ни ASID; команды снова исполняются — разбор доводится, и поток берётся.
 #[cfg(debug_assertions)]
-pub fn held_selftest(sid: u32) -> Result<(), &'static str> {
+pub fn held_selftest(owner: u32, sid: u32) -> Result<(), &'static str> {
     const NO_DEV: u32 = u32::MAX;
     let base = (held().0, smmu::asids_in_use(), live());
     smmu::inject_failures(0, u32::MAX);
-    let first = create(NO_DEV, sid);
+    let first = create(NO_DEV, owner, sid);
     let after_first = (held().0, smmu::asids_in_use());
     let mut refused = true;
     for _ in 0..3 {
-        refused &= create(NO_DEV, sid) == Err(Error::BadState);
+        refused &= create(NO_DEV, owner, sid) == Err(Error::BadState);
     }
     let after_retries = (held().0, smmu::asids_in_use(), live());
     smmu::inject_failures(0, 0);
@@ -536,7 +549,7 @@ pub fn held_selftest(sid: u32) -> Result<(), &'static str> {
     if !refused || after_retries != (after_first.0, after_first.1, base.2) {
         return Err("повторные взятия потока с удержанным доменом выделяли домены или ASID");
     }
-    let id = create(NO_DEV, sid).map_err(|_| "после восстановления SMMU поток не взят")?;
+    let id = create(NO_DEV, owner, sid).map_err(|_| "после восстановления SMMU поток не взят")?;
     let recovered = held().0 == base.0;
     release(id);
     // Разбор последней ссылки отложен (MDI-12): самопроверка — вне вызова, доводит его сама

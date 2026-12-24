@@ -329,9 +329,9 @@ fn edu_dma(regs: &Window, src: u64, dst: u64, len: u64, to_ram: bool) -> bool {
 
 /// Новые отказы потока `sid` по странице `iova` с отметки `before` (очередь событий могло
 /// разобрать и прерывание — сводка общая).
-fn new_faults(before: u64, sid: u32, iova: u64, page: u64) -> usize {
+fn new_faults(owner: u32, before: u64, sid: u32, iova: u64, page: u64) -> usize {
     smmu::drain();
-    let (n, last_sid, last) = smmu::faults();
+    let (n, last_sid, last) = smmu::faults(owner);
     if last_sid == sid && last & !(page - 1) == iova {
         (n - before) as usize
     } else {
@@ -475,7 +475,6 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
     const IOVA: u64 = 0x10_0000;
     const IOVA_BAD: u64 = 0x20_0000;
     const PATTERN: u64 = 0xa1d0_5eed_0000_0000;
-    let me = smmu::phandle().ok_or("SMMU не запущена")?;
     // До init: шиной ещё никто не распоряжается — окно BAR0 назначает сама самопроверка,
     // а после неё функция снова выключена (BAR назначит сервис шины).
     let (host, f) = dev::hosts()
@@ -485,8 +484,8 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
         .host
         .stream(f.rid())
         .ok_or("edu мимо SMMU (нет iommu-map)")?;
-    if owner != me {
-        return Err("edu за другой SMMU");
+    if !smmu::supports(owner, sid) {
+        return Err("нет маршрута SMMU к edu");
     }
     let (bar, size) = host.ecam.assign_bar0(f).ok_or("BAR0 edu не назначен")?;
     let regs = host.bar0(bar, size).ok_or("BAR0 edu вне отображённого окна хоста")?;
@@ -505,7 +504,7 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
         off(false);
         return Err("нет кадра");
     };
-    let Ok(mut d) = smmu::Domain::new() else {
+    let Ok(mut d) = smmu::Domain::new(owner) else {
         off(false);
         return Err("домен SMMU не создан");
     };
@@ -516,7 +515,7 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
         d.map(IOVA, page.pa(), len, true)
             .map_err(|_| "IOVA не отображён")?;
         smmu::drain();
-        let before = smmu::faults().0;
+        let before = smmu::faults(owner).0;
         for i in 0..8 {
             page.write(i, PATTERN | i as u64);
         }
@@ -533,18 +532,18 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
             return Err("данные не прошли через домен");
         }
         smmu::drain();
-        if smmu::faults().0 != before {
+        if smmu::faults(owner).0 != before {
             return Err("отказы трансляции на отображённом IOVA");
         }
         // Неотображённый IOVA: отказ и ни байта в память.
         if !edu_dma(&regs, EDU_BUF, IOVA_BAD, 64, true) {
             return Err("DMA на неотображённый IOVA не завершился");
         }
-        let mut faults = new_faults(before, sid, IOVA_BAD, len);
+        let mut faults = new_faults(owner, before, sid, IOVA_BAD, len);
         if faults == 0 {
             return Err("нет отказа трансляции на неотображённом IOVA");
         }
-        let before = smmu::faults().0;
+        let before = smmu::faults(owner).0;
         // Снятое отображение: TLB домена сброшен — устройство страницу больше не видит.
         d.unmap(IOVA, len).map_err(|_| "отображение не снято")?;
         for i in 32..40 {
@@ -553,7 +552,7 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
         if !edu_dma(&regs, EDU_BUF, IOVA + 256, 64, true) {
             return Err("DMA после снятия не завершился");
         }
-        let after = new_faults(before, sid, IOVA, len);
+        let after = new_faults(owner, before, sid, IOVA, len);
         if after == 0 || (32..40).any(|i| page.read(i) != 0) {
             return Err("снятое отображение осталось доступным устройству");
         }
@@ -570,8 +569,8 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
     drop(page);
     #[cfg(debug_assertions)]
     if result.is_ok() {
-        smmu_fault_paths(sid)?;
-        crate::dma::held_selftest(sid)?;
+        smmu_fault_paths(owner, sid)?;
+        crate::dma::held_selftest(owner, sid)?;
     }
     result.map(|faults| SmmuReport {
         sid,
@@ -585,9 +584,9 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
 /// домен, чей поток мог остаться в SMMU, и домен без подтверждённого сброса TLB не
 /// разбираются — их таблицы и ASID не достаются другим.
 #[cfg(debug_assertions)]
-fn smmu_fault_paths(sid: u32) -> Result<(), &'static str> {
+fn smmu_fault_paths(owner: u32, sid: u32) -> Result<(), &'static str> {
     use smmu::{Domain, attach, detach, inject_failures};
-    let fresh = || Domain::new().map_err(|_| "домен SMMU не создан");
+    let fresh = || Domain::new(owner).map_err(|_| "домен SMMU не создан");
     // У потока за концом таблицы нет STE. Домен должен остаться свободным.
     let mut d = fresh()?;
     let rejected = attach(1 << 16, &mut d) == Err(aid_abi::Error::OutOfRange);
@@ -606,7 +605,7 @@ fn smmu_fault_paths(sid: u32) -> Result<(), &'static str> {
         if r.is_ok() || d.attached() != 0 {
             return Err("отказ подачи: поток не вернулся в abort");
         }
-        if d.destroy().is_err() || smmu::asid_used(asid) {
+        if d.destroy().is_err() || smmu::asid_used(owner, asid) {
             return Err("отказ подачи: домен без потока не разобран");
         }
         // Подачи отказывают и дальше — abort не подтверждён: домен привязан, не разбирается,
@@ -624,12 +623,12 @@ fn smmu_fault_paths(sid: u32) -> Result<(), &'static str> {
             Err(d) => d,
         };
         let other = fresh()?;
-        let reused = !smmu::asid_used(asid) || other.asid() == asid;
+        let reused = !smmu::asid_used(owner, asid) || other.asid() == asid;
         if other.destroy().is_err() || reused {
             return Err("ASID удержанного домена отдан другому");
         }
         // Команды снова исполняются: abort с подтверждением, и домен разбирается.
-        if detach(sid, &mut d).is_err() || d.destroy().is_err() || smmu::asid_used(asid) {
+        if detach(sid, &mut d).is_err() || d.destroy().is_err() || smmu::asid_used(owner, asid) {
             return Err("удержанный домен не разобран после подтверждения");
         }
     }
@@ -643,7 +642,7 @@ fn smmu_fault_paths(sid: u32) -> Result<(), &'static str> {
         Ok(()) => return Err("домен разобран без подтверждённого сброса TLB"),
         Err(d) => d,
     };
-    if !smmu::asid_used(asid) || d.destroy().is_err() || smmu::asid_used(asid) {
+    if !smmu::asid_used(owner, asid) || d.destroy().is_err() || smmu::asid_used(owner, asid) {
         return Err("домен без подтверждённого сброса TLB: ASID отдан или не разобран");
     }
     Ok(())

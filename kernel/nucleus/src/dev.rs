@@ -577,14 +577,17 @@ pub fn claim(i: u32, trusted: bool, by: crate::process::Ident) -> Result<Option<
     let incoherent = !coherent(&e);
     let (sid, master) = match e.pci.map(|p| p.stream) {
         Some(Some(_)) if incoherent => return Err(Error::NotSupported),
-        Some(Some((owner, sid))) if smmu::supports(owner, sid) => (Some(sid), true),
+        Some(Some((owner, sid))) if smmu::supports(owner, sid) => (Some((owner, sid)), true),
         Some(Some(_)) => return Err(Error::NotSupported),
         Some(None) if trusted && incoherent => return Err(Error::NotSupported),
         Some(None) => (None, trusted),
         None => (None, false),
     };
     take_ids(i, &e)?;
-    let domain = match sid.map(|sid| dma::create(i, sid)).transpose() {
+    let domain = match sid
+        .map(|(owner, sid)| dma::create(i, owner, sid))
+        .transpose()
+    {
         Ok(d) => d,
         Err(err) => {
             drop_ids(i);

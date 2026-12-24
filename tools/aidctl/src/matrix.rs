@@ -1031,6 +1031,32 @@ pub const CASES: &[Case] = &[
     // QEMU транслирует по настоящему RID, так что проверяется учёт номеров, а не перезапись
     // STE/ITT в железе.
     Case {
+        name: "smmu-second",
+        smp: 2,
+        smmu: true,
+        debug_only: true,
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        append: "aid.smmu_test=second",
+        expect: &[
+            ("smmu", "first", "1"),
+            ("smmu", "count", "1"),
+            ("@dma-watch", "targets", "2"),
+            ("@dma-watch", "fresh", "1"),
+            ("@dma-watch", "rebound", "1"),
+            SMMU_TEST,
+            DMA_TESTED,
+            INIT_OK,
+            PORTS_CLEAN,
+            DEVICES_CLEAN,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            POOLS_FRAMES,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "smmu-shared-sid",
         smp: 2,
         selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",

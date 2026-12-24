@@ -441,6 +441,7 @@ dependencies = [
  "aid-fbcon",
  "aid-fdt",
  "aid-hwgraph",
+ "aid-mm",
  "aid-mutfuzz",
 ]
 

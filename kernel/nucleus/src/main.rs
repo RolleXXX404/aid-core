@@ -457,12 +457,14 @@ fn kmain_va() -> ! {
                 }
             );
             kprintln!(
-                "@aid:smmu base={:#x} sid_bits={} two_level={} granule={} oas={}",
+                "@aid:smmu base={:#x} sid_bits={} two_level={} granule={} oas={} first={} count={}",
                 i.base,
                 i.sid_bits,
                 u8::from(i.two_level),
                 i.granule.name(),
-                i.oas_bits
+                i.oas_bits,
+                i.unit,
+                i.ready
             );
         }
         Ok(None) => {}

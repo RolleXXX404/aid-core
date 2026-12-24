@@ -106,3 +106,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [097](adr/097-smmu-start.md) | SMMU queue ownership on startup failure | Владение очередями при отказе запуска SMMU |
 | [098](adr/098-irq-publication.md) | IRQ registration and MMIO bounds | Публикация IRQ и границы MMIO |
 | [099](adr/099-cpu-publication.md) | CPU table publication and SGI wakeups | Публикация таблицы ЦП-ядер и ожидание SGI |
+| [100](adr/100-smmu-routing.md) | Independent SMMUv3 controllers | Независимые контроллеры SMMUv3 |
