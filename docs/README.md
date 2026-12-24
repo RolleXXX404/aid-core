@@ -93,3 +93,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [084](adr/084-session-files.md) | Per-session RAM filesystem | Файлы сеанса оболочки |
 | [085](adr/085-file-aliases.md) | File references and rights by node | Учёт ссылок и прав по узлам тома |
 | [086](adr/086-uart-rx-burst.md) | UART input across multiple FIFO reads | Повторное чтение FIFO после полной порции ввода PL011 |
+| [087](adr/087-ram-index.md) | Compact frame metadata for sparse banks | Индекс кадров по банкам ОЗУ |

@@ -12,7 +12,7 @@
 
 use core::mem::size_of;
 
-use aid_mm::buddy::MAX_ORDER;
+use aid_mm::buddy::{FrameIndex, MAX_ORDER};
 use aid_mm::physmap::align_up;
 use aid_mm::{Buddy, FrameMeta, FreeError, PoolError, Pools, RangeSet};
 
@@ -63,6 +63,7 @@ struct State {
 }
 
 static FRAMES: InitCell<Frames> = InitCell::new();
+static INDEX: InitCell<FrameIndex<'static>> = InitCell::new();
 static STATE: SpinLock<Option<State>> = SpinLock::ranked(crate::lock::rank::FRAMES, None);
 
 pub fn get() -> &'static Frames {
@@ -132,29 +133,33 @@ pub fn init() {
     let mut free = mm.take_free();
     let shift = mm.granule.shift();
     let gsize = mm.granule.size();
-    let (Some(first), Some(last)) = (mm.ram.as_slice().first(), mm.ram.as_slice().last()) else {
-        panic!("нет ОЗУ");
-    };
-    let (base_pfn, frames) = (first.start >> shift, (last.end - first.start) >> shift);
-    let meta_bytes = frames * size_of::<FrameMeta>() as u64;
+    let map = FrameIndex::new(&mm.ram, mm.granule).expect("неверная карта кадров ОЗУ");
+    assert!(INDEX.set(map).is_ok(), "повторная публикация индекса кадров");
+    let index = INDEX.get().expect("нет индекса кадров");
+    let frames = index.frames();
+    let meta_bytes = frames as u64 * size_of::<FrameMeta>() as u64;
     let Some(meta_pa) = free.take(align_up(meta_bytes, gsize), gsize, 0) else {
         panic!("нет места под метаданные кадров ({meta_bytes} байт)");
     };
     let meta_va = meta_pa.wrapping_add(mm.linear_offset) as *mut FrameMeta;
     // SAFETY: диапазон только что изъят из свободной памяти, лежит в ОЗУ и отображён
-    // линейно (RW); FrameMeta — простые поля, Buddy::new заполнит их целиком.
-    let meta: &'static mut [FrameMeta] =
-        unsafe { core::slice::from_raw_parts_mut(meta_va, frames as usize) };
+    // линейно (RW). До создания типизированной ссылки инициализируем в том
+    // числе дискриминанты FrameState (нулевое представление — Reserved).
+    let meta: &'static mut [FrameMeta] = unsafe {
+        core::ptr::write_bytes(meta_va, 0, frames);
+        core::slice::from_raw_parts_mut(meta_va, frames)
+    };
     let total: u64 = free.as_slice().iter().map(|r| r.size() >> shift).sum();
     let kernel = (total / KERNEL_SHARE)
         .clamp(KERNEL_MIN >> shift, KERNEL_MAX >> shift)
         .min(total / 2);
-    let split = split_point(&free, shift, kernel).clamp(base_pfn, base_pfn + frames);
-    let (kmeta, umeta) = meta.split_at_mut((split - base_pfn) as usize);
+    let split = split_point(&free, shift, kernel);
+    let first_user = index.before(split);
+    let (kmeta, umeta) = meta.split_at_mut(first_user);
     // Крупнейший блок — 1 ГиБ.
     let max_order = (30 - shift as usize + 1).min(MAX_ORDER);
-    let mut kbuddy = Buddy::new(kmeta, base_pfn, max_order);
-    let mut ubuddy = Buddy::new(umeta, split, max_order);
+    let mut kbuddy = Buddy::indexed(kmeta, index, 0, max_order).expect("запас ядра вне ОЗУ");
+    let mut ubuddy = Buddy::indexed(umeta, index, first_user, max_order).expect("пул программ вне ОЗУ");
     for r in free.as_slice() {
         let (start, end) = (r.start >> shift, r.end >> shift);
         if start < split {
@@ -166,6 +171,7 @@ pub fn init() {
         }
     }
     let (kernel_frames, user_frames) = (kbuddy.free_frames(), ubuddy.free_frames());
+    assert_eq!((kernel_frames, user_frames), (kernel, total - kernel));
     *STATE.lock() = Some(State {
         kernel: kbuddy,
         user: ubuddy,
