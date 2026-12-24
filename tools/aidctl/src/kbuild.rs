@@ -32,7 +32,13 @@ pub fn build_loader(root: &Path, release: bool, r: &mut Report) -> Option<PathBu
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .arg("--config")
-        .arg(rustflags_config(root, UEFI_TARGET, &[]));
+        // PE получает время линковки, а идентификатор PDB зависит
+        // от каталога. Оба поля лишние в переносимом загрузочном файле.
+        .arg(rustflags_config(
+            root,
+            UEFI_TARGET,
+            &["link-arg=/timestamp:0", "link-arg=/debug:none"],
+        ));
     if release {
         cmd.arg("--release");
     }
@@ -54,12 +60,15 @@ pub fn build_loader(root: &Path, release: bool, r: &mut Report) -> Option<PathBu
         return None;
     }
     let profile = if release { "release" } else { "debug" };
-    Some(
-        root.join("target")
+    let path=root.join("target")
             .join(UEFI_TARGET)
             .join(profile)
-            .join("aid-boot.efi"),
-    )
+            .join("aid-boot.efi");
+    let bytes=match std::fs::read(&path){
+        Ok(bytes)=>bytes,
+        Err(e)=>{r.error("AID-BLD-0006",format!("нет файла загрузчика ({e})"));return None;}
+    };
+    (!local_paths(root, "BOOTAA64.EFI", &bytes, r)).then_some(path)
 }
 
 /// Собранный образ.
@@ -292,6 +301,9 @@ pub fn build_package(root: &Path, release: bool, r: &mut Report) -> Option<(Path
             return None;
         }
     };
+    if local_paths(root, "BOOT.PKG", &pkg, r) {
+        return None;
+    }
     let suffix = if release { "-release" } else { "" };
     let path = root
         .join("target")

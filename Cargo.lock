@@ -443,6 +443,7 @@ dependencies = [
  "aid-hwgraph",
  "aid-mm",
  "aid-mutfuzz",
+ "aid-storage",
 ]
 
 [[package]]

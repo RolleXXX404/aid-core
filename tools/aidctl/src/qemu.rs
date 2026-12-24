@@ -358,6 +358,17 @@ pub fn prepare_esp(
     if esp.exists() {
         std::fs::remove_dir_all(esp)?;
     }
+    write_esp(esp, loader, image, package, cmdline)
+}
+
+/// Вызывающий подготовил отдельный пустой каталог для пяти файлов.
+pub fn write_esp(
+    esp: &Path,
+    loader: &Path,
+    image: &Path,
+    package: &Path,
+    cmdline: &str,
+) -> std::io::Result<()> {
     let boot = esp.join("EFI").join("BOOT");
     let aid = esp.join("AID");
     std::fs::create_dir_all(&boot)?;

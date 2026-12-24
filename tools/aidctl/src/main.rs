@@ -12,6 +12,7 @@ mod catalog;
 mod diag;
 mod doctor;
 mod elf;
+mod esp;
 mod fat;
 mod gdb;
 mod json;
@@ -51,6 +52,8 @@ const USAGE: &str = "\
   esp [--level L] [--release] [--out КАТАЛОГ] [--append \"параметры\"]
                             ESP для настоящей платы (UEFI, раздел 5.1): aid-boot, ядро и
                             пакет — скопировать на раздел FAT32 (карта, флешка, NVMe)
+  compare-esp ПЕРВЫЙ ВТОРОЙ побайтно сверить все пять файлов двух сборок ESP
+  image КАТАЛОГ --out ФАЙЛ  новый обычный файл диска MBR с FAT32 из каталога ESP
   run all [--release]       doctor + check + сборка всех уровней + матрица QEMU
   fuzz [--seed N] [--time СЕК] [--iters M] [--threads T] [параметры машины]
                             прогнать фаззер системных вызовов (user/fuzz) дольше и по
@@ -329,6 +332,23 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
                 return Err("команде board нужен один путь к каталогу AID".to_string());
             };
             board::run(&root.join(path))
+        }
+        "compare-esp" => {
+            let dirs = args.finish()?;
+            let [a, b] = dirs.as_slice() else {
+                return Err("для сравнения нужны два каталога ESP".into());
+            };
+            esp::compare(Path::new(a), Path::new(b))
+        }
+        "image" => {
+            let dest = args
+                .value("--out")?
+                .ok_or("нужен --out с именем нового файла образа")?;
+            let dirs = args.finish()?;
+            let [input] = dirs.as_slice() else {
+                return Err("нужен каталог с EFI и AID".into());
+            };
+            esp::image(Path::new(input), Path::new(&dest))
         }
         "esp" => {
             let release = args.flag("--release");

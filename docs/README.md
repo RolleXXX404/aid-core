@@ -107,3 +107,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [098](adr/098-irq-publication.md) | IRQ registration and MMIO bounds | Публикация IRQ и границы MMIO |
 | [099](adr/099-cpu-publication.md) | CPU table publication and SGI wakeups | Публикация таблицы ЦП-ядер и ожидание SGI |
 | [100](adr/100-smmu-routing.md) | Independent SMMUv3 controllers | Независимые контроллеры SMMUv3 |
+| [101](adr/101-esp-image.md) | Reproducible ESP and FAT32 disk image | Воспроизводимая ESP и образ FAT32 |

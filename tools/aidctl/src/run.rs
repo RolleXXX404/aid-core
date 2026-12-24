@@ -957,8 +957,13 @@ pub fn esp(root: &Path, level: IsaLevel, release: bool, out: Option<&str>, appen
     // Шрифт консоли на экране — подмножество GNU Unifont (SIL OFL 1.1): его лицензия едет вместе
     // с образом, который пойдёт на плату (ADR 046).
     let font_license = root.join("kernel/fbcon/FONT-LICENSE.txt");
-    let prepared = qemu::prepare_esp(&dir, &loader, &built.image, &built.package, append).and_then(
-        |()| std::fs::copy(&font_license, dir.join("AID").join("FONTLIC.TXT")).map(|_| ()),
+    let prepared = crate::esp::prepare(
+        &dir,
+        &loader,
+        &built.image,
+        &built.package,
+        append,
+        &font_license,
     );
     match prepared {
         Ok(()) => r.ok(
