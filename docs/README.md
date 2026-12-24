@@ -122,3 +122,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [113](adr/113-kernel-inventory.md) | Verifying the kernel source inventory against Cargo | Границы отчёта о размере ядра |
 | [114](adr/114-irq-vector-route.md) | Moving a PCIe interrupt between ITS collections | Перенос назначенного вектора PCIe |
 | [115](adr/115-smmu-page-size.md) | Matching SMMU translation tables to physical frames | Размер кадра ядра и гранула домена SMMU |
+| [116](adr/116-vm-smp-checks.md) | Reclaiming large processes and testing preemption at scale | Разбор большого процесса и проверка вытеснения на SMP |

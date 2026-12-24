@@ -44,9 +44,12 @@ impl Barrier {
     }
 
     /// Каждый рабочий отмечается ровно один раз, даже после отказа.
-    pub fn wait(&self, expected: u32, now: impl Fn() -> u64) -> bool {
+    pub fn wait(&self, expected: u32, now: impl Fn() -> u64, late: impl FnOnce()) -> bool {
         debug_assert!(expected > 0 && expected < FAILED);
-        self.state.fetch_add(1, Ordering::AcqRel);
+        if self.state.fetch_add(1, Ordering::AcqRel) & FAILED != 0 {
+            late();
+            return false;
+        }
         let mut spins = 0u32;
         loop {
             let state = self.state.load(Ordering::Acquire);

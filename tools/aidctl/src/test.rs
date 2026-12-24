@@ -720,6 +720,15 @@ fn check_vm_steps(name: &str, events: &[qemu::Event]) -> Result<(), &'static str
     {
         return Ok(());
     }
+    let mut tlbi = events.iter().filter(|e| e.name == "vm-tlbi");
+    let t = tlbi.next().ok_or("нет сводки сбросов TLB при разборе")?;
+    let read = |key| t.get(key).and_then(|v| v.parse::<u64>().ok());
+    if tlbi.next().is_some()
+        || !matches!((read("flushes"),read("joined")), (Some(f),Some(j))
+        if (f!=0 || j==0) && (!exercise || j!=0))
+    {
+        return Err("нет подтверждения сбросов TLB при разборе");
+    }
     let mut reports = events.iter().filter(|e| e.name == "vm-work");
     let r = reports.next().ok_or("нет сводки операций VM")?;
     if reports.next().is_some() {
@@ -889,6 +898,7 @@ mod tests {
                 &[
                     qemu::Event::parse(s).unwrap(),
                     qemu::Event::parse(reap).unwrap(),
+                    qemu::Event::parse("@aid:vm-tlbi flushes=2 joined=5").unwrap(),
                 ],
             )
         };

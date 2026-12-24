@@ -114,6 +114,9 @@ static STACKS: [Stack; WORKERS_MAX] =
     [const { Stack(UnsafeCell::new([0; WORKER_STACK])) }; WORKERS_MAX];
 /// Рабочих у барьера и сколько их ждать.
 static WORKERS: worker_barrier::Barrier = worker_barrier::Barrier::new();
+static PREPARED: AtomicU32 = AtomicU32::new(0);
+static START_WORK: AtomicU32 = AtomicU32::new(0);
+static LATE_WORKER: [AtomicBool; WORKERS_MAX] = [const { AtomicBool::new(false) }; WORKERS_MAX];
 static EXPECTED: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Дескриптор часов для рабочих.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
@@ -267,7 +270,23 @@ extern "C" fn worker(index: u64) -> ! {
     let page = prepare_ucb(seed);
     fp_fill(seed);
     let expected = EXPECTED.load(Ordering::Acquire);
-    let barrier = WORKERS.wait(expected, || now(clock));
+    // Установка UCB и первое обращение к FP заканчиваются до общего
+    // старта. При запуске десятков ЦП ранние рабочие не загружают все
+    // виртуальные ЦП ожиданием остальных. После старта ни один рабочий
+    // не блокируется и не уступает срез до прохождения барьера.
+    if PREPARED.fetch_add(1, Ordering::AcqRel) + 1 == expected {
+        wake_addr(&PREPARED, 1);
+    }
+    while START_WORK.load(Ordering::Acquire) == 0 {
+        wait_addr(&START_WORK, 0, 0);
+    }
+    let barrier = WORKERS.wait(
+        expected,
+        || now(clock),
+        || {
+            LATE_WORKER[index as usize].store(true, Ordering::Release);
+        },
+    );
     let t1 = now(clock);
     while now(clock).saturating_sub(t1) < AFTER_BARRIER_NS {
         core::hint::spin_loop();
@@ -339,7 +358,26 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
         .iter()
         .filter(|&&h| ok(call1(sys::THREAD_START, h)))
         .count();
-    WORKERS.started(now(clock));
+    let last_start = now(clock);
+    WORKERS.started(last_start);
+    loop {
+        let ready = PREPARED.load(Ordering::Acquire);
+        if ready as usize >= started {
+            break;
+        }
+        let left = BARRIER_TIMEOUT_NS.saturating_sub(now(clock).saturating_sub(last_start));
+        if left == 0 {
+            break;
+        }
+        wait_addr(&PREPARED, ready, left);
+    }
+    let prepared = PREPARED.load(Ordering::Acquire);
+    START_WORK.store(1, Ordering::Release);
+    wake_addr(&START_WORK, workers as u64);
+    t.check(
+        "все рабочие подготовили FP и UCB до общего старта",
+        prepared as usize == workers,
+    );
     t.check("THREAD_START", started == workers);
     t.check(
         "повторный запуск",
@@ -376,8 +414,22 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
     );
     set_tls_word(0);
     let (mut min_cpu, mut max_cpu, mut bad) = (u64::MAX, 0u64, 0u64);
-    for &h in handles {
+    for (index, &h) in handles.iter().enumerate() {
         let [_, _, code, cpu] = call1(sys::THREAD_INFO, h);
+        if LATE_WORKER[index].load(Ordering::Acquire) {
+            let mut n = [0; 20];
+            let mut c = [0; 20];
+            let home = ipc_raw(sys::THREAD_INFO, h, [0; 7]).w[3];
+            write_parts(
+                log,
+                &[
+                    "@worker-late index=",
+                    decimal(index as u64, &mut n),
+                    " core=",
+                    decimal(home, &mut c),
+                ],
+            );
+        }
         if code != W_OK {
             bad += 1;
             let mut c = [0u8; 20];
@@ -387,6 +439,20 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
         max_cpu = max_cpu.max(cpu);
     }
     let missed_at = WORKERS.missed_at();
+    let mut prepared_text = [0; 20];
+    let mut arrivals = [0; 20];
+    let mut late_text = [0; 20];
+    write_parts(
+        log,
+        &[
+            "@workers prepared=",
+            decimal(u64::from(prepared), &mut prepared_text),
+            " arrived=",
+            decimal(u64::from(WORKERS.count()), &mut arrivals),
+            " missed_at=",
+            decimal(u64::from(missed_at), &mut late_text),
+        ],
+    );
     if missed_at != 0 {
         let mut n = [0; 20];
         write_parts(log, &["истёк срок барьера, успели прийти ", decimal(u64::from(missed_at), &mut n)]);

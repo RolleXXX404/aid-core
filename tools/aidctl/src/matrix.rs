@@ -826,6 +826,9 @@ pub const CASES: &[Case] = &[
         name: "a53-64-cores",
         smp: 64,
         expect: &[
+            ("@workers", "prepared", "66"),
+            ("@workers", "arrived", "66"),
+            ("@workers", "missed_at", "0"),
             ("hw", "probed", "64"),
             ("smp", "online", "64"),
             SMP_TEST,

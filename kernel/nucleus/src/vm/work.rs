@@ -52,9 +52,16 @@ static WINDOWS: AtomicU64 = AtomicU64::new(0);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static PROBES: AtomicU64 = AtomicU64::new(0);
 static ROLLBACKS: AtomicU64 = AtomicU64::new(0);
+static TEARDOWN_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static TEARDOWN_JOINED: AtomicU64 = AtomicU64::new(0);
 
 pub fn report() {
     let n = |v: &AtomicU64| v.load(Ordering::Acquire);
+    crate::kprintln!(
+        "@aid:vm-tlbi flushes={} joined={}",
+        n(&TEARDOWN_FLUSHES),
+        n(&TEARDOWN_JOINED)
+    );
     crate::kprintln!(
         "@aid:vm-work started={} completed={} cancelled={} steps={} windows={} peak_ns={} over_10us={} timers={} probes={} rollbacks={}",
         n(&STARTED),
@@ -266,9 +273,22 @@ impl Job {
                     rs[slot].used = failed;
                     rs[slot].op = OP_IDLE;
                 }
-                // Пока старые таблицы в кэше обхода, другой поток не
-                // должен повторно использовать адрес. Сброс до drop(rs).
-                arch::tlb_flush_asid(process::asid(pid));
+                // Только у разбираемого процесса нет потоков, новых
+                // закреплений и повторного использования адресов.
+                // Пока таблиц на возврат нет и регион удерживает объект,
+                // сброс можно объединить со следующим. При параллельном
+                // возврате данных unmap_everywhere видит ещё занятый
+                // регион и сам сбрасывает TLB под этой же блокировкой.
+                // До возврата таблицы и до удаления региона сброс обязателен.
+                let teardown = matches!(self.phase, Phase::Teardown);
+                if teardown && next < r.len && retired.is_empty() {
+                    TEARDOWN_JOINED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    arch::tlb_flush_asid(process::asid(pid));
+                    if teardown {
+                        TEARDOWN_FLUSHES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 drop(rs);
                 free_retired(pid, &mut retired);
                 if failed {
