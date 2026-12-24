@@ -78,7 +78,7 @@ In QEMU, [PCIe switches and multifunction devices](docs/adr/079-pci-topology.md)
 
 ### On hardware
 
-The [Orange Pi 6 Plus boot log](AID%20Labs/Запуск-на-плате.md#восьмой-запуск-2026-11-09-образ-a2-release-параллелизм-загрузок-подтверждён) records all 12 CPUs online and a 437 ns IPC round trip on a Cortex-A720 at 1.5 GHz in the A2 release build. These numbers belong to that board run. Screen input over USB has been tested in QEMU. See [AID Labs](AID%20Labs/AID_kernel_research_program.md) for the measurement methods.
+In the [December 24 Orange Pi 6 Plus test](AID%20Labs/Запуск-на-плате.md#девятый-запуск-24-декабря-2026-года), the A2 release brought all 12 CPUs online with 16 KiB pages. All 555 checks run by `init` passed. The same-core IPC round trip took 492 ns in that run. HDMI video preserved the log. A separate reset test found that the RAM buffer had been cleared. USB keyboard input has been tested in QEMU. See [AID Labs](AID%20Labs/AID_kernel_research_program.md) for the measurement methods.
 
 See the [board checklist](AID%20Labs/Запуск-на-плате.md#6-памятка-пользователю) for the A2 release profile, USB media and HDMI recording instructions. The [preflight review](AID%20Labs/Сверка-M0-M3-2026-12-24.md) separates QEMU coverage from observations still needed on Sky1.
 

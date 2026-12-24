@@ -1286,7 +1286,7 @@ fn find_ci(dir: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// Весь файл строго по длине из заголовка загрузчика. Перед телом
 /// идут две строки и пустая строка. Даже при совпадении контрольной
 /// суммы в ОЗУ после записи на диск мог остаться чужой хвост.
-fn esp_log_body(log: &str) -> Option<&str> {
+pub(crate) fn esp_log_body(log: &str) -> Option<&str> {
     let (meta, data) = log.split_once("\n\n")?;
     let (head, retention) = meta.split_once('\n')?;
     if !head.starts_with("aid-boot: id=0x")

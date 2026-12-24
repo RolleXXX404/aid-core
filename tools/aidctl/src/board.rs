@@ -8,6 +8,7 @@ use std::path::Path;
 
 mod firmware;
 mod observe;
+mod session;
 
 pub fn run(dir: &Path, log: Option<&Path>) -> Report {
     let mut r = Report::new("board");
@@ -248,6 +249,10 @@ fn inspect(
     }
     if let Some(text) = log {
         let checked = observe::verify(text, &replay, entries, require_capture, r)?;
+        data.set(
+            "pci_listed",
+            entries.map_or(0, |list| list.functions().len()),
+        );
         data.set("pci_accepted", checked);
     }
     let units = firmware::units(&dt[..n])?;
@@ -259,6 +264,7 @@ fn inspect(
         && s.built_from_acpi()
     {
         let tree = dtb.as_deref().ok_or("нет BOARD.DTB")?;
+        session::check_cpus(a.cpus(), tree, log, &mut data, r)?;
         let saved = roots(tree)?;
         if saved != replay {
             return Err("маршруты PCI в BOARD.DTB отличаются от повтора ACPI".into());
@@ -400,14 +406,23 @@ fn inspect(
             return Err("EDK2 не передал полный список PCI с edu в диапазоне ECAM".into());
         }
         if !s.complete() {
+            let count = functions.len();
             r.warn(
                 "AID-BRD-0002",
-                "список PCI у прошивки недоступен или неполон",
+                if count == 0 {
+                    "нет полного перечня EFI_PCI_IO, в снимке нет записей".to_string()
+                } else {
+                    format!(
+                        "в PLATFORM.BIN сохранено функций PCIe: {count}. Перечень неполон, причина пропуска в этом формате не записана"
+                    )
+                },
             );
         }
+        data.set("pci_saved", functions.len());
         data.set("pci_complete", s.complete());
         data.set("functions", functions);
     }
+    session::check_files(dir, &mut data, r)?;
     Ok(data)
 }
 
@@ -479,7 +494,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("ACPI.BIN"), raw).unwrap();
+        std::fs::write(dir.join("ACPI.BIN"), &raw).unwrap();
         std::fs::write(dir.join("platform.bin"), s.finish(false)).unwrap();
         std::fs::write(dir.join("BOARD.DTB"), &dt).unwrap();
         let mut report = Report::new("board");
@@ -514,6 +529,65 @@ mod tests {
         assert_eq!(memory.len(), 1);
         assert_eq!(memory[0].get("base"), Some(&Json::from(0x8480_0000u64)));
         assert_eq!(memory[0].get("size"), Some(&Json::from(8u64 << 20)));
+        // Как на плате в девятом запуске, наличие записей в снимке
+        // при неполном опросе не разрешает даже одно чтение ECAM.
+        assert!(s.push(Function {
+            segment: 0,
+            bus: 0x30,
+            device: 0,
+            function: 0,
+            header: 1,
+            command: 7,
+            vendor: 0x17cd,
+            product: 0x100,
+            class_revision: 0x0604_0000,
+        }));
+        std::fs::write(dir.join("platform.bin"), s.finish(false)).unwrap();
+        let cpu_log = a
+            .cpus()
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let state = if i == 0 { "boot" } else { "probed" };
+                format!("@aid:cpu n={i} mpidr={id:#x} state={state}\n")
+            })
+            .collect::<String>();
+        let log = format!(
+            "{cpu_log}@aid:pci-observe state=unavailable listed=0 matched=0 skipped=0 different=0\n"
+        );
+        let data = inspect(&dir, &mut report, false, Some(&log)).unwrap();
+        assert_eq!(data.get("pci_saved"), Some(&Json::from(1u64)));
+        assert_eq!(data.get("pci_listed"), Some(&Json::from(0u64)));
+        assert_eq!(data.get("pci_accepted"), Some(&Json::from(0u64)));
+        assert_eq!(
+            data.get("bsp").unwrap().get("mpidr"),
+            Some(&Json::from(a.cpus()[0]))
+        );
+        let bad = log.replace("state=boot", "state=probed");
+        assert!(inspect(&dir, &mut report, false, Some(&bad)).is_err());
+        // Даже при повторной привязке снимка изменение MPIDR в дереве
+        // выявляется по исходной MADT.
+        let mut other = dt.clone();
+        let first = Fdt::new(&other)
+            .unwrap()
+            .find_node("/cpus")
+            .unwrap()
+            .children()
+            .find(|c| c.device_type() == Some("cpu"))
+            .unwrap()
+            .property("reg")
+            .unwrap()
+            .value;
+        let offset = first.as_ptr() as usize - other.as_ptr() as usize;
+        other[offset + 7] ^= 1;
+        s.bind_tree(&other, true);
+        std::fs::write(dir.join("platform.bin"), s.finish(false)).unwrap();
+        std::fs::write(dir.join("BOARD.DTB"), &other).unwrap();
+        assert!(
+            inspect(&dir, &mut report, false, Some(&log))
+                .unwrap_err()
+                .contains("MPIDR")
+        );
         // Даже при новой согласованной сумме изменение владельца в DT
         // выявляется сопоставлением с исходной таблицей IORT.
         let label = b"\\_SB_.DPU0\0";

@@ -179,7 +179,11 @@ pub(super) fn verify(
         }
         r.warn(
             "AID-BRD-0002",
-            format!("сверка ECAM неполная, статус {state}, пропущено {skipped}"),
+            match state {
+                "unavailable" => "ядро не получило перечень EFI_PCI_IO, чтений ECAM не было".into(),
+                "empty" => "ядро получило пустой перечень EFI_PCI_IO, чтений ECAM не было".into(),
+                _ => format!("сверка ECAM неполная, проверено {matched}, пропущено {skipped}"),
+            },
         );
     }
     if matched > 0 {
