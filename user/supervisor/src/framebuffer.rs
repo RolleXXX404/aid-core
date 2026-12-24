@@ -327,6 +327,11 @@ impl Service {
             _ => (0, SLOTS),
         };
         let class = Class::Input;
+        // Только драйвер virtio-input использует отдельное кольцо
+        // событий. У USB-клавиатуры остаётся прежняя квота.
+        let mut input_quota = DRIVER_QUOTA;
+        input_quota[aid_abi::pool::MEMOBJ] = 1;
+        input_quota[aid_abi::pool::RING] = 1;
         let mut found = false;
         while first < end {
             let mut grant = match self.grant(class, first, end) {
@@ -345,7 +350,7 @@ impl Service {
                 class.program(),
                 (grant.take(0), grant.take(1)),
                 0,
-                &DRIVER_QUOTA,
+                &input_quota,
             ) {
                 seat.keyboard = Some(u64::from(grant.slot));
                 return Ok(drv);

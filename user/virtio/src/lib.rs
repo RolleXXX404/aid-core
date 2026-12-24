@@ -10,9 +10,15 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_abi::{Error, channel, obj, port, sys, vm};
+use aid_driver::dma::{Cpu, Exchange, Submitted};
+use aid_driver::events::{Event, Reactor};
+use aid_driver::registers::{Mmio, Read, Readable, Register, Writable, Write};
 use aid_sys::{call1, exit, failed_with, new_handle, ok, start_info, syscall, syscall8, write};
 use aid_virtq::input;
 use aid_virtq::transfer::{N, PAGE, Transfer};
+
+mod registers;
+use registers as reg;
 
 const QUEUES: usize = 2;
 const _: () = assert!(input::N * 16 <= PAGE && input::N * input::BYTES <= PAGE);
@@ -27,7 +33,6 @@ const OUTPUT: usize = 4 * PAGE;
 const KEY_IRQ: u64 = 1;
 const KEY_CLIENT: u64 = 2;
 const KEY_CONTROL: u64 = 3;
-const STATUS: u64 = 0x70;
 const ACK: u64 = 1;
 const DRIVER: u64 = 2;
 const DRIVER_OK: u64 = 4;
@@ -63,14 +68,14 @@ pub fn register_reset(mmio: u64, ctl: u64) {
 /// Нулевой результат чтения подтверждает сброс только при успешном вызове
 /// MMIO_READ. После него барьер упорядочивает повторное использование памяти.
 pub fn reset(mmio: u64) -> bool {
-    if !ok(syscall(sys::MMIO_WRITE, [mmio, STATUS, 4, 0])) {
+    let bus = Mmio(mmio);
+    if reg::STATUS.write(&bus, 0).is_err() {
         return false;
     }
     for i in 0..100_000 {
-        let [status, value, _, _] = syscall(sys::MMIO_READ, [mmio, STATUS, 4, 0]);
-        if status != 0 {
+        let Ok(value) = reg::STATUS.read(&bus) else {
             return false;
-        }
+        };
         if value == 0 {
             barrier();
             return true;
@@ -158,11 +163,25 @@ impl Memory {
     }
 }
 
+/// Локальные смещения доступны только на стороне процессора.
+struct Pages {
+    input: usize,
+    output: usize,
+}
+#[derive(Default)]
+enum Buffers {
+    #[default]
+    Detached,
+    Cpu(Exchange<Pages, Cpu>),
+    Device(Exchange<Pages, Submitted>),
+    // У eventq несколько независимых дескрипторов. Их ведёт input::Events.
+    Events(u64),
+}
+
 #[derive(Default)]
 struct Queue {
     transfer: Transfer,
-    input: u64,
-    output: u64,
+    buffers: Buffers,
 }
 
 pub struct Device {
@@ -170,7 +189,8 @@ pub struct Device {
     dma: u64,
     mo: u64,
     irq: u64,
-    port: u64,
+    events: Reactor<aid_sys::Ring>,
+    first_irq: core::cell::Cell<bool>,
     client: u64,
     log: u64,
     mem: Memory,
@@ -190,16 +210,16 @@ impl Device {
         abort()
     }
 
-    fn r32(&self, off: u64) -> u64 {
-        let [status, v, _, _] = syscall(sys::MMIO_READ, [self.mmio, off, 4, 0]);
-        if status != 0 {
-            self.fail("virtio — ошибка чтения регистра");
-        }
-        v
+    fn r32(&self, reg: Register<u32, impl Readable>) -> u64 {
+        reg.read(&Mmio(self.mmio))
+            .unwrap_or_else(|_| self.fail("virtio — ошибка чтения регистра"))
+            .into()
     }
 
-    fn w32(&self, off: u64, v: u64) {
-        if !ok(syscall(sys::MMIO_WRITE, [self.mmio, off, 4, v])) {
+    fn w32(&self, reg: Register<u32, impl Writable>, v: u64) {
+        let value =
+            u32::try_from(v).unwrap_or_else(|_| self.fail("virtio — значение шире регистра"));
+        if reg.write(&Mmio(self.mmio), value).is_err() {
             self.fail("virtio — ошибка записи регистра");
         }
     }
@@ -228,49 +248,62 @@ impl Device {
     }
 
     fn init(&mut self, id: u64, allowed: u64) {
-        if self.r32(0) != 0x7472_6976 || self.r32(4) != 2 || self.r32(8) != id {
+        if self.r32(reg::MAGIC) != 0x7472_6976
+            || self.r32(reg::VERSION) != 2
+            || self.r32(reg::DEVICE_ID) != id
+        {
             self.fail("virtio — другой тип устройства или версия");
         }
         if !reset(self.mmio) {
             self.fail("virtio — не подтверждён начальный сброс");
         }
-        self.w32(STATUS, ACK);
-        self.w32(STATUS, ACK | DRIVER);
-        self.w32(0x14, 1);
-        if self.r32(0x10) & 1 == 0 {
+        self.w32(reg::STATUS, ACK);
+        self.w32(reg::STATUS, ACK | DRIVER);
+        self.w32(reg::DEVICE_SELECT, 1);
+        if self.r32(reg::DEVICE_FEATURES) & 1 == 0 {
             self.fail("virtio — нет VERSION_1");
         }
-        self.w32(0x14, 0);
-        self.features = self.r32(0x10) & allowed;
-        self.w32(0x24, 0);
-        self.w32(0x20, self.features);
-        self.w32(0x24, 1);
-        self.w32(0x20, 1);
-        self.w32(STATUS, ACK | DRIVER | FEATURES_OK);
-        if self.r32(STATUS) & (FEATURES_OK | NEEDS_RESET | FAILED) != FEATURES_OK {
+        self.w32(reg::DEVICE_SELECT, 0);
+        self.features = self.r32(reg::DEVICE_FEATURES) & allowed;
+        self.w32(reg::DRIVER_SELECT, 0);
+        self.w32(reg::DRIVER_FEATURES, self.features);
+        self.w32(reg::DRIVER_SELECT, 1);
+        self.w32(reg::DRIVER_FEATURES, 1);
+        self.w32(reg::STATUS, ACK | DRIVER | FEATURES_OK);
+        if self.r32(reg::STATUS) & (FEATURES_OK | NEEDS_RESET | FAILED) != FEATURES_OK {
             self.fail("virtio — устройство не приняло функции");
         }
         for q in 0..self.count {
-            self.w32(0x30, q as u64);
+            self.w32(reg::SELECT, q as u64);
             let size = if self.input && q == 0 { input::N } else { N };
-            if self.r32(0x44) != 0 || self.r32(0x34) < size as u64 {
+            if self.r32(reg::READY) != 0 || self.r32(reg::MAX) < size as u64 {
                 self.fail("virtio — очередь недоступна");
             }
-            self.w32(0x38, size as u64);
+            self.w32(reg::SIZE, size as u64);
             let addr = |off| self.dma_address(q * QUEUE_BYTES + off);
-            for (reg, off) in [(0x80, DESC), (0x90, AVAIL), (0xa0, USED)] {
+            for ((low, high), off) in [(reg::DESC, DESC), (reg::AVAIL, AVAIL), (reg::USED, USED)] {
                 let a = addr(off);
-                self.w32(reg, a & 0xffff_ffff);
-                self.w32(reg + 4, a >> 32);
+                self.w32(low, a & 0xffff_ffff);
+                self.w32(high, a >> 32);
             }
             let (input, output) = (addr(INPUT), addr(OUTPUT));
-            self.queues[q].input = input;
-            self.queues[q].output = output;
-            self.w32(0x44, 1);
+            self.queues[q].buffers = if self.input && q == 0 {
+                Buffers::Events(output)
+            } else {
+                let pages = Pages {
+                    input: q * QUEUE_BYTES + INPUT,
+                    output: q * QUEUE_BYTES + OUTPUT,
+                };
+                Buffers::Cpu(
+                    Exchange::new(pages, input, output, PAGE)
+                        .unwrap_or_else(|_| self.fail("virtio — окна DMA пересекаются")),
+                )
+            };
+            self.w32(reg::READY, 1);
         }
         barrier();
-        self.w32(STATUS, ACK | DRIVER | FEATURES_OK | DRIVER_OK);
-        if self.r32(STATUS) & (DRIVER_OK | NEEDS_RESET | FAILED) != DRIVER_OK {
+        self.w32(reg::STATUS, ACK | DRIVER | FEATURES_OK | DRIVER_OK);
+        if self.r32(reg::STATUS) & (DRIVER_OK | NEEDS_RESET | FAILED) != DRIVER_OK {
             self.fail("virtio — устройство не готово");
         }
     }
@@ -284,15 +317,14 @@ impl Device {
     pub fn config(&self, bytes: &mut [u8]) {
         assert!(bytes.len() <= 256);
         for _ in 0..64 {
-            let generation = self.r32(0xfc);
+            let generation = self.r32(reg::CONFIG_GENERATION);
             for (i, dst) in bytes.iter_mut().enumerate() {
-                let [st, v, _, _] = syscall(sys::MMIO_READ, [self.mmio, 0x100 + i as u64, 1, 0]);
-                if st != 0 {
-                    self.fail("virtio — не удалось прочитать конфигурацию");
-                }
-                *dst = v as u8;
+                let r = Register::<u8, Read>::at(0x100 + i as u32);
+                *dst = r
+                    .read(&Mmio(self.mmio))
+                    .unwrap_or_else(|_| self.fail("virtio — не удалось прочитать конфигурацию"));
             }
-            if self.r32(0xfc) == generation {
+            if self.r32(reg::CONFIG_GENERATION) == generation {
                 return;
             }
         }
@@ -303,7 +335,10 @@ impl Device {
     /// значения. Чтение всей записи защищено ConfigGeneration.
     pub fn input_config(&self, select: u8, subsel: u8, dst: &mut [u8]) {
         for (off, v) in [(0x100, select), (0x101, subsel)] {
-            if !ok(syscall(sys::MMIO_WRITE, [self.mmio, off, 1, u64::from(v)])) {
+            if Register::<u8, Write>::at(off)
+                .write(&Mmio(self.mmio), v)
+                .is_err()
+            {
                 self.fail("virtio-input — ошибка выбора конфигурации");
             }
         }
@@ -314,7 +349,10 @@ impl Device {
         let mut tail = None;
         while let Some((id, slot, index)) = events.offer() {
             let at = u64::from(id) * input::BYTES as u64;
-            self.descriptor(0, id, self.queues[0].output + at, input::BYTES, 2, 0);
+            let Buffers::Events(base) = &self.queues[0].buffers else {
+                self.fail("virtio-input — отсутствует eventq");
+            };
+            self.descriptor(0, id, base + at, input::BYTES, 2, 0);
             self.mem.put16(AVAIL + 4 + 2 * slot, id);
             tail = Some(index);
         }
@@ -322,7 +360,7 @@ impl Device {
             barrier();
             self.mem.put16(AVAIL + 2, index);
             barrier();
-            self.w32(0x50, 0);
+            self.w32(reg::NOTIFY, 0);
         }
     }
 
@@ -330,12 +368,14 @@ impl Device {
     /// длину прочитанного события. Проверка обычных команд по размеру
     /// буфера для записи устройства сохраняется без исключений.
     fn update_leds(&mut self, leds: &mut input::Indicators, desired: u8) {
-        if let Some((id, len)) = self.used(1)
-            && (!matches!(len, 0 | 8)
-                || self.queues[1].transfer.complete(id, 0).is_none()
-                || !leds.complete(len))
-        {
-            self.fail("virtio-input — неверное завершение statusq");
+        if let Some((id, len)) = self.used(1) {
+            if !matches!(len, 0 | 8) || !leds.pending() {
+                self.fail("virtio-input — неверное завершение statusq");
+            }
+            self.receive_buffers(1, id, 0, &mut []);
+            if !leds.complete(len) {
+                self.fail("virtio-input — повтор statusq");
+            }
         }
         if let Some(raw) = leds.offer(desired) {
             self.submit(1, &raw, 0);
@@ -410,23 +450,28 @@ impl Device {
     }
 
     fn wait(&self, timeout_ns: u64) {
-        let [status, key, info, _] = syscall(sys::PORT_WAIT, [self.port, timeout_ns, 0, 0]);
-        if status != 0 {
-            self.fail("virtio — истёк срок ожидания события");
-        }
+        let Ok(Event::Port { key, info }) = self.events.wait(timeout_ns) else {
+            self.fail("virtio — ожидание события в кольце прервано");
+        };
         if key == KEY_IRQ {
-            let isr = self.r32(0x60);
-            self.w32(0x64, isr);
-            if !ok(call1(sys::IRQ_ACK, self.irq)) || self.r32(STATUS) & (NEEDS_RESET | FAILED) != 0
+            let isr = self.r32(reg::IRQ_STATUS);
+            self.w32(reg::IRQ_ACK, isr);
+            if !ok(call1(sys::IRQ_ACK, self.irq))
+                || self.r32(reg::STATUS) & (NEEDS_RESET | FAILED) != 0
             {
                 self.fail("virtio — ошибка после прерывания");
+            }
+            if isr != 0 && self.first_irq.replace(false) {
+                self.log("@driver-irq ring=1 ack=1");
             }
         } else if key == KEY_CONTROL && port::signals(info) & port::READABLE != 0 {
             #[cfg(debug_assertions)]
             {
                 let mut m = aid_sys::message::Message::new();
                 if m.read(CONTROL.load(Ordering::Relaxed), false).is_ok()
-                    && m.data() == b"reset-stall" && m.caps().is_empty() {
+                    && m.data() == b"reset-stall"
+                    && m.caps().is_empty()
+                {
                     park();
                 }
             }
@@ -484,33 +529,35 @@ impl Device {
             self.fail("virtio — неверный размер или очередь занята");
         };
         let base = q * QUEUE_BYTES;
+        let Buffers::Cpu(mut ready) = core::mem::take(&mut self.queues[q].buffers) else {
+            self.fail("virtio — буфер ещё принадлежит устройству");
+        };
         if !input.is_empty() {
-            self.mem.put(base + INPUT, input);
+            self.mem.put(ready.buffer().input, input);
+        }
+        let active = ready
+            .submit(offer.head, input.len(), capacity)
+            .unwrap_or_else(|_| self.fail("virtio — размер вне окна DMA"));
+        if let Some((pa, len)) = active.input() {
             self.descriptor(
                 q,
                 offer.head,
-                self.queues[q].input,
-                input.len(),
+                pa,
+                len,
                 u16::from(offer.next.is_some()),
                 offer.next.unwrap_or(0),
             );
         }
-        if capacity != 0 {
-            self.descriptor(
-                q,
-                offer.next.unwrap_or(offer.head),
-                self.queues[q].output,
-                capacity,
-                2,
-                0,
-            );
+        if let Some((pa, len)) = active.output() {
+            self.descriptor(q, offer.next.unwrap_or(offer.head), pa, len, 2, 0);
         }
+        self.queues[q].buffers = Buffers::Device(active);
         self.mem
             .put16(base + AVAIL + 4 + 2 * usize::from(offer.slot), offer.head);
         barrier();
         self.mem.put16(base + AVAIL + 2, offer.index);
         barrier();
-        self.w32(0x50, q as u64);
+        self.w32(reg::NOTIFY, q as u64);
     }
 
     /// Срок ограничивает молчащее устройство. Число пробуждений ограничивает
@@ -545,24 +592,39 @@ impl Device {
     /// завершения означает, что устройство пока не получило кадр.
     pub fn try_complete(&mut self, q: usize, output: &mut [u8]) -> Option<usize> {
         let (id, written) = self.used(q)?;
-        let base = q * QUEUE_BYTES;
-        let t = &mut self.queues[q].transfer;
-        let Some(n) = t.complete(id, written).filter(|&n| n <= output.len()) else {
+        Some(self.receive_buffers(q, id, written, output))
+    }
+
+    fn receive_buffers(&mut self, q: usize, id: u32, written: u32, output: &mut [u8]) -> usize {
+        if self.queues[q].transfer.complete(id, written).is_none() {
             self.fail("virtio — неверные номер или длина завершения");
+        }
+        let Buffers::Device(active) = core::mem::take(&mut self.queues[q].buffers) else {
+            self.fail("virtio — нет выданного буфера");
         };
-        self.mem.copy_out(base + OUTPUT, &mut output[..n]);
-        Some(n)
+        let returned = active
+            .complete(id, written)
+            .unwrap_or_else(|_| self.fail("virtio — неверное завершение DMA"));
+        let (pages, n) = returned.receipt();
+        let dst = output
+            .get_mut(..n)
+            .unwrap_or_else(|| self.fail("virtio — недостаточно места для ответа"));
+        self.mem.copy_out(pages.output, dst);
+        self.queues[q].buffers = Buffers::Cpu(returned.recycle());
+        n
     }
 }
 
-/// Драйвер получает от init управляющий канал и журнал, затем пять capabilities
-/// и адрес свежего объекта очередей. Привязка прерывания предшествует DRIVER_OK.
+/// Драйвер получает управляющий канал и журнал, затем пять прав
+/// транспорта и шестое на отдельное кольцо событий. Привязка
+/// прерывания предшествует DRIVER_OK.
 ///
 /// # Safety
 /// start — адрес StartInfo из x0 при запуске. Супервизор отображает новый
 /// незанятый объект целиком по vm::MAP_BASE с правами чтения и записи.
 /// Первые vm::ALIGN байтов отведены очередям, далее могут следовать данные.
-/// Это отображение существует до выхода программы.
+/// Отдельный объект кольца по EVENT_BASE доступен только на этом
+/// потоке драйвера. Оба отображения существуют до выхода программы.
 pub unsafe fn run(
     start: *const u8,
     id: u64,
@@ -579,7 +641,7 @@ pub unsafe fn run(
     };
     let ctl = u64::from(ctl);
     let mut cfg = [0; 8];
-    let mut caps = [0u32; 5];
+    let mut caps = [0u32; 6];
     let result = syscall8(
         sys::CHANNEL_READ,
         [
@@ -587,7 +649,7 @@ pub unsafe fn run(
             cfg.as_mut_ptr() as u64,
             8,
             caps.as_mut_ptr() as u64,
-            5,
+            6,
             channel::WAIT,
             0,
             0,
@@ -595,26 +657,47 @@ pub unsafe fn run(
     );
     if !ok(result)
         || result[1] != 8
-        || result[2] != 5
+        || result[2] != 6
         || u64::from_le_bytes(cfg) != vm::MAP_BASE
         || !(1..=QUEUES).contains(&count)
     {
         exit(92)
     }
-    let [mmio, irq, dma, mo, client] = caps.map(u64::from);
+    let [mmio, irq, dma, mo, client, event_memory] = caps.map(u64::from);
     register_reset(mmio, ctl);
+    let [status, kind, rights, _] = call1(sys::HANDLE_INSPECT, event_memory);
+    if status != 0
+        || kind != u64::from(obj::MEMOBJ)
+        || rights & u64::from(aid_abi::rights::MAP) != 0
+    {
+        abort();
+    }
+    let ring = new_handle(syscall(
+        sys::RING_CREATE,
+        [event_memory, u64::from(aid_driver::ENTRIES), 0, 0],
+    ));
+    if ring == 0 || !ok(call1(sys::HANDLE_CLOSE, event_memory)) {
+        abort();
+    }
+    // SAFETY: отдельный объект создан и отображён супервизором, его
+    // первая страница закреплена RING_CREATE. Её единственная обёртка
+    // переходит владельцу очереди. Этому устройству адрес не выдаётся.
+    let queue =
+        unsafe { aid_sys::Ring::new(ring, aid_driver::EVENT_BASE as *mut u8, aid_driver::ENTRIES) };
     let port = new_handle(call1(sys::PORT_CREATE, 0));
     for (h, key) in [(irq, KEY_IRQ), (client, KEY_CLIENT), (ctl, KEY_CONTROL)] {
         if !ok(syscall(sys::PORT_BIND, [port, h, key, 0])) {
             abort();
         }
     }
+    let events = Reactor::new(queue, port, None).unwrap_or_else(|_| abort());
     let mut dev = Device {
         mmio,
         dma,
         mo,
         irq,
-        port,
+        events,
+        first_irq: core::cell::Cell::new(true),
         client,
         log: log.into(),
         count,

@@ -19,6 +19,7 @@ use aid_supervisor::{driver::*, runtime::*, tty::*};
 mod block;
 mod bootstrap;
 mod dma_watch;
+mod driver_events;
 mod extended;
 mod files;
 mod framebuffer;
@@ -10722,6 +10723,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     ring_wait_test(&mut t, clock, proc_h);
     ring_ipc_test(&mut t, log, clock, proc_h, ctl_h, main_core, pkg_h);
     extended::test(&mut t, log, clock, proc_h, ctl_h, main_core);
+    driver_events::check(&mut t, log, clock, proc_h, ctl_h, main_core, online);
     ringcheck_test(&mut t, log, clock, pkg_h);
     ring_poll_owner_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, online, main_core);
     ring_poll_teardown_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, online, main_core);

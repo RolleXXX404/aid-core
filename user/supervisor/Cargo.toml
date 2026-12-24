@@ -18,6 +18,7 @@ test = false
 bench = false
 
 [dependencies]
+aid-driver = { path = "../driver" }
 aid-abi = { path = "../../abi" }
 aid-sys = { path = "../sys" }
 aidfs-client = { path = "../aidfs-client" }

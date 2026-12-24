@@ -405,6 +405,7 @@ pub fn start_driver_with(
     quota: &[u32],
 ) -> Option<Driver> {
     let queues = needs_queues(name);
+    let events = matches!(name, "vrng" | "vnet" | "vgpu" | "kbd");
     let size = if name == "vgpu" {
         vm::ALIGN + (aid_abi::display::BYTES as u64).next_multiple_of(vm::ALIGN)
     } else {
@@ -420,7 +421,7 @@ pub fn start_driver_with(
     let [_, control, ctl_b, _] = call1(sys::CHANNEL_CREATE, 0);
     let [_, client, cli_b, _] = call1(sys::CHANNEL_CREATE, 0);
     let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
-    let r = spawn_with(
+    let (r, driver_pool) = spawn_pooled(
         pkg,
         name,
         &[child_log as u32, ctl_b as u32],
@@ -428,6 +429,9 @@ pub fn start_driver_with(
         0,
         DAEMON_LIMIT,
         quota,
+        0,
+        0,
+        events,
     );
     if !ok(r) {
         for h in [mmio, irq, memory, control, ctl_b, client, cli_b, child_log] {
@@ -436,7 +440,7 @@ pub fn start_driver_with(
         return None;
     }
     let (process, thread) = (r[1], r[2]);
-    let mut gifts = [mmio as u32, irq as u32, cli_b as u32, 0, 0];
+    let mut gifts = [mmio as u32, irq as u32, cli_b as u32, 0, 0, 0];
     let rw = vm::PROT_READ | vm::PROT_WRITE;
     let n = if queues {
         match dma {
@@ -471,6 +475,32 @@ pub fn start_driver_with(
         5
     } else {
         3
+    };
+    // Собственная память кольца оплачивается пулом драйвера. Только
+    // родитель получает MAP. У драйвера достаточно прав для RING_CREATE,
+    // но недостаточно для DMA_ADDR по этому объекту.
+    let n = if events {
+        let queue = new_handle(syscall(sys::MEMOBJ_CREATE, [driver_pool, vm::ALIGN, 0, 0]));
+        close(driver_pool);
+        if queue != 0 {
+            if ok(aspace_map(
+                process,
+                queue,
+                aid_driver::EVENT_BASE,
+                0,
+                vm::ALIGN,
+                rw,
+            )) {
+                gifts[5] = new_handle(dup(
+                    queue,
+                    rights::READ | rights::WRITE | rights::MANAGE | rights::TRANSFER,
+                )) as u32;
+            }
+            close(queue);
+        }
+        6
+    } else {
+        n
     };
     let gifts = &gifts[..n];
     if gifts.contains(&0)

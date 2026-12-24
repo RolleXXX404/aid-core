@@ -12,6 +12,7 @@ test = false
 bench = false
 
 [dependencies]
+aid-driver = { path = "../driver" }
 aid-abi = { path = "../../abi" }
 aid-sys = { path = "../sys" }
 aid-virtq = { path = "../virtq" }

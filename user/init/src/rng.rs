@@ -40,6 +40,37 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pk
     } else {
         (mmio, irq)
     };
+    let (mut mmio, mut irq) = (mmio, irq);
+    if coherent {
+        for kind in [aid_abi::pool::MEMOBJ, aid_abi::pool::RING] {
+            let before = super::pool_used(super::pool());
+            let mut quota = super::CHILD_QUOTA;
+            quota[kind] = 0;
+            let denied = super::start_driver_with(
+                log,
+                clock,
+                super::DriverDma::Trusted(dma),
+                pkg,
+                "vrng",
+                (mmio, irq),
+                0,
+                &quota,
+            );
+            let refused = denied.is_none();
+            if let Some(d) = denied {
+                finish_driver(clock, d);
+            }
+            let again = claim_virtio(devs, entropy::DEVICE_ID);
+            t.check(
+                "aid-driver — отказ квоты возвращает память и устройство",
+                refused && again.is_some() && super::pool_used(super::pool()) == before,
+            );
+            let Some((m, i, _)) = again else {
+                return;
+            };
+            (mmio, irq) = (m, i);
+        }
+    }
     let driver = start_driver(log, clock, dma, pkg, "vrng", (mmio, irq), 0);
     if !coherent {
         t.check(

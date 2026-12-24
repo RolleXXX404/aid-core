@@ -115,3 +115,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [106](adr/106-observe-pci.md) | Read-only PCIe handoff check | Сверка PCIe без изменения конфигурации |
 | [107](adr/107-keyboard-leds.md) | Keyboard indicators over virtio-input statusq | Индикаторы клавиатуры virtio-input |
 | [108](adr/108-combining-marks.md) | Combining marks in the console and terminal | Составные знаки на экране |
+| [109](adr/109-driver-sdk.md) | Driver SDK and ring event loop | Библиотека драйверов и обработка событий через кольцо |

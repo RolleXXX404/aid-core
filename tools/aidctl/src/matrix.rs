@@ -278,6 +278,10 @@ pub const CASES: &[Case] = &[
     Case {
         name: "a53-el2-classic",
         expect: &[
+            ("@driver-events", "split", "1"),
+            ("@driver-events", "packets", "70"),
+            ("@driver-events", "signals", "70"),
+            ("@driver-events", "detached", "1"),
             ("@ipc-extra-process", "returned", "3"),
             ("ipc", "leased", "0"),
             ("ipc", "payload_pages", "0"),
@@ -537,6 +541,9 @@ pub const CASES: &[Case] = &[
         clusters: 2,
         level: Some(IsaLevel::A2),
         expect: &[
+            ("@driver-events", "split", "1"),
+            ("@driver-events", "packets", "70"),
+            ("@driver-events", "detached", "1"),
             ("boot", "mode", "H"),
             ("hw", "cores", "8"),
             ("hw", "probed", "8"),
@@ -664,6 +671,8 @@ pub const CASES: &[Case] = &[
         level: Some(IsaLevel::A2),
         append: "aid.granule=4k aid.fat_test=1 aid.devmgr.test=1",
         expect: &[
+            ("@driver-irq", "ack", "1"),
+            ("@driver-events", "packets", "70"),
             ("@devmgr-inventory", "drivers", "4"),
             ("@devmgr-inventory", "reclaims", "4"),
             ("@devmgr-inventory", "replay", "denied"),

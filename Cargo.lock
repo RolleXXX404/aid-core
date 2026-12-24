@@ -83,6 +83,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-driver"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-mutfuzz",
+ "aid-sys",
+]
+
+[[package]]
 name = "aid-echo"
 version = "0.1.0"
 dependencies = [
@@ -166,6 +175,7 @@ version = "0.1.0"
 dependencies = [
  "aid-abi",
  "aid-diag",
+ "aid-driver",
  "aid-launch",
  "aid-supervisor",
  "aid-sys",
@@ -297,6 +307,7 @@ version = "0.1.0"
 dependencies = [
  "aid-abi",
  "aid-devmgr",
+ "aid-driver",
  "aid-sys",
  "aid-usb",
  "aidfs-client",
@@ -401,6 +412,7 @@ name = "aid-virtio"
 version = "0.1.0"
 dependencies = [
  "aid-abi",
+ "aid-driver",
  "aid-sys",
  "aid-virtq",
 ]

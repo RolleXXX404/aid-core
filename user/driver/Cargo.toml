@@ -1,0 +1,20 @@
+[package]
+name = "aid-driver"
+description = "AID: регистры, владение буферами DMA и ожидание событий драйвера через кольцо"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aid-abi = { path = "../../abi" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+aid-sys = { path = "../sys" }
+
+[dev-dependencies]
+aid-mutfuzz = { path = "../../tools/mutfuzz" }
