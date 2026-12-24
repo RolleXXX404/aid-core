@@ -22,7 +22,7 @@ const VERSION_MAX: u8 = 30;
 const HOLD_MS: u64 = 2000;
 const PASSES: u32 = 3;
 /// Копия журнала и сжатый журнал (длиннее — начало и конец, `console::memlog_copy`).
-const COPY_MAX: usize = 256 << 10;
+const COPY_MAX: usize = aid_qr::COPY_MAX;
 const OUT_MAX: usize = 128 << 10;
 /// Наибольшая страница: заголовок и кусок (ёмкость v30-M с запасом).
 const PAGE_MAX: usize = 2048;

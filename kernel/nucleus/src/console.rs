@@ -234,27 +234,11 @@ pub fn memlog_copy(out: &mut [u8]) -> usize {
         return 0;
     }
     let len = (memlog_word(base, memlog::OFF_LEN) as usize).min(MEMLOG_CAP.load(Ordering::Relaxed));
-    let read = |i: usize| {
+    aid_qr::copy_log(out, len, |i| {
+        assert!(i < len);
         // SAFETY: i < len ≤ cap — внутри данных буфера журнала (`init_memlog` проверил `cap`).
         unsafe { read_volatile((base + memlog::HEADER + i) as *const u8) }
-    };
-    if len <= out.len() {
-        for (i, b) in out[..len].iter_mut().enumerate() {
-            *b = read(i);
-        }
-        return len;
-    }
-    const GAP: &[u8] = b"\n[aid.qr: middle of the log skipped]\n";
-    let head = out.len() / 4;
-    let tail = out.len() - head - GAP.len();
-    for (i, b) in out[..head].iter_mut().enumerate() {
-        *b = read(i);
-    }
-    out[head..head + GAP.len()].copy_from_slice(GAP);
-    for (i, b) in out[head + GAP.len()..].iter_mut().enumerate() {
-        *b = read(len - tail + i);
-    }
-    out.len()
+    })
 }
 
 fn fb_put(base: usize, stride: usize, x: u32, y: u32, on: bool) {

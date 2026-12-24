@@ -29,6 +29,28 @@ fn crc32_matches_zlib() {
 }
 
 #[test]
+fn log_excerpt_keeps_line_boundaries_and_whole_utf8() {
+    let text = format!(
+        "начало\n{}@aid:done status=fake\n@aid:done status=ok\n",
+        "Ю".repeat(80)
+    );
+    for n in 0..=text.len() + 1 {
+        let mut buf = vec![0; n];
+        let len = copy_log(&mut buf, text.len(), |i| text.as_bytes()[i]);
+        let result = core::str::from_utf8(&buf[..len]).unwrap();
+        if n >= text.len() {
+            assert_eq!(result, text);
+        } else {
+            assert!(!result.lines().any(|s| s == "@aid:done status=fake"));
+            if n >= 80 {
+                assert!(result.starts_with("начало\n"));
+                assert!(result.ends_with("@aid:done status=ok\n"));
+            }
+        }
+    }
+}
+
+#[test]
 fn every_version_and_level_matches_segno() {
     let mut work = Box::new(Work::new());
     let mut m = Box::new(Matrix::new());

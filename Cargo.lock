@@ -456,6 +456,7 @@ dependencies = [
  "aid-hwgraph",
  "aid-mm",
  "aid-mutfuzz",
+ "aid-qr",
  "aid-storage",
 ]
 

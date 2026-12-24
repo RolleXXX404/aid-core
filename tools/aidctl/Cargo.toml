@@ -18,6 +18,7 @@ aid-bootpkg = { path = "../../kernel/bootpkg", features = ["std"] }
 aid-hwgraph = { path = "../../kernel/hwgraph" }
 aid-diag = { path = "../../kernel/diag" }
 aid-fbcon = { path = "../../kernel/fbcon" }
+aid-qr = { path = "../../kernel/qr" }
 
 [dev-dependencies]
 aid-mm = { path = "../../kernel/mm" }

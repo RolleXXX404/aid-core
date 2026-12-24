@@ -753,15 +753,19 @@ fn python() -> String {
 
 /// Разобрать QR-коды из `inputs` (видео, снимки, каталоги) в журнал `out`: ответ — текст
 /// журнала или (ошибка) строка JSON от `tools/qrlog.py` и признак «нет инструментов».
-fn run_qrlog(root: &Path, inputs: &[String], out: &Path) -> Result<String, (String, bool)> {
+fn run_qrlog(
+    root: &Path,
+    inputs: &[String],
+    out: &Path,
+    session: Option<&str>,
+) -> Result<String, (String, bool)> {
     let script = root.join("tools").join("qrlog.py");
-    let res = std::process::Command::new(python())
-        .arg(&script)
-        .arg("--json")
-        .arg("--out")
-        .arg(out)
-        .args(inputs)
-        .output();
+    let mut command = std::process::Command::new(python());
+    command.arg(script).arg("--json").arg("--out").arg(out);
+    if let Some(session) = session {
+        command.arg("--session").arg(session);
+    }
+    let res = command.arg("--").args(inputs).output();
     let res = match res {
         Ok(r) => r,
         Err(e) => return Err((format!("{}: {e}", python()), true)),
@@ -770,16 +774,21 @@ fn run_qrlog(root: &Path, inputs: &[String], out: &Path) -> Result<String, (Stri
     if res.status.code() == Some(3) {
         return Err((text, true));
     }
-    if !text.contains("\"ok\": true") {
+    if !res.status.success() || !text.contains("\"ok\": true") {
         let err = String::from_utf8_lossy(&res.stderr);
         return Err((format!("{text} {}", err.trim()), false));
     }
     std::fs::read_to_string(out).map_err(|e| (format!("{}: {e}", out.display()), false))
 }
 
-/// `cargo aidctl qr <видео|снимки|каталог>… [--out файл]` — журнал ядра из снимков экрана
-/// платы (ADR 049).
-pub fn qr_decode(root: &Path, inputs: &[String], out: Option<&str>) -> Report {
+/// `cargo aidctl qr <видео|снимки|каталог>… [--session номер] [--out файл]`
+/// восстанавливает журнал с экрана платы (ADR 049 и 111).
+pub fn qr_decode(
+    root: &Path,
+    inputs: &[String],
+    out: Option<&str>,
+    session: Option<&str>,
+) -> Report {
     let mut r = Report::new("qr");
     if inputs.is_empty() {
         r.error("AID-TST-0012", "не указаны видео или снимки экрана");
@@ -794,7 +803,7 @@ pub fn qr_decode(root: &Path, inputs: &[String], out: Option<&str>) -> Report {
         },
         PathBuf::from,
     );
-    match run_qrlog(root, inputs, &out) {
+    match run_qrlog(root, inputs, &out, session) {
         Ok(log) => {
             r.ok(
                 "журнал из QR",
@@ -905,19 +914,36 @@ pub fn qr_problems(decoded: &str, serial: &[String]) -> Vec<String> {
     let Some(first) = lines.first() else {
         return vec!["журнал из QR пуст".to_string()];
     };
-    let Some(start) = serial.iter().position(|l| l == first) else {
-        return vec![format!("первая строка журнала из QR не найдена в выводе порта: «{first}»")];
+    // У ядра первая строка пустая, перед ним пустые строки могла напечатать UEFI.
+    let prefix = &lines[..lines.len().min(2)];
+    let Some(start) = serial.windows(prefix.len()).position(|w| w == prefix) else {
+        return vec![format!("начало журнала из QR не найдено в выводе порта: «{first}»")];
     };
-    for (i, line) in lines.iter().enumerate() {
-        match serial.get(start + i) {
-            Some(s) if s == line => {}
-            other => {
-                why.push(format!(
-                    "строка {} журнала из QR: «{line}», в выводе порта: «{}»",
-                    i + 1,
-                    other.map_or("—", String::as_str)
-                ));
-                break;
+    // У ядра есть метка, следующая сразу за копированием. С ней можно проверить
+    // оба края длинной записи и заметить утрату даже последней строки.
+    if let Some(end) = serial[start..]
+        .iter()
+        .position(|l| l.starts_with("@aid:qr "))
+    {
+        let mut original = serial[start..start + end].join("\n");
+        original.push('\n');
+        let mut copy = vec![0; aid_qr::COPY_MAX];
+        let n = aid_qr::copy_log(&mut copy, original.len(), |i| original.as_bytes()[i]);
+        if copy[..n] != *decoded.as_bytes() {
+            why.push("длина или содержимое QR не совпали с копией до @aid:qr".into());
+        }
+    } else {
+        for (i, line) in lines.iter().enumerate() {
+            match serial.get(start + i) {
+                Some(s) if s == line => {}
+                other => {
+                    why.push(format!(
+                        "строка {} журнала из QR: «{line}», в выводе порта: «{}»",
+                        i + 1,
+                        other.map_or("—", String::as_str)
+                    ));
+                    break;
+                }
             }
         }
     }
@@ -996,7 +1022,7 @@ pub fn check_qr(root: &Path, dir: &Path, out: &Outcome, expect: &[(&str, &str, &
         return;
     }
     let log = dir.join("LOG-QR.TXT");
-    match run_qrlog(root, &[dir.display().to_string()], &log) {
+    match run_qrlog(root, &[dir.display().to_string()], &log, None) {
         Ok(text) => {
             let missing = qr_expect_problems(&text, expect);
             if !missing.is_empty() {
@@ -2678,6 +2704,24 @@ mod tests {
         assert_eq!(qr_problems("", &serial).len(), 1);
         // Журнал длиннее вывода порта.
         assert_eq!(qr_problems("@aid:done status=ok\naid.pause\nлишнее\n", &serial).len(), 1);
+    }
+
+    #[test]
+    fn qr_gap_is_reproduced_from_serial_before_end_marker() {
+        let lines = vec![
+            "UEFI".into(),
+            String::new(),
+            "Загрузчик".into(),
+            String::new(),
+            "AID Nucleus".into(),
+            "Строка".repeat(aid_qr::COPY_MAX / 8),
+            "@aid:done status=ok".into(),
+            "@aid:qr pages=5".into(),
+        ];
+        let ok = "\nAID Nucleus\n[aid.qr: middle of the log skipped]\n@aid:done status=ok\n";
+        assert!(qr_problems(ok, &lines).is_empty());
+        assert!(!qr_problems(&ok.replace("skipped", "lost"), &lines).is_empty());
+        assert!(!qr_problems(&ok.replace("ok", "panic"), &lines).is_empty());
     }
 
     #[test]

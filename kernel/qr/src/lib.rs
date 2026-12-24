@@ -11,6 +11,44 @@
 pub mod deflate;
 pub mod qr;
 
+/// Верхний предел несжатой копии журнала для экрана.
+pub const COPY_MAX: usize = 256 << 10;
+
+/// При нехватке места оставляем целые строки в начале и конце журнала.
+/// Разрез посреди многобайтного знака сделал бы весь результат нечитаемым.
+/// Хвост пользовательской строки не должен стать самостоятельной строкой события.
+pub fn copy_log(out: &mut [u8], len: usize, mut read: impl FnMut(usize) -> u8) -> usize {
+    if len <= out.len() {
+        for (i, b) in out[..len].iter_mut().enumerate() {
+            *b = read(i);
+        }
+        return len;
+    }
+    const GAP: &[u8] = b"[aid.qr: middle of the log skipped]\n";
+    let Some(room) = out.len().checked_sub(GAP.len()) else {
+        return 0;
+    };
+    let head = (out.len() / 4).min(room);
+    let mut at = 0;
+    for (i, b) in out[..head].iter_mut().enumerate() {
+        *b = read(i);
+        if *b == b'\n' {
+            at = i + 1;
+        }
+    }
+    out[at..at + GAP.len()].copy_from_slice(GAP);
+    at += GAP.len();
+    let mut start = len - (out.len() - at);
+    while start < len && read(start - 1) != b'\n' {
+        start += 1;
+    }
+    for i in start..len {
+        out[at] = read(i);
+        at += 1;
+    }
+    at
+}
+
 /// CRC32 (IEEE 802.3, как у zlib): отражённый многочлен 0xEDB88320.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;

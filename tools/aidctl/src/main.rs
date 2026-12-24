@@ -68,7 +68,7 @@ const USAGE: &str = "\
                             быстрый путь; release по умолчанию; --save — базовая линия
   lab trace ipc|ring|ipccap|ringipc [--debug] [--level L] [--limit N]
                             AID Labs: пошаговая трасса окна — раскладка по функциям и строкам
-  qr <видео|снимки>… [--out ФАЙЛ]
+  qr <видео|снимки>… [--session 0xНОМЕР] [--out ФАЙЛ]
                             журнал ядра из QR-кодов с экрана платы (ADR 049) → LOG-QR.TXT
   trace [журнал…] [--out ФАЙЛ]
                             записи @aid:trace (хвост самописца, ADR 053) → трасса Chrome
@@ -314,8 +314,18 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
         }
         "qr" => {
             let out = args.value("--out")?;
+            let session = args.value("--session")?;
+            if let Some(raw) = session.as_deref() {
+                let hex = raw
+                    .strip_prefix("0x")
+                    .or_else(|| raw.strip_prefix("0X"))
+                    .unwrap_or(raw);
+                if hex.len() > 8 || hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("--session ожидает шестнадцатеричный номер сеанса с экрана".into());
+                }
+            }
             let inputs = std::mem::take(&mut args.items);
-            run::qr_decode(root, &inputs, out.as_deref())
+            run::qr_decode(root, &inputs, out.as_deref(), session.as_deref())
         }
         "trace" => {
             let out = args.value("--out")?;
