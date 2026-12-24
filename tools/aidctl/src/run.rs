@@ -15,6 +15,8 @@ use crate::symbolize::{self, parse_hex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expected {
     Clean,
+    /// Единственный ожидаемый отказ init при `aid.require_vcon=1` и пустых слотах.
+    MissingConsole,
     Panic,
     Exception,
     /// Режим службы init (`aid.init=service`): проверок init нет, оболочка на UART выполняет
@@ -603,7 +605,7 @@ impl Expected {
     fn virtio(self, uefi: bool) -> (Option<&'static str>, bool) {
         match self {
             Expected::Service(s) => (s.console.as_ref().map(|c| c.input), false),
-            Expected::Watchdog => (None, false),
+            Expected::Watchdog | Expected::MissingConsole => (None, false),
             // На пути UEFI диск не подключается: прошивка искала бы на нём загрузчик.
             // Консоль проверяем и через DT, и через DSDT.
             _ => (Some(CONSOLE_SCRIPT), !uefi),
@@ -657,6 +659,9 @@ impl Expected {
             machine.screenshots = Some(screens);
         }
         machine.console = input.and_then(|s| console_files_with(root, s));
+        if self == Expected::Clean && machine.console.is_some() {
+            machine.append.push_str(" aid.require_vcon=1");
+        }
         let fat = machine.append.split_whitespace().any(|a| a == "aid.fat_test=1");
         machine.disk = if disk { disk_file(root, fat) } else { None };
         if let Some(ex) = crate::fat::media::mode(&machine.append)
@@ -790,10 +795,18 @@ pub fn qr_decode(root: &Path, inputs: &[String], out: Option<&str>) -> Report {
         PathBuf::from,
     );
     match run_qrlog(root, inputs, &out) {
-        Ok(log) => r.ok(
-            "журнал из QR",
-            format!("{} — {} байт, строк {}", out.display(), log.len(), log.lines().count()),
-        ),
+        Ok(log) => {
+            r.ok(
+                "журнал из QR",
+                format!(
+                    "{} — {} байт, строк {}",
+                    out.display(),
+                    log.len(),
+                    log.lines().count()
+                ),
+            );
+            check_decoded_boot(&log, &mut r);
+        }
         Err((why, true)) => {
             r.error("AID-ENV-0012", format!("нет инструментов разбора QR: {why}"));
         }
@@ -802,6 +815,58 @@ pub fn qr_decode(root: &Path, inputs: &[String], out: Option<&str>) -> Report {
         }
     }
     r
+}
+
+/// Успешная сборка страниц и исход загрузки проверяются отдельно. Файл остаётся
+/// на хосте при любом исходе, в том числе при панике и срабатывании сторожа.
+fn check_decoded_boot(log: &str, r: &mut Report) {
+    let out = Outcome {
+        events: log.lines().filter_map(Event::parse).collect(),
+        lines: log.lines().map(str::to_string).collect(),
+        ..Outcome::default()
+    };
+    check_init_and_stack(&out, r);
+    for st in out.events_named("selftest") {
+        if st.get("result") != Some("ok") {
+            r.error(
+                "AID-TST-0003",
+                format!(
+                    "самопроверка {} завершилась ошибкой",
+                    st.get("name").unwrap_or("?")
+                ),
+            );
+        }
+    }
+    if out.events_named("done").count() != 1 {
+        r.error(
+            "AID-TST-0012",
+            "в журнале QR нужен ровно один итог @aid:done",
+        );
+        return;
+    }
+    match out.event("done").and_then(|e| e.get("status")) {
+        Some("init-failed") => {} // AID-RUN-0005 уже отмечен выше.
+        Some("panic") => {
+            r.error("AID-CRS-0001", "паника ядра в журнале QR");
+        }
+        Some("watchdog") => {
+            r.error("AID-RUN-0012", "в журнале QR сработал сторож");
+        }
+        Some("ok") => {
+            if out.event("power").is_none()
+                && !out.events_named("init").any(|e| e.get("exit") == Some("0"))
+            {
+                if !r.has_errors() {
+                    r.error("AID-RUN-0008", "в журнале QR нет исхода init");
+                }
+            } else if !r.has_errors() {
+                r.ok("загрузка", boot_summary(&out));
+            }
+        }
+        _ => {
+            r.error("AID-TST-0012", "неизвестный итог загрузки в журнале QR");
+        }
+    }
 }
 
 /// Строка порта, как её хранит журнал в ОЗУ (ADR 054): вывод драйвера консоли — без `\r`, неверный
@@ -892,7 +957,7 @@ pub fn summary_problem(out: &Outcome) -> Option<String> {
         return None;
     }
     let reason = match status {
-        "ok" if out.events_named("init").any(|e| e.get("exit").is_some()) => "exit",
+        "ok" | "init-failed" if out.events_named("init").any(|e| e.get("exit").is_some()) => "exit",
         "panic" if out.event("mm").is_some() => "panic",
         "watchdog" => "watchdog",
         _ => return None,
@@ -1178,6 +1243,7 @@ pub fn check_esp_log(esp: &Path, expected: Expected, r: &mut Report) {
     // Чем кончился прогон, тем и помечен журнал: паника — `state=panic` и `@aid:done status=panic`.
     let (state, status) = match expected {
         Expected::Panic | Expected::Exception => ("panic", "panic"),
+        Expected::MissingConsole => ("init-failed", "init-failed"),
         _ => ("done", "ok"),
     };
     let aid = esp.join("AID");
@@ -1199,9 +1265,13 @@ pub fn check_esp_log(esp: &Path, expected: Expected, r: &mut Report) {
         let done = log
             .lines()
             .filter_map(Event::parse)
-            .any(|e| e.name == "done" && e.get("status") == Some(status));
-        if !done {
-            problems.push(format!("в журнале нет @aid:done status={status}"));
+            .filter(|e| e.name == "done")
+            .collect::<Vec<_>>();
+        if done.len() != 1
+            || done[0].get("status") != Some(status)
+            || (expected == Expected::MissingConsole && done[0].get("code") != Some("1"))
+        {
+            problems.push(format!("ожидался один итог @aid:done status={status}"));
         }
         // Узор загрузчика за текстом ядра пережил перезагрузку (в QEMU ОЗУ сохраняется):
         // проверка сохранности ОЗУ на плате сама проверена.
@@ -1516,7 +1586,22 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
             ),
         );
     }
-    check_init_and_stack(out, r);
+    if expected == Expected::MissingConsole {
+        if exactly_missing_console(out) {
+            r.ok(
+                "init",
+                "ровно один отказ при отсутствии обязательной консоли",
+            );
+        } else {
+            r.error(
+                "AID-TST-0002",
+                "ожидался ровно один отказ init из-за отсутствующей консоли",
+            );
+        }
+        check_stack(out, r);
+    } else {
+        check_init_and_stack(out, r);
+    }
     if let Some(why) = summary_problem(out) {
         r.error("AID-RUN-0011", why);
     }
@@ -1771,14 +1856,37 @@ fn child_outcome(ev: &[Event], i: usize) -> String {
     }
 }
 
-/// Код выхода init — число проваленных проверок; глубина стеков ядра (`@aid:stack`) — запас
-/// до переполнения: у стеков ЦП-ядер нет защитной страницы, и переполнение молча портит
-/// соседнюю память.
+/// Контрольный отказ принимается только при точном совпадении причины и обоих итогов.
+fn exactly_missing_console(out: &Outcome) -> bool {
+    out.events_named("init")
+        .filter_map(|e| e.get("exit"))
+        .eq(["1"])
+        && out
+            .events_named("done")
+            .map(|e| (e.get("status"), e.get("code")))
+            .eq([(Some("init-failed"), Some("1"))])
+        && out
+            .events_named("user")
+            .filter(|e| e.get("name") == Some("init"))
+            .filter_map(|e| e.get("text"))
+            .filter(|t| t.starts_with("ПРОВАЛ:"))
+            .eq(["ПРОВАЛ: одна консоль virtio"])
+}
+
+/// Код выхода init и глубина стеков ядра (`@aid:stack`).
 fn check_init_and_stack(out: &Outcome, r: &mut Report) {
     // Событий `init` два: `start` при запуске и `exit` в конце — код несёт второе.
-    if let Some(code) = out.events_named("init").find_map(|e| e.get("exit"))
-        && code != "0"
-    {
+    let failed_end = out
+        .events_named("done")
+        .find(|e| e.get("status") == Some("init-failed"));
+    let code = out
+        .events_named("init")
+        .filter_map(|e| e.get("exit"))
+        .find(|c| *c != "0");
+    if code.is_some() || failed_end.is_some() {
+        let code = code
+            .or_else(|| failed_end?.get("code"))
+            .unwrap_or("неизвестен");
         let failed: Vec<String> = out
             .lines
             .iter()
@@ -1790,6 +1898,10 @@ fn check_init_and_stack(out: &Outcome, r: &mut Report) {
         r.error("AID-RUN-0005", format!("init: код выхода {code}"))
             .details = failed;
     }
+    check_stack(out, r);
+}
+
+fn check_stack(out: &Outcome, r: &mut Report) {
     let Some(stack) = out.event("stack") else {
         return;
     };
@@ -1800,11 +1912,11 @@ fn check_init_and_stack(out: &Outcome, r: &mut Report) {
     let core = stack.get("core").unwrap_or("?");
     let detail = format!(
         "{peak} из {size} байт ({}%), ЦП-ядро {core}",
-        peak * 100 / size.max(1)
+        u128::from(peak) * 100 / u128::from(size.max(1))
     );
     if peak >= size {
         r.error("AID-RUN-0006", format!("стек ядра переполнен: {detail}"));
-    } else if peak * 4 > size * 3 {
+    } else if u128::from(peak) * 4 > u128::from(size) * 3 {
         r.warn(
             "AID-RUN-0006",
             format!("стек ядра: запас меньше четверти — {detail}"),
@@ -2479,6 +2591,64 @@ mod tests {
     }
 
     #[test]
+    fn expected_missing_console_has_no_other_failure() {
+        let cause = r#"@aid:user name=init text="ПРОВАЛ: одна консоль virtio""#;
+        let bad = r#"@aid:user name=init text="ПРОВАЛ: другая проверка""#;
+        let exit = "@aid:init exit=1";
+        let end = "@aid:done status=init-failed code=1";
+        assert!(exactly_missing_console(&outcome(&[cause, exit, end])));
+        for logs in [
+            vec![bad, exit, end],
+            vec![cause, bad, exit, end],
+            vec![cause, exit, "@aid:done status=ok"],
+            vec![cause, exit, end, "@aid:done status=ok"],
+            vec![cause, "@aid:init exit=2", end],
+            vec![cause, exit, "@aid:done status=init-failed code=2"],
+        ] {
+            assert!(!exactly_missing_console(&outcome(&logs)));
+        }
+    }
+
+    #[test]
+    fn qr_recovery_reports_the_actual_boot_outcome() {
+        let ok = "@aid:init exit=0\n@aid:done status=ok";
+        for text in [ok, "@aid:power op=off pid=5\n@aid:done status=ok"] {
+            let mut r = Report::new("qr");
+            check_decoded_boot(text, &mut r);
+            assert!(!r.has_errors());
+            assert!(r.checks.iter().any(|c| c.name == "загрузка"));
+        }
+        for (text, code) in [
+            ("@aid:init exit=2\n@aid:done status=ok", "AID-RUN-0005"),
+            ("@aid:done status=init-failed code=-3", "AID-RUN-0005"),
+            ("@aid:done status=panic", "AID-CRS-0001"),
+            ("@aid:done status=watchdog", "AID-RUN-0012"),
+            ("@aid:done status=ok", "AID-RUN-0008"),
+            ("@aid:user text=\"@aid:done status=ok\"", "AID-TST-0012"),
+            (
+                "@aid:done status=ok\n@aid:done status=panic",
+                "AID-TST-0012",
+            ),
+            (
+                "@aid:stack peak=18446744073709551615 size=1\n@aid:done status=ok",
+                "AID-RUN-0006",
+            ),
+            (
+                "@aid:selftest name=brk result=fail\n@aid:done status=ok",
+                "AID-TST-0003",
+            ),
+        ] {
+            let mut r = Report::new("qr");
+            check_decoded_boot(text, &mut r);
+            assert!(
+                r.has_errors() && r.findings.iter().any(|f| f.code == code),
+                "{text}"
+            );
+            assert!(r.checks.iter().all(|c| c.name != "загрузка"));
+        }
+    }
+
+    #[test]
     fn qr_log_must_equal_serial_output() {
         let serial: Vec<String> = ["UEFI", "AID Nucleus", "@aid:boot mode=K", "@aid:done status=ok", "aid.pause"]
             .iter()
@@ -2810,6 +2980,16 @@ mod tests {
         assert_eq!(r.findings.len(), 1, "код выхода — во втором событии init");
         assert_eq!(r.findings[0].code, "AID-RUN-0005");
         assert_eq!(r.findings[0].details, ["[init] ПРОВАЛ: что-то"]);
+        for only in [
+            vec!["@aid:done status=init-failed code=-4"],
+            vec!["@aid:init exit=2", "@aid:done status=init-failed code=2"],
+            vec!["@aid:init exit=0", "@aid:init exit=1"],
+        ] {
+            let mut r = Report::new("run");
+            check_init_and_stack(&outcome(&only), &mut r);
+            assert_eq!(r.findings.len(), 1);
+            assert_eq!(r.findings[0].code, "AID-RUN-0005");
+        }
     }
 
     #[test]

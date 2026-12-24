@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use aid_hwgraph::IsaLevel;
 
 use crate::json::Json;
-use crate::matrix::{CASES, Case, KVM_CASES};
+use crate::matrix::{CASES, Case, KVM_CASES, Transports};
 use crate::qemu::{self, Machine};
 use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
@@ -242,6 +242,8 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
             Expected::Service(spec)
         } else if case.watchdog {
             Expected::Watchdog
+        } else if case.transports == Transports::MissingConsole {
+            Expected::MissingConsole
         } else {
             Expected::from_selftest(case.selftest)
         };
@@ -250,7 +252,9 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         if std_files {
             machine.append.push_str(" aid.std_test=1");
         }
-        if !expected.setup_virtio(root, &mut machine, case.uefi) {
+        if case.transports == Transports::Standard
+            && !expected.setup_virtio(root, &mut machine, case.uefi)
+        {
             r.error(
                 "AID-ENV-0011",
                 format!("{}: не созданы файлы консоли или образ диска", case.name),
@@ -374,6 +378,9 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         if failures.is_empty() {
             let what = match expected {
                 Expected::Clean => run::boot_summary(&outcome),
+                Expected::MissingConsole => {
+                    "отказ init из-за отсутствующей консоли сохранён на ESP".to_string()
+                }
                 Expected::Service(spec) => run::service_summary(spec),
                 Expected::Watchdog => {
                     "сторож среды сработал: сводка, хвост самописца и итог напечатаны".to_string()

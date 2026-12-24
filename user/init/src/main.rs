@@ -8779,15 +8779,6 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
     }
 }
 
-/// Сколько в списке устройств virtio-mmio.
-fn virtio_count(devs: u64) -> u64 {
-    (0..64)
-        .map(|i| syscall(sys::DEVICE_INFO, [devs, i, 0, 0]))
-        .take_while(|r| r[0] == 0)
-        .filter(|r| r[1] == aid_abi::device::VIRTIO_MMIO)
-        .count() as u64
-}
-
 /// Устройства для драйверов EL0 (12): обойти список, взять каждое устройство и прочитать
 /// его регистры; DMA-адрес страницы объекта памяти — для названного устройства и только
 /// когерентного (ADR 041).
@@ -8815,7 +8806,9 @@ fn dev_claimed_by(diag: u64, i: u64) -> Option<(bool, [u8; 16])> {
     Some((d.get(&dev::FLAGS) & dev::CLAIMED != 0, name))
 }
 
-fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64, diag: u64) {
+fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64, diag: u64) -> bool {
+    let required = has_arg("aid.require_vcon=1");
+    let mut empty = 0;
     t.check("capability на устройства и DMA", devs != 0 && dma != 0);
     let (mut seen, mut virtio, mut consoles, mut modern) = (0u64, 0u64, 0u64, 0u64);
     let mut coherent = 0u64;
@@ -8837,8 +8830,16 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64, diag: u64) {
         }
         if mmio_read(m, 0x00) == VIRTIO_MAGIC {
             virtio += 1;
-            modern += u64::from(mmio_read(m, 0x04) == 2);
-            consoles += u64::from(mmio_read(m, 0x08) == VIRTIO_CONSOLE);
+            // У транспорта без устройства DeviceID равен нулю.
+            // Отказ чтения не должен считаться пустым слотом.
+            match syscall(sys::MMIO_READ, [m, 8, 4, 0]) {
+                [0, 0, _, _] => empty += 1,
+                [0, id, _, _] => {
+                    modern += u64::from(mmio_read(m, 0x04) == 2);
+                    consoles += u64::from(id == VIRTIO_CONSOLE);
+                }
+                _ => t.check("virtio: DeviceID доступен", false),
+            }
         }
         if i == 0 {
             t.check(
@@ -8865,15 +8866,33 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64, diag: u64) {
         close(m);
         close(irq);
     }
-    // Платформа без virtio-mmio (дерево из таблиц ACPI, ADR 044; плата): проверять нечего.
-    // В QEMU пропажу устройств ловит aidctl — по выводу консоли virtio.
+    // У платы может не быть даже транспортов virtio-mmio. В сценариях с
+    // подключённой консолью aidctl явно требует её обнаружения.
     if seen == 0 {
         write(log, "устройства: virtio-mmio нет — проверки устройств пропущены");
-        return;
+        if required {
+            t.check("запрошена консоль virtio, но транспортов нет", false);
+        }
+        return false;
     }
     t.check("устройства найдены", virtio == seen);
-    t.check("virtio 1.x (не устаревший интерфейс)", modern == virtio);
-    t.check("одна консоль virtio", consoles == 1);
+    t.check(
+        "virtio 1.x (не устаревший интерфейс)",
+        modern + empty == virtio,
+    );
+    if required || consoles != 0 {
+        t.check("одна консоль virtio", consoles == 1);
+    }
+    if consoles == 0 {
+        write(
+            log,
+            if empty == seen {
+                "@vcon state=absent transports=empty"
+            } else {
+                "@vcon state=absent transports=other"
+            },
+        );
+    }
     t.check(
         "DEVICE_INFO: неизвестный запрос — INVALID_ARGS",
         failed_with(
@@ -8888,7 +8907,7 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64, diag: u64) {
         all || coherent == 0,
     );
     let Some((m, irq)) = first else {
-        return;
+        return consoles == 1;
     };
     let mo = new_handle(memobj(vm::ALIGN));
     if all {
@@ -8930,6 +8949,7 @@ fn device_test(t: &mut Checks, log: u64, devs: u64, dma: u64, diag: u64) {
             decimal(consoles, &mut b),
         ],
     );
+    consoles == 1
 }
 
 /// Что init пишет в консоль через драйвер (aidctl ищет это в выводе).
@@ -9560,11 +9580,7 @@ fn console_service_test(
             .and_then(|(m, irq, _)| start_driver(log, clock, dma, pkg, "vcon", (m, irq), handler))
     };
     let Some((m, irq, coherent)) = claim_virtio(devs, VIRTIO_CONSOLE) else {
-        if virtio_count(devs) == 0 {
-            write(log, "консоль: virtio-mmio нет — сервис консоли не проверялся");
-        } else {
-            t.check("драйвер консоли запущен", false);
-        }
+        t.check("драйвер консоли запущен", false);
         close(handler);
         close(sup);
         return;
@@ -10637,7 +10653,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     process_name_test(&mut t);
     let devs_h = u64::from(info.find(obj::DEVICES).unwrap_or(0));
     let dma_h = u64::from(info.find(obj::DMA).unwrap_or(0));
-    device_test(&mut t, log, devs_h, dma_h, diag_h);
+    let check_console = device_test(&mut t, log, devs_h, dma_h, diag_h);
     bootstrap::check_manager(&mut t,&info,log,clock);
     console_write_test(&mut t, log, devs_h);
     uart_driver_test(&mut t, log, clock, devs_h, dma_h, pkg_h);
@@ -10650,7 +10666,9 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     if has_arg("aid.kbd_test=1") || has_arg("aid.kbd_test=no-smmu") {
         aid_supervisor::verify_screen(&info, log, clock, topo, |name, ok| t.check(name, ok));
     }
-    console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
+    if check_console {
+        console_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, topo);
+    }
     block_service_test(&mut t, log, clock, devs_h, dma_h, pkg_h, proc_h, online);
     rng::test(&mut t, log, clock, devs_h, dma_h, pkg_h);
     net::test(&mut t, log, clock, devs_h, dma_h, pkg_h);

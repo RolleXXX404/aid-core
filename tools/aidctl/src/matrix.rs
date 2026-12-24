@@ -5,6 +5,15 @@ use aid_hwgraph::IsaLevel;
 use crate::qemu::{Keyboard, PciBars, PciPort};
 use crate::run;
 
+/// Какие устройства virtio-mmio подключить перед запуском.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Transports {
+    Standard,
+    Empty,
+    /// Явное требование консоли при пустых слотах. Единственная ошибка init.
+    MissingConsole,
+}
+
 /// Кейс: машина, параметры ядра и ожидания `(событие, ключ, значение)` по строкам `@aid:`.
 #[derive(Clone, Copy)]
 pub struct Case {
@@ -19,6 +28,7 @@ pub struct Case {
     pub keyboard: Option<Keyboard>,
     pub gic: u8,
     pub secure: bool,
+    pub transports: Transports,
     pub el2: bool,
     /// `None` — уровень по модели ЦП (run::auto_level).
     pub level: Option<IsaLevel>,
@@ -161,6 +171,7 @@ const BASE: Case = Case {
     keyboard: None,
     gic: 3,
     secure: false,
+    transports: Transports::Standard,
     el2: true,
     level: None,
     selftest: "brk,frames,mem,irq,timers,smp,ports",
@@ -1641,7 +1652,57 @@ pub const CASES: &[Case] = &[
         ],
         ..FOUR_ROOTS
     },
-    // Журнал на томе загрузки (`aid.log=esp`), после тёплой перезагрузки ядра
+    // Загрузка с внешнего носителя без дополнительной периферии QEMU.
+    Case {
+        name: "uefi-standalone",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        uefi: true,
+        transports: Transports::Empty,
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            ("@vcon", "state", "absent"),
+            ("@vcon", "transports", "empty"),
+            ("user", "text", "устройства: virtio-mmio 32, консолей 0"),
+            FB_ON,
+            MMU_ON,
+            CALIBRATED,
+            SMP_TEST,
+            INIT_OK,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            DEVICES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
+    // Тот же случай, но требование консоли обязано дать ошибку и в LOG.TXT.
+    Case {
+        name: "uefi-missing-console",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        smp: 2,
+        uefi: true,
+        transports: Transports::MissingConsole,
+        esp_log: true,
+        append: "aid.log=esp aid.require_vcon=1",
+        expect: &[
+            ("handoff", "kind", "uefi"),
+            ("@vcon", "transports", "empty"),
+            ("init", "exit", "1"),
+            ("done", "status", "init-failed"),
+            ("done", "code", "1"),
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            DEVICES_CLEAN,
+        ],
+        ..BASE
+    },
+    // Журнал на томе загрузки (`aid.log=esp`). После тёплой перезагрузки ядра
     // aid-boot сохраняет вывод в AID/LOG.TXT и выключает машину.
     Case {
         name: "uefi-platform",

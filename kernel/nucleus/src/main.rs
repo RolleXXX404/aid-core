@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! AID Nucleus — ядро ОС AID для AArch64 (ARMv8.0+). Веха M1 «Каркас».
+//! AID Nucleus — ядро ОС AID для AArch64 (ARMv8.0+).
 //!
 //! Путь загрузки: `boot.S` (заголовок arm64 Image, .bss, релокации, стек,
 //! векторы) → [`aid_boot_main`] в EL входа: DT, консоль, опрос ЦП-ядер, выбор
@@ -152,7 +152,7 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
     }
     kprintln!();
     kprintln!(
-        "AID Nucleus {VERSION} · образ {} ({}) · веха M0",
+        "AID Nucleus {VERSION} · образ {} ({})",
         IMAGE_LEVEL.name(),
         IMAGE_LEVEL.title()
     );
@@ -526,8 +526,8 @@ fn kmain_va() -> ! {
 }
 
 /// После завершения init (код уже напечатан строкой `@aid:init exit=…`).
-fn after_init(_code: i64) -> ! {
+fn after_init(code: i64) -> ! {
     summary::stage("init");
     summary::print_time();
-    panic::finish_ok()
+    panic::finish_init(code)
 }

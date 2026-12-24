@@ -632,6 +632,7 @@ fn settle_pending(efi: &Efi, root: &uefi::Dir) -> Result<Settled, Status> {
                         memlog::STATE_DONE => "done",
                         memlog::STATE_PANIC => "panic",
                         memlog::STATE_REBOOT => "reboot",
+                        memlog::STATE_FAILED => "init-failed",
                         _ => "running (hang or reset before the end)",
                     })
                     .text(", bytes=")

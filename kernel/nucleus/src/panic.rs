@@ -106,7 +106,7 @@ fn crash_summary(reason: &str) {
 /// Паника в аварийной сводке: строка о брошенной сводке, затем обычный конец отчёта.
 fn dump_aborted(msg: core::fmt::Arguments<'_>) -> ! {
     kprintln!("@aid:diag event=abort msg={}", Quoted(msg));
-    finish(false)
+    finish(End::Panic)
 }
 
 #[panic_handler]
@@ -130,7 +130,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         None => kprintln!("@aid:panic core={core:#x} msg={}", Quoted(info.message())),
     }
     backtrace(arch::frame_pointer());
-    finish(false)
+    finish(End::Panic)
 }
 
 /// Сообщение о переполнении стека ядра (его ждёт кейс матрицы `stack-guard`).
@@ -153,7 +153,7 @@ pub fn stack_overflow(sp: u64, elr: u64, far: u64, fp: u64) -> ! {
     kprintln!("    стек вызовов (символы показывает aidctl):");
     kprintln!("@aid:bt n=0 pc={:#x}", arch::link_address(elr));
     walk(fp as usize, 1);
-    finish(false)
+    finish(End::Panic)
 }
 
 /// Необработанное исключение: расшифровка ESR, бэктрейс сквозь исключение.
@@ -175,7 +175,7 @@ pub fn exception(frame: &TrapFrame, vector: Vector) -> ! {
             vector.el, vector.index, frame.esr, frame.elr
         );
         backtrace(arch::frame_pointer());
-        finish(false);
+        finish(End::Panic);
     }
     let elr = arch::link_address(frame.elr);
     kprintln!();
@@ -220,7 +220,7 @@ pub fn exception(frame: &TrapFrame, vector: Vector) -> ! {
         frame.far
     );
     backtrace((&raw const frame.fp_rec) as usize);
-    finish(false)
+    finish(End::Panic)
 }
 
 /// Пауза перед концом работы (`aid.pause`): на плате без UART последний экран журнала успевают
@@ -282,14 +282,18 @@ fn claim_end() -> bool {
 
 /// Итог init — штатный конец работы через страж (паника другого ЦП-ядра в это время печатает
 /// свой итог, а этот останавливается).
-pub fn finish_ok() -> ! {
+pub fn finish_init(code: i64) -> ! {
     if !claim_end() {
         arch::halt();
     }
     // Сводка конца работы (ADR 060) — после `@aid:time`, до `@aid:done`.
     crate::console::freeze();
     crash_summary("exit");
-    finish(true)
+    finish(if code == 0 {
+        End::Done
+    } else {
+        End::Failed(code)
+    })
 }
 
 /// Сторож журнала (`aid.log=esp`): ядро не дошло до итога за `after_s` секунд — тёплая
@@ -388,7 +392,7 @@ pub fn power(reboot: bool, pid: u32) -> ! {
     let op = if reboot { "reboot" } else { "off" };
     kprintln!("@aid:power op={op} pid={pid}");
     if !reboot {
-        finish(true);
+        finish(End::Done);
     }
     kprintln!("@aid:done status=ok");
     crate::qrlog::show();
@@ -403,21 +407,41 @@ pub fn power(reboot: bool, pid: u32) -> ! {
     arch::halt()
 }
 
+#[derive(Clone, Copy)]
+enum End {
+    Done,
+    Failed(i64),
+    Panic,
+}
+
 /// Итог загрузки и выключение машины (если не задан `aid.halt=1`). С буфером журнала
 /// (`aid.log=esp`) — тёплая перезагрузка вместо выключения: журнал переживёт её в ОЗУ, а
 /// `aid-boot` при следующем запуске сохранит его в файл и выключит машину сам. Вызывающий уже
 /// занял страж конца работы (`enter`, `claim_end`); консоль отдаётся этому ЦП-ядру — вывод
 /// других не затрёт последний экран и конец журнала.
-pub fn finish(ok: bool) -> ! {
+fn finish(end: End) -> ! {
     arch::irq_disable();
     crate::console::freeze();
     // Сводка (ADR 060) и хвост самописца (18.2): что делали ЦП-ядра перед паникой — и в журнал
     // на плате (QR).
-    if !ok {
-        crash_summary("panic");
-        crate::trace::dump_tail(crate::percore::current_index());
-    }
-    kprintln!("@aid:done status={}", if ok { "ok" } else { "panic" });
+    use aid_bootinfo::memlog::{STATE_DONE, STATE_FAILED, STATE_PANIC};
+    let state = match end {
+        End::Done => {
+            kprintln!("@aid:done status=ok");
+            STATE_DONE
+        }
+        End::Failed(code) => {
+            kprintln!("Проверки init завершились с ошибкой, код {code}");
+            kprintln!("@aid:done status=init-failed code={code}");
+            STATE_FAILED
+        }
+        End::Panic => {
+            crash_summary("panic");
+            crate::trace::dump_tail(crate::percore::current_index());
+            kprintln!("@aid:done status=panic");
+            STATE_PANIC
+        }
+    };
     let log = crate::console::memlog_active();
     if bootargs::halt_after_boot() {
         kprintln!("aid.halt=1: ЦП-ядро остановлено, машина не выключается.");
@@ -427,8 +451,7 @@ pub fn finish(ok: bool) -> ! {
     end_pause(if log { "перезагрузка" } else { "выключение" });
     if log {
         kprintln!("Журнал — в ОЗУ: тёплая перезагрузка, aid-boot сохранит его в \\AID\\LOG.TXT.");
-        use aid_bootinfo::memlog::{STATE_DONE, STATE_PANIC};
-        crate::console::memlog_finish(if ok { STATE_DONE } else { STATE_PANIC });
+        crate::console::memlog_finish(state);
         reset_reported_warm();
     }
     let ret = psci::system_off();

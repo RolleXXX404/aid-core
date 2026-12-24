@@ -108,3 +108,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [099](adr/099-cpu-publication.md) | CPU table publication and SGI wakeups | Публикация таблицы ЦП-ядер и ожидание SGI |
 | [100](adr/100-smmu-routing.md) | Independent SMMUv3 controllers | Независимые контроллеры SMMUv3 |
 | [101](adr/101-esp-image.md) | Reproducible ESP and FAT32 disk image | Воспроизводимая ESP и образ FAT32 |
+| [102](adr/102-standalone.md) | Standalone boot and init failure reporting | Загрузка с внешнего носителя и результат init |
