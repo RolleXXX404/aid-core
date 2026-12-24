@@ -287,6 +287,38 @@ fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64, proc_
     }
 }
 
+/// Вторая функция за своей SMMU. Пока e1000e владеет страницей
+/// GICv2m, edu должна получить BUSY, в том числе после закрытия IRQ.
+fn edu_page(devs: u64, busy: bool) -> bool {
+    let Some(i) = (0..64).find(|&i| {
+        let r = ipc_raw(sys::DEVICE_INFO, devs, [i, 0, 0, 0, 0, 0, 0]);
+        r.status == 0 && r.w[0] == device::PCI && r.w[3] >> 32 == super::EDU_IDS
+    }) else {
+        return false;
+    };
+    let [0, m, irq, dom] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]) else {
+        return false;
+    };
+    let (n, tm) = notification();
+    let r = syscall(sys::IRQ_BIND, [irq, n, 1, 0]);
+    let passed = dom != 0
+        && n != 0
+        && tm != 0
+        && if busy {
+            failed_with(r, Error::Busy)
+        } else {
+            ok(r)
+                && ok(mmio_put(m, 0x60, 4, 1))
+                && wait_bits(n, tm, 1) == 1
+                && super::mmio_read(m, 0x24) & 1 != 0
+                && ok(mmio_put(m, 0x64, 4, 1))
+        };
+    for cap in [tm, n, irq, m, dom] {
+        close(cap);
+    }
+    passed
+}
+
 pub(super) fn check(t: &mut Checks, log: u64, devs: u64, proc_h: u64) {
     if !has_arg("aid.pci_test=msix") {
         return;
@@ -299,6 +331,7 @@ pub(super) fn check(t: &mut Checks, log: u64, devs: u64, proc_h: u64) {
         t.check("MSI-X: e1000e на вторичной шине", false);
         return;
     };
+    let v2m = has_arg("aid.v2m_test=1");
     for pass in 0..2 {
         let [0, m, h, dom] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]) else {
             t.check("MSI-X: взятие и повторное взятие устройства", false);
@@ -319,20 +352,44 @@ pub(super) fn check(t: &mut Checks, log: u64, devs: u64, proc_h: u64) {
             close(cap);
         }
         if pass == 0 {
+            if v2m {
+                t.check("GICv2m — окно занято первой функцией", edu_page(devs, true));
+            }
             close(h);
             t.check(
                 "MSI-X: после закрытия Interrupt таблица и PBA закрыты",
                 protected(m),
             );
             close(m);
+            if v2m {
+                t.check(
+                    "GICv2m — окно удерживает оставшийся домен",
+                    edu_page(devs, true),
+                );
+            }
             close(dom);
         } else {
             close(dom);
             close(m);
+            if v2m {
+                t.check(
+                    "GICv2m — окно удерживает оставшийся IRQ",
+                    edu_page(devs, true),
+                );
+            }
             close(h);
+        }
+        if v2m {
+            t.check(
+                "GICv2m — окно вернулось, MSI второй функции доставлен",
+                edu_page(devs, false),
+            );
         }
     }
     if before == t.failed {
         write(log, "@msix events=2 cpus=2 reclaims=1 moves=4 ring=2");
+        if v2m {
+            write(log, "@v2m-exclusive busy=3 reclaimed=2 delivered=2");
+        }
     }
 }

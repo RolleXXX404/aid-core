@@ -114,7 +114,7 @@ const SMMU_TEST: Expect = ("selftest", "name", "smmu");
 const DMA_TESTED: Expect = (
     "user",
     "text",
-    "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI через ITS и снятие проверены",
+    "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI и снятие проверены",
 );
 const NO_DROPS: Expect = ("selftest", "dropped", "0");
 /// init отработал в EL0 и вышел с кодом 0.
@@ -960,6 +960,88 @@ pub const CASES: &[Case] = &[
         ..BASE
     },
     // События 0 и 4 e1000e через одну ITT на два разных ЦП-ядра.
+    Case {
+        name: "gicv2m-blocked",
+        cpu: "max",
+        smp: 2,
+        gic: 2,
+        smmu: true,
+        append: "aid.smmu=off",
+        expect: &[
+            ("v2m", "state", "blocked"),
+            (
+                "user",
+                "text",
+                "домены DMA: SMMU не запущена — функция за ней не взята",
+            ),
+            INIT_OK,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "gicv2m-edu-4k",
+        cpu: "cortex-a72",
+        smp: 2,
+        gic: 2,
+        smmu: true,
+        append: "aid.granule=4k",
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        expect: &[
+            G4K,
+            ("v2m", "state", "ready"),
+            ("smmu", "granule", "4K"),
+            ("smmu-poll", "enabled", "0"),
+            ("irq-lines", "active", "3"),
+            SMMU_TEST,
+            DMA_TESTED,
+            ("@dma-watch", "fresh", "1"),
+            INIT_OK,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "gicv2m-msix-16k",
+        cpu: "max",
+        smp: 2,
+        gic: 2,
+        smmu: true,
+        pci_port: Some(PciPort::Msix),
+        append: "aid.granule=16k aid.pci_test=msix aid.v2m_test=1",
+        selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
+        expect: &[
+            G16K,
+            ("v2m", "state", "ready"),
+            ("smmu", "granule", "4K"),
+            ("smmu-poll", "enabled", "0"),
+            ("irq-lines", "active", "3"),
+            ("@pci-child", "rid", "256"),
+            ("@msix", "moves", "4"),
+            ("@msix", "ring", "2"),
+            ("@v2m-exclusive", "busy", "3"),
+            ("@v2m-exclusive", "reclaimed", "2"),
+            ("@v2m-exclusive", "delivered", "2"),
+            SMMU_TEST,
+            DMA_TESTED,
+            INIT_OK,
+            DMA_CLEAN,
+            DMA_HELD_CLEAN,
+            DEVICES_CLEAN,
+            MEMOBJS_CLEAN,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
     Case {
         name: "pci-msix",
         cpu: "max",

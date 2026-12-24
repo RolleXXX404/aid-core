@@ -270,6 +270,7 @@ mod platform {
 #[path = "../../../kernel/nucleus/src/smmu.rs"]
 mod smmu;
 
+
 #[test]
 fn domain_tables_and_smallest_mapping_fit_a_frame() {
     use aid_mm::Granule::{K4, K16};
@@ -326,20 +327,29 @@ fn same_sid_and_asid_on_distinct_controllers() {
     for d in &mut io.0 {
         d.foreign = true;
     }
-    assert!(smmu::init(&io, &mut irqs).unwrap().is_none());
+    assert!(smmu::init(&io, &mut irqs, None).unwrap().is_none());
     assert!(irqs.0.is_empty());
     assert!(BUS.lock().unwrap().mapped.is_empty());
     assert!(BUS.lock().unwrap().reg.iter().all(BTreeMap::is_empty));
     assert!(BUS.lock().unwrap().blocks.is_empty());
     io.0 = desc;
     io.0[1].phandle = 41;
-    assert!(smmu::init(&io, &mut irqs).is_err());
+    assert!(smmu::init(&io, &mut irqs, None).is_err());
     assert!(BUS.lock().unwrap().reg.iter().all(BTreeMap::is_empty));
     io.0[1].phandle = 42;
-    let info = smmu::init(&io, &mut irqs).unwrap().unwrap();
+    let polling = std::env::var_os("AID_TEST_SMMU_POLL").is_some();
+    let info = smmu::init(&io, &mut irqs, polling.then_some(66..128))
+        .unwrap()
+        .unwrap();
     assert_eq!(info.ready, 2);
     assert_eq!(BUS.lock().unwrap().mapped, [BASE[0], BASE[1]]);
-    assert_eq!(irqs.0, [64, 65, 66, 67]);
+    if polling {
+        assert_eq!(irqs.0, [64, 65]);
+        assert!(!smmu::polled(41) && smmu::polled(42) && !smmu::polled(43));
+        assert_eq!(BUS.lock().unwrap().reg[1][&0x54], 0);
+    } else {
+        assert_eq!(irqs.0, [64, 65, 66, 67]);
+    }
     assert!(BUS.lock().unwrap().reg[2].is_empty());
     assert!(!smmu::supports(43, 7));
     assert!(!smmu::supports(41, 256));
@@ -356,7 +366,11 @@ fn same_sid_and_asid_on_distinct_controllers() {
     assert_eq!(old & 15, 11);
     fault(0, 7, 0x1234);
     fault(1, 7, 0x4321);
-    assert_eq!(smmu::drain(), 2);
+    if polling {
+        smmu::poll_errors();
+    } else {
+        assert_eq!(smmu::drain(), 2);
+    }
     assert_eq!(smmu::faults(41), (1, 7, 0x1234));
     assert_eq!(smmu::faults(42), (1, 7, 0x4321));
     assert_eq!(
@@ -375,5 +389,19 @@ fn same_sid_and_asid_on_distinct_controllers() {
     smmu::detach(7, &mut b).unwrap();
     b.unmap(0x10000, 4096).unwrap();
     assert!(b.destroy().is_ok());
-    assert!(smmu::init(&io, &mut irqs).is_err());
+    assert!(smmu::init(&io, &mut irqs, None).is_err());
+}
+
+// Каждый запуск использует свой набор статических регистров и
+// публикацию SMMU ровно один раз, как при загрузке ядра.
+#[test]
+fn shared_spi_disables_only_the_overlapping_interrupts() {
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "same_sid_and_asid_on_distinct_controllers"])
+            .env("AID_TEST_SMMU_POLL", "1")
+            .status()
+            .unwrap()
+            .success()
+    );
 }

@@ -222,6 +222,68 @@ const QEMU_DTBS: [&[u8]; 3] = [
     include_bytes!("../testdata/virt-smmu.dtb"),
 ];
 
+#[test]
+fn v2m_needs_one_distinct_page_of_a_gicv2() {
+    let standard = crate::v2m::discover(&Fdt::new(QEMU_DTBS[1]).unwrap()).unwrap();
+    assert_eq!(standard.base, 0x0802_0000);
+    assert!(crate::v2m::discover(&Fdt::new(QEMU_DTBS[0]).unwrap()).is_none());
+    let build = |base: u32, size: u32, phandle: u32, count: u32| {
+        let mut b = Builder::new();
+        b.begin("")
+            .cells("#address-cells", &[1])
+            .cells("#size-cells", &[1])
+            .begin("gic")
+            .strs("compatible", &["arm,gic-400"])
+            .prop("interrupt-controller", &[])
+            .prop("ranges", &[])
+            .cells("reg", &[0x10000, 0x1000, 0x20000, 0x2000])
+            .cells("#address-cells", &[1])
+            .cells("#size-cells", &[1])
+            .cells("phandle", &[1]);
+        for i in 0..count {
+            b.begin("frame")
+                .strs("compatible", &["arm,gic-v2m-frame"])
+                .prop("msi-controller", &[])
+                .cells("phandle", &[phandle])
+                .cells("reg", &[base + i * 0x1000, size])
+                .end();
+        }
+        b.end().end().finish()
+    };
+    for (a, n, h, count, ok) in [
+        (0x30000, 4096, 2, 1, true),
+        (0x10000, 4096, 2, 1, false),
+        (0x21000, 4096, 2, 1, false),
+        (0x30001, 4096, 2, 1, false),
+        (0x30000, 4095, 2, 1, false),
+        (0x30000, 4096, 1, 1, false),
+        (0x30000, 4096, 2, 2, false),
+    ] {
+        let dtb = build(a, n, h, count);
+        assert_eq!(crate::v2m::discover(&Fdt::new(&dtb).unwrap()).is_some(), ok);
+    }
+    // Направленные изменения reg. В большом DT случайное изменение
+    // редко затрагивает адрес именно этого дочернего узла.
+    let seeds = [
+        [0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00].to_vec(),
+        [0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00].to_vec(),
+    ];
+    aid_mutfuzz::run("v2m-reg", &seeds, 2000, aid_mutfuzz::as_is, |data| {
+        let Some(pair) = data.first_chunk::<8>() else {
+            return;
+        };
+        let base = u32::from_be_bytes(pair[..4].try_into().unwrap());
+        let size = u32::from_be_bytes(pair[4..].try_into().unwrap());
+        let blob = build(base, size, 2, 1);
+        let got = crate::v2m::discover(&Fdt::new(&blob).unwrap());
+        let expected = size == 4096
+            && base != 0
+            && base & 4095 == 0
+            && !matches!(base, 0x10000 | 0x20000 | 0x21000);
+        assert_eq!(got.is_some(), expected, "base={base:#x} size={size:#x}");
+    });
+}
+
 /// Обойти дерево целиком — всё, что ядро может спросить у недоверенного DT.
 fn walk(blob: &[u8]) {
     let Ok(fdt) = Fdt::new(blob) else {
@@ -238,6 +300,11 @@ fn walk(blob: &[u8]) {
     }
     let _ = (fdt.find_node("/cpus"), fdt.resolve("serial0"), fdt.find_compatible("arm,gic-v3"));
     let _ = fdt.node_by_phandle(1);
+    if let Some(frame) = crate::v2m::discover(&fdt) {
+        assert!(frame.base != 0 && frame.base.is_multiple_of(4096));
+        assert!(!matches!(frame.phandle, 0 | u32::MAX));
+        assert!(frame.base.checked_add(4096).is_some());
+    }
 }
 
 /// Мутационный фаззер (S6): DT — недоверенный ввод, разбор и обход не паникуют ни на одной мутации.

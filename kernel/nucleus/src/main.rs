@@ -444,7 +444,12 @@ fn kmain_va() -> ! {
         Err(e) => kprintln!("ITS: не запущен — {e}; MSI нет"),
     }
     // SMMU — до устройств: StreamID функций PCI — только у запущенной SMMU.
-    match smmu::init(&io, &mut handlers) {
+    let msi_frame = dev::probe_v2m(&state.platform, &io);
+    match smmu::init(
+        &io,
+        &mut handlers,
+        msi_frame.as_ref().map(irq::v2m::Controller::span),
+    ) {
         Ok(Some(i)) => {
             kprintln!(
                 "SMMUv3 {:#x}: StreamID до 2^{}, таблица потоков {}, гранула доменов {}, OAS {} бит{}; DMA без домена блокируется",
@@ -480,7 +485,7 @@ fn kmain_va() -> ! {
     handlers
         .publish()
         .unwrap_or_else(|e| panic!("обработчики IRQ: {e}"));
-    let devices = dev::init(&state.platform, &io);
+    let devices = dev::init(&state.platform, &io, msi_frame);
     kprintln!("Устройства для драйверов EL0: {devices} (virtio-mmio и мосты PCIe)");
     kprintln!("@aid:devices count={devices}");
     if let Some(core) = percore::current() {

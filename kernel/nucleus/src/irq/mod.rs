@@ -9,6 +9,7 @@
 mod gicv2;
 mod gicv3;
 pub mod its;
+pub mod v2m;
 
 use aid_abi::Error;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -331,10 +332,10 @@ pub fn user_bind(
     owner: u32,
 ) -> Result<(), Error> {
     let irq = irq().ok_or(Error::NotSupported)?;
-    if !(32..SPECIAL).contains(&intid) {
+    if !(32..SPECIAL).contains(&intid) || intid >= lines() {
         return Err(Error::NotSupported);
     }
-    if kernel_line(irq, intid) {
+    if kernel_line(irq, intid) || v2m::contains(intid) {
         return Err(Error::Busy);
     }
     {
@@ -426,17 +427,29 @@ pub const LPI_MAX: usize = 64;
 static LPIS: crate::lock::SpinLock<[Option<UserIrq>; LPI_MAX]> =
     crate::lock::SpinLock::new([None; LPI_MAX]);
 
-/// LPI: у них нет активного состояния — сигнал привязанному уведомлению и сброс приоритета.
+// На GICv2 вместо LPI используются выделенные фронтовые SPI из окна
+// v2m. Смешивания двух пространств нет. В снимке виден настоящий INTID.
+fn message_slot(intid: u32) -> Option<usize> {
+    if intid >= LPI_BASE {
+        Some((intid - LPI_BASE) as usize)
+    } else {
+        v2m::slot(intid)
+    }
+}
+
 /// Сигнал — под блокировкой таблицы, как у SPI драйверов.
-fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
+fn handle_message(irq: &Irq, raw: u32, intid: u32) {
     #[cfg(debug_assertions)]
-    let probing = crate::selftest::on_lpi(intid);
+    let probing = intid >= LPI_BASE && crate::selftest::on_lpi(intid);
     #[cfg(not(debug_assertions))]
     let probing = false;
     if !probing {
         let mut table = LPIS.lock();
-        let slot = (intid - LPI_BASE) as usize;
-        match table.get_mut(slot).and_then(Option::as_mut) {
+        match message_slot(intid)
+            .and_then(|i| table.get_mut(i))
+            .and_then(Option::as_mut)
+            .filter(|u| u.intid == intid)
+        {
             Some(u) => {
                 USER_FIRED.fetch_add(1, Ordering::Relaxed);
                 u.fired += 1;
@@ -448,24 +461,25 @@ fn handle_lpi(irq: &Irq, raw: u32, intid: u32) {
             }
         }
     }
-    if let Driver::V3(g) = &irq.driver {
-        g.eoi_lpi(raw);
+    match &irq.driver {
+        Driver::V3(g) => g.eoi_lpi(raw),
+        Driver::V2(g) => g.eoi(raw),
     }
     HANDLED.fetch_add(1, Ordering::Relaxed);
 }
 
-/// У каждого LPI своё место. Привязка владеет ссылкой на цель до
+/// У каждого вектора своё место. Привязка владеет ссылкой на цель до
 /// замены или снятия. Прежняя ссылка возвращается для освобождения.
-pub fn lpi_bind(
-    lpi: u32,
+pub fn message_bind(
+    intid: u32,
     target: crate::port::Target,
     owner: u32,
 ) -> Result<Option<crate::port::Target>, Error> {
-    let i = lpi.checked_sub(LPI_BASE).ok_or(Error::OutOfRange)? as usize;
+    let i = message_slot(intid).ok_or(Error::OutOfRange)?;
     let mut t = LPIS.lock();
     let entry = t.get_mut(i).ok_or(Error::OutOfRange)?;
     if let Some(u) = entry {
-        if u.owner != owner {
+        if u.owner != owner || u.intid != intid {
             return Err(Error::Busy);
         }
         let old = core::mem::replace(&mut u.target, target);
@@ -473,7 +487,7 @@ pub fn lpi_bind(
         return Ok(Some(old));
     }
     *entry = Some(UserIrq {
-        intid: lpi,
+        intid,
         target,
         owner,
         fired: 0,
@@ -482,18 +496,18 @@ pub fn lpi_bind(
     Ok(None)
 }
 
-pub fn lpi_stats(lpi: u32, owner: u32) -> Option<(usize, u64)> {
-    let i = lpi.checked_sub(LPI_BASE)? as usize;
+pub fn message_stats(intid: u32, owner: u32) -> Option<(usize, u64)> {
+    let i = message_slot(intid)?;
     let table = LPIS.lock();
     let u = table.get(i)?.as_ref()?;
-    (u.owner == owner).then_some((u.last_cpu, u.fired))
+    (u.owner == owner && u.intid == intid).then_some((u.last_cpu, u.fired))
 }
 
-pub fn lpi_unbind(lpi: u32, owner: u32) -> Option<crate::port::Target> {
-    let i = lpi.checked_sub(LPI_BASE)? as usize;
+pub fn message_unbind(intid: u32, owner: u32) -> Option<crate::port::Target> {
+    let i = message_slot(intid)?;
     let mut t = LPIS.lock();
     let slot = t.get_mut(i)?;
-    if slot.as_ref()?.owner != owner {
+    if slot.as_ref()?.owner != owner || slot.as_ref()?.intid != intid {
         return None;
     }
     slot.take().map(|u| u.target)
@@ -533,8 +547,8 @@ pub fn handle() {
     if !(SPECIAL..LPI_BASE).contains(&intid) {
         crate::trace::trace!(irq::enter { intid });
     }
-    if intid >= LPI_BASE {
-        handle_lpi(irq, raw, intid);
+    if intid >= LPI_BASE || (intid >= 32 && irq.version == 2 && v2m::contains(intid)) {
+        handle_message(irq, raw, intid);
         return;
     }
     if intid >= SPECIAL {

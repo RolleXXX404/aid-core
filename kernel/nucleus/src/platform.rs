@@ -193,6 +193,7 @@ pub struct Platform {
 /// они не нужны, а каждое лишнее поле `Platform` — ещё копии на загрузочном стеке.
 pub struct Io {
     pub pci_mode: PciMode,
+    pub v2m: Option<aid_fdt::v2m::Frame>,
     pub smmus: [Smmu; MAX_SMMUS],
     pub smmu_count: usize,
     pub pci: [PciHost; MAX_PCI_HOSTS],
@@ -240,6 +241,7 @@ pub fn discover_io(fdt: &Fdt<'static>, captured: bool) -> Io {
     };
     Io {
         pci_mode,
+        v2m: aid_fdt::v2m::discover(fdt),
         smmus,
         smmu_count,
         pci,

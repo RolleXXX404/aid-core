@@ -29,6 +29,7 @@ use aid_abi::Error;
 use crate::lock::SpinLock;
 use crate::port::Target;
 use crate::{dev, kprintln, smmu, vm};
+mod poll;
 
 pub const MAX_DOMAINS: usize = 16;
 /// Удержанных доменов: не больше одного на поток (`create` сначала доводит разбор удержанного
@@ -57,11 +58,12 @@ struct Map {
 
 struct Inner {
     domain: smmu::Domain,
+    _watch: Option<poll::Watch>,
     dev: u32,
     sid: u32,
     maps: [Option<Map>; MAX_MAPS],
-    /// Окно звонка MSI (страница ITS) отображено по `dma::MSI_IOVA`.
-    msi: bool,
+    /// Физическая страница звонка, отображённая по `dma::MSI_IOVA`.
+    msi: Option<u64>,
     /// SMMU не подтвердила снятие (откат `DMA_MAP`): новые отображения не принимаются, а
     /// снятое не доказано — запись о нём с объектом памяти остаётся до разбора домена.
     broken: bool,
@@ -190,6 +192,7 @@ fn slot(id: u32) -> Result<&'static Slot, Error> {
 pub fn create(dev: u32, owner: u32, sid: u32) -> Result<u32, Error> {
     // Поток с удержанным доменом — сначала довести его разбор: не вышло — ничего не выделять.
     recover(owner, sid)?;
+    let watch = poll::Watch::acquire(owner)?;
     let (id, s) = DOMAINS
         .iter()
         .enumerate()
@@ -221,10 +224,11 @@ pub fn create(dev: u32, owner: u32, sid: u32) -> Result<u32, Error> {
     }
     *s.inner.lock() = Some(Inner {
         domain,
+        _watch: watch,
         dev,
         sid,
         maps: [None; MAX_MAPS],
-        msi: false,
+        msi: None,
         broken: false,
     });
     s.faults.store(0, Ordering::Relaxed);
@@ -309,6 +313,7 @@ fn teardown_one(id: u32, s: &Slot) {
                 maps: inner.maps,
             });
         } else if let Err(domain) = inner.domain.destroy() {
+            safe = false;
             hold(Held {
                 sid: inner.sid,
                 domain,
@@ -319,7 +324,7 @@ fn teardown_one(id: u32, s: &Slot) {
         // как устройство снова станет доступно. Реестр привязок,
         // домен и блокировка SMMU здесь уже освобождены.
         smmu::drain();
-        dev::release_dma(inner.dev);
+        dev::release_dma(inner.dev, safe);
     }
     s.state.store(FREE, Ordering::Release);
 }
@@ -420,21 +425,25 @@ pub fn map(
     Ok(())
 }
 
-/// Окно звонка MSI в домене: страница с регистром `doorbell` (физический адрес
-/// `GITS_TRANSLATER`) — по зарезервированному IOVA (`dma::MSI_IOVA`), один раз на домен.
-/// В ответе — адрес звонка для устройства. Устройство через окно трогает только свои
-/// события: ITS узнаёт его по DeviceID, а не по адресу.
-pub fn msi_doorbell(id: u32, doorbell: u64) -> Result<u64, Error> {
+/// Для ITS источник известен по DeviceID. Для GICv2m вызывающий
+/// держит исключительное право на всю страницу до разбора домена.
+pub fn msi_doorbell(id: u32, doorbell: u64, window: u64) -> Result<u64, Error> {
     let s = slot(id)?;
     let mut g = s.inner.lock();
     let inner = g.as_mut().ok_or(Error::BadState)?;
     let page = inner.domain.page();
     let base = doorbell & !(page - 1);
-    if !inner.msi {
+    if !window.is_power_of_two() || page > window {
+        return Err(Error::NotSupported);
+    }
+    if inner.broken || inner.msi.is_some_and(|old| old != base) {
+        return Err(Error::BadState);
+    }
+    if inner.msi.is_none() {
         inner
             .domain
             .map_device(aid_abi::dma::MSI_IOVA, base, page)?;
-        inner.msi = true;
+        inner.msi = Some(base);
     }
     Ok(aid_abi::dma::MSI_IOVA + (doorbell - base))
 }

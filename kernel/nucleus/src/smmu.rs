@@ -157,6 +157,7 @@ struct State {
     /// IPS доменов — кодом CD (как TCR_EL1.IPS).
     ips: u64,
     phandle: u32,
+    polled: bool,
     asids: [u64; ASIDS / 64],
     /// Событий, потерянных при переполнении очереди.
     overflows: u32,
@@ -237,7 +238,11 @@ fn set_gbpa_abort(regs: &Window) -> Result<(), &'static str> {
 
 /// Каждый контроллер получает отдельную таблицу. Устройства с
 /// неизвестным или неоднозначным владельцем не получают DMA.
-pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static str> {
+pub fn init(
+    io: &Io,
+    handlers: &mut irq::Setup,
+    msi: Option<core::ops::Range<u32>>,
+) -> Result<Option<Info>, &'static str> {
     let units = io.smmus();
     if units.is_empty() {
         return Ok(None);
@@ -286,7 +291,10 @@ pub fn init(io: &Io, handlers: &mut irq::Setup) -> Result<Option<Info>, &'static
             );
             continue;
         }
-        match init_one(unit, desc, handlers) {
+        let poll = msi
+            .as_ref()
+            .is_some_and(|span| span.contains(&desc.eventq) || span.contains(&desc.gerror));
+        match init_one(unit, desc, handlers, msi.is_some(), poll) {
             Ok(info) => {
                 kprintln!(
                     "@aid:smmu-unit base={:#x} state=active slot={unit} phandle={}",
@@ -320,7 +328,13 @@ pub(super) fn domain_granule(frame: Granule, k4: bool, k16: bool) -> Option<Gran
     }
 }
 
-fn init_one(unit: usize, desc: Smmu, handlers: &mut irq::Setup) -> Result<Info, &'static str> {
+fn init_one(
+    unit: usize,
+    desc: Smmu,
+    handlers: &mut irq::Setup,
+    msi4k: bool,
+    polled: bool,
+) -> Result<Info, &'static str> {
     if desc.size < REGS_SIZE {
         return Err("окно регистров SMMU меньше двух страниц");
     }
@@ -359,7 +373,9 @@ fn init_one(unit: usize, desc: Smmu, handlers: &mut irq::Setup) -> Result<Info, 
     // Проверка может только убрать возможность, заявленную IDR5.
     let k4 = supported(4, "aid.smmu_test=16k-only");
     let k16 = supported(5, "aid.smmu_test=4k-only");
-    let Some(granule) = domain_granule(frame, k4, k16) else {
+    // У GICv2m окно MSI ровно 4 КиБ. При наличии выбора не открываем
+    // соседние регистры даже при грануле ядра 16 КиБ.
+    let Some(granule) = domain_granule(frame, k4, k16 && !(k4 && msi4k)) else {
         kprintln!(
             "@aid:smmu-page frame={} k4={} k16={} state=blocked",
             frame.name(),
@@ -452,6 +468,7 @@ fn init_one(unit: usize, desc: Smmu, handlers: &mut irq::Setup) -> Result<Info, 
         granule,
         ips,
         phandle: desc.phandle,
+        polled,
         asids: [1, 0, 0, 0],
         overflows: 0,
         faults: (0, 0, 0),
@@ -484,7 +501,8 @@ fn init_one(unit: usize, desc: Smmu, handlers: &mut irq::Setup) -> Result<Info, 
             (desc.eventq, IRQ_EVTQ, on_eventq as fn(u32)),
             (desc.gerror, IRQ_GERROR, on_gerror as fn(u32)),
         ] {
-            if intid != 0
+            if !polled
+                && intid != 0
                 && handlers
                     .register_spi(intid, true, handler, IRQ_PRIORITY)
                     .is_ok()
@@ -496,6 +514,13 @@ fn init_one(unit: usize, desc: Smmu, handlers: &mut irq::Setup) -> Result<Info, 
         let regs = s.regs;
         if !wait(|| regs.read32(IRQ_CTRLACK) == irqs) {
             return Err("SMMU не подтвердила IRQ_CTRL");
+        }
+        if polled {
+            kprintln!(
+                "@aid:smmu-poll eventq={} gerror={} enabled={irqs}",
+                desc.eventq,
+                desc.gerror
+            );
         }
         write_cr0(&s.regs, CR0_CMDQEN | CR0_EVTQEN | CR0_SMMUEN)?;
         #[cfg(debug_assertions)]
@@ -719,6 +744,15 @@ fn write_ste(owner: u32, sid: u32, words: [u64; STE_WORDS]) -> Result<(), Error>
 
 pub fn supports(owner: u32, sid: u32) -> bool {
     with(owner, |s| Ok(sid >> s.sid_bits == 0)).unwrap_or(false)
+}
+
+pub fn polled(owner: u32) -> bool {
+    with(owner, |s| Ok(s.polled)).unwrap_or(false)
+}
+
+pub fn poll_errors() {
+    drain();
+    on_gerror(0);
 }
 
 #[cfg(debug_assertions)]

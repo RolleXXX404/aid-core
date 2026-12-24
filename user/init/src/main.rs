@@ -8779,14 +8779,14 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
         fault_bound && woke,
     );
     observer.first(t, IOVA_BAD);
-    // MSI через ITS: устройство за SMMU пишет звонок через окно в своём домене.
+    // Устройство за SMMU пишет звонок через окно в своём домене.
     let msi = through && ok(syscall(sys::IRQ_BIND, [irq, n, IRQ_BIT, 0]));
     mmio_put(m, 0x60, 4, 1);
     let raised = msi && wait_bits(n, tm, IRQ_BIT) & IRQ_BIT != 0;
     let status = mmio_read(m, 0x24);
     mmio_put(m, 0x64, 4, status);
     t.check(
-        "MSI через ITS: прерывание edu — в уведомление, IRQ_ACK у MSI пуст",
+        "MSI через домен: прерывание edu — в уведомление, IRQ_ACK у MSI пуст",
         raised && status & 1 != 0 && ok(call1(sys::IRQ_ACK, irq)),
     );
     let done = msi && edu_dma(clock, m, IOVA, EDU_BUF, 64, false, true);
@@ -8920,7 +8920,7 @@ fn dma_domain_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, devs: u64)
         write(log, "@dma-watch targets=2 rebound=1 fresh=1");
         write(
             log,
-            "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI через ITS и снятие проверены",
+            "домены DMA: edu за SMMU — чтение, запись, отказы (и уведомление о них), MSI и снятие проверены",
         );
     }
 }

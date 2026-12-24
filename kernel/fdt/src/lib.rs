@@ -9,6 +9,7 @@
 
 mod node;
 mod prop;
+pub mod v2m;
 
 #[cfg(test)]
 mod builder;

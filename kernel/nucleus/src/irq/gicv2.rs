@@ -14,6 +14,7 @@ const GICD_IGROUPR: usize = 0x080;
 const GICD_ISENABLER: usize = 0x100;
 const GICD_ICENABLER: usize = 0x180;
 const GICD_ICPENDR: usize = 0x280;
+const GICD_ISACTIVER: usize = 0x300;
 const GICD_IPRIORITYR: usize = 0x400;
 const GICD_ITARGETSR: usize = 0x800;
 const GICD_SGIR: usize = 0xf00;
@@ -124,6 +125,41 @@ impl GicV2 {
         let i = intid as usize;
         self.dist
             .write32(GICD_ICENABLER + 4 * (i / 32), 1 << (i % 32));
+    }
+
+    pub(super) fn msi_target(&self, cpu: usize) -> Option<u8> {
+        let mask = self.targets.get(cpu)?.load(Ordering::Acquire);
+        (mask.is_power_of_two() && percore::get(cpu)?.online.load(Ordering::Acquire) != 0)
+            .then_some(mask)
+    }
+
+    pub(super) fn msi_enabled(&self, intid: u32) -> bool {
+        let i = intid as usize;
+        arch::dsb_sy();
+        self.dist.read32(GICD_ISENABLER + 4 * (i / 32)) & (1 << (i % 32)) != 0
+    }
+
+    /// Цель у GICv2 задаётся аппаратной маской интерфейса. Не выводим
+    /// её из номера ЦП. При переносе события оставляем ожидающий фронт.
+    pub(super) fn target_msi(&self, intid: u32, mask: u8) -> bool {
+        let off = GICD_ITARGETSR + intid as usize;
+        self.dist.write8(off, mask);
+        arch::dsb_sy();
+        self.dist.read8(off) == mask
+    }
+
+    pub(super) fn stop_msi(&self, intid: u32) -> bool {
+        let i = intid as usize;
+        let flags = 4 * (i / 32);
+        let bit = 1 << (i % 32);
+        self.disable(intid);
+        arch::dsb_sy();
+        if self.dist.read32(GICD_ISENABLER + flags) & bit != 0 {
+            return false;
+        }
+        self.dist.write32(GICD_ICPENDR + flags, bit);
+        arch::dsb_sy();
+        self.dist.read32(GICD_ISACTIVER + flags) & bit == 0
     }
 
     /// Фронт или уровень (GICD_ICFGR, 2 бита на линию).

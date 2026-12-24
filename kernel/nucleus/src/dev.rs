@@ -11,8 +11,8 @@
 //!   чужие регистры — поэтому доступ через вызовы.
 //! - `Interrupt` — прерывание, привязанное к уведомлению или порту; деактивирует его драйвер
 //!   (`IRQ_ACK`), ядро только сбрасывает приоритет (12.1). У функции PCIe это
-//!   MSI или MSI-X через ITS, с отдельной целью для каждого события (ADR 077).
-//!   У LPI нет активного состояния, `IRQ_ACK` пуст.
+//!   MSI или MSI-X через ITS или GICv2m, с отдельной целью для каждого события.
+//!   Для обоих механизмов подтверждение в контроллере делает ядро.
 //! - `DmaDomain` — у устройства за SMMU: его DMA идёт только через домен (`dma`, 12.5);
 //!   устройство снова свободно, когда ушли все три capability.
 //!
@@ -186,6 +186,12 @@ fn ecam_size(host: &PciHost) -> u64 {
 /// Проверка до доступа к ECAM и до назначения BAR. Учитываем и
 /// контроллеры, которые в итоге останутся под управлением прошивки.
 fn reserved(p: &Platform, io: &Io, base: u64, size: u64) -> bool {
+    io.v2m
+        .is_some_and(|f| overlaps(base, size, f.base, aid_fdt::v2m::SIZE))
+        || reserved_platform(p, io, base, size)
+}
+
+fn reserved_platform(p: &Platform, io: &Io, base: u64, size: u64) -> bool {
     let clash = |a, n| overlaps(base, size, a, n);
     base.checked_add(size).is_none()
         || p.memory().iter().any(|&(a, n)| clash(a, n))
@@ -235,10 +241,47 @@ fn map_window(
     Window::map(w.cpu, w.size)
 }
 
+/// Сначала проверить геометрию, затем прочесть диапазон SPI.
+pub fn probe_v2m(p: &Platform, io: &Io) -> Option<irq::v2m::Controller> {
+    let frame = io.v2m?;
+    if !matches!(io.pci_mode, crate::platform::PciMode::Native)
+        || reserved_platform(p, io, frame.base, aid_fdt::v2m::SIZE)
+        || io.pci_hosts().iter().any(|h| {
+            overlaps(h.ecam, ecam_size(h), frame.base, aid_fdt::v2m::SIZE)
+                || [h.mem32, h.mem64]
+                    .iter()
+                    .any(|w| overlaps(w.cpu, w.size, frame.base, aid_fdt::v2m::SIZE))
+        })
+    {
+        return None;
+    }
+    irq::v2m::probe(frame).ok()
+}
+
+fn publish_v2m(
+    mut frame: irq::v2m::Controller,
+    io: &Io,
+    user: &[u32],
+) -> Result<(u64, u32, u32, u32), &'static str> {
+    // У некоторых машин часть SPI окна совпадает с проводными линиями
+    // SMMU. Не открывать окно, пока маскирование не подтверждено.
+    for desc in io.smmus() {
+        for line in [desc.eventq, desc.gerror] {
+            if frame.span().contains(&line) {
+                if desc.foreign || !smmu::polled(desc.phandle) {
+                    return Err("нет подтверждения отключения IRQ SMMU");
+                }
+                frame.reserve(line);
+            }
+        }
+    }
+    frame.publish(user)
+}
+
 /// Записать устройства из DT и мосты PCIe (ECAM и окна памяти — в ядро целиком) —
 /// до запуска init, на одном ЦП-ядре (ioremap меняет таблицы ядра). Функции PCIe добавит
 /// сервис шины. Сколько записей.
-pub fn init(p: &Platform, io: &Io) -> usize {
+pub fn init(p: &Platform, io: &Io, msi_frame: Option<irq::v2m::Controller>) -> usize {
     let mut devices = p.devices;
     let present = p.device_count.min(devices.len());
     // Заказанное совпадение линий (отладочное ядро, `aid.spi_alias=<k>`): устройство `k` — на
@@ -254,6 +297,17 @@ pub fn init(p: &Platform, io: &Io) -> usize {
     }
     let mut kernel = [0u32; 64];
     let k = irq::kernel_lines(&mut kernel);
+    if let Some(frame) = msi_frame {
+        match publish_v2m(frame, io, &lines[..present]) {
+            Ok((base, first, count, usable)) => kprintln!(
+                "@aid:v2m base={base:#x} first={first} count={count} usable={usable} state=ready"
+            ),
+            Err(reason) => {
+                kprintln!("GICv2m пропущен — {reason}");
+                kprintln!("@aid:v2m state=blocked");
+            }
+        }
+    }
     let rejected = aid_hwgraph::irqlines::conflicts(&lines[..present], &kernel[..k]);
     for (n, d) in devices.iter().take(present).enumerate() {
         if rejected & (1 << n) != 0 {
@@ -630,6 +684,10 @@ fn on_free(i: u32, c: &mut Claim) {
         // DeviceID придётся удерживать из-за неподтверждённого снятия.
         c.held |= !pci_enable(i, false, false);
         if !c.held {
+            // Доступ к общей странице уже снят, а источник выключен.
+            if irq::v2m::owned_by(i) {
+                irq::v2m::release(i);
+            }
             drop_ids(i);
         }
     }
@@ -703,9 +761,10 @@ pub fn release_mmio(i: u32) {
 }
 
 /// Домен DMA устройства разобран (`dma::release`).
-pub fn release_dma(i: u32) {
+pub fn release_dma(i: u32, confirmed: bool) {
     if let Some(c) = CLAIMS.get(i as usize) {
         let mut c = c.lock();
+        c.held |= !confirmed && irq::v2m::owned_by(i);
         c.dma = None;
         on_free(i, &mut c);
     }
@@ -932,8 +991,8 @@ pub fn irq_vector_route(i: u32, event: u16, cpu: usize) -> Result<(), Error> {
     messages::route(pci, &mut c, event, cpu)
 }
 
-/// Устройство обслужено: линия SPI снова может сработать. У MSI (LPI) активного состояния
-/// нет — гасить нечего.
+/// Линия SPI обычного устройства снова может сработать. У MSI через
+/// GICv2m деактивация уже выполнена ядром, у LPI активного состояния нет.
 pub fn irq_ack(i: u32) -> Result<(), Error> {
     let e = info(i).ok_or(Error::NotFound)?;
     if e.pci.is_none() && e.dev.intid >= 32 {

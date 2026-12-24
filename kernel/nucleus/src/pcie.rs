@@ -223,7 +223,7 @@ impl Ecam {
 
     /// Одно сообщение MSI (MME = 0). Сначала регистры и привязка
     /// вектору, затем разрешение доставки.
-    pub fn msi_enable(&self, f: Bdf, m: msi::Msi, addr: u64) -> bool {
+    pub fn msi_enable(&self, f: Bdf, m: msi::Msi, addr: u64, message: u16) -> bool {
         let cap = usize::from(m.cap);
         let ctl = self.read32(f, cap);
         if ctl & 0xff != CAP_MSI || (ctl & MSI_64BIT != 0) != m.wide || (!m.wide && addr >> 32 != 0)
@@ -236,14 +236,14 @@ impl Ecam {
         if m.wide {
             self.write32(f, cap + 8, (addr >> 32) as u32);
         }
-        self.write32(f, data, 0);
+        self.write32(f, data, u32::from(message));
         if m.masking {
             let mask = self.read32(f, data + 4);
             self.write32(f, data + 4, mask & !1);
         }
         if self.read32(f, cap + 4) != addr as u32
             || (m.wide && self.read32(f, cap + 8) != (addr >> 32) as u32)
-            || self.read32(f, data) & 0xffff != 0
+            || self.read32(f, data) & 0xffff != u32::from(message)
             || (m.masking && self.read32(f, data + 4) & 1 != 0)
         {
             return false;

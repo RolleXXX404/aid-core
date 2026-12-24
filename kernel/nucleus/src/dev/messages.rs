@@ -9,6 +9,8 @@ use aid_abi::{
 };
 
 use super::{Bdf, Claim, Entry, Pci, REGION_SHIFT, Target, dma, host, irq, its, window};
+mod routes;
+use routes::{Routes, Vector};
 
 #[derive(Clone, Copy, Default)]
 pub struct Request {
@@ -20,7 +22,7 @@ pub struct Request {
 }
 
 pub(super) struct Group {
-    vectors: its::Device,
+    vectors: Routes,
     table: Option<Msix>,
     address: u64,
 }
@@ -50,17 +52,17 @@ fn mask(e: &Entry, table: Msix, event: u16) -> bool {
     m.read32(off + 12) & VECTOR_MASK != 0
 }
 
-fn prepare(e: &Entry, table: Msix, event: u16, addr: u64) -> Result<(), Error> {
+fn prepare(e: &Entry, table: Msix, event: u16, addr: u64, message: u16) -> Result<(), Error> {
     let (m, off) = entry(e, table, event)?;
     if m.read32(off + 12) & VECTOR_MASK == 0 {
         return Err(Error::BadState);
     }
     m.write32(off, addr as u32);
     m.write32(off + 4, (addr >> 32) as u32);
-    m.write32(off + 8, u32::from(event));
+    m.write32(off + 8, u32::from(message));
     if m.read32(off) != addr as u32
         || m.read32(off + 4) != (addr >> 32) as u32
-        || m.read32(off + 8) != u32::from(event)
+        || m.read32(off + 8) != u32::from(message)
     {
         return Err(Error::BadState);
     }
@@ -68,7 +70,7 @@ fn prepare(e: &Entry, table: Msix, event: u16, addr: u64) -> Result<(), Error> {
 }
 
 impl Group {
-    fn new(pci: Pci, c: &Claim, request: Request) -> Result<Self, Error> {
+    fn new(owner: u32, pci: Pci, c: &Claim, request: Request) -> Result<Self, Error> {
         let (controller, dev) = pci.devid.ok_or(Error::NotSupported)?;
         let caps = pci.messages;
         let table = if request.explicit || caps.msi.is_none() {
@@ -80,22 +82,39 @@ impl Group {
             return Err(Error::NotSupported);
         }
         let count = table.map_or(1, |x| x.count);
-        if request.event >= count
-            || request
-                .cpu
-                .is_some_and(|cpu| !its::available(controller, cpu))
-        {
+        if request.event >= count {
             return Err(Error::OutOfRange);
         }
-        let bell = its::doorbell(controller).ok_or(Error::NotSupported)?;
+        if c.dma.is_none() && !c.trusted_dma {
+            return Err(Error::AccessDenied);
+        }
+        let (bell, max_page, vectors) = if let Some(bell) = irq::v2m::doorbell(controller) {
+            // Сначала исключительное владение страницей, затем её
+            // отображение. Владение не снимается при закрытии одного IRQ.
+            let d = irq::v2m::Device::new(owner, count, request.cpu)?;
+            (bell, aid_fdt::v2m::SIZE, Routes::Frame(d))
+        } else {
+            if request
+                .cpu
+                .is_some_and(|cpu| !its::available(controller, cpu))
+            {
+                return Err(Error::OutOfRange);
+            }
+            let bell = its::doorbell(controller).ok_or(Error::NotSupported)?;
+            (
+                bell,
+                64 << 10,
+                Routes::Its(its::Device::at(controller, dev, count)?),
+            )
+        };
         let address = match (c.dma, pci.stream) {
-            (Some(d), _) => dma::msi_doorbell(d, bell)?,
+            (Some(d), _) => dma::msi_doorbell(d, bell, max_page)?,
             (None, None) if c.trusted_dma => bell,
             (None, None) => return Err(Error::AccessDenied),
             (None, Some(_)) => return Err(Error::BadState),
         };
         Ok(Self {
-            vectors: its::Device::at(controller, dev, count)?,
+            vectors,
             table,
             address,
         })
@@ -104,14 +123,16 @@ impl Group {
     /// Прерывания функции разрешаются только после подготовки ITT, масок,
     /// адреса звонка и привязки. Ожидающее событие может прийти уже
     /// внутри записи, снимающей маску.
-    fn program(&self, pci: Pci, e: &Entry, event: u16, first: bool) -> Result<(), Error> {
+    fn program(&self, pci: Pci, e: &Entry, v: Vector, first: bool) -> Result<(), Error> {
+        self.vectors.start(v)?;
+        let event = v.event();
         let ecam = host(pci.host).ok_or(Error::NotSupported)?.ecam;
         let f = Bdf::from_rid(pci.rid);
         if let Some(x) = self.table {
             if first && (!ecam.msix_enable(f, x, true) || !(0..x.count).all(|n| mask(e, x, n))) {
                 return Err(Error::BadState);
             }
-            prepare(e, x, event, self.address)?;
+            prepare(e, x, event, self.address, v.data())?;
             let (m, off) = entry(e, x, event)?;
             m.write32(off + 12, 0);
             if m.read32(off + 12) & VECTOR_MASK != 0 || (first && !ecam.msix_enable(f, x, false)) {
@@ -119,7 +140,7 @@ impl Group {
             }
         } else {
             let m = pci.messages.msi.ok_or(Error::NotSupported)?;
-            if !ecam.msi_enable(f, m, self.address) {
+            if !ecam.msi_enable(f, m, self.address, v.data()) {
                 return Err(Error::BadState);
             }
         }
@@ -132,18 +153,16 @@ impl Group {
     pub(super) fn shutdown(self, i: u32, e: &Entry) -> bool {
         let mut safe = e.pci.is_some_and(disable);
         if let Some(x) = self.table {
-            for v in self.vectors.vectors() {
-                safe &= mask(e, x, v.event);
-            }
+            self.vectors.each(|v| safe &= mask(e, x, v.event()));
         }
-        for v in self.vectors.vectors() {
-            if let Some(old) = irq::lpi_unbind(v.lpi, i) {
+        self.vectors.each(|v| {
+            if let Some(old) = irq::message_unbind(v.intid(), i) {
                 old.release();
             }
-        }
+        });
         // При неподтверждённом выключении источник может по-прежнему
         // посылать сообщения. В таком случае Drop удержит ITT и LPI.
-        safe && self.vectors.remove()
+        self.vectors.remove(safe)
     }
 }
 
@@ -169,7 +188,7 @@ pub(super) fn bind(
     }
     let first = c.msi.is_none();
     if first {
-        c.msi = Some(Group::new(pci, c, request)?);
+        c.msi = Some(Group::new(i, pci, c, request)?);
     }
     let group = c.msi.as_mut().ok_or(Error::Internal)?;
     if group.vectors.failed() {
@@ -180,10 +199,10 @@ pub(super) fn bind(
     }
     let event = request.event;
     if let Some(v) = group.vectors.get(event) {
-        if request.cpu.is_some_and(|cpu| cpu != v.cpu) {
+        if request.cpu.is_some_and(|cpu| cpu != v.cpu()) {
             return Err(Error::Busy);
         }
-        return irq::lpi_bind(v.lpi, target, i);
+        return irq::message_bind(v.intid(), target, i);
     }
     let v = match group.vectors.add(event, request.cpu) {
         Ok(v) => v,
@@ -195,9 +214,9 @@ pub(super) fn bind(
             return Err(err);
         }
     };
-    let bound = irq::lpi_bind(v.lpi, target, i);
+    let bound = irq::message_bind(v.intid(), target, i);
     let result = match bound {
-        Ok(_) => group.program(pci, e, event, first),
+        Ok(_) => group.program(pci, e, v, first),
         Err(err) => Err(err),
     };
     if let Err(err) = result {
@@ -209,12 +228,12 @@ pub(super) fn bind(
             group.table.is_some_and(|x| mask(e, x, event))
         };
         if bound.is_ok() {
-            irq::lpi_unbind(v.lpi, i);
+            irq::message_unbind(v.intid(), i);
         }
         let rolled_back = if first {
-            c.msi.take().is_some_and(|g| safe && g.vectors.remove())
+            c.msi.take().is_some_and(|g| g.vectors.remove(safe))
         } else {
-            safe && group.vectors.discard(v)
+            group.vectors.discard(v, safe)
         };
         if !rolled_back {
             c.held = true;
@@ -256,8 +275,8 @@ pub(super) fn info(
     if let Some(g) = &c.msi
         && let Some(v) = g.vectors.get(event)
     {
-        let (last, fired) = irq::lpi_stats(v.lpi, i).ok_or(Error::BadState)?;
-        result[1] = v.cpu as u64 + 1;
+        let (last, fired) = irq::message_stats(v.intid(), i).ok_or(Error::BadState)?;
+        result[1] = v.cpu() as u64 + 1;
         result[2] = last as u64;
         result[3] = if deliveries {
             fired
