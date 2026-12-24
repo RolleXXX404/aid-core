@@ -150,6 +150,26 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             });
         }
         match r.label() {
+            #[cfg(debug_assertions)]
+            aid_abi::vm::STEPS_LABEL => {
+                use aid_abi::vm;
+                let result = aid_sys::syscall8(
+                    sys::ASPACE_MAP,
+                    [
+                        r.w[0],
+                        r.w[1],
+                        vm::STEPS_BASE,
+                        0,
+                        vm::STEPS_LEN,
+                        vm::PROT_READ | vm::PROT_WRITE | vm::POPULATE,
+                        0,
+                        0,
+                    ],
+                );
+                // Контрольный прогон должен завершить процесс в точке
+                // вытеснения до того, как этот вызов вернётся.
+                exit(if ok(result) { 75 } else { 76 });
+            }
             LABEL_EXTENDED => {
                 let extra = r.extra_words();
                 for i in 0..extra {

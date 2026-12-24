@@ -869,6 +869,11 @@ pub mod vm {
     /// Окно отображений: ниже — образ программы, выше — стек.
     pub const MAP_BASE: u64 = 1 << 32;
     pub const MAP_END: u64 = 1 << 46;
+    /// Регион управляемой проверки продолжений. Стимул включается
+    /// только в отладочном ядре с aid.vm_steps=1.
+    pub const STEPS_BASE: u64 = MAP_BASE + (63 << 30);
+    pub const STEPS_LEN: u64 = 4 << 20;
+    pub const STEPS_LABEL: u32 = 0xffff_0011;
 }
 
 /// Отказ на шаге `PROCESS_SPAWN` (x6) — проверка отката. Только отладочная сборка ядра;

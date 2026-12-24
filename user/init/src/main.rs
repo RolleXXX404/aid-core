@@ -32,6 +32,8 @@ mod pci_bridge;
 mod rng;
 mod sched_budget;
 mod ucb_pool;
+#[cfg(debug_assertions)]
+mod vm_steps;
 mod worker_barrier;
 
 use core::arch::asm;
@@ -10683,6 +10685,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     t.check("capability на главный поток", self_h != 0);
     // Домашнее ЦП-ядро — в x4 ответа THREAD_INFO.
     let main_core = ipc_raw(sys::THREAD_INFO, self_h, [0; 7]).w[3];
+    #[cfg(debug_assertions)]
+    if has_arg("aid.vm_steps=1") {
+        vm_steps::check(&mut t, log, clock, proc_h, ctl_h, pkg_h, main_core);
+    }
     sched_budget::check(&mut t, clock, proc_h, ctl_h, main_core, online);
     ipc_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
     let trace_h = u64::from(info.find(obj::TRACE).unwrap_or(0));

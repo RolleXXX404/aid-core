@@ -533,6 +533,7 @@ pub fn finish_thread(id: u32) {
     if t.ucb_va.load(Ordering::Relaxed) != 0 {
         ipc::release_thread(id);
     }
+    crate::vm::work::cancel(id, pid);
     crate::vm::ucb::release(t, pid);
     thread::exited(id, code);
     // Время ЦП ушедшего потока — процессу (слот потока скоро достанется другому).
@@ -863,7 +864,7 @@ pub fn fp_trap() -> bool {
 }
 
 enum Step {
-    Run(*mut TrapFrame),
+    Run(u32, *mut TrapFrame),
     /// Поток процесса, который завершается: снять и выбрать снова.
     Reap(u32),
     Idle,
@@ -880,7 +881,7 @@ fn choose(keep: bool) -> Option<*mut TrapFrame> {
                 && let Some(cur) = cs.current.filter(|&c| runnable(c) && queued(c))
             {
                 return if process_alive(cur) {
-                    Step::Run(thread::frame_ptr(cur))
+                    Step::Run(cur, thread::frame_ptr(cur))
                 } else {
                     Step::Reap(cur)
                 };
@@ -891,10 +892,12 @@ fn choose(keep: bool) -> Option<*mut TrapFrame> {
                 && queued(h)
                 && process_alive(h)
             {
-                return Step::Run(switch_to(cs, h, now, false));
+                return Step::Run(h, switch_to(cs, h, now, false));
             }
             match cs.rq.pick(&Ents) {
-                Some(next) if process_alive(next) => Step::Run(switch_to(cs, next, now, true)),
+                Some(next) if process_alive(next) => {
+                    Step::Run(next, switch_to(cs, next, now, true))
+                }
                 Some(next) => Step::Reap(next),
                 None => {
                     cs.current = None;
@@ -912,7 +915,12 @@ fn choose(keep: bool) -> Option<*mut TrapFrame> {
             }
         });
         match step {
-            Step::Run(frame) => return Some(frame),
+            Step::Run(id, frame) => {
+                if !crate::vm::work::ready(id) {
+                    return Some(frame);
+                }
+                crate::user::resume_region_call(id);
+            }
             Step::Reap(id) => kill_local(id),
             Step::Idle => return None,
         }

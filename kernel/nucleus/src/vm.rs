@@ -45,6 +45,7 @@ use crate::{arch, frames};
 
 pub mod pager;
 pub mod ucb;
+pub mod work;
 
 struct Index {
     tree: PageTree,
@@ -931,6 +932,8 @@ const OP_UNMAP: u8 = 2;
 /// Смена прав: записи меняются порциями, запись региона — уже новая (отказ ставит страницу с
 /// новыми правами).
 const OP_PROTECT: u8 = 3;
+/// Владелец остановлен при завершении процесса. Регион занят до разбора.
+const OP_ABANDONED: u8 = 4;
 
 /// Шагов обхода таблиц (страница или перешагнутая дыра — `Mapper::unmap_part`,
 /// `protect_part`) за одно взятие блокировки регионов (AUD-03). Порция — не больше 128 записей
@@ -957,7 +960,10 @@ impl Region {
 
     /// Адрес в регионе, который принимает страницы (снимаемый — уже нет).
     fn contains(&self, va: u64) -> bool {
-        self.used && self.op != OP_UNMAP && va >= self.start && va - self.start < self.len
+        self.used
+            && !matches!(self.op, OP_UNMAP | OP_ABANDONED)
+            && va >= self.start
+            && va - self.start < self.len
     }
 }
 
@@ -1075,6 +1081,7 @@ pub fn map(
     len: u64,
     flags: u64,
     max_prot: u64,
+    owner: Option<u32>,
 ) -> Result<u32, Error> {
     let prot = flags & !abi::POPULATE;
     check_prot(prot, max_prot)?;
@@ -1121,112 +1128,36 @@ pub fn map(
     if flags & abi::POPULATE == 0 {
         return Ok(version);
     }
-    // `POPULATE` — порциями по `POPULATE_CHUNK` страниц с отпусканием блокировки (AUD-03).
-    // Регион занят (`OP_POPULATE`): снять его или сменить права — `BUSY`, а разбор процесса
-    // ждёт закрепления его адресного пространства этим вызовом, так что между порциями регион
-    // на месте (сверка `version`).
-    let mapper = process::mapper(pid);
-    let mut page_va = va;
-    loop {
-        let r = rs[i];
-        let mut n = 0;
-        while page_va < end && n < POPULATE_CHUNK {
-            if let Err(e) = install(pid, &mapper, &r, page_va) {
-                // Не вышло целиком — региона нет вовсе: снять поставленное (порциями).
-                rs[i].op = OP_UNMAP;
-                drop(rs);
-                if unmap_region(pid, i, version).is_ok() {
-                    // Другая нить могла встать в ожидание между порциями POPULATE.
-                    pager::changed(pid, obj_id, offset, len);
-                    release(obj_id);
-                }
-                return Err(e);
-            }
-            page_va += g;
-            n += 1;
-        }
-        if page_va >= end {
-            rs[i].op = OP_IDLE;
-            return Ok(version);
-        }
-        drop(rs);
-        rs = regions(pid)?.lock();
-        if !(rs[i].used && rs[i].version == version) {
-            debug_assert!(false, "регион, который заполняет POPULATE, снят");
-            return Err(Error::Internal);
-        }
-    }
-}
-
-/// Снять отображения региона `i` (его `op` — `OP_UNMAP`, поставлен под блокировкой регионов)
-/// порциями по `STEP_BUDGET` шагов с отпусканием блокировки между ними и освободить запись
-/// региона; ответ — номер объекта (ссылку отпускает вызывающий). Пока идёт снятие, регион
-/// занят: отказы страниц его не видят (`contains`), снять его или сменить права — `BUSY`,
-/// отобразить на его месте — `ALREADY_EXISTS`. Каждая порция сбрасывает TLB ещё под
-/// блокировкой (ADR 056), вынутые таблицы — пулу процесса после неё: процесс свой (закреплён
-/// вызовом или это его разбор). Отказ (блок в регионе — по построению не бывает: регион ставит
-/// только страницы) — регион остаётся, `INTERNAL`.
-fn unmap_region(pid: u32, i: usize, version: u32) -> Result<u32, Error> {
-    let lock = regions(pid)?;
-    let mut from = 0;
-    loop {
-        let mut retired = Retired::new();
-        let mut rs = lock.lock();
-        let r = rs[i];
-        debug_assert!(r.used && r.version == version && r.op == OP_UNMAP);
-        let part = process::mapper(pid).unmap_part(
-            &mut store(pid),
-            r.start,
-            r.len,
-            from,
-            STEP_BUDGET,
-            &mut retired,
-        );
-        let next = match part {
-            Ok((next, _)) => next,
-            Err(_) => {
-                debug_assert!(false, "блок в регионе процесса {pid}");
-                rs[i].op = OP_IDLE;
-                arch::tlb_flush_asid(process::asid(pid));
-                drop(rs);
-                free_retired(pid, &mut retired);
-                return Err(Error::Internal);
-            }
-        };
-        let done = next >= r.len;
-        if done {
-            rs[i].used = false;
-            rs[i].op = OP_IDLE;
-        }
-        arch::tlb_flush_asid(process::asid(pid));
-        drop(rs);
-        free_retired(pid, &mut retired);
-        if done {
-            return Ok(r.obj);
-        }
-        from = next;
-    }
+    drop(rs);
+    work::Job::populate(pid, i, version).run(owner, len)?;
+    Ok(version)
 }
 
 /// Снять регион `[va, va + len)` целиком.
-pub fn unmap(pid: u32, va: u64, len: u64) -> Result<(), Error> {
-    unmap_where(pid, va, len, None)
+pub fn unmap(pid: u32, va: u64, len: u64, owner: Option<u32>) -> Result<(), Error> {
+    unmap_where(pid, va, len, None, owner)
 }
 
 /// Снять регион `[va, va + len)`, только если это отображение `version` (откат: регион
 /// могли снять и отобразить заново — чужой не трогать).
 pub fn unmap_exact(pid: u32, va: u64, len: u64, version: u32) -> Result<(), Error> {
-    unmap_where(pid, va, len, Some(version))
+    unmap_where(pid, va, len, Some(version), None)
 }
 
 /// Записи таблиц стираются, опустевшие таблицы вынимаются (ADR 056), и TLB сбрасывается ещё
 /// под блокировкой регионов: отпусти её раньше — отказ страницы на другом ЦП-ядре поставил бы
 /// на место вынутой таблицы новую до сброса, и в кэше обхода ещё жила бы прежняя (смена
 /// действительной записи без break-before-make). Кадры таблиц — в пул после сброса, кадры
-/// страниц — с последней ссылкой на объект (`release`). Порциями (`unmap_region`, AUD-03);
+/// страниц — с последней ссылкой на объект (`release`). Порциями (`work::Job`, AUD-03);
 /// регион, над которым идёт другая операция, — `BUSY`.
-fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), Error> {
-    let (i, version, off) = {
+fn unmap_where(
+    pid: u32,
+    va: u64,
+    len: u64,
+    version: Option<u32>,
+    owner: Option<u32>,
+) -> Result<(), Error> {
+    let (i, version) = {
         let mut rs = regions(pid)?.lock();
         let (i, r) = rs
             .iter_mut()
@@ -1239,12 +1170,9 @@ fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), 
             return Err(Error::Busy);
         }
         r.op = OP_UNMAP;
-        (i, r.version, r.offset)
+        (i, r.version)
     };
-    let obj_id = unmap_region(pid, i, version)?;
-    pager::changed(pid, obj_id, off, len);
-    release(obj_id);
-    Ok(())
+    work::Job::remove(pid, i, version).run(owner, len)
 }
 
 /// Сменить права региона целиком (не шире данных при отображении). Порциями по `STEP_BUDGET`
@@ -1253,9 +1181,9 @@ fn unmap_where(pid: u32, va: u64, len: u64, version: Option<u32>) -> Result<(), 
 /// сбрасывается после каждой — к возврату права в таблицах, в TLB и в регионе одни. Отказа
 /// части нет по построению (регион ставит только страницы, блоков в нём нет); регион, над
 /// которым идёт другая операция, — `BUSY`.
-pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
+pub fn protect(pid: u32, va: u64, len: u64, prot: u64, owner: Option<u32>) -> Result<(), Error> {
     let lock = regions(pid)?;
-    let (i, version, id, off) = {
+    let (i, version, id) = {
         let mut rs = lock.lock();
         let (i, r) = rs
             .iter_mut()
@@ -1268,44 +1196,12 @@ pub fn protect(pid: u32, va: u64, len: u64, prot: u64) -> Result<(), Error> {
         check_prot(prot, r.max_prot)?;
         r.op = OP_PROTECT;
         r.prot = prot;
-        (i, r.version, r.obj, r.offset)
+        (i, r.version, r.obj)
     };
     // Изменение прав региона само по себе не делает файл грязным.
     // Разрешение записи в PTE пейджера выдаёт только отказ записи.
     let prot = if obj(id)?.paged.load(Ordering::Relaxed) { prot & !abi::PROT_WRITE } else { prot };
-    let (mapper, g) = (process::mapper(pid), granule());
-    let exec = prot & abi::PROT_EXEC != 0;
-    let mut from = 0;
-    loop {
-        let mut rs = lock.lock();
-        debug_assert!(rs[i].used && rs[i].version == version && rs[i].op == OP_PROTECT);
-        let part = mapper.protect_part(&mut store(pid), va, len, from, STEP_BUDGET, attrs(prot), |pa| {
-            if exec {
-                let p = mm::phys_to_virt(pa as usize);
-                arch::sync_icache(p, p + g as usize);
-            }
-        });
-        let (next, failed) = match part {
-            Ok((next, _)) => (next, false),
-            Err(_) => {
-                debug_assert!(false, "блок в регионе процесса {pid}");
-                (len, true)
-            }
-        };
-        if next >= len {
-            rs[i].op = OP_IDLE;
-        }
-        drop(rs);
-        arch::tlb_flush_asid(process::asid(pid));
-        if failed {
-            return Err(Error::Internal);
-        }
-        if next >= len {
-            pager::changed(pid, id, off, len);
-            return Ok(());
-        }
-        from = next;
-    }
+    work::Job::protect(pid,i,version,prot).run(owner,len)
 }
 
 /// Обратиться к байту программы `pid` по `va` (страница EL0, для записи — ещё и
@@ -1396,7 +1292,10 @@ pub fn release_process(pid: u32) {
         let mut rs = lock.lock();
         for (i, r) in rs.iter_mut().enumerate().filter(|(_, r)| r.used) {
             // Операций нет: их вызовы закрепили адресное пространство, разбор их дождался.
-            debug_assert_eq!(r.op, OP_IDLE, "процесс {pid}: операция над регионом при разборе");
+            debug_assert!(
+                matches!(r.op, OP_IDLE | OP_ABANDONED),
+                "процесс {pid}: операция над регионом при разборе"
+            );
             r.op = OP_UNMAP;
             todo[n] = (i, r.version);
             n += 1;
@@ -1405,8 +1304,8 @@ pub fn release_process(pid: u32) {
     // Каждый регион — порциями (AUD-03); вынутые таблицы и кадры объектов уходят только после
     // сброса TLB: потоков у процесса уже нет, но кэш обхода таблиц мог помнить их адреса.
     for &(i, version) in &todo[..n] {
-        if let Ok(obj) = unmap_region(pid, i, version) {
-            release(obj);
-        }
+        work::Job::teardown(pid, i, version)
+            .run(None, 0)
+            .expect("снятие региона при завершении");
     }
 }

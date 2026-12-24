@@ -357,6 +357,9 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         if let Err(why) = check_smp(&outcome.events) {
             failures.push(why.into());
         }
+        if let Err(why) = check_vm_steps(case.name, &outcome.events) {
+            failures.push(why.into());
+        }
         for f in sub
             .findings
             .iter()
@@ -670,6 +673,51 @@ fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Сводка нужна у каждого завершённого init. В службе и при ранней
+/// панике выхода init нет. Контрольная загрузка требует IRQ на том же
+/// ЦП и явного прерывания незавершённой операции завершением процесса.
+fn check_vm_steps(name: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
+    let exercise = matches!(name, "vm-steps-4k" | "vm-steps-16k");
+    if !exercise
+        && !events
+            .iter()
+            .any(|e| e.name == "init" && e.get("exit").is_some())
+    {
+        return Ok(());
+    }
+    let mut reports = events.iter().filter(|e| e.name == "vm-work");
+    let r = reports.next().ok_or("нет сводки операций VM")?;
+    if reports.next().is_some() {
+        return Err("сводка операций VM повторилась");
+    }
+    let n = |key| {
+        r.get(key)
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or("нет числового поля операции VM")
+    };
+    let (started, done, cancelled) = (n("started")?, n("completed")?, n("cancelled")?);
+    let (steps, windows, late) = (n("steps")?, n("windows")?, n("over_10us")?);
+    let peak = n("peak_ns")?;
+    let (probes, timers, rollbacks) = (n("probes")?, n("timers")?, n("rollbacks")?);
+    if done.checked_add(cancelled) != Some(started)
+        || done.checked_add(windows) != Some(steps)
+        || late > steps
+        || (late != 0) != (peak > 10_000)
+        || rollbacks > started
+        || probes > timers
+        || probes > windows
+    {
+        return Err("не сходится баланс шагов и завершений VM");
+    }
+    if exercise && (probes == 0 || cancelled != 1 || rollbacks == 0 || windows == 0 || peak == 0) {
+        return Err("нет подтверждения прерывания, отката или отмены операции VM");
+    }
+    if !exercise && probes != 0 {
+        return Err("проверочный таймер VM сработал вне своего сценария");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,6 +817,32 @@ mod tests {
         retry[6] = line("@aid:proc-exit pid=3 code=95 leaked_pages=0");
         retry.swap(6, 8);
         assert!(check_services("service-devmgr-restart", &retry).is_err());
+    }
+
+    #[test]
+    fn vm_accounting_requires_real_progress_and_cancellation() {
+        let line = "@aid:vm-work started=12 completed=11 cancelled=1 steps=99 windows=88 peak_ns=15201 over_10us=10 timers=12 probes=9 rollbacks=1";
+        let check = |s: &str| check_vm_steps("vm-steps-4k", &[qemu::Event::parse(s).unwrap()]);
+        assert_eq!(check(line), Ok(()));
+        for bad in [
+            line.replace("completed=11", "completed=10"),
+            line.replace("windows=88", "windows=87"),
+            line.replace("over_10us=10", "over_10us=0"),
+            line.replace("probes=9", "probes=0"),
+            line.replace("timers=12", "timers=7"),
+            line.replace("rollbacks=1", "rollbacks=0"),
+            line.replace("completed=11", "completed=18446744073709551615"),
+        ] {
+            assert!(check(&bad).is_err());
+        }
+        assert!(check_vm_steps("vm-steps-16k", &[]).is_err());
+        assert!(
+            check_vm_steps(
+                "uefi-dt",
+                &[qemu::Event::parse("@aid:init exit=0").unwrap()]
+            )
+            .is_err()
+        );
     }
 
     #[test]

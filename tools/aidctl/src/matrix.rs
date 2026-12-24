@@ -260,6 +260,51 @@ const STACK_FAILURE: Case = Case {
 };
 
 pub const CASES: &[Case] = &[
+    // Вытеснение на одном ядре. Во время операции второй поток
+    // должен увидеть занятое отображение во всех четырёх фазах.
+    Case {
+        name: "vm-steps-4k",
+        cpu: "cortex-a53",
+        smp: 1,
+        append: "aid.granule=4k aid.vm_steps=1",
+        debug_only: true,
+        expect: &[
+            G4K,
+            ("@vm-steps", "busy", "15"),
+            ("@vm-steps", "rollback", "1"),
+            ("@vm-steps", "cancel", "1"),
+            ("vm-work", "cancelled", "1"),
+            INIT_OK,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            MEMOBJS_CLEAN,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "vm-steps-16k",
+        cpu: "max",
+        level: Some(IsaLevel::A2),
+        smp: 4,
+        append: "aid.granule=16k aid.vm_steps=1",
+        debug_only: true,
+        expect: &[
+            G16K,
+            ("@vm-steps", "busy", "15"),
+            ("@vm-steps", "rollback", "1"),
+            ("@vm-steps", "cancel", "1"),
+            ("vm-work", "cancelled", "1"),
+            INIT_OK,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            MEMOBJS_CLEAN,
+            PAGES_CLEAN,
+            OK,
+        ],
+        ..BASE
+    },
     // Снятие echo, уже ждущего в IPC_RECV на другом ЦП-ядре.
     // После публикации смерти задержан только завершающий путь ядра.
     Case {

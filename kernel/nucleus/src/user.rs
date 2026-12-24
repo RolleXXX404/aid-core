@@ -763,6 +763,7 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         process::live(),
         process::leaked_pages()
     );
+    crate::vm::work::report();
     kprintln!("@aid:vm memobjs={} wired={}", crate::vm::live(), crate::vm::wired());
     let (pools, root_used, objs) = crate::pool::sweep(pid);
     let (kfree, ufree) = frames::free_split();
@@ -819,6 +820,16 @@ fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
     }
     let result = if x8 >> 16 != 0 {
         Err(Error::InvalidArgs)
+    } else if matches!(
+        nr,
+        sys::ASPACE_MAP | sys::ASPACE_PROTECT | sys::ASPACE_UNMAP
+    ) {
+        let v = region_call(pid, Some(tid), nr, a);
+        if crate::vm::work::ready(tid) {
+            debug_assert!(v.is_ok());
+            return;
+        }
+        v
     } else if nr == sys::THREAD_UCB {
         if a != [0; 8] {
             Err(Error::InvalidArgs)
@@ -834,6 +845,10 @@ fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
     };
     // SAFETY: поток жив и в ядре — кадр по-прежнему его, и ссылок на него нет.
     let f = unsafe { &mut *frame };
+    finish_call(f, result)
+}
+
+fn finish_call(f: &mut TrapFrame, result: Result<[u64; 4], Error>) {
     match result {
         Ok(v) => {
             f.x[0] = 0;
@@ -841,6 +856,25 @@ fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
         }
         Err(e) => f.x[0] = e.status() as u64,
     }
+}
+
+/// Диспетчер продолжает системный вызов после выбора его потока.
+/// Заём CoreSched окончен. В ветви Pending нет ссылок на кадры, таблицы
+/// или регионы. IRQ может снять сам поток. После окна выбор повторяется.
+#[inline(never)]
+pub(super) fn resume_region_call(tid: u32) {
+    assert_eq!(sched::current(), Some(tid));
+    match crate::vm::work::advance(tid) {
+        core::task::Poll::Pending => crate::vm::work::window(tid),
+        core::task::Poll::Ready(result) => {
+            // SAFETY: поток исполняется на своём ЦП, IRQ замаскированы.
+            // С сохранения продолжения не было возврата в EL0, поток
+            // не ждал в объекте. Кадр принадлежит только диспетчеру.
+            let frame = unsafe { &mut *thread::frame_ptr(tid) };
+            finish_call(frame, result.map(|()| [0; 4]));
+        }
+    }
+    deferred_work();
 }
 
 /// Ждущий вызов: если поток не встал ждать, итог пишется в его кадр здесь. Отдельно от
@@ -1077,16 +1111,7 @@ fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .map(|size| [size, 0, 0, 0]),
         sys::POOL_CREATE => pool_create(pid, a),
         sys::POOL_INFO => pool_info(pid, a[0], a[1]),
-        sys::ASPACE_MAP => aspace_map(pid, a, false).map(|(v, _)| v),
-        sys::ASPACE_UNMAP => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
-            .and_then(|c| pinned(c.obj.id, || crate::vm::unmap(c.obj.id, a[1], a[2])))
-            .map(|_| {
-                crate::vm::settle();
-                [0; 4]
-            }),
-        sys::ASPACE_PROTECT => lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)
-            .and_then(|c| pinned(c.obj.id, || crate::vm::protect(c.obj.id, a[1], a[2], a[3])))
-            .map(|_| [0; 4]),
+        sys::ASPACE_MAP | sys::ASPACE_UNMAP | sys::ASPACE_PROTECT => region_call(pid, None, nr, a),
         sys::PROCESS_TERMINATE => process_terminate(pid, a),
         sys::PROCESS_INFO => lookup(pid, a[0], ObjKind::Process, Rights::INSPECT).map(|c| {
             let (state, code, threads) = process::info(c.obj.id);
@@ -1481,7 +1506,7 @@ fn call_undo(pid: u32, nr: u64, a: [u64; 8]) -> Result<([u64; 4], Undo), Error> 
             Ok((v, undo.ok_or(Error::Internal)?))
         }
         sys::ASPACE_MAP => {
-            let (v, undo) = aspace_map(pid, a, true)?;
+            let (v, undo) = aspace_map(pid, a, true, None)?;
             Ok((v, undo.ok_or(Error::Internal)?))
         }
         _ => Err(Error::InvalidArgs),
@@ -2522,9 +2547,34 @@ fn exception_set(pid: u32, target: u64, ep: u64) -> Result<[u64; 4], Error> {
 }
 
 /// Отобразить объект памяти в процесс: права отображения не шире capability объекта.
+/// Собственное адресное пространство живёт до конца текущего потока.
+/// Чужое закрепляется на весь синхронный вызов. Кольцо не имеет потока.
+fn region_call(pid: u32, caller: Option<u32>, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
+    if nr == sys::ASPACE_MAP {
+        return aspace_map(pid, a, false, caller).map(|(v, _)| v);
+    }
+    let h = lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)?;
+    let target = h.obj.id;
+    let owner = caller.filter(|_| target == pid);
+    pinned(target, || match nr {
+        sys::ASPACE_UNMAP => crate::vm::unmap(target, a[1], a[2], owner),
+        sys::ASPACE_PROTECT => crate::vm::protect(target, a[1], a[2], a[3], owner),
+        _ => Err(Error::InvalidArgs),
+    })?;
+    if nr == sys::ASPACE_UNMAP && !owner.is_some_and(crate::vm::work::ready) {
+        crate::vm::settle();
+    }
+    Ok([0; 4])
+}
+
 /// `undo` — звено цепочки с откатом: только в себя или в процесс, которому ещё не запускали
 /// поток (до конца цепочки отображение видит одна программа), с действием для отката.
-fn aspace_map(pid: u32, a: [u64; 8], undo: bool) -> Result<([u64; 4], Option<Undo>), Error> {
+fn aspace_map(
+    pid: u32,
+    a: [u64; 8],
+    undo: bool,
+    caller: Option<u32>,
+) -> Result<([u64; 4], Option<Undo>), Error> {
     let target = lookup(pid, a[0], ObjKind::Process, Rights::MANAGE)?;
     let mo = lookup(pid, a[1], ObjKind::MemObj, Rights::MAP)?;
     let t = target.obj.id;
@@ -2542,7 +2592,16 @@ fn aspace_map(pid: u32, a: [u64; 8], undo: bool) -> Result<([u64; 4], Option<Und
         }
     }
     let version = pinned(t, || {
-        crate::vm::map(t, mo.obj.id, a[2], a[3], a[4], a[5], max)
+        crate::vm::map(
+            t,
+            mo.obj.id,
+            a[2],
+            a[3],
+            a[4],
+            a[5],
+            max,
+            caller.filter(|_| t == pid),
+        )
     })?;
     let undo = undo.then(|| {
         process::retain(t);
