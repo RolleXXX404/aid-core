@@ -873,6 +873,7 @@ enum Step {
 /// Кого исполнять. `keep` — текущий остаётся, если нет причины переключаться.
 fn choose(keep: bool) -> Option<*mut TrapFrame> {
     loop {
+        let more = process::cleanup::service();
         let now = arch::counter_relaxed();
         let step = with(|cs| {
             account(cs, now);
@@ -917,11 +918,15 @@ fn choose(keep: bool) -> Option<*mut TrapFrame> {
         match step {
             Step::Run(id, frame) => {
                 if !crate::vm::work::ready(id) {
+                    if more && !process::cleanup::before_return() {
+                        continue;
+                    }
                     return Some(frame);
                 }
                 crate::user::resume_region_call(id);
             }
             Step::Reap(id) => kill_local(id),
+            Step::Idle if more => continue,
             Step::Idle => return None,
         }
     }

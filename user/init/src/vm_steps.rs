@@ -49,14 +49,44 @@ fn give(target: u64, h: u64, rights: u32) -> u64 {
     g[1]
 }
 
-fn cancel(clock: u64, ctl: u64, pkg: u64, main: u64, log: u64) -> bool {
+fn cancel(clock: u64, ctl: u64, pkg: u64, main: u64, log: u64) -> (bool, bool) {
     let before = pool_used(pool());
     let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
-    let mem = new_handle(memobj(LEN));
-    let (p, th, sc) = spawn_echo_process(pkg, ctl, ep, log, main);
+    let port = new_handle(call1(sys::PORT_CREATE, 0));
+    let srv = new_handle(dup(ep, rights::READ | rights::TRANSFER));
+    let child_log = new_handle(dup(log, rights::WRITE | rights::TRANSFER));
+    let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
+    let pinned = ok(configure(ctl, sc, 1024, 3_000_000, 0, 0, main));
+    let (r, child) = spawn_pooled(
+        pkg,
+        "echo",
+        &[srv as u32, child_log as u32],
+        sc,
+        0,
+        CHILD_LIMIT,
+        &CHILD_QUOTA,
+        0,
+        0,
+        true,
+    );
+    if !ok(r) {
+        for h in [srv, child_log, sc, port, ep] {
+            close(h);
+        }
+        return (false, false);
+    }
+    let (p, th) = (r[1], r[2]);
+    let mem = new_handle(syscall(sys::MEMOBJ_CREATE, [child, LEN, 0, 0]));
+    let bound = ok(syscall(sys::PORT_BIND, [port, p, 43, 0]));
+    // У процесса будет один полностью заполненный регион и один
+    // частичный. Последние ссылки на объект уйдут при их снятии.
+    let full = ok(aspace_map(p, mem, BASE + LEN, 0, LEN, FILL));
     let self_h = give(p, p, rights::MANAGE);
     let buffer = give(p, mem, rights::READ | rights::WRITE | rights::MAP);
-    let sent = p != 0
+    close(mem);
+    let sent = pinned
+        && bound
+        && full
         && self_h != 0
         && buffer != 0
         && ipc(
@@ -81,11 +111,55 @@ fn cancel(clock: u64, ctl: u64, pkg: u64, main: u64, log: u64) -> bool {
         call1(sys::THREAD_YIELD, 0);
     }
     let stopped = ok(syscall(sys::PROCESS_TERMINATE, [p, 43, 0, 0]));
+    let dead = wait_dead(clock, &[th]);
+    let [st, state, code, threads] = call1(sys::PROCESS_INFO, p);
+    let intervened =
+        dead && st == 0 && state == process_state::EXITING && code == 43 && threads == 0;
+    // На этом ЦП-ядре остался только родитель. Пока он считает в EL0
+    // без вызовов, новые шаги разбора инициирует однократный таймер.
+    for _ in 0..65536 {
+        core::hint::spin_loop();
+    }
+    let (st, key, signals, count, value) = port_wait(port, 3_000_000_000);
+    let event =
+        st == 0 && key == 43 && signals & port::TERMINATED != 0 && count == 1 && value == 43;
+    // Проверяем PROCESS_INFO сразу после события, до POOL_INFO,
+    // который сам ожидает возврата денег за объекты.
+    let info = ipc_raw(sys::PROCESS_INFO, p, [0; 7]);
+    let empty = info.status == 0 && info.w[..4] == [process_state::DEAD, 43, 0, 0];
+    let paid = ipc_raw(sys::POOL_INFO, child, [0; 7]);
+    let mut a = [0; 20];
+    let mut b = [0; 20];
+    let mut c = [0; 20];
+    let mut d = [0; 20];
+    let mut e = [0; 20];
+    write_parts(
+        log,
+        &[
+            "@vm-reclaim state=",
+            decimal(state, &mut a),
+            " threads=",
+            decimal(threads, &mut b),
+            " observed=",
+            if intervened { "1" } else { "0" },
+            " event=",
+            if event { "1" } else { "0" },
+            " frames=",
+            decimal(info.w[3], &mut e),
+            " used=",
+            decimal(paid.w[1], &mut c),
+            " peak=",
+            decimal(paid.w[3], &mut d),
+        ],
+    );
     let status = process_code(clock, p, th);
-    for h in [th, p, sc, mem, ep] {
+    for h in [th, p, sc, child, port, ep] {
         close(h);
     }
-    during && stopped && status == Some(43) && pool_used(pool()) == before
+    (
+        during && stopped && status == Some(43) && pool_used(pool()) == before,
+        intervened && event && empty && paid.status == 0 && paid.w[1] == 0 && paid.w[3] >= LEN,
+    )
 }
 
 pub(super) fn check(
@@ -141,7 +215,7 @@ pub(super) fn check(
         close(h);
     }
     let restored = pool_used(pool()) == before;
-    let cancelled = cancel(clock, ctl, pkg, main, log);
+    let (cancelled, reclaimed) = cancel(clock, ctl, pkg, main, log);
     t.check(
         "продолжения VM — второй поток на том же ядре видит занятый регион",
         passed && ended && seen == 15,
@@ -154,6 +228,10 @@ pub(super) fn check(
         "продолжения VM — завершение процесса во время заполнения",
         cancelled,
     );
+    t.check(
+        "разбор VM — выход в EL0 между шагами, деньги пула возвращены до TERMINATED",
+        reclaimed,
+    );
     let mut n = [0; 20];
     write_parts(
         log,
@@ -164,6 +242,8 @@ pub(super) fn check(
             if rollback && restored { "1" } else { "0" },
             " cancel=",
             if cancelled { "1" } else { "0" },
+            " reclaim=",
+            if reclaimed { "1" } else { "0" },
         ],
     );
 }

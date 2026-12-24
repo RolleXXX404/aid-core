@@ -118,3 +118,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [109](adr/109-driver-sdk.md) | Driver SDK and ring event loop | Библиотека драйверов и обработка событий через кольцо |
 | [110](adr/110-vm-continuations.md) | Scheduling large memory operations | Продолжения операций над регионами памяти |
 | [111](adr/111-qr-recordings.md) | Streaming QR log recovery and session selection | Восстановление журнала с записи загрузки |
+| [112](adr/112-process-reclaim.md) | Scheduling region teardown on process exit | Снятие регионов после ухода последнего потока |

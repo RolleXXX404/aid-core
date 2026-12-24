@@ -143,9 +143,8 @@ pub fn total(counter: impl Fn(&PerCore) -> &AtomicU64) -> u64 {
         .sum()
 }
 
-/// Узор незанятого стека ядра: глубину стека меряют по самому нижнему слову без него. У
-/// стеков ЦП-ядер нет защитной страницы — переполнение молча портит соседние кадры, и замер
-/// (`stack_peaks`, `@aid:stack`) показывает, далеко ли до него.
+/// Узор незанятого стека ядра: глубину стека меряют по самому нижнему слову без него.
+/// Замер (`stack_peaks`, `@aid:stack`) показывает запас до защитной страницы.
 const PAINT: u64 = 0x57ac_57ac_57ac_57ac;
 /// Метка в нижнем слове стека (как `CONFIG_SCHED_STACK_END_CHECK` в Linux): стёрта — стек
 /// исчерпан, и переполнение уже портит соседние кадры. Сверяет планировщик
@@ -439,6 +438,7 @@ fn reentered(owner: usize) -> ! {
 pub struct CoreData {
     pub timers: CoreLocal<timer::Timers>,
     pub sched: CoreLocal<sched::CoreSched>,
+    pub cleanup: CoreLocal<crate::process::cleanup::Queue>,
 }
 
 /// Кадры CoreData до публикации принадлежат BSP. При отказе
@@ -485,6 +485,7 @@ impl ReservedData {
             ptr.write(CoreData {
                 timers: CoreLocal::new(index, timer::Timers::new()),
                 sched: CoreLocal::new(index, sched::CoreSched::new(core)),
+                cleanup: CoreLocal::new(index, crate::process::cleanup::Queue::new()),
             })
         };
         core::mem::forget(memory);

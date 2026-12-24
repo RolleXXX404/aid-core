@@ -763,6 +763,7 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
         process::live(),
         process::leaked_pages()
     );
+    process::cleanup::report();
     crate::vm::work::report();
     kprintln!("@aid:vm memobjs={} wired={}", crate::vm::live(), crate::vm::wired());
     let (pools, root_used, objs) = crate::pool::sweep(pid);
@@ -2616,7 +2617,7 @@ fn aspace_map(
 }
 
 /// Изменить регионы процесса `pid` — с закреплённым адресным пространством. Ссылка на
-/// процесс держит его слот, но не жизнь: без закрепления разбор (`vm::release_process`,
+/// процесс держит его слот, но не жизнь: без закрепления разбор (`vm::Reclaim`,
 /// `free_aspace`) шёл бы одновременно, регион, добавленный после снятия регионов, достался
 /// бы новому процессу в том же слоте, а страницы ложились бы в освобождаемые таблицы.
 /// Процесс уже разбирается — `BAD_STATE`.

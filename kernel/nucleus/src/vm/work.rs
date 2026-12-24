@@ -8,7 +8,7 @@ use super::*;
 use crate::{thread, timer};
 use core::task::Poll;
 
-const TARGET_NS: u64 = 10_000;
+pub(crate) const TARGET_NS: u64 = 10_000;
 const TABLE_STEPS: usize = 32;
 const FILL_LIMIT: u64 = 64 << 10;
 const EXEC_BYTES: u64 = 32 << 10;
@@ -114,6 +114,13 @@ impl Job {
         Self::new(pid, slot, version, Phase::Teardown)
     }
 
+    pub(super) fn teardown_step(&mut self) -> bool {
+        assert!(matches!(self.phase, Phase::Teardown));
+        self.step(None)
+            .expect("снятие региона при завершении")
+            .is_ready()
+    }
+
     /// Только обычный вызов над своим процессом может оставить работу
     /// планировщику. Чужое адресное пространство закреплено до возврата
     /// вызова. В кольце и при откате нет потока-владельца.
@@ -162,7 +169,7 @@ impl Job {
         );
         let g = granule();
         let mapper = process::mapper(pid);
-        let budget = if deadline.is_some() {
+        let budget = if deadline.is_some() || matches!(self.phase, Phase::Teardown) {
             TABLE_STEPS
         } else {
             STEP_BUDGET
@@ -368,7 +375,7 @@ pub fn window(_tid: u32) {
 
 /// Умирающий процесс не отдаёт недоделанный регион другим операциям.
 /// Объект остаётся за регионом. После ухода последнего потока и всех
-/// обращений извне release_process снимет его от начала до конца.
+/// обращений извне Reclaim снимет его от начала до конца.
 pub fn cancel(tid: u32, pid: u32) {
     if !ready(tid) {
         return;

@@ -16,6 +16,8 @@ use crate::mm::FrameStore;
 use crate::port::Target;
 use crate::{arch, frames, mm, sched, thread};
 
+pub mod cleanup;
+
 /// Слотов процессов (Н9, ADR 061): init, драйверы, `tty`, оболочка, `mon`, программы из оболочки
 /// — восьми не хватало. Квоты делят их по пулам (ADR 057).
 pub const MAX_PROCESSES: usize = 32;
@@ -381,9 +383,21 @@ fn unpin(p: &Process) {
     debug_assert_ne!(was, 0, "снятие закрепления адресного пространства без пары");
 }
 
-/// Разбор адресного пространства ждёт, пока чужие обращения к нему закончатся: они
-/// коротки (копия сообщения) и не ждут ничего, что держит разбирающий.
-fn wait_aspace_users(p: &Process) {
+/// Владелец разбора после ухода потоков. Новые закрепления уже
+/// запрещены, ранее полученные возвращены. Свидетельство не копируется.
+pub struct Quiescent(u32);
+
+impl Quiescent {
+    pub fn pid(&self) -> u32 {
+        self.0
+    }
+}
+
+/// Ждём окончания всех чужих обращений до первого снятия региона.
+fn wait_aspace_users(pid: u32) -> Quiescent {
+    let p = proc(pid);
+    assert_eq!(p.state.load(Ordering::SeqCst), TEARDOWN);
+    assert_eq!(p.threads.load(Ordering::Acquire), 0);
     let deadline = arch::counter() + 2 * arch::counter_freq();
     while p.aspace_users.load(Ordering::SeqCst) != 0 {
         if arch::counter() > deadline {
@@ -391,6 +405,7 @@ fn wait_aspace_users(p: &Process) {
         }
         core::hint::spin_loop();
     }
+    Quiescent(pid)
 }
 
 /// Учесть кадры адресного пространства процесса.
@@ -752,9 +767,18 @@ fn finish(pid: u32, code: i64, self_ref: bool) {
     crate::user::settle_teardowns();
     crate::excmsg::forget_process(pid);
     // Регионы — первыми: их кадры принадлежат объектам памяти, не процессу.
-    wait_aspace_users(p);
-    crate::vm::release_process(pid);
-    let leaked = free_aspace(pid);
+    let memory = crate::vm::Reclaim::begin(wait_aspace_users(pid));
+    if self_ref && memory.is_long() {
+        cleanup::defer(memory, code, closed);
+        return;
+    }
+    finish_aspace(memory.finish(), code, closed, self_ref);
+}
+
+fn finish_aspace(space: crate::vm::Unmapped, code: i64, closed: usize, self_ref: bool) {
+    let pid = space.pid();
+    let p = proc(pid);
+    let leaked = free_aspace(space);
     // Объекты памяти, чьи последние ссылки держал процесс, — разобраны до события о выходе:
     // наблюдатель видит деньги пула уже возвращёнными (ADR 057).
     crate::vm::settle();
@@ -782,7 +806,8 @@ fn exit_pause() {
 
 /// Разобрать адресное пространство: кадры страниц и таблиц — в пул, ASID — из TLB всех
 /// ЦП-ядер. Расхождение с учтёнными кадрами (утечка или двойной учёт) — в ответе.
-pub fn free_aspace(pid: u32) -> i64 {
+fn free_aspace(space: crate::vm::Unmapped) -> i64 {
+    let pid = space.pid();
     let p = proc(pid);
     let root = p.root.swap(0, Ordering::AcqRel);
     if root == 0 {
@@ -797,7 +822,10 @@ pub fn free_aspace(pid: u32) -> i64 {
     arch::tlb_flush_asid(asid);
     let freed = destroy_tree(root, crate::pool::of_process(pid));
     asid_release(asid);
-    let leaked = p.pages.load(Ordering::Relaxed) as i64 - freed as i64;
+    // У наблюдателя может остаться дескриптор мёртвого процесса.
+    // После публикации DEAD счётчик PROCESS_INFO уже равен нулю,
+    // а для сверки с фактом сохраняется прежнее число кадров.
+    let leaked = p.pages.swap(0, Ordering::Relaxed) as i64 - freed as i64;
     LEAKED.fetch_add(leaked, Ordering::Relaxed);
     leaked
 }
@@ -850,9 +878,7 @@ pub fn discard(pid: u32) {
     crate::user::settle_teardowns();
     // Обработчик исключений процесса, так и не запущенного, — как в `teardown`.
     crate::excmsg::forget_process(pid);
-    wait_aspace_users(p);
-    crate::vm::release_process(pid);
-    free_aspace(pid);
+    free_aspace(crate::vm::Reclaim::begin(wait_aspace_users(pid)).finish());
     // Ссылок нет (сирота или так и не названный никому), своей на себя у него тоже нет. Код —
     // записанный завершением пула (ADR 062), иначе 0.
     publish_dead(p, pid, p.exit_code(), false);

@@ -673,6 +673,41 @@ fn check_smp(events: &[qemu::Event]) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_reclaim(exercise: bool, events: &[qemu::Event]) -> Result<(), &'static str> {
+    let mut reports = events.iter().filter(|e| e.name == "vm-reap");
+    let r = reports.next().ok_or("нет сводки разбора VM")?;
+    if reports.next().is_some() {
+        return Err("сводка разбора VM повторилась");
+    }
+    let n = |key| {
+        r.get(key)
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or("нет числового поля разбора VM")
+    };
+    let (started, done, steps) = (n("started")?, n("completed")?, n("steps")?);
+    let (windows, peak, late) = (n("windows")?, n("peak_ns")?, n("over_10us")?);
+    let (returned, armed, fired) = (n("returns")?, n("armed")?, n("fired")?);
+    // Завершение процесса открывает окно, если на том же ЦП уже
+    // разбирается другой процесс. Последний шаг очереди окна не открывает.
+    if started != done
+        || done > steps
+        || (steps == 0) != (started == 0)
+        || windows > steps.saturating_sub(1)
+        || windows < steps - done
+        || late > steps
+        || (late != 0) != (peak > 10_000)
+        || returned > windows
+        || armed > returned
+        || fired.checked_add(n("cancelled")?) != Some(armed)
+    {
+        return Err("не сходится баланс отложенного разбора VM и его таймеров");
+    }
+    if exercise && (fired == 0 || returned == 0) {
+        return Err("нет подтверждения работы EL0 и прерывания таймера между шагами разбора VM");
+    }
+    Ok(())
+}
+
 /// Сводка нужна у каждого завершённого init. В службе и при ранней
 /// панике выхода init нет. Контрольная загрузка требует IRQ на том же
 /// ЦП и явного прерывания незавершённой операции завершением процесса.
@@ -715,7 +750,7 @@ fn check_vm_steps(name: &str, events: &[qemu::Event]) -> Result<(), &'static str
     if !exercise && probes != 0 {
         return Err("проверочный таймер VM сработал вне своего сценария");
     }
-    Ok(())
+    check_reclaim(exercise, events)
 }
 
 #[cfg(test)]
@@ -820,9 +855,43 @@ mod tests {
     }
 
     #[test]
+    fn vm_reclaim_accounts_for_every_process_and_timer() {
+        let line = "@aid:vm-reap started=2 completed=2 steps=18 windows=16 peak_ns=15201 over_10us=1 returns=8 armed=6 fired=5 cancelled=1";
+        let check = |s: &str| check_reclaim(true, &[qemu::Event::parse(s).unwrap()]);
+        assert_eq!(check(line), Ok(()));
+        assert!(check(&line.replace("windows=16", "windows=17")).is_ok());
+        for bad in [
+            line.replace("completed=2", "completed=1"),
+            line.replace("steps=18", "steps=1"),
+            line.replace("steps=18", "steps=9"),
+            line.replace("windows=16", "windows=15"),
+            line.replace("windows=16", "windows=18"),
+            line.replace("peak_ns=15201", "peak_ns=5201"),
+            line.replace("returns=8", "returns=5"),
+            line.replace("cancelled=1", "cancelled=2"),
+            line.replace("fired=5", "fired=18446744073709551615"),
+            line.replace("fired=5 cancelled=1", "fired=0 cancelled=6"),
+        ] {
+            assert!(check(&bad).is_err());
+        }
+        let r = qemu::Event::parse(line).unwrap();
+        assert!(check_reclaim(false, &[]).is_err());
+        assert!(check_reclaim(false, &[r.clone(), r]).is_err());
+    }
+
+    #[test]
     fn vm_accounting_requires_real_progress_and_cancellation() {
         let line = "@aid:vm-work started=12 completed=11 cancelled=1 steps=99 windows=88 peak_ns=15201 over_10us=10 timers=12 probes=9 rollbacks=1";
-        let check = |s: &str| check_vm_steps("vm-steps-4k", &[qemu::Event::parse(s).unwrap()]);
+        let reap = "@aid:vm-reap started=1 completed=1 steps=8 windows=7 peak_ns=512 over_10us=0 returns=5 armed=3 fired=3 cancelled=0";
+        let check = |s: &str| {
+            check_vm_steps(
+                "vm-steps-4k",
+                &[
+                    qemu::Event::parse(s).unwrap(),
+                    qemu::Event::parse(reap).unwrap(),
+                ],
+            )
+        };
         assert_eq!(check(line), Ok(()));
         for bad in [
             line.replace("completed=11", "completed=10"),
