@@ -76,6 +76,37 @@ fn releases_repeats_and_loss_of_sync() {
 }
 
 #[test]
+fn leds_are_optional_and_toggle_on_the_first_press_only() {
+    assert_eq!(led_mask(&[SELECT, EV_LED, 1, 0, 0, 0, 0, 0, 0xff]), 7);
+    assert_eq!(led_mask(&[SELECT, EV_LED, 2, 0, 0, 0, 0, 0, 0xff]), 0);
+    assert_eq!(led_mask(&[SELECT, EV_LED, 0, 0, 0, 0, 0, 0, 0xff]), 0);
+    assert_eq!(led_mask(&[SELECT, SUBSEL, 1, 0, 0, 0, 0, 0, 7]), 0);
+    let mut kb = Keyboard::default();
+    assert_eq!(
+        press(&mut kb, 79),
+        Some(Press::Key(Key {
+            code: key::END,
+            mods: 0,
+            ch: 0
+        }))
+    );
+    for (code, led) in [(69, NUM), (58, CAPS), (70, SCROLL)] {
+        let old = kb.indicators();
+        for action in [1, 1, 2, 2, 0, 0] {
+            assert_eq!(kb.event(&ev(code, action)), None);
+            assert_eq!(kb.indicators(), old | led);
+        }
+    }
+    assert_eq!(press(&mut kb, 79), sym('1', 0));
+    assert_eq!(press(&mut kb, 30), sym('A', 0));
+    kb.press(29, 1);
+    kb.press(56, 1);
+    assert_eq!(kb.press(1, 1), Some(Press::Break));
+    assert_eq!(kb.indicators(), 0);
+    assert_eq!(press(&mut kb, 30), sym('a', 0));
+}
+
+#[test]
 fn mutated_reports_and_config_are_bounded() {
     let mut bitmap = vec![0xff; CONFIG_BYTES];
     bitmap[..3].copy_from_slice(&[0x11, 1, 128]);
@@ -83,6 +114,26 @@ fn mutated_reports_and_config_are_bounded() {
     let mut short = vec![0xff; 15];
     short[..3].copy_from_slice(&[0x11, 1, 7]);
     assert!(!is_keyboard(&short));
+    let mut leds = bitmap.clone();
+    leds[1] = EV_LED;
+    aid_mutfuzz::run(
+        "virtio-input-leds",
+        &[leds, short.clone()],
+        2000,
+        aid_mutfuzz::as_is,
+        |b| {
+            let mask = led_mask(b);
+            assert!(mask <= 7);
+            if mask != 0 {
+                assert!(
+                    b.starts_with(&[SELECT, EV_LED])
+                        && (1..=128).contains(&b[2])
+                        && b.len() >= 8 + usize::from(b[2])
+                );
+                assert_eq!(mask, b[8] & 7);
+            }
+        },
+    );
     let mut combination = Vec::new();
     for code in [29, 57, 57, 29, 42, 16, 16, 42, 103, 103, 28, 28, 128] {
         combination.extend_from_slice(&ev(code, 1));

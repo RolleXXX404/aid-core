@@ -326,24 +326,44 @@ impl Device {
         }
     }
 
+    /// Очередь 1 только читает восемь байт EV_LED. QEMU указывает
+    /// длину прочитанного события. Проверка обычных команд по размеру
+    /// буфера для записи устройства сохраняется без исключений.
+    fn update_leds(&mut self, leds: &mut input::Indicators, desired: u8) {
+        if let Some((id, len)) = self.used(1)
+            && (!matches!(len, 0 | 8)
+                || self.queues[1].transfer.complete(id, 0).is_none()
+                || !leds.complete(len))
+        {
+            self.fail("virtio-input — неверное завершение statusq");
+        }
+        if let Some(raw) = leds.offer(desired) {
+            self.submit(1, &raw, 0);
+        }
+    }
+
     /// Прерывания, закрытие каналов и снятие обратного давления ждём
     /// на одном порту. События остаются в порядке used. Все номера группы
     /// проверены до её передачи клиенту и повторной выдачи дескрипторов.
     pub fn input_loop(
         &mut self,
-        mut encode: impl FnMut(&[u8; input::BYTES], &mut [u8]) -> Option<usize>,
+        supported: u8,
+        mut encode: impl FnMut(&[u8; input::BYTES], &mut [u8]) -> (Option<usize>, u8),
     ) -> ! {
-        assert!(self.input);
+        assert!(self.input && self.count == 2);
         let mut events = input::Events::default();
+        let mut leds = input::Indicators::new(supported);
+        let mut desired = 0;
         self.replenish(&mut events);
         self.ready();
         let mut batch = [[0; input::BYTES]; input::N];
         loop {
+            self.update_leds(&mut leds, desired);
             let Ok(n) = events.count(self.mem.read16(USED + 2)) else {
                 self.fail("virtio-input — неверный индекс used")
             };
             if n == 0 {
-                self.wait(0);
+                self.wait(if leds.pending() { 2_000_000_000 } else { 0 });
                 continue;
             }
             barrier();
@@ -357,7 +377,12 @@ impl Device {
             self.replenish(&mut events);
             for packet in &batch[..n] {
                 let mut out = [0; 32];
-                if let Some(len) = encode(packet, &mut out) {
+                let (encoded, next) = encode(packet, &mut out);
+                if next != desired {
+                    desired = next;
+                    self.update_leds(&mut leds, desired);
+                }
+                if let Some(len) = encoded {
                     assert!(len <= out.len());
                     loop {
                         let r = syscall8(
@@ -500,13 +525,12 @@ impl Device {
         self.fail("virtio — очередь не продвигается")
     }
 
-    /// Проверить готовность без ожидания. На очереди приёма сети отсутствие
-    /// завершения означает, что устройство пока не получило кадр.
-    pub fn try_complete(&mut self, q: usize, output: &mut [u8]) -> Option<usize> {
+    /// Чтение записи used после проверки индекса и барьера DMA.
+    fn used(&self, q: usize) -> Option<(u32, u32)> {
         assert!(q < self.count);
         let base = q * QUEUE_BYTES;
         let idx = self.mem.read16(base + USED + 2);
-        let t = &mut self.queues[q].transfer;
+        let t = &self.queues[q].transfer;
         match t.ready(idx) {
             Ok(false) => return None,
             Err(_) => self.fail("virtio — неверный индекс used"),
@@ -514,7 +538,15 @@ impl Device {
         }
         barrier();
         let off = base + USED + 4 + 8 * usize::from(t.slot());
-        let (id, written) = (self.mem.read32(off), self.mem.read32(off + 4));
+        Some((self.mem.read32(off), self.mem.read32(off + 4)))
+    }
+
+    /// Проверить готовность без ожидания. На очереди приёма сети отсутствие
+    /// завершения означает, что устройство пока не получило кадр.
+    pub fn try_complete(&mut self, q: usize, output: &mut [u8]) -> Option<usize> {
+        let (id, written) = self.used(q)?;
+        let base = q * QUEUE_BYTES;
+        let t = &mut self.queues[q].transfer;
         let Some(n) = t.complete(id, written).filter(|&n| n <= output.len()) else {
             self.fail("virtio — неверные номер или длина завершения");
         };

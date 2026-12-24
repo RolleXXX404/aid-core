@@ -15,13 +15,15 @@ fn serve(dev: &mut Device) -> ! {
     if !keyboard::is_keyboard(&config) {
         dev.fail("kbd — устройство не сообщает клавиши клавиатуры");
     }
+    dev.input_config(keyboard::SELECT, keyboard::EV_LED, &mut config);
+    let supported = keyboard::led_mask(&config);
     let mut keyboard = Keyboard::default();
-    dev.input_loop(|packet, out| {
-        let msg = match keyboard.event(packet)? {
-            Press::Key(k) => FromDriver::Keys(k),
-            Press::Break => FromDriver::Break,
-        };
-        msg.encode(out)
+    dev.input_loop(supported, |packet, out| {
+        let msg = keyboard.event(packet).and_then(|press| match press {
+            Press::Key(k) => FromDriver::Keys(k).encode(out),
+            Press::Break => FromDriver::Break.encode(out),
+        });
+        (msg, keyboard.indicators())
     })
 }
 

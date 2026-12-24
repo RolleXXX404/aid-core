@@ -592,7 +592,7 @@ impl Machine {
             args.extend(["-device", "virtio-gpu-device"].map(String::from));
         }
         if self.keyboard == Some(Keyboard::Virtio) {
-            args.extend(["-device", "virtio-keyboard-device"].map(String::from));
+            args.extend(["-device", "virtio-keyboard-device,id=aid-kbd"].map(String::from));
         }
         if self.console.is_some() || self.disk.is_some() || self.rng || self.net_pair || self.gpu || self.keyboard == Some(Keyboard::Virtio) {
             // Устройства virtio-mmio — только virtio 1.x (драйверы не знают устаревший интерфейс).

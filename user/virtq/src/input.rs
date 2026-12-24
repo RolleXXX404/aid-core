@@ -9,6 +9,60 @@ pub const N: usize = 64;
 pub const BYTES: usize = 8;
 pub const ID: u64 = 18;
 
+/// Состояние индикаторов statusq. В полёте одно изменение. Соседние
+/// переключения объединяются до последнего запрошенного состояния.
+pub struct Indicators {
+    supported: u8,
+    known: u8,
+    shown: u8,
+    flight: Option<(u8, bool)>,
+}
+
+impl Indicators {
+    pub fn new(supported: u8) -> Self {
+        Self {
+            supported: supported & 7,
+            known: 0,
+            shown: 0,
+            flight: None,
+        }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.flight.is_some()
+    }
+
+    pub fn offer(&mut self, desired: u8) -> Option<[u8; BYTES]> {
+        let changed = self.supported & (!self.known | (desired ^ self.shown));
+        if self.pending() || changed == 0 {
+            return None;
+        }
+        let id = changed.trailing_zeros() as u8;
+        let mask = 1 << id;
+        let on = desired & mask != 0;
+        self.flight = Some((mask, on));
+        Some([0x11, 0, id, 0, u8::from(on), 0, 0, 0])
+    }
+
+    /// Устройство только читает восемь байт. QEMU 10 возвращает
+    /// длину прочитанного события, другие реализации могут вернуть 0.
+    pub fn complete(&mut self, len: u32) -> bool {
+        if !matches!(len, 0 | 8) {
+            return false;
+        }
+        let Some((mask, on)) = self.flight.take() else {
+            return false;
+        };
+        self.known |= mask;
+        if on {
+            self.shown |= mask;
+        } else {
+            self.shown &= !mask;
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 pub struct Events {
     chains: Chains<N>,
@@ -47,6 +101,24 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_tracks_only_acknowledged_and_supported_changes() {
+        let mut leds = Indicators::new(0b110);
+        assert_eq!(leds.offer(7), Some([17, 0, 1, 0, 1, 0, 0, 0]));
+        assert_eq!(leds.offer(0), None);
+        assert!(!leds.complete(9));
+        assert!(leds.pending());
+        assert!(leds.complete(8));
+        assert!(!leds.complete(0));
+        assert_eq!(leds.offer(1), Some([17, 0, 1, 0, 0, 0, 0, 0]));
+        assert!(leds.complete(0));
+        assert_eq!(leds.offer(1), Some([17, 0, 2, 0, 0, 0, 0, 0]));
+        assert!(leds.complete(0));
+        assert_eq!(leds.offer(0), None);
+        assert_eq!(leds.offer(1), None);
+        assert_eq!(Indicators::new(0).offer(7), None);
+    }
     #[test]
     fn refill_out_of_order_across_wrap() {
         let mut q = Events {

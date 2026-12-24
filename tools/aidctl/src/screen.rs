@@ -95,7 +95,7 @@ struct Monitor<'a> {
 
 impl Monitor<'_> {
     /// Следующее приглашение приходит уже после закрытия файла снимка.
-    fn prompt(&mut self) -> Result<(), String> {
+    fn prompt(&mut self) -> Result<Vec<u8>, String> {
         let mut data = Vec::new();
         let mut block = [0; 1024];
         while data.len() < 65536 && Instant::now() < self.deadline {
@@ -108,7 +108,7 @@ impl Monitor<'_> {
             }
             data.extend_from_slice(&block[..n]);
             if data.ends_with(PROMPT) {
-                return Ok(());
+                return Ok(data);
             }
         }
         Err("не дождались приглашения монитора QEMU".into())
@@ -116,6 +116,33 @@ impl Monitor<'_> {
 
     fn send(&mut self, line: &str) -> Result<(), String> {
         writeln!(self.socket, "{line}").map_err(|e| format!("монитор QEMU недоступен ({e})"))
+    }
+
+    /// Очередь 1 сама возвращает дескрипторы. Сверяем счётчики
+    /// эмулятора независимо от состояния клавиш внутри драйвера.
+    fn statusq(&mut self, expected: u16) -> Result<(), String> {
+        let until = self.deadline.min(Instant::now() + Duration::from_secs(5));
+        loop {
+            self.send("info virtio-queue-status /machine/peripheral/aid-kbd 1")?;
+            let response = self.prompt()?;
+            if statusq_complete(&response, expected) {
+                std::fs::write(self.dir.join(format!("statusq-{expected}.txt")), response)
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                let text = String::from_utf8_lossy(&response);
+                let summary = text
+                    .lines()
+                    .filter(|l| l.contains("idx:") || l.contains("inuse:"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "statusq не завершила {expected} команд ({summary})"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
 
     fn keys(&mut self, keys: &str) -> Result<(), String> {
@@ -152,6 +179,19 @@ impl Monitor<'_> {
             path.display()
         ))
     }
+}
+
+fn statusq_complete(response: &[u8], expected: u16) -> bool {
+    let text = String::from_utf8_lossy(response);
+    let field = |k: &str| {
+        let mut values = text.lines().filter_map(|s| s.trim().strip_prefix(k));
+        let first = values.next()?.trim().parse::<u16>().ok()?;
+        values.next().is_none().then_some(first)
+    };
+    field("queue_index:") == Some(1)
+        && field("inuse:") == Some(0)
+        && field("used_idx:") == Some(expected)
+        && field("last_avail_idx:") == Some(expected)
 }
 
 pub const SCREEN: &str = " name=fbterm caps=";
@@ -217,6 +257,22 @@ pub fn exercise(
             && f.lines("один") == 0
             && f.lines("два") == 0
     })?;
+    if keyboard == crate::qemu::Keyboard::Virtio {
+        m.statusq(3)?;
+        m.keys("e c h o spc caps_lock")?;
+        m.statusq(4)?;
+        m.keys("l caps_lock")?;
+        m.statusq(5)?;
+        m.keys("e d num_lock")?;
+        m.statusq(6)?;
+        m.keys("kp_1 num_lock")?;
+        m.statusq(7)?;
+        m.keys("scroll_lock")?;
+        m.statusq(8)?;
+        m.keys("scroll_lock ret")?;
+        m.statusq(9)?;
+        m.expect("leds", |f| f.lines("Led1") == 1)?;
+    }
     if keyboard == crate::qemu::Keyboard::Usb {
         // Более 256 отчётов (нажать и отпустить). И кольцо Interrupt IN
         // с Link TRB, и кольцо событий должны успеть сменить фазу.
@@ -239,8 +295,15 @@ pub fn exercise(
     m.expect("shift", |f| f.lines("KEY UP mods=1") == 1)?;
     m.keys("ctrl-c")?;
     m.expect("interrupt", |f| f.lines("hog: код 130") == 1)?;
+    if keyboard == crate::qemu::Keyboard::Virtio {
+        m.keys("caps_lock")?;
+        m.statusq(10)?;
+    }
     m.keys("z ctrl-alt-esc")?;
     m.expect("sak", |f| f.lines("оболочка AID") == 2 && f.panel(false))?;
+    if keyboard == crate::qemu::Keyboard::Virtio {
+        m.statusq(11)?;
+    }
     if keyboard == crate::qemu::Keyboard::Usb {
         // Второй порт уже занят к моменту отключения первого. Перезапуск
         // пары не зависит от того, успел ли хост за паузу супервизора.
@@ -272,6 +335,30 @@ pub fn exercise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_needs_matching_indices_in_the_correct_queue() {
+        let ok = "  queue_index:    1\r\n  used_idx: 11\r\n  shadow_avail_idx: 0\r\n  last_avail_idx: 11\r\n  inuse: 0\r\n";
+        assert!(statusq_complete(ok.as_bytes(), 11));
+        for bad in [
+            ok.repeat(2),
+            ok.replace("index:    1", "index:    0"),
+            ok.replace("inuse: 0", "inuse: 1"),
+            ok.replace("used_idx: 11", "used_idx: 9"),
+            ok.replace("last_avail_idx: 11", "last_avail_idx: 10"),
+        ] {
+            assert!(!statusq_complete(bad.as_bytes(), 11));
+        }
+        aid_mutfuzz::run(
+            "virtio-input-monitor",
+            &[ok.as_bytes().to_vec()],
+            1000,
+            aid_mutfuzz::as_is,
+            |v| {
+                let _ = statusq_complete(v, 11);
+            },
+        );
+    }
+
     #[test]
     fn exact_glyphs_and_complete_frames() {
         let mut b = b"P6\n8 16\n255\n".to_vec();

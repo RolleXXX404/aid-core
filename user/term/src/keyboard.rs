@@ -11,6 +11,21 @@ const SYN_DROPPED: u16 = 3;
 pub const CONFIG_BYTES: usize = 8 + 128;
 pub const SELECT: u8 = 0x11; // VIRTIO_INPUT_CFG_EV_BITS
 pub const SUBSEL: u8 = EV_KEY as u8;
+pub const EV_LED: u8 = 0x11;
+const NUM: u8 = 1;
+const CAPS: u8 = 2;
+const SCROLL: u8 = 4;
+
+/// Только объявленные индикаторы. Отсутствие statusq-функций не мешает вводу.
+pub fn led_mask(config: &[u8]) -> u8 {
+    let [SELECT, EV_LED, len, _, _, _, _, _, data @ ..] = config else {
+        return 0;
+    };
+    if !(1..=128).contains(len) || usize::from(*len) > data.len() {
+        return 0;
+    }
+    data[0] & (NUM | CAPS | SCROLL)
+}
 
 /// Тип устройства 18 общий для мыши, планшета и клавиатуры.
 /// Проверяем селекторы и размер до обращения к битовой карте.
@@ -36,11 +51,15 @@ pub enum Press {
 #[derive(Default)]
 pub struct Keyboard {
     held: u128,
-    caps: bool,
+    locks: u8,
     russian: bool,
 }
 
 impl Keyboard {
+    pub fn indicators(&self) -> u8 {
+        self.locks
+    }
+
     fn modifiers(&self) -> u8 {
         let any = |a: u16, b: u16| self.held & ((1u128 << a) | (1u128 << b)) != 0;
         (u8::from(any(42, 54)) * key::SHIFT)
@@ -84,9 +103,15 @@ impl Keyboard {
             _ => return None,
         }
         let mods = self.modifiers();
-        if code == 58 {
+        let led = match code {
+            58 => CAPS,
+            69 => NUM,
+            70 => SCROLL,
+            _ => 0,
+        };
+        if led != 0 {
             if action == 1 {
-                self.caps = !self.caps;
+                self.locks ^= led;
             }
             return None;
         }
@@ -103,6 +128,7 @@ impl Keyboard {
             }
             self.russian = !self.russian;
         }
+        let digits = (self.locks & NUM != 0) ^ (mods & key::SHIFT != 0);
         let special = match code {
             1 => key::ESC,
             14 => key::BACKSPACE,
@@ -110,6 +136,17 @@ impl Keyboard {
             28 | 96 => key::ENTER,
             59..=68 => key::F1 + code - 59,
             87 | 88 => key::F12 - (88 - code),
+            71 if !digits => key::HOME,
+            72 if !digits => key::UP,
+            73 if !digits => key::PAGE_UP,
+            75 if !digits => key::LEFT,
+            76 if !digits => return None,
+            77 if !digits => key::RIGHT,
+            79 if !digits => key::END,
+            80 if !digits => key::DOWN,
+            81 if !digits => key::PAGE_DOWN,
+            82 if !digits => key::INSERT,
+            83 if !digits => key::DELETE,
             102 => key::HOME,
             103 => key::UP,
             104 => key::PAGE_UP,
@@ -125,7 +162,8 @@ impl Keyboard {
         let ch = if special == key::CHAR {
             let ctrl = mods & key::CTRL != 0;
             let (lo, hi) = pair(code, self.russian && !ctrl)?;
-            let shift = !ctrl && ((mods & key::SHIFT != 0) ^ (self.caps && lo.is_alphabetic()));
+            let shift = !ctrl
+                && ((mods & key::SHIFT != 0) ^ (self.locks & CAPS != 0 && lo.is_alphabetic()));
             if shift { hi } else { lo }
         } else {
             return Some(Press::Key(Key {
@@ -158,8 +196,7 @@ fn pair(code: u16, ru: bool) -> Option<(char, char)> {
         (44..=53, true) => (44, "ячсмитьбю.", "ЯЧСМИТЬБЮ,"),
         (55, _) => return Some(('*', '*')),
         (57, _) => return Some((' ', ' ')),
-        (74, _) => return Some(('-', '-')),
-        (78, _) => return Some(('+', '+')),
+        (71..=83, _) => (71, "789-456+1230.", "789-456+1230."),
         (98, _) => return Some(('/', '/')),
         _ => return None,
     };
