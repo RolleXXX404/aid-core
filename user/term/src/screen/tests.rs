@@ -59,6 +59,42 @@ impl Grid<'_> {
 }
 
 #[test]
+fn composition_preserves_cursor_style_and_scroll() {
+    let mut store = vec![Cell::EMPTY; 12];
+    let mut g = Grid::new(32, 48, &mut store, false).unwrap();
+    assert_eq!(g.output("\u{301}и\u{306}е\u{308}e\u{301}a".as_bytes()), 0);
+    let mut target = Target::new(32, 48);
+    assert!(g.flush(&mut target));
+    assert_eq!(g.output("\u{302}\u{301}".as_bytes()), 0);
+    assert_eq!(g.row(0), "иеea");
+    assert_eq!(
+        g.cells[..4].iter().map(Cell::displayed).collect::<String>(),
+        "йёéấ"
+    );
+    assert_eq!((g.x, g.y, g.wrap), (3, 0, true));
+    assert!(g.flush(&mut target));
+    assert_eq!(g.output("ж\u{301}\u{323}".as_bytes()), 0);
+    let cell = g.cells[g.offset(1)];
+    for (i, &byte) in cell.accents.iter().enumerate() {
+        assert_eq!(
+            byte,
+            aid_fbcon::glyph('\u{301}')[i] | aid_fbcon::glyph('\u{323}')[i]
+        );
+    }
+    assert_eq!(g.output(b"\r\n"), 0);
+    assert!(g.cells[g.offset(0)] == cell);
+    g.output("\u{308}\u{1b}[1;1Hи".as_bytes());
+    assert_eq!(g.cells[g.offset(0)].accents, [0; 16]);
+    let style = g.cells[g.offset(0)].style;
+    g.output("\u{1b}[31m\u{306}".as_bytes());
+    assert_eq!(g.cells[g.offset(0)].ch, 'и');
+    assert_eq!(g.cells[g.offset(0)].displayed(), 'й');
+    assert!(g.cells[g.offset(0)].style == style);
+    g.output("\r\u{301}".as_bytes());
+    assert_eq!(g.cells[g.offset(0)].displayed(), 'й');
+}
+
+#[test]
 fn dimensions_scroll_and_private_status() {
     let mut store = vec![Cell::EMPTY; CELLS];
     assert!(Grid::new(15, 48, &mut store, true).is_none());

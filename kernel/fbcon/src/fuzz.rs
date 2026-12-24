@@ -226,6 +226,7 @@ fn kernel_line_oracle_sees_a_glued_kernel_line() {
 #[test]
 fn render_survives_mutated_text() {
     let seeds: Vec<Vec<u8>> = vec![
+        "и\u{306}a\u{302}\u{301}ж\u{301}\u{323}\r\u{308}ё\u{1b}[0m\n".into(),
         "строка\nab\x08 \x08c\r\x1b[31mцвет\x1b[0m\x1b]0;t\x07\u{9b}1m\u{85}\t@aid:x\n".into(),
         "@aid:user name=x\n@ai\nтекст длиннее строки экрана в двенадцать знаков\n".into(),
         vec![0x1b, b'P', b'q', 0xff, 0xc0, b'\n', 0x18, b'@', 0x1b, b'\\', 0x08, 0x08, 0x08],

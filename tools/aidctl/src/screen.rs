@@ -289,8 +289,10 @@ pub fn exercise(
             m.expect(name, |f| f.lines(&line) == 1)?;
         }
     }
-    m.keys("r u n spc h o g spc k e y s ret")?;
-    m.expect("keys", |f| f.lines("hog: клавиши") == 1)?;
+    m.keys("r u n spc h o g spc k e y s spc m a r k s ret")?;
+    m.expect("keys", |f| {
+        f.lines("hog: клавиши") == 1 && f.lines("й ё é ấ") == 1
+    })?;
     m.keys("shift-up")?;
     m.expect("shift", |f| f.lines("KEY UP mods=1") == 1)?;
     m.keys("ctrl-c")?;

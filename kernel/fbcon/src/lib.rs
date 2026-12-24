@@ -64,15 +64,36 @@ pub struct Cursor {
     pub row: u32,
 }
 
-/// Глиф знака; нет в шрифте — глиф «?».
+fn lookup(ch: char) -> Option<&'static [u8; 16]> {
+    font::GLYPHS
+        .binary_search_by_key(&(ch as u32), |g| g.0)
+        .ok()
+        .map(|i| &font::GLYPHS[i].1)
+}
+
+/// Глиф знака или «?» для отсутствующего знака.
 pub fn glyph(ch: char) -> &'static [u8; 16] {
-    let find = |c: u32| {
-        font::GLYPHS
-            .binary_search_by_key(&c, |g| g.0)
-            .ok()
-            .map(|i| &font::GLYPHS[i].1)
-    };
-    find(ch as u32).or_else(|| find('?' as u32)).unwrap_or(&[0; 16])
+    lookup(ch).or_else(|| lookup('?')).unwrap_or(&[0; 16])
+}
+
+/// Глиф диакритики для наложения на предыдущую клетку.
+pub fn mark(ch: char) -> Option<&'static [u8; 16]> {
+    match ch as u32 {
+        0x300..=0x36f | 0x483..=0x489 | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff => {
+            lookup(ch)
+        }
+        _ => None,
+    }
+}
+
+/// Для предсоставленного знака шрифт уже учитывает высоту буквы
+/// и место под акцент. Содержимое исходной строки сохраняется.
+pub fn compose(base: char, accent: char) -> Option<char> {
+    let b = u16::try_from(base as u32).ok()?;
+    let a = u16::try_from(accent as u32).ok()?;
+    let key = (u32::from(b) << 16) | u32::from(a);
+    let i = font::COMPOSE.binary_search_by_key(&key, |p| p.0).ok()?;
+    char::from_u32(u32::from(font::COMPOSE[i].1))
 }
 
 /// Состояние экрана между вызовами `write`: позиция, разбор последовательностей и фильтр
@@ -86,6 +107,8 @@ pub struct Term {
     pub quiet: bool,
     /// Где строка экрана в фильтре машинных строк.
     pub line: Line,
+    /// Предыдущий видимый знак и источник. Ноль после движения курсора.
+    previous: u16,
 }
 
 /// Начало машинной строки.
@@ -133,18 +156,20 @@ impl Term {
             vt: Vt::Ground,
             quiet: false,
             line: Line::Start,
+            previous: 0,
         }
     }
 
     /// Слово для атомика (ядро держит состояние экрана в атомиках: до MMU блокировок нет):
     /// столбец — биты 0–15, строка — 16–31, разбор — 32–39, фильтр строки — 40–47, `quiet` —
-    /// бит 48.
+    /// бит 48, предыдущая буква — 49–62, вывод программы — 63.
     pub const fn to_bits(self) -> u64 {
         (self.at.col as u64 & 0xffff)
             | (self.at.row as u64 & 0xffff) << 16
             | (self.vt.to_bits() as u64) << 32
             | (self.line.to_bits() as u64) << 40
             | (self.quiet as u64) << 48
+            | (self.previous as u64) << 49
     }
 
     /// Обратно из `to_bits`; позицию вне экрана `write` сбрасывает сам.
@@ -157,6 +182,7 @@ impl Term {
             vt: Vt::from_bits((bits >> 32) as u8),
             line: Line::from_bits((bits >> 40) as u8),
             quiet: bits >> 48 & 1 != 0,
+            previous: (bits >> 49) as u16,
         }
     }
 }
@@ -193,14 +219,32 @@ fn render(
     }
     if term.at.row >= screen.rows || term.at.col > screen.cols {
         term.at = Cursor::default();
+        term.previous = 0;
     }
     for ch in text.chars() {
         match term.vt.step(ch) {
             Act::Print => {
+                if let Some(bits) = mark(ch) {
+                    if term.quiet && matches!(term.line, Line::Hidden | Line::Start | Line::Held(_))
+                    {
+                        continue;
+                    }
+                    accent(term, program, ch, bits, put);
+                    continue;
+                }
                 if program && ch == '@' && (term.at.col == 0 || term.at.col >= screen.cols) {
                     show(screen, term, '\\', put);
                 }
                 show(screen, term, ch, put);
+                term.previous = if !term.quiet || term.line == Line::Shown {
+                    source(program)
+                        | u16::try_from(ch as u32)
+                            .ok()
+                            .filter(|&v| v < SOURCE)
+                            .unwrap_or(OVERLAY)
+                } else {
+                    0
+                };
             }
             // Скрытая строка исчезает целиком — и её управляющие знаки, и перевод строки.
             Act::Exec if term.line == Line::Hidden => {
@@ -209,6 +253,7 @@ fn render(
                 }
             }
             Act::Exec => {
+                term.previous = 0;
                 if let Line::Held(k) = term.line {
                     unhold(screen, &mut term.at, usize::from(k), put);
                     term.line = Line::Shown;
@@ -226,6 +271,46 @@ fn render(
             }
             Act::Absorb => {}
         }
+    }
+}
+
+const SOURCE: u16 = 1 << 14;
+/// После наложения следующая отметка только добавляет пиксели.
+const OVERLAY: u16 = SOURCE - 1;
+
+const fn source(program: bool) -> u16 {
+    if program { SOURCE } else { 0 }
+}
+
+fn accent(
+    term: &mut Term,
+    program: bool,
+    ch: char,
+    bits: &[u8; 16],
+    put: &mut impl FnMut(u32, u32, bool),
+) {
+    if term.at.col == 0 || term.previous == 0 || term.previous & SOURCE != source(program) {
+        return;
+    }
+    let pos = Cursor {
+        col: term.at.col - 1,
+        row: term.at.row,
+    };
+    let base = term.previous & !SOURCE;
+    if base != OVERLAY
+        && let Some(c) = char::from_u32(u32::from(base)).and_then(|b| compose(b, ch))
+    {
+        draw(pos, glyph(c), put);
+        term.previous = source(program) | c as u16;
+    } else {
+        // Ранний вывод не читает видеопамять. Закрашиваем только
+        // точки самого акцента, сохраняя исходную букву и другие знаки.
+        draw(pos, bits, &mut |x, y, on| {
+            if on {
+                put(x, y, true)
+            }
+        });
+        term.previous = source(program) | OVERLAY;
     }
 }
 
@@ -348,6 +433,48 @@ mod tests {
         for (col, ch) in (0u32..).zip(expect.chars()) {
             assert_eq!(&fb.cell(Cursor { col, row }), glyph(ch), "строка {row}, столбец {col}");
         }
+    }
+
+    #[test]
+    fn combining_at_wrap_and_between_writes() {
+        let screen = Screen { cols: 4, rows: 3 };
+        let mut fb = Fb::new(screen);
+        let mut term = Term::default();
+        run(&mut fb, screen, &mut term, "и\u{306}е\u{308}e\u{301}a");
+        let mut term = Term::from_bits(term.to_bits());
+        run(&mut fb, screen, &mut term, "\u{302}\u{301}");
+        assert_eq!(term.at, Cursor { col: 4, row: 0 });
+        row_is(&fb, 0, "йёéấ");
+        run(&mut fb, screen, &mut term, "X");
+        assert_eq!(term.at, Cursor { col: 1, row: 1 });
+        let mut altered = false;
+        write_program(screen, &mut term, "\u{301}", &mut |_, _, _| altered = true);
+        assert!(!altered);
+        run(&mut fb, screen, &mut term, "\r\u{301}");
+        row_is(&fb, 1, "X");
+        run(&mut fb, screen, &mut term, "ж\u{301}\u{323}");
+        let mut composite = *glyph('ж');
+        for mark in ['\u{301}', '\u{323}'] {
+            for (dst, m) in composite.iter_mut().zip(glyph(mark)) {
+                *dst |= *m;
+            }
+        }
+        assert_eq!(fb.cell(Cursor { col: 0, row: 1 }), composite);
+    }
+
+    #[test]
+    fn composition_table_has_valid_distinct_ordered_keys() {
+        assert!(font::COMPOSE.windows(2).all(|p| p[0].0 < p[1].0));
+        assert!(font::GLYPHS.windows(2).all(|p| p[0].0 < p[1].0));
+        for &(key, out) in &font::COMPOSE {
+            let base = char::from_u32(key >> 16).unwrap();
+            let accent = char::from_u32(key & 0xffff).unwrap();
+            let want = char::from_u32(out.into()).unwrap();
+            assert!(out < OVERLAY && lookup(base).is_some() && lookup(want).is_some());
+            assert!(mark(accent).is_some());
+            assert_eq!(compose(base, accent), Some(want));
+        }
+        assert_eq!(compose('😀', '\u{301}'), None);
     }
 
     #[test]

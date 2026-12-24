@@ -343,8 +343,13 @@ fn terminal(mode: &[u8], flag: Option<&[u8]>, end: u64, log: u64) -> ! {
             }
             exit(1)
         }
-        (b"keys", None) => {
+        (b"keys", None | Some(b"marks")) => {
             sess.mode(term::MODE_KEYS, 0);
+            if flag.is_some() {
+                // Комбинирующий знак в начале второго сообщения.
+                sess.write("и".as_bytes());
+                sess.write("\u{306} е\u{308} e\u{301} a\u{302}\u{301}\n".as_bytes());
+            }
             sess.write("hog: клавиши, Ctrl+C — выход\n".as_bytes());
             loop {
                 match sess.wait(&mut msg, 0) {
@@ -416,7 +421,7 @@ fn terminal(mode: &[u8], flag: Option<&[u8]>, end: u64, log: u64) -> ! {
             exit(0)
         }
         _ => {
-            sess.write("hog: режимы — cpu [--deaf], keys, flood <КиБ>, emit <N> [текст], count, caps\n".as_bytes());
+            sess.write("hog: режимы — cpu [--deaf], keys [marks], flood <КиБ>, emit <N> [текст], count, caps\n".as_bytes());
             exit(95)
         }
     }

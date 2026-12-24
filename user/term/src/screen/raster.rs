@@ -58,14 +58,20 @@ impl Cell {
     }
 
     fn solid(&self) -> Option<u32> {
-        (matches!(self.ch, '\0' | ' ') && !self.style.underline).then(|| self.colors().1)
+        (matches!(self.ch, '\0' | ' ') && !self.style.underline && self.accents == [0; 16])
+            .then(|| self.colors().1)
     }
 
     fn paint(&self, cursor: bool, offset: usize, pitch: usize, pixels: &mut [u32]) {
         let (fg, bg) = self.colors();
-        let ch = if self.ch == '\0' { ' ' } else { self.ch };
+        let ch = if self.ch == '\0' {
+            ' '
+        } else {
+            self.displayed()
+        };
         for (dy, &bits) in aid_fbcon::glyph(ch).iter().enumerate() {
             let at = dy * pitch + offset;
+            let bits = bits | self.accents[dy];
             let bits = if self.style.bold {
                 bits | bits >> 1
             } else {

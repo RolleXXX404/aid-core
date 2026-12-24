@@ -41,13 +41,41 @@ impl Switch {
 pub struct Cell {
     ch: char,
     style: Sgr,
+    /// Предсоставленный глиф не меняет исходный знак в сетке.
+    /// Нулевое значение оставляет пустые страницы fbterm в .bss.
+    composed: char,
+    /// Общая маска наложений. Её размер не зависит от числа
+    /// присоединённых к одной клетке комбинирующих знаков.
+    accents: [u8; 16],
 }
 
 impl Cell {
     pub const EMPTY: Cell = Cell {
         ch: '\0',
         style: Sgr::NONE,
+        composed: '\0',
+        accents: [0; 16],
     };
+
+    fn displayed(&self) -> char {
+        if self.composed == '\0' {
+            self.ch
+        } else {
+            self.composed
+        }
+    }
+
+    fn accent(&mut self, c: char, mask: &[u8; 16]) {
+        if self.accents == [0; 16]
+            && let Some(ch) = aid_fbcon::compose(self.displayed(), c)
+        {
+            self.composed = ch;
+            return;
+        }
+        for (byte, &bits) in self.accents.iter_mut().zip(mask) {
+            *byte |= bits;
+        }
+    }
 }
 
 /// Полуоткрытый интервал изменённых клеток в видимой строке.
@@ -77,6 +105,8 @@ pub struct Grid<'a> {
     x: usize,
     y: usize,
     wrap: bool,
+    /// Начальная колонка последнего знака, включая широкий и правый край.
+    previous: Option<usize>,
     visible: bool,
     style: Sgr,
 }
@@ -101,6 +131,7 @@ impl<'a> Grid<'a> {
             x: 0,
             y: 0,
             wrap: false,
+            previous: None,
             visible: cursor,
             style: Sgr::NONE,
         };
@@ -149,11 +180,15 @@ impl<'a> Grid<'a> {
             bg: self.style.bg,
             ..Sgr::NONE
         };
-        self.cells[off + start..off + end].fill(Cell { ch: '\0', style });
+        self.cells[off + start..off + end].fill(Cell {
+            style,
+            ..Cell::EMPTY
+        });
         self.dirty[y].mark(start, end);
     }
 
     fn newline(&mut self) {
+        self.previous = None;
         self.x = 0;
         self.wrap = false;
         if self.y + 1 < self.rows {
@@ -171,17 +206,26 @@ impl<'a> Grid<'a> {
     fn put(&mut self, c: char) {
         let n = usize::from(width(c));
         if n == 0 {
+            if let Some(x) = self.previous
+                && let Some(mask) = aid_fbcon::mark(c)
+            {
+                let mut cell = self.cells[self.offset(self.y) + x];
+                cell.accent(c, mask);
+                self.set(x, self.y, cell);
+            }
             return;
         }
         if self.wrap || self.x + n > self.cols {
             self.newline();
         }
+        self.previous = Some(self.x);
         self.set(
             self.x,
             self.y,
             Cell {
                 ch: c,
                 style: self.style,
+                ..Cell::EMPTY
             },
         );
         if n == 2 {
@@ -189,8 +233,8 @@ impl<'a> Grid<'a> {
                 self.x + 1,
                 self.y,
                 Cell {
-                    ch: '\0',
                     style: self.style,
+                    ..Cell::EMPTY
                 },
             );
         }
@@ -225,6 +269,9 @@ impl<'a> Grid<'a> {
     }
 
     fn apply(&mut self, unit: Unit<'_>) -> bool {
+        if !matches!(unit, Unit::Text(_) | Unit::Sgr(_) | Unit::Show(_)) {
+            self.previous = None;
+        }
         match unit {
             Unit::Text(c) => self.put(c),
             Unit::CrLf => self.newline(),
@@ -281,6 +328,7 @@ impl<'a> Grid<'a> {
         while !bytes.is_empty() {
             let (n, unit) = ansi::decode(bytes, &mut params);
             if !unit.is_some_and(|u| self.apply(u)) {
+                self.previous = None;
                 bad += 1;
             }
             bytes = &bytes[n..];
@@ -358,7 +406,15 @@ impl<'a> Grid<'a> {
                 if x == end {
                     break;
                 }
-                self.set(x, self.rows, Cell { ch, style });
+                self.set(
+                    x,
+                    self.rows,
+                    Cell {
+                        ch,
+                        style,
+                        ..Cell::EMPTY
+                    },
+                );
                 x += 1;
             }
         }
@@ -369,6 +425,7 @@ impl<'a> Grid<'a> {
                 Cell {
                     ch: ' ',
                     style: idle,
+                    ..Cell::EMPTY
                 },
             );
         }
@@ -378,7 +435,15 @@ impl<'a> Grid<'a> {
             } else {
                 idle
             };
-            self.set(end + i, self.rows, Cell { ch, style });
+            self.set(
+                end + i,
+                self.rows,
+                Cell {
+                    ch,
+                    style,
+                    ..Cell::EMPTY
+                },
+            );
         }
     }
 }
