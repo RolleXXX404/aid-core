@@ -74,6 +74,8 @@ pub struct Machine {
     /// Явная разбивка ЦП-ядер и памяти на равные узлы NUMA (0 — по умолчанию QEMU).
     pub numa: u32,
     pub gic: u8,
+    /// Расширения безопасности GIC и наличие EL3 в модели virt.
+    pub secure: bool,
     /// `virtualization=on`: ядро стартует в EL2.
     pub el2: bool,
     pub mem_mib: u32,
@@ -375,6 +377,7 @@ impl Default for Machine {
             clusters: 0,
             numa: 0,
             gic: 3,
+            secure: false,
             el2: true,
             mem_mib: 512,
             append: String::new(),
@@ -418,6 +421,9 @@ impl Machine {
         let mut machine = format!("virt,gic-version={}", self.gic);
         if self.el2 {
             machine.push_str(",virtualization=on");
+        }
+        if self.secure {
+            machine.push_str(",secure=on");
         }
         if self.uefi.is_some() && !self.acpi {
             // Прошивка отдаёт DT (как плата в режиме Device Tree), а не таблицы ACPI.
@@ -1264,6 +1270,16 @@ mod tests {
         };
         let args = m.args(Path::new("/x/aid.img")).join(" ");
         assert!(args.contains("-machine virt,gic-version=3,virtualization=on"));
+        let secure = Machine {
+            secure: true,
+            ..Machine::default()
+        }
+        .args(Path::new("/x/aid.img"));
+        assert!(
+            secure
+                .iter()
+                .any(|a| a == "virt,gic-version=3,virtualization=on,secure=on")
+        );
         assert!(args.contains("-smp 8,sockets=1,clusters=2,cores=4,threads=1"));
         assert!(args.ends_with("-kernel /x/aid.img -append aid.selftest=brk"));
         let numa = Machine { numa: 2, smp: 4, mem_mib: 512, ..Machine::default() }

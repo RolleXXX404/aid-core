@@ -441,6 +441,13 @@ pub fn print_frames() {
 
 /// Контроллер прерываний и таймер ядра.
 pub fn print_irq() {
+    if let Some(ctrl) = crate::irq::distributor_control() {
+        kprintln!(
+            "@aid:gic-dist ctlr={ctrl:#x} ds={} bsp={}",
+            (ctrl >> 6) & 1,
+            smp::boot_index()
+        );
+    }
     kprintln!(
         "Прерывания: GICv{}, линий {}, таймер ядра — INTID {} ({})",
         crate::irq::version(),

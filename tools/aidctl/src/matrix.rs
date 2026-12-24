@@ -18,6 +18,7 @@ pub struct Case {
     pub gpu: bool,
     pub keyboard: Option<Keyboard>,
     pub gic: u8,
+    pub secure: bool,
     pub el2: bool,
     /// `None` — уровень по модели ЦП (run::auto_level).
     pub level: Option<IsaLevel>,
@@ -159,6 +160,7 @@ const BASE: Case = Case {
     gpu: false,
     keyboard: None,
     gic: 3,
+    secure: false,
     el2: true,
     level: None,
     selftest: "brk,frames,mem,irq,timers,smp,ports",
@@ -323,6 +325,32 @@ pub const CASES: &[Case] = &[
         expect: &[
             ("selftest", "name", "brk"), BRK_OK, INIT_OK, CAPS_CLEAN,
             THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, TIMERS_CLEAN, SLEEPS_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        // Два состояния безопасности GIC и BSP в конце списка CPU.
+        // Остальные ядра сохраняют собственную топологию и MPIDR.
+        name: "gicv3-ns-bsp",
+        secure: true,
+        smp: 4,
+        debug_only: true,
+        append: "aid.bsp_test=last",
+        expect: &[
+            ("gic-dist", "ds", "0"),
+            ("gic-dist", "bsp", "3"),
+            ("smp", "online", "4"),
+            ("lpi", "targets", "4"),
+            IRQ,
+            TIMER_EL1,
+            SMP_TEST,
+            INIT_OK,
+            CAPS_CLEAN,
+            THREADS_CLEAN,
+            PROCS_CLEAN,
+            PAGES_CLEAN,
+            DEVICES_CLEAN,
+            OK,
         ],
         ..BASE
     },

@@ -300,9 +300,9 @@ aid_probe_entry:
     cmp     x1, x4
     b.lo    11b
     dsb     sy
-    aid_mov32 x1, {PROBE_DONE}
-    str     x1, [x19, #{PS_STATUS}]
+    aid_mov32 x2, {PROBE_DONE}
     add     x1, x19, #{PS_STATUS}
+    stlr    x2, [x1]                    // пара к Acquire загрузочного ЦП-ядра
     dc      civac, x1
     dsb     sy
     // PSCI CPU_OFF через тот же канал, что у основного ЦП-ядра.

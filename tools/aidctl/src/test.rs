@@ -202,6 +202,7 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
             gpu: case.gpu,
             keyboard: case.keyboard,
             gic: case.gic,
+            secure: case.secure,
             el2: case.el2,
             append: if case.service.is_some() {
                 run::bootargs(Some(case.selftest), false, &format!("{} aid.init=service", case.append))

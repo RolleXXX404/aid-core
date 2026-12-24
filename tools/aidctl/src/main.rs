@@ -193,6 +193,7 @@ fn run_options(args: &mut Args, echo: bool) -> Result<RunOptions, String> {
         clusters: args.number("--clusters", 0)?,
         numa: args.number("--numa", 0)?,
         gic,
+        secure: false,
         el2,
         mem_mib: args.number("--mem", defaults.mem_mib)?,
         append: args.value("--append")?.unwrap_or_default(),

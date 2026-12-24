@@ -2,10 +2,10 @@
 //! ЦП-ядра: список из DT, топология из `cpu-map`, зондирование (этап S1).
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aid_fdt::{Fdt, Node};
-use aid_hwgraph::{IdRegs, Mpidr};
+use aid_hwgraph::{FeatureSet, IdRegs, Mpidr};
 
 use aid_hwgraph::BootMode;
 
@@ -14,7 +14,7 @@ use crate::arch::{self, aid_probe_entry, aid_secondary_entry};
 use crate::racy::RacyCell;
 use crate::{frames, kprintln, mm, percore};
 
-/// Предел ЦП-ядер в M0 (статические таблицы; динамические появятся в M1).
+/// Верхняя граница статических таблиц ядра.
 pub const MAX_CORES: usize = 128;
 /// Признак «слот заполнен», который пишет aid_probe_entry.
 pub const PROBE_DONE: u32 = 0xa1d0_0001;
@@ -25,15 +25,17 @@ pub struct ProbeSlot {
     pub regs: IdRegs,
     /// 1 — PSCI через SMC, 0 — через HVC.
     pub conduit: u64,
-    pub status: u64,
+    pub status: AtomicU64,
 }
 
 impl ProbeSlot {
-    const EMPTY: ProbeSlot = ProbeSlot {
-        regs: IdRegs::ZERO,
-        conduit: 0,
-        status: 0,
-    };
+    const fn new() -> Self {
+        Self {
+            regs: IdRegs::ZERO,
+            conduit: 0,
+            status: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Итог зондирования ЦП-ядра.
@@ -118,7 +120,9 @@ impl CpuTable {
     }
 }
 
-static SLOTS: RacyCell<[ProbeSlot; MAX_CORES]> = RacyCell::new([ProbeSlot::EMPTY; MAX_CORES]);
+static SLOTS: RacyCell<[ProbeSlot; MAX_CORES]> =
+    RacyCell::new([const { ProbeSlot::new() }; MAX_CORES]);
+static TABLE_READY: AtomicBool = AtomicBool::new(false);
 static TABLE: RacyCell<CpuTable> = RacyCell::new(CpuTable {
     count: 0,
     truncated: false,
@@ -129,19 +133,57 @@ static TABLE: RacyCell<CpuTable> = RacyCell::new(CpuTable {
 });
 
 pub fn table() -> &'static CpuTable {
-    // SAFETY: таблицу меняют только discover/probe/set_classes на загрузочном
-    // ЦП-ядре, до того как кто-либо её читает.
+    assert!(
+        TABLE_READY.load(Ordering::Acquire),
+        "таблица ЦП-ядер ещё строится"
+    );
+    // SAFETY: после Release таблица не изменяется. Ранний писатель
+    // завершил заимствование до публикации.
     unsafe { &*TABLE.get() }
 }
 
-fn table_mut() -> &'static mut CpuTable {
-    // SAFETY: см. table(); вызывается только на загрузочном ЦП-ядре.
-    unsafe { &mut *TABLE.get() }
+/// Собрать и классифицировать все ЦП-ядра до первой публикации.
+///
+/// # Safety
+/// Единственный вход с BSP до MMU. Вспомогательные ЦП-ядра в этой
+/// фазе пишут исключительно в собственные ProbeSlot.
+pub unsafe fn initialize(fdt: &Fdt<'static>, entry_el: u8) -> (FeatureSet, usize) {
+    assert!(
+        !TABLE_READY.load(Ordering::Relaxed),
+        "повторный опрос ЦП-ядер"
+    );
+    // SAFETY: контракт входа. Заимствование не покидает assemble.
+    let result = assemble(unsafe { &mut *TABLE.get() }, fdt, entry_el);
+    TABLE_READY.store(true, Ordering::Release);
+    result
+}
+
+fn assemble(t: &mut CpuTable, fdt: &Fdt<'static>, entry_el: u8) -> (FeatureSet, usize) {
+    discover(t, fdt);
+    if crate::bootargs::bsp_last() && t.count > 1 {
+        let me = Mpidr(arch::mpidr()).affinity();
+        if let Some(i) = t.cpus().iter().position(|c| c.mpidr.affinity() == me) {
+            t.cpus.swap(i, t.count - 1);
+        }
+    }
+    probe(t, entry_el);
+    crate::summary::stage("probe");
+
+    let mut regs = [IdRegs::ZERO; MAX_CORES];
+    let mut n = 0;
+    for cpu in t.cpus().iter().filter(|c| c.state.ok()) {
+        regs[n] = cpu.regs;
+        n += 1;
+    }
+    let system = aid_hwgraph::system_features(&regs[..n]);
+    let mut class_of = [0u8; MAX_CORES];
+    let classes = aid_hwgraph::classify(&regs[..n], &mut class_of);
+    set_classes(t, &class_of[..n]);
+    (system, classes)
 }
 
 /// Список ЦП-ядер из `/cpus` и их топология.
-pub fn discover(fdt: &Fdt<'static>) {
-    let t = table_mut();
+fn discover(t: &mut CpuTable, fdt: &Fdt<'static>) {
     let Some(cpus) = fdt.find_node("/cpus") else {
         return;
     };
@@ -289,8 +331,7 @@ fn assign(
 
 /// Снять ID-регистры всех ЦП-ядер: своё — на месте, остальные — через
 /// PSCI CPU_ON → aid_probe_entry → CPU_OFF, по одному.
-pub fn probe(entry_el: u8) {
-    let t = table_mut();
+fn probe(t: &mut CpuTable, entry_el: u8) {
     let slots = SLOTS.get().cast::<ProbeSlot>();
     let me = Mpidr(arch::mpidr());
     let conduit = psci::conduit();
@@ -316,11 +357,15 @@ pub fn probe(entry_el: u8) {
         }
         // SAFETY: i < MAX_CORES; вторичное ЦП-ядро ещё не запущено, слот наш.
         let slot = unsafe { slots.add(i) };
+        // SAFETY: общее заимствование только атомарного поля, без regs.
+        let status = unsafe { &(*slot).status };
+        status.store(0, Ordering::Relaxed);
         // SAFETY: slot указывает внутрь SLOTS; пишем volatile, пока ЦП-ядро выключено.
         unsafe {
             write_volatile(&raw mut (*slot).conduit, u64::from(conduit == Conduit::Smc));
-            write_volatile(&raw mut (*slot).status, 0);
         }
+        // Параметры должны дойти до точки когерентности до CPU_ON.
+        arch::dsb_sy();
         let ret = psci::cpu_on(
             cpu.mpidr,
             aid_probe_entry as *const () as usize,
@@ -333,8 +378,9 @@ pub fn probe(entry_el: u8) {
         cpu.state = ProbeState::Timeout;
         let deadline = arch::counter() + second;
         while arch::counter() < deadline {
-            // SAFETY: слот пишет только вторичное ЦП-ядро; читаем volatile.
-            if unsafe { read_volatile(&raw const (*slot).status) } == u64::from(PROBE_DONE) {
+            if status.load(Ordering::Acquire) == u64::from(PROBE_DONE) {
+                // SAFETY: STLR в aid_probe_entry завершил запись regs.
+                // Слот не переиспользуется даже при опоздании.
                 cpu.regs = unsafe { read_volatile(&raw const (*slot).regs) };
                 cpu.state = ProbeState::Probed;
                 break;
@@ -352,8 +398,7 @@ pub fn probe(entry_el: u8) {
 }
 
 /// Записать предварительные классы ЦП-ядер (по индексам успешно опрошенных).
-pub fn set_classes(class_of_probed: &[u8]) {
-    let t = table_mut();
+fn set_classes(t: &mut CpuTable, class_of_probed: &[u8]) {
     let count = t.count;
     for (cpu, class) in t.cpus[..count]
         .iter_mut()

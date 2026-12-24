@@ -96,6 +96,11 @@ fn wait_clear(m: Window, off: usize, bit: u32, what: &'static str) -> Result<(),
 }
 
 impl GicV3 {
+    /// Вид GICD_CTLR с текущего EL после настройки маршрутизации.
+    pub fn control(&self) -> u32 {
+        self.dist.read32(GICD_CTLR)
+    }
+
     pub fn new(
         dist: Window,
         redist: Window,

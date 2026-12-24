@@ -57,12 +57,11 @@ mod waitaddr;
 mod watchdog;
 
 use aid_fdt::Fdt;
-use aid_hwgraph::{BootMode, FeatureSet, IdRegs, IsaLevel};
+use aid_hwgraph::{BootMode, FeatureSet, IsaLevel};
 
 use crate::arch::psci;
 use crate::platform::Platform;
 use crate::racy::{InitCell, RacyCell};
-use crate::smp::MAX_CORES;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -188,20 +187,9 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
     psci::set_conduit(platform.psci);
 
     let entry_el = entry_el as u8;
-    smp::discover(&fdt);
-    smp::probe(entry_el);
-    summary::stage("probe");
-
-    let mut regs = [IdRegs::ZERO; MAX_CORES];
-    let mut n = 0;
-    for cpu in smp::table().cpus().iter().filter(|c| c.state.ok()) {
-        regs[n] = cpu.regs;
-        n += 1;
-    }
-    let system = aid_hwgraph::system_features(&regs[..n]);
-    let mut class_of = [0u8; MAX_CORES];
-    let classes = aid_hwgraph::classify(&regs[..n], &mut class_of);
-    smp::set_classes(&class_of[..n]);
+    // SAFETY: единственный вход BSP. Другие ЦП-ядра при опросе
+    // исполняют только aid_probe_entry и не обращаются к CpuTable.
+    let (system, classes) = unsafe { smp::initialize(&fdt, entry_el) };
 
     let Some(mode) = BootMode::choose(entry_el, system) else {
         panic!("неподдерживаемый уровень исключений при входе: EL{entry_el}");

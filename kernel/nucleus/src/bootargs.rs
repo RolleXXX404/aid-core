@@ -90,6 +90,7 @@ const SELFTEST_DEFAULT: u32 = SELFTEST_BRK
 /// `aid.cpumap=off` (отладочное ядро): `cpu-map` из DT не брать — кластеры по MPIDR
 /// (`aid_hwgraph::topology`): так QEMU, всегда дающий `cpu-map`, проверяет запасной путь.
 const CPUMAP_OFF: u32 = 1 << 23;
+const BSP_LAST: u32 = 1 << 21;
 /// `aid.pmu=off`: PMU не трогать, даже если прошивка его описала (калибровка — по цепочке
 /// сложений, ADR 052): так QEMU проверяет путь платы, где PMU не описан.
 const PMU_OFF: u32 = 1 << 22;
@@ -193,6 +194,7 @@ pub fn parse(args: &str) {
             }
             "aid.init" if value == "service" => flags |= SERVICE,
             "aid.cpumap" if value == "off" && cfg!(debug_assertions) => flags |= CPUMAP_OFF,
+            "aid.bsp_test" if value == "last" && cfg!(debug_assertions) => flags |= BSP_LAST,
             "aid.pmu" if value == "off" => flags |= PMU_OFF,
             "aid.halt" if value == "1" => flags |= HALT,
             "aid.halt" => flags &= !HALT,
@@ -371,6 +373,11 @@ pub fn user_watchdog_s() -> Option<u32> {
 /// `aid.qr=1`: показать журнал QR-кодами в конце работы.
 pub fn qr_log() -> bool {
     QR_LOG.load(Ordering::Relaxed) != 0
+}
+
+/// Только в отладочном ядре проверяем иную нумерацию из прошивки.
+pub fn bsp_last() -> bool {
+    cfg!(debug_assertions) && FLAGS.load(Ordering::Relaxed) & BSP_LAST != 0
 }
 
 /// `aid.cpumap=off`: топология — по MPIDR, без `cpu-map`.

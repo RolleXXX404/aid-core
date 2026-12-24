@@ -627,6 +627,13 @@ pub fn version() -> u8 {
     irq().map_or(0, |i| i.version)
 }
 
+pub fn distributor_control() -> Option<u32> {
+    match &irq()?.driver {
+        Driver::V3(g) => Some(g.control()),
+        Driver::V2(_) => None,
+    }
+}
+
 /// Число линий SPI+PPI+SGI, которые поддерживает дистрибьютор.
 pub fn lines() -> u32 {
     match irq().map(|i| &i.driver) {

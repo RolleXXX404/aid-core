@@ -881,20 +881,21 @@ fn periodic(id: TimerId, _: u64) {
 
 fn wake(_: TimerId, _: u64) {}
 
-/// Ждать в WFI (IRQ разрешены), пока `done()` не станет истиной, но не дольше `ms`.
-/// Таймер на дедлайн гарантирует пробуждение, даже если ожидаемые прерывания не придут.
+/// Как в простое планировщика, проверка и WFI выполняются с маской IRQ.
+/// Иначе ответ мог быть обработан между проверкой и засыпанием.
 fn wait_irq(ms: u64, done: impl Fn() -> bool) -> bool {
     let freq = arch::counter_freq().max(1);
     let limit = arch::counter() + freq * ms / 1000;
-    let guard = timer::add(ms * 1_000_000, 0, 0, wake);
-    arch::irq_enable();
+    arch::irq_disable();
+    let Some(guard) = timer::add(ms * 1_000_000, 0, 0, wake) else {
+        return false;
+    };
     while !done() && arch::counter() < limit {
         arch::wfi();
+        arch::irq_enable();
+        arch::irq_disable();
     }
-    arch::irq_disable();
-    if let Some(id) = guard {
-        timer::cancel(id);
-    }
+    timer::cancel(guard);
     done()
 }
 
