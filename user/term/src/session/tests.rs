@@ -1180,6 +1180,55 @@ fn utf8_survives_slow_packets_in_names_and_keys() {
 }
 
 #[test]
+fn keys_after_redraw_in_one_batch() {
+    // Один BATCH обвязки: KLINES или чужой вывод, затем INPUT до settle.
+    // Очередь свободна. Управление должно уйти перед клавишей даже при
+    // доставке ESC [ A и Ctrl+C одним пакетом.
+    for kernel in [true, false] {
+        for split in 0..=4 {
+            let mut r = Rig::booted(ANSI, 80);
+            let child = r.push(ROOT, 2);
+            r.cli(child, FromClient::Mode { mode: session::MODE_KEYS, flags: 0 });
+            if kernel {
+                r.dev(0, FromDriver::Klines(1));
+                r.dev(0, FromDriver::Klines(2));
+            } else {
+                r.write(ROOT, "сообщение\n");
+            }
+            let bytes = b"\x1b[A\x03";
+            for part in [&bytes[..split], &bytes[split..]] {
+                if !part.is_empty() {
+                    r.input(part);
+                }
+            }
+            r.settle();
+            assert_eq!(r.s.dropped(0), 0, "kernel={kernel}, split={split}");
+            let up = Key { code: key::UP, mods: 0, ch: 0 };
+            assert_eq!(r.client(child), [
+                msg(FromServer::Redraw), msg(FromServer::Key(up)), msg(FromServer::Intr),
+            ]);
+            assert_eq!(r.client(ROOT), [msg(FromServer::ChildIntr(2))]);
+            assert!(r.io.notes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn full_queue_keeps_redraw_and_interrupt_but_counts_lost_key() {
+    let mut r = Rig::booted(ANSI, 80);
+    r.cli(ROOT, FromClient::Mode { mode: session::MODE_KEYS, flags: 0 });
+    r.io.cap = 1;
+    r.dev(0, FromDriver::Klines(1));
+    r.input(b"\x1b[A\x03");
+    assert_eq!(r.client(ROOT), [msg(FromServer::Redraw)]);
+    assert_eq!(r.io.notes, [Note::Dropped(0)]);
+    r.s.writable(&mut r.io, ROOT);
+    assert_eq!(r.client(ROOT), [msg(FromServer::Intr)]);
+    r.settle();
+    assert!(r.client(ROOT).is_empty());
+}
+
+#[test]
 fn keys_mode_decodes_keys_and_times_out_lone_escape() {
     let mut r = Rig::booted(ANSI, 80);
     r.cli(ROOT, FromClient::Mode { mode: session::MODE_KEYS, flags: 0 });

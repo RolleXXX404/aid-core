@@ -141,7 +141,7 @@ pub const SERVICE_INTR: Service = Service {
         Step { after: qemu::Trigger::Line("hog: код 130"), send: qemu::Send::Text("poweroff\n") },
     ],
     markers: &[KILLED_LATE, KILLED_NOW, "KEY UP mods=0", "система: poweroff"],
-    absent: &[LOST_OUTPUT],
+    absent: &[LOST_OUTPUT, "tty: ввод отброшен", "uart: ввод отброшен"],
     power: &["off"],
     power_by: "shell",
     children: &[("tty", "—"), ("hog", "137 by shell"), ("hog", "137 by shell"), ("mon", "130"), ("hog", "130")],

@@ -719,13 +719,27 @@ impl Terminal {
         io.note(Note::Dropped(t));
     }
 
+    /// В одном проходе `tty` после KLINES или чужого вывода может прийти
+    /// INPUT до `settle`. Тогда REDRAW ещё даже не пытались отправить.
+    /// Сначала выдать управление, затем ввод, сохраняя порядок в канале.
+    fn send_input(&mut self, io: &mut impl Io, t: u8, slot: usize, msg: &FromServer<'_>) -> Sent {
+        if self.sess[slot].wait.any() {
+            self.drain(io, t, slot);
+            if self.sess[slot].dead {
+                return Sent::Gone;
+            }
+            if self.sess[slot].wait.any() {
+                return Sent::Full;
+            }
+        }
+        self.tell(io, t, slot, msg)
+    }
+
     /// Клавиша верхнему читателю клавиш: очередь полна — отбросить со счётом; читатель умер —
     /// следующему (если и он читает клавиши).
     fn deliver_key(&mut self, io: &mut impl Io, t: u8, k: session::Key) {
         while let Some(top) = self.top().filter(|&s| self.sess[s].keys && self.sess[s].reads) {
-            // За ждущими управляющими сообщениями ввод не обгоняет: очередь и так полна.
-            let sent = if self.sess[top].wait.any() { Sent::Full } else { self.tell(io, t, top, &FromServer::Key(k)) };
-            match sent {
+            match self.send_input(io, t, top, &FromServer::Key(k)) {
                 Sent::Ok => return,
                 Sent::Full => return self.drop_input(io, t),
                 Sent::Gone => self.reap(io, t),
@@ -1156,15 +1170,11 @@ impl Terminal {
         }
     }
 
-    /// Tab: строка, курсор и номер её состояния — верхнему (`TAB`); его очередь полна или в ней
-    /// ждут управляющие — отброшено со счётом.
+    /// Tab: строка, курсор и номер её состояния — верхнему (`TAB`), после управления.
     fn complete(&mut self, io: &mut impl Io, t: u8) {
         let Some(top) = self.top().filter(|&s| !self.sess[s].keys && self.sess[s].flags & session::COMPLETE != 0) else {
             return;
         };
-        if self.sess[top].wait.any() {
-            return self.drop_input(io, t);
-        }
         let mut text = [0u8; LINE_MAX];
         let len = self.line.text().len();
         text[..len].copy_from_slice(self.line.text().as_bytes());
@@ -1173,7 +1183,7 @@ impl Terminal {
             cursor: self.line.cursor() as u16,
             text: core::str::from_utf8(&text[..len]).unwrap_or(""),
         };
-        match self.tell(io, t, top, &msg) {
+        match self.send_input(io, t, top, &msg) {
             Sent::Ok => {}
             Sent::Full => self.drop_input(io, t),
             Sent::Gone => self.reap(io, t),
