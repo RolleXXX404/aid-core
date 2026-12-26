@@ -311,14 +311,16 @@ impl Direct {
     /// так нельзя (текущий не в очереди), передача места идёт обычным порядком, и
     /// следующего выбирает планировщик — с теми же итогами.
     #[inline(always)]
-    pub fn switch(mut self, to: u32, donor: Option<wait::Link>) -> Selected {
+    pub fn switch(mut self, to: u32, donor: Option<wait::Link>, at: u64, ipc: crate::trace::Point) -> Selected {
         let from = self.me;
         if let Some(frame) = direct(&mut self.cs, from, to, donor) {
-            crate::trace::trace!(self.here => sched::switch {
+            let next = crate::trace::trace!(@point sched::switch {
                 prev: from, next: to, reason: if donor.is_some() { 2u8 } else { 3u8 }
             });
+            crate::trace::transfer(self.here, at, ipc, Some(next));
             return frame;
         }
+        crate::trace::transfer(self.here, at, ipc, None);
         // Заём отпускается до `handoff`: тот берёт планировщик снова.
         let here = self.here;
         drop(self);

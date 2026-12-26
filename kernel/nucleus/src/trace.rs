@@ -91,36 +91,33 @@ static RINGS: [Ring; MAX_CORES] = [const { Ring::new() }; MAX_CORES];
 /// событие из `aid_trace::events`, поля — по схеме и в её порядке (иначе ошибка сборки).
 /// В обработчике исключения из EL0, где IRQ замаскированы входом, а ЦП-ядро уже известно, —
 /// `trace!(here => группа::событие { … })`: запись без повторного чтения TPIDR и без маски IRQ.
-/// Если граница уже измерена `arch::counter()`, `trace!(here, at => …)` использует эту
-/// отметку. Между чтением и записью нельзя открывать IRQ или писать другие события.
+/// `trace!(@point …)` проверяет и собирает поля для совместной записи с переключением.
 macro_rules! trace {
-    ($here:expr => $group:ident :: $event:ident { $($field:ident $(: $value:expr)?),* $(,)? }) => {{
-        $crate::trace::trace!($here, $crate::arch::counter() => $group::$event {
-            $($field $(: $value)?),*
-        });
-    }};
-    ($here:expr, $at:expr => $group:ident :: $event:ident { $($field:ident $(: $value:expr)?),* $(,)? }) => {{
+    (@schema $group:ident :: $event:ident { $($field:ident),* }) => {{
         const EV: &aid_trace::Event = &aid_trace::events::$group::$event;
         const _: () = assert!(
             aid_trace::fields_match(EV, &[$(stringify!($field)),*]),
             "поля trace! не совпадают со схемой события"
         );
+        EV
+    }};
+    (@point $group:ident :: $event:ident { $($field:ident $(: $value:expr)?),* $(,)? }) => {{
+        const EV: &aid_trace::Event = $crate::trace::trace!(@schema $group::$event { $($field),* });
+        $crate::trace::Point(EV, [$($crate::trace::trace!(@value $field $(: $value)?) as u64),*])
+    }};
+    ($here:expr => $group:ident :: $event:ident { $($field:ident $(: $value:expr)?),* $(,)? }) => {{
+        const EV: &aid_trace::Event = $crate::trace::trace!(@schema $group::$event { $($field),* });
         let here: $crate::percore::Here = $here;
         if $crate::trace::enabled_at(here.index(), EV.cat) {
             $crate::trace::emit_masked(
                 here,
                 EV,
                 [$($crate::trace::trace!(@value $field $(: $value)?) as u64),*],
-                || $at,
             );
         }
     }};
     ($group:ident :: $event:ident { $($field:ident $(: $value:expr)?),* $(,)? }) => {{
-        const EV: &aid_trace::Event = &aid_trace::events::$group::$event;
-        const _: () = assert!(
-            aid_trace::fields_match(EV, &[$(stringify!($field)),*]),
-            "поля trace! не совпадают со схемой события"
-        );
+        const EV: &aid_trace::Event = $crate::trace::trace!(@schema $group::$event { $($field),* });
         if let Some(core) = $crate::trace::enabled(EV.cat) {
             $crate::trace::emit(core, EV, [$($crate::trace::trace!(@value $field $(: $value)?) as u64),*]);
         }
@@ -156,9 +153,57 @@ pub fn emit<const N: usize>(core: usize, ev: &Event, values: [u64; N]) {
 /// Записать событие в кольцо текущего ЦП-ядра из обработчика исключения из EL0 (после
 /// `enabled_at`): IRQ замаскированы входом — запись сразу (быстрый путь IPC).
 #[inline(always)]
-pub fn emit_masked<const N: usize>(here: Here, ev: &Event, values: [u64; N], at: impl FnOnce() -> u64) {
+pub fn emit_masked<const N: usize>(here: Here, ev: &Event, values: [u64; N]) {
     debug_assert!(arch::irqs_masked(), "emit_masked при разрешённых IRQ");
-    write(here.index(), ev, &values, at);
+    write(here.index(), ev, &values, arch::counter);
+}
+
+/// Поля уже проверены `trace!`. Оба события имеют по три поля.
+pub struct Point(pub &'static Event, pub [u64; 3]);
+
+/// Готовое сообщение и прямое переключение. Между снятием `at` и
+/// этой точкой нет открытия IRQ и записей в самописец. Режим и маску
+/// пары смотрим один раз. В STREAM на две записи может остаться одно
+/// место, поэтому там резерв и отказ для каждого события свои.
+#[inline(always)]
+pub fn transfer(here: Here, at: u64, ipc: Point, switched: Option<Point>) {
+    debug_assert!(arch::irqs_masked());
+    let core = here.index();
+    let ring = &RINGS[core];
+    let mask = ring.mask.load(Ordering::Relaxed);
+    let record_ipc = mask & ipc.0.cat != 0;
+    let selected = switched.filter(|s| mask & s.0.cat != 0);
+    if record_ipc && let Some(s) = &selected
+        && ring.mode.load(Ordering::Relaxed) == abi::MODE_RECORDER
+    {
+        let Some(writer) = WRITERS[core].get() else { return };
+        const _: () = assert!(aid_trace::MIN_RECORDS >= 2);
+        let first = ring.head.load(Ordering::Relaxed);
+        let next = first.wrapping_add(1);
+        let end = next.wrapping_add(1);
+        let a = writer.records.line(first);
+        let b = writer.records.line(next);
+        let switched_at = arch::counter();
+        ring.head.store(end, Ordering::Relaxed);
+        a[1].store(0, Ordering::Relaxed);
+        b[1].store(0, Ordering::Relaxed);
+        fence(Ordering::Release);
+        fill(a, core, first, ipc.0, &ipc.1, at);
+        fill(b, core, next, s.0, &s.1, switched_at);
+        writer.head.store(end, Ordering::Release);
+        return;
+    }
+    separate(core, record_ipc.then_some(ipc), at, selected);
+}
+
+#[inline(never)]
+fn separate(core: usize, ipc: Option<Point>, at: u64, switched: Option<Point>) {
+    if let Some(Point(ev, words)) = ipc {
+        write(core, ev, &words, || at);
+    }
+    if let Some(Point(ev, words)) = switched {
+        write(core, ev, &words, arch::counter);
+    }
 }
 
 /// Запись в кольцо своего ЦП-ядра при замаскированных IRQ: пишет его только это ЦП-ядро, а
@@ -183,12 +228,20 @@ fn write<const N: usize>(core: usize, ev: &Event, values: &[u64; N], at: impl Fn
     let line = writer.records.line(index);
     line[1].store(0, Ordering::Relaxed);
     fence(Ordering::Release);
-    line[0].store(at(), Ordering::Relaxed);
+    fill(line, core, index, ev, values, at());
+    writer.head.store(index.wrapping_add(1), Ordering::Release);
+}
+
+/// Строка уже помечена как занятая, барьер поставлен. Метаданные последними.
+#[inline(always)]
+fn fill<const N: usize>(
+    line: &[AtomicU64; 8], core: usize, index: u64, ev: &Event, values: &[u64; N], at: u64,
+) {
+    line[0].store(at, Ordering::Relaxed);
     for (k, w) in line[2..].iter().enumerate() {
         w.store(if k < N { values[k] } else { 0 }, Ordering::Relaxed);
     }
     line[1].store(aid_trace::meta(ev.id, core as u8, N as u8, index), Ordering::Release);
-    writer.head.store(index.wrapping_add(1), Ordering::Release);
 }
 
 /// Поток: место — только если потребитель не отстал на целое кольцо; иначе запись теряется

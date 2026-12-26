@@ -281,7 +281,8 @@ pub const KVM_CASES: &[Case] = &[
         append: "aid.ipc_trace=1",
         selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
         expect: &[
-            ("@ipc-trace", "masks", "4"), ("@ipc-trace", "last_slot", "1"), ("@ipc-trace", "resumed", "1"),
+            ("@ipc-trace", "masks", "4"), ("@ipc-trace", "wrap", "1"),
+            ("@ipc-trace", "last_slot", "1"), ("@ipc-trace", "resumed", "1"),
             ("boot", "el", "1"), MMU_ON, SMMU_TEST, DMA_TESTED, INIT_OK,
             DMA_CLEAN, DEVICES_CLEAN, PAGES_CLEAN, OK,
         ],
@@ -455,7 +456,8 @@ pub const CASES: &[Case] = &[
         name: "a53-el2-classic",
         append: "aid.ipc_trace=1",
         expect: &[
-            ("@ipc-trace", "masks", "4"), ("@ipc-trace", "last_slot", "1"), ("@ipc-trace", "resumed", "1"),
+            ("@ipc-trace", "masks", "4"), ("@ipc-trace", "wrap", "1"),
+            ("@ipc-trace", "last_slot", "1"), ("@ipc-trace", "resumed", "1"),
             ("@cq-reserve", "cases", "15"),
             ("@cq-reserve", "overflow", "0"),
             ("@cq-reserve", "rollback", "1"),

@@ -65,8 +65,8 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<sched::Select
     let link = Link::new(me, wait::prepare_at(me, wait::REPLY, obj.id, at));
     rt.reply_to.store(link.0, Ordering::Release);
     let next = wait::ready_local(rc, at);
-    crate::trace::trace!(here, at => ipc::call { client: me, endpoint: obj.id, fast: 1u8 });
-    Some(sw.switch(next, Some(link)))
+    let event = crate::trace::trace!(@point ipc::call { client: me, endpoint: obj.id, fast: 1u8 });
+    Some(sw.switch(next, Some(link), at, event))
 }
 
 /// Быстрый путь `IPC_REPLY_RECV` — общий случай: клиент ждёт ответа на этом ЦП-ядре и
@@ -122,6 +122,6 @@ pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<sched::
     q.receivers.push_front(me);
     drop(q);
     let next = wait::ready_local(cc, at);
-    crate::trace::trace!(here, at => ipc::reply { server: me, client, fast: 1u8 });
-    Some(sw.switch(next, None))
+    let event = crate::trace::trace!(@point ipc::reply { server: me, client, fast: 1u8 });
+    Some(sw.switch(next, None, at, event))
 }
