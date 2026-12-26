@@ -123,6 +123,7 @@ pub(super) fn sent(o: Origin, call: bool) {
 }
 
 /// Метка, число слов и capabilities сообщения — как старшие биты x8.
+#[inline(always)]
 pub(super) fn info_word(msg: &Msg) -> u64 {
     if msg.extra == 0 {
         msg.info.encode()

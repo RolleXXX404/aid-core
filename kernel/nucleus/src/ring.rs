@@ -567,7 +567,11 @@ impl Inner {
     /// исполняемой операции. Сигнал из самой операции тоже доставляет
     /// завершения: её собственное место нельзя отдать MULTISHOT.
     fn cq_room(&self) -> bool {
-        self.cq_used() + self.npending + self.nheld + u32::from(self.exec_reserved) < self.cq_cap()
+        self.can_reserve(self.cq_cap() - self.cq_used())
+    }
+
+    fn can_reserve(&self, free: u32) -> bool {
+        free > self.npending + self.nheld + u32::from(self.exec_reserved)
     }
 
     /// Копия следующей заявки; голова SQ не сдвигается (`advance`). `Ok(None)` — заявок
@@ -656,15 +660,18 @@ impl Inner {
     }
 
     /// Положить завершение; CQ полна — завершение теряется и учитывается в `OVERFLOW`.
-    fn post(&mut self, cqe: &Cqe) {
+    /// Ответ — сколько мест заведомо осталось до отпускания блокировки
+    /// или новой публикации. Потребитель может только освободить места.
+    fn post(&mut self, cqe: &Cqe) -> u32 {
         if self.entries == 0 {
-            return;
+            return 0;
         }
-        if self.cq_used() >= self.cq_cap() {
+        let free = self.cq_cap() - self.cq_used();
+        if free == 0 {
             self.overflow = self.overflow.saturating_add(1);
             self.word(abi::OVERFLOW)
                 .store(self.overflow, Ordering::Release);
-            return;
+            return 0;
         }
         let at = abi::cq_offset(self.entries, self.cq_tail & (self.cq_cap() - 1));
         let p = self.ptr(at).cast::<u64>();
@@ -677,6 +684,7 @@ impl Inner {
         self.cq_tail = self.cq_tail.wrapping_add(1);
         self.word(abi::CQ_TAIL)
             .store(self.cq_tail, Ordering::Release);
+        free - 1
     }
 
     /// Итог исполненной заявки. Ждущая (`outcome: None`) с `DRAIN` становится барьером, с
@@ -686,7 +694,7 @@ impl Inner {
     /// Завершённая — в CQ, в придержанной цепочке — в `held`. `Some` — исход придержанной
     /// цепочки известен: действия откатить или зафиксировать (без блокировки кольца), затем
     /// выложить завершения (`flush`).
-    fn finish(&mut self, d: Done) -> Option<Resolve> {
+    fn finish(&mut self, d: Done, spare: &mut u32) -> Option<Resolve> {
         let Some((status, values)) = d.outcome else {
             debug_assert!(!self.exec_reserved, "ожидание без передачи резерва");
             let waiting = (d.drain || d.link) && self.find(self.next_req).is_some();
@@ -722,7 +730,7 @@ impl Inner {
         self.holding |= undo.is_some();
         if !self.holding {
             self.cancel_next = d.link && failed;
-            self.post(&cqe);
+            *spare = self.post(&cqe);
             return None;
         }
         // Место под звено проверила подача (`take`): в придержанной их не больше CHAIN и

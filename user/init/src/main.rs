@@ -800,7 +800,7 @@ extern "C" fn echo_server(ep: u64) -> ! {
         }
         match r.label() {
             LABEL_STOP => {
-                ipc(sys::IPC_REPLY, 0, LABEL_STOP, 0, [0; 7]);
+                ipc(sys::IPC_REPLY, 0, LABEL_STOP, 0, [u64::MAX; 7]);
                 exit(0)
             }
             LABEL_DIE => exit(7),
@@ -854,12 +854,23 @@ fn ipc_test(
         r.status == 0 && r.label() == 42 && r.w[..6] == [2, 3, 4, 5, 6, 7],
     );
     t.check("сервер видит бэдж клиента", r.w[6] == 0xc11e47);
+    let mut clean = true;
+    for words in 0..=7 {
+        // Сервер прибавляет единицу к каждому из первых шести слов.
+        // За объявленной длиной он должен увидеть нули.
+        let reply = ipc(sys::IPC_CALL, client, 41, words, [0x55; 7]);
+        clean &= reply.status == 0 && reply.label() == 42 && reply.words() == 7
+            && reply.w[6] == 0xc11e47
+            && reply.w[..6].iter().enumerate()
+                .all(|(i, &v)| v == if i < usize::from(words) { 0x56 } else { 1 });
+    }
+    t.check("IPC: нули за последним переданным словом при всех длинах", clean);
     let (fast_ns, fast_ok) = pingpong(clock, client, 2000);
     t.check("ping-pong на одном ЦП-ядре", fast_ok);
     let stop = ipc(sys::IPC_CALL, ep, LABEL_STOP, 0, [0; 7]);
     t.check(
         "сервер остановлен",
-        stop.status == 0 && wait_dead(clock, &[srv]),
+        stop.status == 0 && stop.words() == 0 && stop.w == [0; 7] && wait_dead(clock, &[srv]),
     );
     close(srv);
     close(sc);
@@ -2059,7 +2070,7 @@ fn ipc_caps_test(
     let (i1, i2) = (inspect(sig2), inspect(clk2));
     t.check(
         "IPC: ответ вернул capabilities на новых номерах с прежними правами",
-        r.is_some_and(|r| r.caps() == 2)
+        r.is_some_and(|r| r.caps() == 2 && r.w[4..] == [0; 3])
             && ok(i1)
             && i1[1] == u64::from(obj::NOTIFICATION)
             && i1[2] == u64::from(sig_rights)
@@ -8074,6 +8085,22 @@ fn ring_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64) {
             && submitted == 1
             && next_is(&mut r, 999, 0)
             && r.overflow() == 0,
+    );
+
+    // Устаревший остаток свободных мест между входами использовать
+    // нельзя. Для головы впереди хвоста CQ считается полной.
+    let head_at = (base as usize + ring::CQ_HEAD) as *mut u32;
+    // SAFETY: выровненное слово отображённого заголовка кольца.
+    let head = unsafe { AtomicU32::from_ptr(head_at) };
+    let saved = head.load(Ordering::Acquire);
+    let queued = r.push(&clock_sqe(clock, 0, 1000));
+    head.store(saved.wrapping_add(1), Ordering::Release);
+    let stopped = r.enter(1, 0, 0);
+    head.store(saved, Ordering::Release);
+    t.check(
+        "испорченная голова CQ: заявка сохранена до исправления",
+        queued && stopped[0..3] == [0, 0, u64::from(cap)] && r.enter(1, 0, 0)[1] == 1
+            && next_is(&mut r, 1000, 0) && r.overflow() == 0,
     );
 
     // Испорченный хвост SQ — отказ входа, а не чтение чужих заявок.

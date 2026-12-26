@@ -122,12 +122,18 @@ pub(super) fn submit(
     loop {
         let (next, resolve) = {
             let mut g = r.inner.lock();
-            let mut resolve = done.take().and_then(|d| g.finish(d));
+            let mut spare = 0;
+            let mut resolve = done.take().and_then(|d| g.finish(d, &mut spare));
             wake = !g.waiters.is_empty();
             let mut next = None;
             if resolve.is_none() {
                 let detached = poll.is_some_and(|c| g.poll.map(|p| usize::from(p.core)) != Some(c));
-                if room(submitted, to_submit, g.entries, g.holding) && g.cq_room() && !detached {
+                // Оценка от post годится только здесь, под тем же
+                // заёмом. При нехватке учтём новый сдвиг головы CQ.
+                if room(submitted, to_submit, g.entries, g.holding)
+                    && !detached
+                    && (g.can_reserve(spare) || g.cq_room())
+                {
                     match g.peek() {
                         // Барьер или ждущее звено: заявка остаётся в SQ, подача кончается.
                         Ok(Some(words)) if !g.may_take((words[0] >> 16) as u16) => {}

@@ -375,18 +375,11 @@ fn thread_ident(tid: u32) -> Ident {
 #[inline(always)]
 fn deliver(f: &mut TrapFrame, msg: &Msg, badge: u64) {
     f.x[0] = 0;
-    // Все семь слов, затем нули сверх данных и номеров capabilities — прямыми записями
-    // (переход по таблице): memset/memcpy на таких малых копиях дороже самих копий.
-    [f.x[1], f.x[2], f.x[3], f.x[4], f.x[5], f.x[6], f.x[7]] = msg.words;
-    match msg.info.words + msg.info.caps {
-        0 => [f.x[1], f.x[2], f.x[3], f.x[4], f.x[5], f.x[6], f.x[7]] = [0; 7],
-        1 => [f.x[2], f.x[3], f.x[4], f.x[5], f.x[6], f.x[7]] = [0; 6],
-        2 => [f.x[3], f.x[4], f.x[5], f.x[6], f.x[7]] = [0; 5],
-        3 => [f.x[4], f.x[5], f.x[6], f.x[7]] = [0; 4],
-        4 => [f.x[5], f.x[6], f.x[7]] = [0; 3],
-        5 => [f.x[6], f.x[7]] = [0; 2],
-        6 => f.x[7] = 0,
-        _ => {}
+    // Учитываем и номера передаваемых capabilities. Не записываем
+    // за концом сообщения даже временно значения регистров отправителя.
+    let used = usize::from(msg.info.words + msg.info.caps);
+    for (i, &word) in msg.words.iter().enumerate() {
+        f.x[1 + i] = if i < used { word } else { 0 };
     }
     f.x[8] = info_word(msg);
     f.x[9] = badge;

@@ -73,6 +73,7 @@ pub struct IpcRet {
 }
 
 impl IpcRet {
+    #[inline(always)]
     pub fn label(&self) -> u32 {
         MsgInfo::decode_extended(self.x8)
             .unwrap_or_default()
@@ -81,6 +82,7 @@ impl IpcRet {
     }
 
     /// Слов данных в сообщении.
+    #[inline(always)]
     pub fn words(&self) -> u8 {
         MsgInfo::decode_extended(self.x8)
             .unwrap_or_default()
@@ -89,11 +91,13 @@ impl IpcRet {
     }
 
     /// Capabilities в сообщении: их номера — в словах сразу за данными.
+    #[inline(always)]
     pub fn caps(&self) -> u8 {
         MsgInfo::decode_extended(self.x8).unwrap_or_default().0.caps
     }
 
     /// Число дополнительных слов в UCB получателя.
+    #[inline(always)]
     pub fn extra_words(&self) -> usize {
         if self.status != 0 {
             return 0;
