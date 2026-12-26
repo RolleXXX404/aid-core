@@ -282,17 +282,20 @@ impl Mapper {
         attrs: Attrs,
         mut each: impl FnMut(u64),
     ) -> usize {
-        self.change_pages(store, va, from, end, |d| {
+        let (changed, _) = self.change_pages(store, va, from, end, |d| {
             let pa = pte::output_address(d, self.granule);
             each(pa);
             pte::leaf(pa, attrs, true)
-        })
+        });
+        changed
     }
 
     /// `check_pages` уже проверил всю часть, а `prune` начнётся
     /// только после последней записи. Таблица не меняет владельца.
     /// У границы таблицы повторяем обход; внутри читаем каждый PTE,
     /// пропускаем дыры и вызываем `change` строго перед записью.
+    /// Вместе с числом изменений возвращаем позицию следующего слота,
+    /// только если он и вся пройденная часть лежат в одной L3.
     fn change_pages<S: TableStore>(
         &self,
         store: &mut S,
@@ -300,7 +303,7 @@ impl Mapper {
         from: u64,
         end: u64,
         mut change: impl FnMut(u64) -> u64,
-    ) -> usize {
+    ) -> (usize, Option<(u64, usize)>) {
         let (mut off, mut changed) = (from, 0);
         while off < end {
             let st = self.step(store, va, end, off);
@@ -322,9 +325,12 @@ impl Mapper {
                     changed += 1;
                 }
             }
+            if off == from && n as u64 == pages && idx + n < self.entries_at(3) {
+                return (changed, Some((table, idx + n)));
+            }
             off += (n as u64) << self.granule.shift();
         }
-        changed
+        (changed, None)
     }
 }
 
@@ -438,8 +444,11 @@ impl Mapper {
         end: u64,
         retired: &mut Retired,
     ) -> usize {
-        let cleared = self.change_pages(store, va, from, end, |_| 0);
-        if end > from {
+        let (cleared, after) = self.change_pages(store, va, from, end, |_| 0);
+        // Если единственная затронутая L3 непуста, все её родители
+        // остаются связанными. При переходе между таблицами проверяем
+        // их все: последняя непустая таблица ничего не говорит о первой.
+        if end > from && after.is_none_or(|(table, slot)| store.read(table, slot) == 0) {
             self.prune(store, va.wrapping_add(from), end - from, retired);
         }
         cleared
@@ -479,11 +488,10 @@ impl Mapper {
             let mut stop = (start + depth as u32 - 1).min(2);
             let mut k = depth - 1;
             while k > 0 && path[k].0 != known_full {
-                // Снятие длинного региона продолжается со следующей
-                // страницы. Если она тут же в L3, сначала проверяем
-                // её, чтобы не перечитывать с начала обнулённый префикс.
+                // При нескольких таблицах проба H31 относится только
+                // к последней. Для единственной её сделал unmap_checked.
                 let after = va.wrapping_add(size);
-                if start + k as u32 == 3 && (after ^ v) < g.level_size(2)
+                if pos != 0 && start + k as u32 == 3 && (after ^ v) < g.level_size(2)
                     && store.read(path[k].0, g.index(after, 3, self.va_bits)) != 0
                 {
                     break;
@@ -1262,7 +1270,7 @@ pub(crate) mod tests {
                 let (next, count) = m.unmap_part(&mut s, base, tail, from, 32, &mut retired).unwrap();
                 if next != tail {
                     assert_eq!(count, 32);
-                    assert!(s.reads.get() <= 32 + 3 * g.levels(bits) as usize);
+                    assert!(s.reads.get() <= 32 + 2 * g.levels(bits) as usize);
                 }
                 assert!(retired.is_empty());
                 assert_eq!(s.tables.len(), initial);
@@ -1271,6 +1279,32 @@ pub(crate) mod tests {
             }
             assert_eq!(m.unmap(&mut s, base, page, &mut retired), Ok(1));
             assert_eq!(s.release(&mut retired).len(), initial - 1);
+        }
+    }
+
+    #[test]
+    fn a_live_neighbour_in_the_last_table_does_not_keep_the_first_one() {
+        for (g, bits) in CONFIGS {
+            let (page, span) = (g.size(), g.level_size(2));
+            for boundary in [4 * span, 0u64.wrapping_sub(span)] {
+                let mut s = VecStore::new(g);
+                let m = Mapper::new(&mut s, g, bits).unwrap();
+                let base = boundary - 2 * page;
+                let pa = 0x8000_0000;
+                m.map(&mut s, base, pa, 4 * page, Attrs::USER_DATA).unwrap();
+                let first = m.leaf_entry(&s, base).unwrap().0;
+                let last = m.leaf_entry(&s, boundary).unwrap().0;
+                assert_ne!(first, last);
+                let mut retired = Retired::new();
+                let result = m.unmap_part(&mut s, base, 4 * page, 0, 3, &mut retired);
+                assert_eq!(result, Ok((3 * page, 3)));
+                assert_eq!(s.release(&mut retired), [first]);
+                let live = boundary + page;
+                assert_eq!(m.translate(&s, live), Some((pa + 3 * page, Attrs::USER_DATA)));
+                assert_eq!(m.unmap(&mut s, live, page, &mut retired), Ok(1));
+                assert!(s.release(&mut retired).contains(&last));
+                assert_eq!(s.tables.len(), 1);
+            }
         }
     }
 
