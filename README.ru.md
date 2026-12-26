@@ -96,9 +96,11 @@ fs cat записи/итог
 | `cargo aidctl check` | Модульные тесты, Clippy, структуру проекта и использование `unsafe` |
 | `cargo aidctl run` | Автоматическую загрузку и ABI до строки `@aid:done status=ok` |
 | `cargo aidctl test integ` | Полную матрицу TCG с разными моделями ЦП, способами загрузки, устройствами и сценариями отказов |
-| `cargo aidctl test kvm` | Доставку MSI, DMA и оба варианта клавиатуры на AArch64 с KVM и EDK2 |
+| `cargo aidctl test kvm` | Шесть сценариев AArch64 с KVM и EDK2: FAT32, exFAT, смешанная нагрузка, MSI и DMA, клавиатуры virtio и USB |
+| `cargo aidctl record full -- run all` | Сохраняет полную матрицу TCG, проверки хоста и отладочные сборки четырёх уровней ISA |
+| `cargo aidctl verify full --suite all --require-clean` | Сверяет архив с текущим чистым коммитом, проверяет состав матрицы и пропуски |
 
-[CI](.github/workflows/ci.yml) проверяет и собирает изменения кода. Полная матрица QEMU запускается по расписанию или вручную. В [руководстве по проверкам](docs/README.md#testing) описаны дополнительные инструменты, запуск отдельных сценариев и отчёты.
+[CI](.github/workflows/ci.yml) выполняет быстрые проверки для push, PR и группы слияния. Полная матрица TCG, WASI и SDK запускаются по расписанию или вручную. В [руководстве](docs/README.md#testing) описаны отдельные проверки KVM, release и [сверка образа A2](docs/adr/124-board-capture.md#проверка-образа-а2) в QEMU. Для каждого архива нужна новая метка.
 
 ## Участие в проекте
 

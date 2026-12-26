@@ -26,6 +26,50 @@ def report():
 
 
 class Evidence(unittest.TestCase):
+    def test_uefi_records_both_inputs_and_checks_the_actual_bios_argument(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ev, "ROOT", Path(tmp)):
+            bios = Path(tmp) / "QEMU_EFI.fd"
+            bios.write_bytes(b"firmware v1")
+            machine = {"uefi": True, "argv": ["-bios", str(bios)]}
+            run = {"data": {"machine": machine, "image": {"profile": "release"}}}
+            loader = Path(tmp) / "target/aarch64-unknown-uefi/release/aid-boot.efi"
+            loader.parent.mkdir(parents=True)
+            loader.write_bytes(b"release loader")
+            meta, bins = {"configuration": {}}, {}
+            with patch.dict(ev.os.environ, {"AIDCTL_EDK2": str(bios)}):
+                before = ev.firmware_stamp()
+                ev.stamp_boot(meta, bins, ev.boot_inputs(run), before)
+                self.assertEqual(bins, {"aid-boot.efi": ev.sha(loader)})
+                self.assertEqual(meta["configuration"]["edk2"]["sha256"], ev.sha(bios))
+                bios.write_bytes(b"firmware v2")
+                with self.assertRaises(ValueError):
+                    ev.stamp_boot(meta, {}, ev.boot_inputs(run), before)
+            # Анализ сохранённой серии не открывает пути из старого отчёта.
+            bios.unlink()
+            loader.unlink()
+            ev.check_boot(meta, bins, run)
+            with self.assertRaises(ValueError):
+                ev.check_boot(meta, {}, run)
+            with self.assertRaises(ValueError):
+                ev.check_boot({"configuration": {}}, bins, run)
+            for argv in ([], ["-bios"], ["-bios", "elsewhere"], machine["argv"] * 2):
+                with patch.dict(machine, {"argv": argv}), self.assertRaises(ValueError):
+                    ev.check_boot(meta, bins, run)
+
+    def test_uefi_matrix_uses_one_loader_profile_and_one_firmware(self):
+        r = report()
+        rows = ev.matrix_data(r)["cases"]
+        for row in rows:
+            row["machine"].update(uefi=True, argv=["-bios", "board.fd"])
+        self.assertEqual(ev.boot_inputs(r), ("board.fd", "debug"))
+        with patch.dict(rows[0], {"profile": "release"}), self.assertRaises(ValueError):
+            ev.boot_inputs(r)
+        for changes in [{"uefi": False}, {"argv": ["-bios", "other.fd"]}]:
+            with patch.dict(rows[1]["machine"], changes), self.assertRaises(ValueError):
+                ev.boot_inputs(r)
+        rows[0]["machine"] = {}
+        self.assertEqual(ev.boot_inputs(r), ("board.fd", "debug"))
+
     def test_temporary_monitor_matches_its_normal_path_only(self):
         def capture(path, option="-monitor"):
             return ev.config({"data": {"machine": {"argv": [option, f"unix:{path},server=on,wait=off"]}}})

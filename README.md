@@ -96,9 +96,11 @@ host](docs/adr/127-wasm-host.md), install clang and lld, then run
 | `cargo aidctl check` | Host tests, Clippy, structural checks and the unsafe code audit |
 | `cargo aidctl run` | Automated boot and ABI checks, ending with `@aid:done status=ok` |
 | `cargo aidctl test integ` | Full TCG matrix across CPU models, boot paths, devices and failure cases |
-| `cargo aidctl test kvm` | AArch64 KVM tests for MSI, DMA and both keyboard paths, with EDK2 |
+| `cargo aidctl test kvm` | Six AArch64 KVM cases: FAT32, exFAT, mixed load, MSI and DMA, virtio and USB keyboards. Requires EDK2. |
+| `cargo aidctl record full -- run all` | Save the unfiltered TCG matrix, host checks and debug builds of all four ISA levels |
+| `cargo aidctl verify full --suite all --require-clean` | Check the archive against the current clean commit, including coverage and skips |
 
-[CI](.github/workflows/ci.yml) checks and builds code changes. The full QEMU matrix runs on a schedule or by manual dispatch. [The testing guide](docs/README.md#testing) covers optional tools, single cases and reports.
+[CI](.github/workflows/ci.yml) runs fast checks for pushes, pull requests and merge groups. The full TCG, WASI and SDK jobs run on a schedule or by manual dispatch. The [testing guide](docs/README.md#testing) covers separate KVM and release runs and [how to verify an A2 image](docs/adr/124-board-capture.md#проверка-образа-а2) in QEMU. Use a fresh label for every archive.
 
 ## Get involved
 

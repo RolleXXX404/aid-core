@@ -308,6 +308,7 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             child.current_dir(root)
                 .args(["-B", "tools/evidence.py"])
                 .env("AIDCTL_BIN", std::env::current_exe().map_err(|e| e.to_string())?)
+                .env("AIDCTL_EDK2", qemu::uefi_firmware().unwrap_or_default())
                 .env("AIDCTL_TCG_MATRIX", list(matrix::CASES))
                 .env("AIDCTL_KVM_MATRIX", list(matrix::KVM_CASES));
             if json {

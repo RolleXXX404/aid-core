@@ -19,7 +19,8 @@ import sys
 ROOT = Path.cwd()
 OUT = ROOT / "target" / "aidctl"
 ARCHIVE = OUT / "runs"
-SCHEMA = 1
+SCHEMA = 2
+HOST_SCHEMA = 1
 METRICS_SCHEMA = 2
 COMMANDS = {"doctor", "check", "build", "run", "test", "fuzz", "lab", "trace", "unsafe-audit", "board"}
 VARIABLES = ("AIDCTL_CASES", "AID_FUZZ_SEED", "AID_FUZZ_ITERS", "AID_FUZZ_THREADS",
@@ -198,7 +199,7 @@ def host(args):
     require(platform.system() == "Linux", "нужен хост Linux")
     folder = run_path(args.label)
     observed = inventory(Path("/sys"))
-    capture = {"schema": SCHEMA, "configuration": toolchain(), "sensors": sensors(), "inventory": observed}
+    capture = {"schema": HOST_SCHEMA, "configuration": toolchain(), "sensors": sensors(), "inventory": observed}
     if args.board:
         require(args.board.is_file() and args.board.stat().st_size <= 256 << 20, "ожидался файл отчёта board")
         digest = sha(args.board)
@@ -237,6 +238,60 @@ def run_path(name):
 def matrix_data(report):
     data = report["data"]
     return data.get("test integ", data.get("test kvm", data))
+
+
+def firmware_stamp():
+    """Путь выбирает aidctl тем же способом, что для QEMU. Из отчёта файлы не открываем."""
+    path = os.environ.get("AIDCTL_EDK2")
+    if path:
+        try:
+            return {"path": path, "sha256": sha(Path(path))}
+        except OSError:
+            pass  # Для запуска без UEFI установленная прошивка не нужна.
+    return None
+
+
+def boot_inputs(report):
+    """Одна матрица не смешивает разные прошивки и профили загрузчика."""
+    inputs = set()
+    for row in matrix_data(report).get("cases", [report["data"]]):
+        machine = row.get("machine", {})
+        argv = machine.get("argv", [])
+        if not machine.get("uefi"):
+            require("-bios" not in argv, "прошивка указана для машины без UEFI")
+            continue
+        require(argv.count("-bios") == 1 and argv.index("-bios") + 1 < len(argv),
+                "в параметрах машины UEFI нужен единственный -bios с путём")
+        profile = row.get("profile") or row.get("image", {}).get("profile")
+        require(profile in ("debug", "release"), "нет профиля загрузчика")
+        inputs.add((argv[argv.index("-bios") + 1], profile))
+    require(len(inputs) <= 1, "изменились прошивка или профиль загрузчика внутри матрицы")
+    return next(iter(inputs), None)
+
+
+def stamp_boot(meta, binaries, boot, before):
+    if boot is None:
+        return
+    path, profile = boot
+    require(before and before["path"] == path and firmware_stamp() == before,
+            "прошивка EDK2 недоступна или изменилась во время прогона")
+    meta["configuration"]["edk2"] = before
+    loader = ROOT / "target" / "aarch64-unknown-uefi" / profile / "aid-boot.efi"
+    require(loader.is_file() and loader.stat().st_size > 0, "нет собранного загрузчика UEFI")
+    binaries["aid-boot.efi"] = sha(loader)
+
+
+def check_boot(meta, binaries, report):
+    """Проверка архива работает без доступа к машине, на которой он был записан."""
+    boot = boot_inputs(report)
+    firmware = meta.get("configuration", {}).get("edk2")
+    if boot is None:
+        require(firmware is None and "aid-boot.efi" not in binaries, "лишняя прошивка или загрузчик")
+        return
+    require(firmware and firmware["path"] == boot[0]
+            and re.fullmatch("[0-9a-f]{64}", firmware["sha256"])
+            and re.fullmatch("[0-9a-f]{64}", binaries.get("aid-boot.efi", "")),
+            "не подтверждены прошивка и загрузчик UEFI")
 
 
 def validate(report, names, suite):
@@ -486,6 +541,7 @@ def record(args):
         require(original.is_file() and not original.is_symlink(), "ожидался обычный файл образа")
         meta["image_sha256"] = sha(original)
     binary = os.environ["AIDCTL_BIN"]
+    firmware = firmware_stamp() if command[0] in ("run", "test", "fuzz") else None
     for i in range(1, args.repeat + 1):
         sample = folder / f"{i:03}"
         sample.mkdir()
@@ -507,6 +563,8 @@ def record(args):
             ok &= report["data"].get("complete") is True
         save(sample / "metrics.json", metrics(report))
         binaries = artefacts(report, sample)
+        if ok:
+            stamp_boot(meta, binaries, boot_inputs(report), firmware)
         files = {f.name: sha(f) for f in sorted(sample.iterdir())}
         meta["samples"].append({"ok": ok, "exit": rc, "files": files,
                                 "binaries": binaries, "setup": config(report)})
@@ -528,7 +586,7 @@ def record(args):
 def read_series(label):
     folder = run_path(label)
     meta = load(folder / "manifest.json")
-    require(meta["schema"] == SCHEMA and 1 <= len(meta["samples"]) <= 100, "версия или длина серии")
+    require(meta["schema"] in (1, SCHEMA) and 1 <= len(meta["samples"]) <= 100, "версия или длина серии")
     require(sha(folder / "source.sha256") == meta["source_sha256"], "изменился манифест исходников")
     for i, row in enumerate(meta["samples"], 1):
         sample = folder / f"{i:03}"
@@ -540,6 +598,8 @@ def read_series(label):
             require(sha(sample / name) == expected, f"{sample}/{name}: содержимое изменилось")
         report = load(sample / "report.json")
         require(report["status"] == "ok" and report["exit_code"] == 0, "в серии есть отказ")
+        if meta["schema"] >= 2:
+            check_boot(meta, row["binaries"], report)
         require(load(sample / "metrics.json") == metrics(report, meta.get("metrics_schema", 1)),
                 "показатели расходятся с отчётом")
         require(row["setup"] == meta["samples"][0]["setup"], "разные конфигурации внутри серии")

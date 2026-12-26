@@ -58,6 +58,12 @@ Each label creates a new archive in `target/aidctl/runs`. `compare` requires mat
 
 Для каждой серии нужна новая метка. Команды `record`, `compare`, `verify` и `host` используют Python 3 и стандартную библиотеку. Исходники во время серии должны быть неизменны. Для сравнения двух ревизий используйте одинаковую команду и конфигурацию, обе серии поместите в `target/aidctl/runs`. Значение границ интервалов и процентилей описано в [ADR 125](adr/125-measurements.md).
 
+В архиве UEFI формата 2 `configuration.edk2` содержит путь и SHA-256
+использованной прошивки, `samples[].binaries["aid-boot.efi"]` —
+SHA-256 загрузчика AID. У двух сравниваемых серий прошивка должна
+совпадать. Если она изменилась на том же пути, начните новую пару
+серий в одинаковом окружении.
+
 ```sh
 cargo aidctl record before --repeat 3 -- lab bench --debug
 cargo aidctl record after --repeat 3 -- lab bench --debug
@@ -94,6 +100,49 @@ MSI, экран с virtio-input, USB HID через ACPI. У двух диско
 сценариев и `kvm-mixed` включён `aid.profile=1`. Для серии в
 release используйте `--repeat N` перед `-- test kvm --release`.
 `verify --suite kvm-release` не примет отладочную сборку и наоборот.
+
+### M3-R acceptance · Приёмка M3-R
+
+Use the same clean Git revision for all suites. Leave `AIDCTL_CASES`
+unset. Each `record` checks that the JSON written to the archive and
+the current `last-report.json` are byte-for-byte identical. Use
+different checkouts for concurrent jobs. Only the AArch64 Linux KVM
+tests need access to `/dev/kvm`. The [M3-R log](../AID%20Labs/M3-R.md)
+describes the hardware scope and timing methodology.
+
+Для итоговой сверки на чистом коммите нужны все команды, перечисленные
+выше для `full`, `kvm`, `kvm-release` и `release`, с `--require-clean`
+на каждом `verify`. Дополнительные серии для той же ревизии:
+
+```sh
+python3 tools/aidstd.py --toolchain nightly-2026-12-13 --test --record sdk
+cargo aidctl verify sdk --suite sdk --require-clean
+python3 tools/aidwasm.py --test --record wasm
+cargo aidctl verify wasm --suite wasm --require-clean
+python3 tools/aidwasm.py --test --kvm --record wasm-kvm
+cargo aidctl verify wasm-kvm --suite wasm-kvm --require-clean
+AID_MEDIA_CHECK=1 cargo test -p aid-storage --test media -- --nocapture
+cargo aidctl record stress -- fuzz --kvm --smp 4 --seed 11628427005311 --time 15 --threads 4
+cargo aidctl record capture -- run --release --kvm --smp 4 --append 'aid.profile=1 aid.trace_tail=128'
+cargo aidctl record perfetto -- trace target/aidctl/runs/capture/001/report.json
+cargo aidctl record bench --repeat 3 -- lab bench
+cargo aidctl record profile --repeat 3 -- lab bench --profile
+cargo aidctl record debug --repeat 3 -- lab bench --debug
+for event in ipc ipccap ring ringipc sys; do
+  cargo aidctl record "trace-$event" -- lab trace "$event" || exit 1
+done
+```
+
+Для SDK нужен `rust-src` соответствующего nightly. Внешняя проверка
+томов требует `dosfstools` и `exfatprogs`. Самопроверка `init`
+намеренно переполняет поток трассировки: `AID-TRC-0001` при разборе
+`capture` должен объясняться счётчиком `dropped`, при `gaps=0`
+и `malformed=0`. Для всех пяти окон требуется `complete=true`.
+Проверка двух независимых сборок образа A2, QR и повторного входа
+в UEFI описана в [ADR 124](adr/124-board-capture.md#проверка-образа-а2).
+Сверить оба каталога `cargo aidctl compare-esp ПЕРВЫЙ ВТОРОЙ` и
+побайтно сравнить собранные `board.img`. Результат загрузки AID
+на физической плате учитывается отдельно.
 
 ### QR tests · Журнал с экрана
 
