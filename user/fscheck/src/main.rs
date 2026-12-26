@@ -13,6 +13,37 @@ use aid_abi::{
 use aid_sys::{exit, start_info, write};
 use aidfs_client::{Failure, Reference, Result};
 
+/// Клиент тома получает только файл с правом записи и канал барьера.
+/// После SYNC первый клиент будет снят родителем с открытым файлом.
+fn writer(file: Reference, gate: u64) -> Result<()> {
+    use aid_sys::message::{Message, send};
+    let mut f = file.open()?;
+    if f.read_at(0, &mut [0; 1]) != Err(Failure::Service(Status::Denied)) {
+        return Err(Failure::BadReply);
+    }
+    send(gate, b"ready", &[])?;
+    let mut request = Message::new();
+    request.read(gate, true)?;
+    let [tag @ (b'A' | b'B')] = request.data() else {
+        return Err(Failure::BadReply);
+    };
+    if !request.caps().is_empty() { return Err(Failure::BadReply); }
+    for i in 0..8 {
+        let mut bytes = [0; 512];
+        for (j, byte) in bytes.iter_mut().enumerate() {
+            *byte = tag.wrapping_add((i * 13 + j) as u8);
+        }
+        f.write_at((i * bytes.len()) as u64, &bytes)?;
+    }
+    f.sync()?;
+    send(gate, b"synced", &[])?;
+    request.read(gate, true)?;
+    if request.data() != b"close" || !request.caps().is_empty() {
+        return Err(Failure::BadReply);
+    }
+    Ok(())
+}
+
 fn check(root: Reference) -> Result<()> {
     let mut dir = root.open()?;
     let docs = dir.create("папка", Kind::Directory, file::ALL)?;
@@ -71,6 +102,11 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let Some(info) = (unsafe { start_info(start) }) else {
         exit(90)
     };
+    if let Some(gate) = info.find(obj::CHANNEL) {
+        let Some(file) = info.find(obj::ENDPOINT) else { exit(91) };
+        let result = writer(Reference::from_handle(file.into()), gate.into());
+        exit(if result.is_ok() { 0 } else { 93 });
+    }
     let (Some(log), Some(root)) = (info.find(obj::LOG), info.find(obj::ENDPOINT)) else {
         exit(91)
     };

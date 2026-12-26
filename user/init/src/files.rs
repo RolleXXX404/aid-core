@@ -11,6 +11,7 @@ use aid_supervisor::mount::Mount;
 use aid_sys::runtime::Setup;
 use aidfs_client::{Failure, Reference};
 
+mod concurrent;
 mod stdio;
 mod views;
 pub(super) mod wasm;
@@ -337,10 +338,12 @@ pub(super) fn media(
     let success = mount.root(clock).is_some_and(|root| {
         if read_only {
             verify_persistent(&root).is_ok()
+                && concurrent::verify_pair(log, clock, &root)
                 && (!super::has_arg("aid.std_test=1") || verify_std(&root).is_ok())
                 && sdk(log, clock, pkg, Some(&root), "read", online)
         } else {
             write_persistent(&root).is_ok()
+                && concurrent::write_pair(log, clock, pkg, &root)
                 && views::check(log, &root, owner, if extended { "exfat" } else { "fat32" }).is_ok()
                 && sdk(log, clock, pkg, Some(&root), "write", online)
         }

@@ -5,6 +5,7 @@ use super::{
     tt_recv, write,
 };
 use aid_abi::entropy;
+use aid_sys::{decimal, write_parts};
 
 fn read(clock: u64, driver: &Driver, request: &[u8], want: usize) -> bool {
     let mut bytes = [0; entropy::MAX_BYTES];
@@ -107,10 +108,28 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pk
     if super::has_arg("aid.rng_burst=1") {
         // Много коротких ответов подряд. Клиент может принести
         // следующую заявку прежде, чем драйвер уснёт на порту.
-        let burst = (0..64).all(|_| read(clock, &d, &1u32.to_le_bytes(), 1));
+        let mut times = [0; 64];
+        let burst = times.iter_mut().all(|sample| {
+            let start = super::now(clock);
+            let ok = read(clock, &d, &1u32.to_le_bytes(), 1);
+            *sample = super::now(clock).saturating_sub(start);
+            ok
+        });
         t.check("virtio-rng: 64 коротких запроса подряд", burst);
         if burst {
-            write(log, "@rng-burst reads=64 bytes=64");
+            times.sort_unstable();
+            let (mut a, mut b, mut c) = ([0; 20], [0; 20], [0; 20]);
+            write_parts(
+                log,
+                &[
+                    "@rng-burst reads=64 bytes=64 p50_ns=",
+                    decimal(times[31], &mut a),
+                    " p95_ns=",
+                    decimal(times[60], &mut b),
+                    " max_ns=",
+                    decimal(times[63], &mut c),
+                ],
+            );
         }
     }
     if super::has_arg("aid.wasm_test=1") {
@@ -120,7 +139,10 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pk
             ok(ch_write(d.client, &(n as u32).to_le_bytes(), &[]))
                 && matches!(tt_recv(clock, d.client, buf, &mut [], TT_WAIT_NS), Got::Msg(m) if m == n)
         });
-        t.check("WASI: отдельная порция virtio-rng для каждого клиента", ready);
+        t.check(
+            "WASI: отдельная порция virtio-rng для каждого клиента",
+            ready,
+        );
         if ready {
             super::files::wasm::check(t, log, clock, pkg, &entropy);
         }

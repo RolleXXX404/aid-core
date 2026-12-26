@@ -15,6 +15,22 @@ pub fn extended_passes() -> u64 {
     EXTENDED.load(Ordering::Relaxed)
 }
 
+/// Жёсткий предел клиента действует даже посреди UNDO. Предел одного
+/// прохода разрешено пересечь только для уже придержанной цепочки.
+const fn room(submitted: u32, requested: u64, entries: u32, holding: bool) -> bool {
+    (submitted as u64) < requested && (submitted < entries || holding)
+}
+
+// Эта проверка не зависит от того, успел ли другой ЦП пополнить SQ.
+const _: () = {
+    let n = abi::ENTRIES_MAX;
+    assert!(room(n - 1, u64::MAX, n, false));
+    assert!(!room(n, u64::MAX, n, false));
+    assert!(room(n, u64::MAX, n, true));
+    assert!(!room(n, n as u64, n, true));
+    assert!(!room(n + 1, u64::MAX, n, false));
+};
+
 /// `RING_ENTER` потоком `tid` процесса `pid`: подать до `to_submit` заявок и ждать, пока
 /// в CQ не станет `min_complete` завершений (`timeout_ns` — 0 без таймаута). Вызывающий
 /// держит ссылку на кольцо.
@@ -112,8 +128,7 @@ pub(super) fn submit(
             let mut next = None;
             if resolve.is_none() {
                 let detached = poll.is_some_and(|c| g.poll.map(|p| usize::from(p.core)) != Some(c));
-                let room = u64::from(submitted) < to_submit && (submitted < g.entries || g.holding);
-                if room && g.cq_room() && !detached {
+                if room(submitted, to_submit, g.entries, g.holding) && g.cq_room() && !detached {
                     match g.peek() {
                         // Барьер или ждущее звено: заявка остаётся в SQ, подача кончается.
                         Ok(Some(words)) if !g.may_take((words[0] >> 16) as u16) => {}

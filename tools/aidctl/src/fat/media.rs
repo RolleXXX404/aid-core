@@ -124,68 +124,72 @@ fn read_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
-fn file_ok(part: &[u8], extended: bool) -> bool {
+/// Все три имени и размеры известны хосту. Каталог проверочного диска
+/// занимает один кластер. Разметку тома от гостя для адресации не берём.
+fn extent(dir: &[u8], extended: bool, target: &[u8], size: u32) -> Option<(u32, bool)> {
+    let root = dir.as_chunks::<32>().0;
+    let mut found = None;
+    if extended {
+        for triple in root.windows(3).take_while(|r| r[0][0] != 0) {
+            let (base, stream, name) = (&triple[0], &triple[1], &triple[2]);
+            if base[0] == 0x85
+                && stream[0] == 0xc0
+                && name[0] == 0xc1
+                && usize::from(stream[3]) == target.len()
+                && target.len() <= 15
+                && target
+                    .iter()
+                    .zip(name[2..].as_chunks::<2>().0)
+                    .all(|(&b, &pair)| pair == [b, 0])
+            {
+                if base[1] != 2
+                    || base[4] & 0x10 != 0
+                    || !matches!(stream[1], 1 | 3)
+                    || read_u32(stream, 24) != size
+                    || stream[28..32] != [0; 4]
+                    || stream[8..16] != stream[24..32]
+                    || found.is_some()
+                {
+                    return None;
+                }
+                found = Some((read_u32(stream, 20), stream[1] == 3));
+            }
+        }
+    } else {
+        for row in root.iter().take_while(|r| r[0] != 0) {
+            if &row[..11] == target {
+                if row[11] & 0x18 != 0 || read_u32(row, 28) != size || found.is_some() {
+                    return None;
+                }
+                found = Some((
+                    u32::from(u16::from_le_bytes([row[26], row[27]]))
+                        | u32::from(u16::from_le_bytes([row[20], row[21]])) << 16,
+                    false,
+                ));
+            }
+        }
+    }
+    found
+}
+
+fn file_ok(
+    part: &[u8],
+    extended: bool,
+    name: &[u8],
+    expected: &[u8],
+    require_fragment: bool,
+) -> bool {
     let (heap, table, step) = if extended {
         (HEAP, FAT_EX, 8)
     } else {
         (START, RES, 1)
     };
-    let dir = &part[heap as usize * 512..][..512];
-    let root = dir.as_chunks::<32>().0;
-    let mut found = None;
-    if extended {
-        if part[106] & 2 != 0 {
-            return false;
-        }
-        for triple in root.windows(3) {
-            let (base, stream, name) = (&triple[0], &triple[1], &triple[2]);
-            if base[0] == 0x85
-                && stream[0] == 0xc0
-                && name[0] == 0xc1
-                && stream[3] == 11
-                && b"PERSIST.BIN"
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &b)| name[2 + i * 2..4 + i * 2] == [b, 0])
-            {
-                if stream[1] != 1
-                    || read_u32(stream, 24) != 4613
-                    || stream[28..32] != [0; 4]
-                    || stream[8..16] != stream[24..32]
-                    || found.is_some()
-                {
-                    return false;
-                }
-                found = Some(read_u32(stream, 20));
-            }
-        }
-    } else {
-        let at = table as usize * 512;
-        let size = FAT as usize * 512;
-        if part[at..at + size] != part[at + size..at + 2 * size] || part[at + 7] & 0x0c != 0x0c {
-            return false;
-        }
-        for row in root {
-            if &row[..11] == b"PERSIST BIN" {
-                if read_u32(row, 28) != 4613 || found.is_some() {
-                    return false;
-                }
-                found = Some(
-                    u32::from(u16::from_le_bytes([row[26], row[27]]))
-                        | u32::from(u16::from_le_bytes([row[20], row[21]])) << 16,
-                );
-            }
-        }
-    }
-    let Some(mut cluster) = found else {
+    let dir = &part[heap as usize * 512..][..512 * step as usize];
+    let Some((mut cluster, contiguous)) = extent(dir, extended, name, expected.len() as u32) else {
         return false;
     };
     let mut count = 0usize;
     let mut fragmented = false;
-    let mut expected = [0u8; 4613];
-    expected[..4].copy_from_slice(b"AID!");
-    expected[4099..4108].copy_from_slice(b"hello-AID");
-    expected[4612] = b'Z';
     loop {
         let max = if extended { CLUSTERS } else { super::N };
         if cluster < 2 || cluster >= max + 2 {
@@ -202,15 +206,70 @@ fn file_ok(part: &[u8], extended: bool) -> bool {
                 return false;
             }
         }
+        count += len;
+        // exFAT NoFatChain: проверяется карта занятости, FAT не определена.
+        if contiguous {
+            if count == expected.len() {
+                return !require_fragment;
+            }
+            cluster += 1;
+            continue;
+        }
         let raw = read_u32(part, table as usize * 512 + cluster as usize * 4);
         let next = if extended { raw } else { raw & 0x0fff_ffff };
-        count += len;
         if count == expected.len() {
-            return fragmented && next == if extended { u32::MAX } else { 0x0fff_ffff };
+            return (!require_fragment || fragmented)
+                && next == if extended { u32::MAX } else { 0x0fff_ffff };
         }
         fragmented |= next != cluster + 1;
         cluster = next;
     }
+}
+
+fn volume_ok(part: &[u8], extended: bool) -> bool {
+    if part.len() as u64 != blk::FAT_SECTORS * blk::SECTOR {
+        return false;
+    }
+    if extended {
+        if part[106] & 2 != 0 {
+            return false;
+        }
+    } else {
+        let at = RES as usize * 512;
+        let size = FAT as usize * 512;
+        if part[at..at + size] != part[at + size..at + 2 * size] || part[at + 7] & 0x0c != 0x0c {
+            return false;
+        }
+    }
+    let mut expected = [0u8; 4613];
+    expected[..4].copy_from_slice(b"AID!");
+    expected[4099..4108].copy_from_slice(b"hello-AID");
+    expected[4612] = b'Z';
+    let name = if extended {
+        b"PERSIST.BIN"
+    } else {
+        b"PERSIST BIN"
+    };
+    if !file_ok(part, extended, name, &expected, true) {
+        return false;
+    }
+    for &tag in b"AB" {
+        let mut name = *b"CLIENT-A.BIN";
+        name[7] = tag;
+        let target = if extended {
+            &name[..]
+        } else {
+            name.copy_within(9..12, 8);
+            &name[..11]
+        };
+        for (i, b) in expected[..4096].iter_mut().enumerate() {
+            *b = tag.wrapping_add((13 * (i / 512) + i % 512) as u8);
+        }
+        if !file_ok(part, extended, target, &expected[..4096], false) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn verify(path: &Path, extended: bool) -> std::io::Result<bool> {
@@ -229,7 +288,7 @@ pub fn verify(path: &Path, extended: bool) -> std::io::Result<bool> {
     f.seek(SeekFrom::Start(START_LBA * blk::SECTOR))?;
     let mut part = vec![0; (blk::FAT_SECTORS * blk::SECTOR) as usize];
     f.read_exact(&mut part)?;
-    if !file_ok(&part, extended) {
+    if !volume_ok(&part, extended) {
         return Ok(false);
     }
     std::fs::write(
@@ -241,4 +300,78 @@ pub fn verify(path: &Path, extended: bool) -> std::io::Result<bool> {
         part,
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_file_requires_every_sector_and_its_own_chain() {
+        let mut bytes = vec![0; (blk::FAT_SECTORS * blk::SECTOR) as usize];
+        let root = START as usize * 512;
+        let name = b"CLIENT-ABIN";
+        super::super::record(&mut bytes[root..], name, 32, 3, 4096);
+        for i in 3..=10 {
+            let next = if i == 10 { 0x0fff_ffff } else { i + 1 };
+            word(&mut bytes, RES as usize * 512 + 4 * i as usize, next);
+        }
+        let check = |data: &[u8]| file_ok(data, false, name, &[0; 4096], false);
+        assert!(check(&bytes));
+        for pos in [
+            root + 7,
+            root + 28,
+            root + 512,
+            root + 9 * 512 - 1,
+            RES as usize * 512 + 40,
+        ] {
+            bytes[pos] ^= 1;
+            assert!(!check(&bytes), "{pos}");
+            bytes[pos] ^= 1;
+        }
+    }
+
+    #[test]
+    fn mutated_root_records_have_bounded_reads_and_unique_names() {
+        let mut fat = vec![0; 32];
+        super::super::record(&mut fat, b"CLIENT-ABIN", 32, 3, 4096);
+        let mut ex = vec![0; 96];
+        ex[..2].copy_from_slice(&[0x85, 2]);
+        ex[32..36].copy_from_slice(&[0xc0, 3, 0, 12]);
+        word(&mut ex, 40, 4096);
+        word(&mut ex, 52, 4);
+        word(&mut ex, 56, 4096);
+        ex[64] = 0xc1;
+        for (i, &b) in b"CLIENT-A.BIN".iter().enumerate() {
+            ex[66 + i * 2] = b;
+        }
+        for (extended, raw, target, cluster) in [
+            (false, &fat, &b"CLIENT-ABIN"[..], 3),
+            (true, &ex, &b"CLIENT-A.BIN"[..], 4),
+        ] {
+            assert_eq!(
+                extent(raw, extended, target, 4096),
+                Some((cluster, extended))
+            );
+            assert!(extent(&raw.repeat(2), extended, target, 4096).is_none());
+            assert!(extent(&raw[..raw.len() - 1], extended, target, 4096).is_none());
+        }
+        aid_mutfuzz::run(
+            "probe-media",
+            &[fat, ex],
+            2500,
+            aid_mutfuzz::as_is,
+            |data| {
+                for (extended, target) in
+                    [(false, &b"CLIENT-ABIN"[..]), (true, &b"CLIENT-A.BIN"[..])]
+                {
+                    if let Some((_, contiguous)) = extent(data, extended, target, 4096) {
+                        assert!(data.len() >= if extended { 96 } else { 32 });
+                        assert!(!contiguous || extended);
+                        assert!(extent(data, extended, target, 4097).is_none());
+                    }
+                }
+            },
+        );
+    }
 }

@@ -204,6 +204,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aid-load"
+version = "0.1.0"
+dependencies = [
+ "aid-abi",
+ "aid-sys",
+]
+
+[[package]]
 name = "aid-mm"
 version = "0.1.0"
 

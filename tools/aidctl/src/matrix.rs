@@ -238,6 +238,13 @@ const HOST: Case = Case { cpu: "host", el2: false, ..BASE };
 
 pub const KVM_CASES: &[Case] = &[
     Case {
+        name: "kvm-mixed",
+        service: Some(&run::SERVICE_MIXED),
+        append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline",
+        expect: &[("policy", "name", "baseline"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
+        ..HOST
+    },
+    Case {
         name: "kvm-smmu-edu",
         smp: 4,
         smmu: true,
@@ -284,6 +291,13 @@ const STACK_FAILURE: Case = Case {
 };
 
 pub const CASES: &[Case] = &[
+    Case {
+        name: "service-mixed",
+        service: Some(&run::SERVICE_MIXED),
+        append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline",
+        expect: &[("policy", "name", "baseline"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
+        ..BASE
+    },
     Case {
         name: "rng-burst",
         smp: 4,
@@ -735,6 +749,8 @@ pub const CASES: &[Case] = &[
         append: "aid.media_test=fat32",
         expect: &[
             ("@media", "format", "fat32"), ("@media", "remount", "1"),
+            ("@file-clients", "synced", "2"), ("@file-clients", "cancelled", "1"),
+            ("@file-remount", "verified", "8192"),
             ("@file-view","volume","fat32"), ("@file-view","volume","ram"),
             ("@pager-evict","readers","2"), ("@pager-evict","retry","1"),
             G4K, INIT_OK, CAPS_CLEAN, PAGES_CLEAN, PROCS_CLEAN, MEMOBJS_CLEAN,
@@ -750,6 +766,8 @@ pub const CASES: &[Case] = &[
         append: "aid.media_test=exfat",
         expect: &[
             ("@media", "format", "exfat"), ("@media", "remount", "1"),
+            ("@file-clients", "synced", "2"), ("@file-clients", "cancelled", "1"),
+            ("@file-remount", "verified", "8192"),
             ("@file-view","volume","exfat"), ("@file-view","volume","ram"),
             ("@pager-evict","readers","2"), ("@pager-evict","retry","1"),
             G16K, INIT_OK, CAPS_CLEAN, PAGES_CLEAN, PROCS_CLEAN, MEMOBJS_CLEAN,

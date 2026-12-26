@@ -15,6 +15,8 @@ use crate::report::{Report, Severity};
 use crate::run::{self, Expected};
 use crate::{kbuild, util};
 
+mod workloads;
+
 pub const HOST_CRATES: [&str; 23] = [
     "aid-abi",
     "aid-bootinfo",
@@ -368,6 +370,9 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         if let Err(why) = check_file_views(case.name, &outcome.events) {
             failures.push(why.into());
         }
+        if let Err(why) = workloads::check(case.name, &outcome.events) {
+            failures.push(why.into());
+        }
         for f in sub
             .findings
             .iter()
@@ -543,6 +548,7 @@ fn check_std(events: &[qemu::Event]) -> Result<(), &'static str> {
 /// терминале ей добавляется ровно одна запечатанная ссылка.
 fn check_session_files(case: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
     let (epochs, others) = match case {
+        "service-mixed" | "kvm-mixed" => (1, 1),
         "service-files" => (2, 1),
         "service-files-stop" | "service-files-sak" | "service-files-uefi" => (2, 0),
         "service-files-three" => (1, 3),

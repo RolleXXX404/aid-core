@@ -184,6 +184,33 @@ pub const SERVICE_TTY_STALL: Service = Service {
     console: None,
 };
 
+/// Память на virtio-console; UART одновременно выполняет файловые
+/// операции и расчёт. Дальше — ожидание ввода и проверка обоих сеансов.
+pub const SERVICE_MIXED: Service = Service {
+    steps: &[
+        Step::shell("echo uart-ready\n"),
+        Step {
+            after: qemu::Trigger::Console("load: memory ready"),
+            send: qemu::Send::Text("fs mkdir jobs\nfs write jobs/result RUN\nfs append jobs/result -OK\nfs cat jobs/result\nrun load cpu 250\n"),
+        },
+        Step { after: qemu::Trigger::Line("load: cpu done"), send: qemu::Send::Text("") },
+        Step { after: qemu::Trigger::Typed("aid> "), send: qemu::Send::Text("run hog idle 50\n") },
+        Step { after: qemu::Trigger::Line("hog: тишина 50 мс"), send: qemu::Send::Text("") },
+        Step { after: qemu::Trigger::Console("vcon-finished"), send: qemu::Send::Text("poweroff\n") },
+    ],
+    markers: &["uart-ready", "RUN-OK", "load: cpu ready", "load: cpu done", "система: poweroff"],
+    absent: &[LOST_OUTPUT, "tty: ввод отброшен", "uart: ввод отброшен", "load: код", "hog: код"],
+    power: &["off"],
+    power_by: "shell",
+    children: &[("tty", "—"), ("load", "0"), ("load", "0"), ("hog", "0")],
+    redraw: None,
+    console: Some(Console {
+        input: "run load memory 5000\necho vcon-finished\n",
+        own: &["load: memory ready", "load: memory done", "vcon-finished"],
+        other: &["RUN-OK", "load: cpu done", "hog: тишина 50 мс"],
+    }),
+};
+
 /// Два терминала (С8, ADR 062): UART платы и virtio-console, у каждого своя оболочка. Порт
 /// набирает `echo один`, второй терминал — `echo два`; когда на нём появился ответ, порт выключает
 /// систему. Ответы не перепутаны: «один» — только в порту, «два» — только на втором терминале.
@@ -851,12 +878,42 @@ pub fn qr_decode(
 
 /// Успешная сборка страниц и исход загрузки проверяются отдельно. Файл остаётся
 /// на хосте при любом исходе, в том числе при панике и срабатывании сторожа.
-fn check_decoded_boot(log: &str, r: &mut Report) {
+pub(crate) fn check_decoded_boot(log: &str, r: &mut Report) {
     let out = Outcome {
         events: log.lines().filter_map(Event::parse).collect(),
         lines: log.lines().map(str::to_string).collect(),
         ..Outcome::default()
     };
+    if out.events_named("boot").count() > 1
+        || out.events_named("init").filter(|e| e.get("exit").is_some()).count() > 1
+        || out.events.iter().any(|e| {
+            matches!(e.name.as_str(), "done" | "init")
+                && ["status", "exit"].iter().any(|k| e.fields.iter().filter(|(key, _)| key == k).count() > 1)
+        })
+    {
+        r.error("AID-TST-0012", "повтор начала загрузки или исхода init в журнале");
+        return;
+    }
+    let mut observation = Json::obj()
+        .with("bytes", log.len())
+        .with("lines", log.lines().count())
+        .with("selftests", out.events_named("selftest").count())
+        .with("init_exit", out.events_named("init").find_map(|e| e.get("exit")))
+        .with("children", out.events_named("proc-exit").count());
+    for event in ["boot", "hw", "smp", "stack", "proc", "pools", "vm-work", "vm-reap", "sched", "ipc", "time", "trace-stats", "done"] {
+        if let Some(e) = out.event(event) {
+            observation.set(event, event_json(e));
+        }
+    }
+    // В ранних журналах (например, A2 44c3860d) разбиения времени нет.
+    // Если оно начато, неполный набор строк уже считается ошибкой.
+    if out.event("runtime").is_some() || out.event("latency").is_some() {
+        match crate::runtime::sessions(&out.events) {
+            Ok(data) => observation.set("sessions", data),
+            Err(reason) => { r.error("AID-RUN-0015", reason); }
+        }
+    }
+    r.data = observation;
     check_init_and_stack(&out, r);
     if let Some(obs) = out.event("pci-observe") {
         match obs.get("state") {
@@ -2134,7 +2191,7 @@ pub fn check_disk(root: &Path, machine: &Machine, r: &mut Report) {
     };
     if let Some(ex) = crate::fat::media::mode(&machine.append) {
         if crate::fat::media::verify(path,ex).unwrap_or(false) {
-            r.ok("раздел", "проверены цепочка, данные и обе защитные полосы");
+            r.ok("раздел", "проверены три файла, размещение данных и обе защитные полосы");
         } else {
             r.error("AID-TST-0005","неверное содержимое раздела или нарушены защитные полосы");
         }
@@ -2746,6 +2803,10 @@ mod tests {
         }
         for (text, code) in [
             ("@aid:init exit=2\n@aid:done status=ok", "AID-RUN-0005"),
+            ("@aid:init exit=0\n@aid:init exit=0\n@aid:done status=ok", "AID-TST-0012"),
+            ("@aid:init exit=0\n@aid:done status=ok status=panic", "AID-TST-0012"),
+            ("@aid:boot ver=1\n@aid:boot ver=1\n@aid:init exit=0\n@aid:done status=ok", "AID-TST-0012"),
+            ("@aid:runtime core=0\n@aid:init exit=0\n@aid:done status=ok", "AID-RUN-0015"),
             ("@aid:done status=init-failed code=-3", "AID-RUN-0005"),
             ("@aid:done status=panic", "AID-CRS-0001"),
             ("@aid:done status=watchdog", "AID-RUN-0012"),
