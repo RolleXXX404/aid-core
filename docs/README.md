@@ -46,6 +46,29 @@ AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
 | Screen and USB · Экран и USB | `cargo aidctl run --usb-keyboard --smp 2` |
 | KVM on AArch64 · KVM на AArch64 | `cargo aidctl test kvm` |
 | Full TCG matrix · Полная матрица TCG | `cargo aidctl test integ` |
+| Mixed load · Два терминала, файлы, ЦП и память | `AIDCTL_CASES=service-mixed cargo aidctl test integ` |
+| Latency distributions · Гистограммы задержек | `cargo aidctl run --smp 4 --append 'aid.sched=baseline aid.profile=1'` |
+| Perfetto · Хвост самописца | `cargo aidctl run --append aid.trace_tail=128` → `cargo aidctl trace` |
+
+### Measurements · Измерения
+
+Each label creates a new archive in `target/aidctl/runs`. `compare` requires matching machine, compiler, profile, options and environment. `verify` checks the source manifest and the complete named suite. Keep raw logs, images and board dumps outside Git.
+
+Для каждой серии нужна новая метка. Команды `record`, `compare`, `verify` и `host` используют Python 3 и стандартную библиотеку. Исходники во время серии должны быть неизменны. Для сравнения двух ревизий используйте одинаковую команду и конфигурацию, обе серии поместите в `target/aidctl/runs`. Значение границ интервалов и процентилей описано в [ADR 125](adr/125-measurements.md).
+
+```sh
+cargo aidctl record before --repeat 3 -- lab bench --debug
+cargo aidctl record after --repeat 3 -- lab bench --debug
+cargo aidctl compare before after
+cargo aidctl record full -- run all
+cargo aidctl verify full --suite all
+cargo aidctl record kvm -- test kvm
+cargo aidctl verify kvm --suite kvm
+cargo aidctl record release -- build --release --level all
+cargo aidctl verify release --suite release
+```
+
+Для отдельной выгрузки с платы используйте `record board09 -- board путь/к/AID --log LOG-QR.TXT` и `host linux09 --board target/aidctl/runs/board09/001/report.json` после `cargo aidctl`. [ADR 124](adr/124-board-capture.md) описывает сопоставление разных загрузок и границы проверки устройств.
 
 The KVM tests require read and write access to `/dev/kvm` in the current session, GICv3 with ITS and AArch64 EDK2. QEMU runs at EL1 with `-cpu host`. For CPU models and instruction counting use TCG.
 
@@ -140,3 +163,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [122](adr/122-m3r-boundaries.md) | Kernel review threshold and baseline placement | Порог ревизии ядра и исходная политика размещения |
 | [123](adr/123-scheduling-account.md) | Nested IPC, budget ownership and replenishment | Вложенный IPC, владение бюджетом и пополнение |
 | [124](adr/124-board-capture.md) | PCI capture, offline replay and Linux observations | Снимок PCI, повтор и сопоставление с Linux |
+| [125](adr/125-measurements.md) | CPU accounting, traces and reproducible runs | Учёт времени, трассы и серии измерений |

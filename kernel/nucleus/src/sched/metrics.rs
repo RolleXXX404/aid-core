@@ -36,6 +36,7 @@ pub struct Cpu {
     masked_max: AtomicU64,
     masked_runs: AtomicU64,
     masked_over: AtomicU64,
+    mask_limit: AtomicU64,
     test_pause: AtomicU64,
     test_masks: AtomicU64,
     other_max: AtomicU64,
@@ -68,6 +69,7 @@ impl Cpu {
             masked_max: AtomicU64::new(0),
             masked_runs: AtomicU64::new(0),
             masked_over: AtomicU64::new(0),
+            mask_limit: AtomicU64::new(0),
             test_pause: AtomicU64::new(0),
             test_masks: AtomicU64::new(0),
             other_max: AtomicU64::new(0),
@@ -87,6 +89,8 @@ impl Cpu {
     pub fn start(&self, now: u64) {
         if self.origin.load(Relaxed) == 0 {
             self.origin.store(now, Relaxed);
+            // Счётчик имеет одну частоту на весь срок жизни ЦП.
+            self.mask_limit.store(timer::clock().ticks(10_001), Relaxed);
             self.masked_at.store(now, Relaxed);
             self.queue_since.store(now, Relaxed);
             self.stamp.store(now, Release);
@@ -137,7 +141,7 @@ impl Cpu {
         }
         maximum(&self.masked_max, duration);
         percore::bump(&self.masked_runs);
-        if duration > timer::clock().ticks(10_000) {
+        if duration >= self.mask_limit.load(Relaxed) {
             percore::bump(&self.masked_over);
         }
         self.masked_at.store(0, Relaxed);
@@ -228,28 +232,26 @@ fn running(c: &percore::PerCore) -> Option<&'static thread::Tcb> {
 
 /// До обработки исключения кадр ещё принадлежит вошедшему потоку.
 #[inline(always)]
-pub fn from_user() {
-    if let Some(c) = percore::current() {
-        let now = arch::counter_relaxed();
-        let elapsed = c.runtime.change(Phase::Kernel, now);
-        c.runtime.masked_at.store(now, Relaxed);
-        if let Some(t) = running(c) {
-            percore::add(&t.cpu_ticks, elapsed);
-        }
+pub fn from_user(here: percore::Here) {
+    let c = here.core();
+    let now = arch::counter_relaxed();
+    let elapsed = c.runtime.change(Phase::Kernel, now);
+    c.runtime.masked_at.store(now, Relaxed);
+    if let Some(t) = running(c) {
+        percore::add(&t.cpu_ticks, elapsed);
     }
 }
 
 /// Выбранный кадр, включая прямую передачу IPC и запуск после WFI.
 #[inline(always)]
-pub fn to_user() {
-    if let Some(c) = percore::current() {
-        let now = arch::counter_relaxed();
-        if let Some(t) = running(c) {
-            c.runtime.woke(t, now);
-        }
-        c.runtime.finish_mask(now);
-        c.runtime.change(Phase::User, now);
+pub fn to_user(here: percore::Here) {
+    let c = here.core();
+    let now = arch::counter_relaxed();
+    if let Some(t) = running(c) {
+        c.runtime.woke(t, now);
     }
+    c.runtime.finish_mask(now);
+    c.runtime.change(Phase::User, now);
 }
 
 pub fn irq(handle: impl FnOnce()) {

@@ -78,6 +78,18 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn first_tick_over_ten_microseconds_matches_the_report() {
+        for hz in [1, 19_200_000, 24_000_000, 62_500_000, 100_000_000, 1_000_000_000, u32::MAX as u64] {
+            let clock = super::Clock::new(hz);
+            let boundary = clock.ticks(10_001);
+            assert_ne!(boundary, 0);
+            for tick in boundary.saturating_sub(10)..=boundary + 10 {
+                assert_eq!(tick >= boundary, clock.ns(tick) > 10_000, "{hz} Гц: {tick}");
+            }
+        }
+    }
+
+    #[test]
     fn distant_comparison_does_not_expire_or_shorten_the_logical_timer() {
         for hz in [1, 24_000_000, 62_500_000, 1_000_000_000, u32::MAX as u64] {
             let c = super::Clock::new(hz);

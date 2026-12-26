@@ -538,18 +538,32 @@ pub struct Wired {
     len: usize,
 }
 
-impl Wired {
-    /// Строка из 8 слов по смещению `off` (выровнено на 64 и внутри объекта).
+/// Диапазон целиком проверен при создании. Внешний код может менять
+/// только порядковый номер, из него в смещение проходят биты маски.
+pub struct WiredRing {
+    base: usize,
+    mask: u64,
+}
+
+impl WiredRing {
     #[inline(always)]
-    pub fn line(&self, off: usize) -> Option<&'static [AtomicU64; 8]> {
-        if !off.is_multiple_of(64) || off.checked_add(64)? > self.len {
+    pub fn line(&self, index: u64) -> &'static [AtomicU64; 8] {
+        let off = (index & self.mask) as usize * 64;
+        // SAFETY: только `Wired::ring` создаёт диапазон. Вся строка
+        // вплоть до номера mask внутри непрерывного пробега wire (RW,
+        // Normal WB), выровнена на 64, не пересекает границу кадра.
+        // Память закреплена навсегда, все обращения к словам атомарны.
+        unsafe { &*((self.base + off) as *const [AtomicU64; 8]) }
+    }
+}
+
+impl Wired {
+    pub fn ring(&self, addr: aid_trace::RingAddr) -> Option<WiredRing> {
+        const _: () = assert!(aid_trace::RECORD == 64);
+        if !addr.fits(self.len) || self.base.checked_add(self.len).is_none() {
             return None;
         }
-        // SAFETY: страницы объекта — смежные кадры, выделенные `wire` и живущие, пока жив объект,
-        // а он закреплён навсегда; адрес — в линейном отображении ядра (RW, Normal WB),
-        // выровнен на 64, строка целиком внутри объекта; к памяти обращаются только атомарно
-        // (ядро и читатели в EL0).
-        Some(unsafe { &*((self.base + off) as *const [AtomicU64; 8]) })
+        Some(WiredRing { base: self.base + addr.base, mask: addr.mask })
     }
 
     /// Слово по смещению `off` (выровнено на 8, внутри объекта).
@@ -557,7 +571,8 @@ impl Wired {
         if !off.is_multiple_of(8) {
             return None;
         }
-        self.line(off & !63).map(|l| &l[(off % 64) / 8])
+        let row = self.ring(aid_trace::RingAddr { base: off & !63, mask: 0 })?;
+        Some(&row.line(0)[(off % 64) / 8])
     }
 }
 

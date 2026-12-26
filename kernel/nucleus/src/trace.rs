@@ -19,10 +19,10 @@
 //! публикует состояние для читателей.
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use aid_abi::{Error, trace as abi};
-use aid_trace::{Event, FIELDS, Layout, Line, RECORD, Words, cat, hdr};
+use aid_trace::{Event, FIELDS, Layout, Line, Words, cat, hdr};
 
 use crate::percore::Here;
 use crate::racy::InitCell;
@@ -43,12 +43,18 @@ struct Buf {
     mem: vm::Wired,
     layout: Layout,
     memobj: u32,
-    /// Слово «записано» (`hdr::CTL_HEAD`) блока управления каждого ЦП-ядра в заголовке —
-    /// найдено при создании буфера, запись его не ищет.
-    heads: [Option<&'static AtomicU64>; MAX_CORES],
 }
 
 static BUF: InitCell<Buf> = InitCell::new();
+
+/// Неизменные адреса, подготовленные загрузочным ЦП до публикации
+/// маски. Счётчики остаются в собственной строке кэша каждого ЦП.
+struct Writer {
+    records: vm::WiredRing,
+    head: &'static AtomicU64,
+}
+
+static WRITERS: [InitCell<Writer>; MAX_CORES] = [const { InitCell::new() }; MAX_CORES];
 
 /// Состояние кольца ЦП-ядра — своя строка кэша: номер записи пишет только его ЦП-ядро, на
 /// каждом событии, и соседям его строку отбирать незачем.
@@ -64,11 +70,6 @@ struct Ring {
     /// Номер следующей успешной записи после последней потери.
     /// При отказе STREAM голова не движется, разрыва seq не будет.
     lost_before: AtomicU64,
-    /// Смещение записи 0 кольца в буфере (`aid_trace::RingAddr`); 0 — кольца нет (записи
-    /// лежат за заголовком, ноль — не их место).
-    base: AtomicUsize,
-    /// Записей в кольце − 1: номер записи по кругу — маской, без деления.
-    records_mask: AtomicU64,
 }
 
 impl Ring {
@@ -80,8 +81,6 @@ impl Ring {
             consumed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             lost_before: AtomicU64::new(0),
-            base: AtomicUsize::new(0),
-            records_mask: AtomicU64::new(0),
         }
     }
 }
@@ -159,15 +158,12 @@ pub fn emit_masked<const N: usize>(here: Here, ev: &Event, values: [u64; N]) {
 #[inline(always)]
 fn write<const N: usize>(core: usize, ev: &Event, values: &[u64; N]) {
     const { assert!(N <= FIELDS) };
-    let (Some(b), Some(ring)) = (BUF.get(), RINGS.get(core)) else {
+    let Some(writer) = WRITERS.get(core).and_then(InitCell::get) else {
         return;
     };
-    let base = ring.base.load(Ordering::Relaxed);
-    if base == 0 {
-        return;
-    }
+    let ring = &RINGS[core];
     let index = if ring.mode.load(Ordering::Relaxed) == abi::MODE_STREAM {
-        match reserve_stream(b, core, ring) {
+        match reserve_stream(core, ring) {
             Some(i) => i,
             None => return,
         }
@@ -176,10 +172,7 @@ fn write<const N: usize>(core: usize, ev: &Event, values: &[u64; N]) {
         ring.head.store(h.wrapping_add(1), Ordering::Relaxed);
         h
     };
-    let off = base + (index & ring.records_mask.load(Ordering::Relaxed)) as usize * RECORD;
-    let Some(line) = b.mem.line(off) else {
-        return;
-    };
+    let line = writer.records.line(index);
     line[1].store(0, Ordering::Relaxed);
     fence(Ordering::Release);
     line[0].store(arch::counter(), Ordering::Relaxed);
@@ -187,16 +180,15 @@ fn write<const N: usize>(core: usize, ev: &Event, values: &[u64; N]) {
         w.store(if k < N { values[k] } else { 0 }, Ordering::Relaxed);
     }
     line[1].store(aid_trace::meta(ev.id, core as u8, N as u8, index), Ordering::Release);
-    if let Some(Some(h)) = b.heads.get(core) {
-        h.store(index.wrapping_add(1), Ordering::Release);
-    }
+    writer.head.store(index.wrapping_add(1), Ordering::Release);
 }
 
 /// Поток: место — только если потребитель не отстал на целое кольцо; иначе запись теряется
 /// со счётом. IRQ замаскированы (`write`).
 #[cold]
 #[inline(never)]
-fn reserve_stream(b: &Buf, core: usize, ring: &Ring) -> Option<u64> {
+fn reserve_stream(core: usize, ring: &Ring) -> Option<u64> {
+    let b = BUF.get()?;
     let consumed = ring.consumed.load(Ordering::Acquire);
     let h = ring.head.load(Ordering::Relaxed);
     if h.wrapping_sub(consumed) >= u64::from(b.layout.records) {
@@ -255,27 +247,28 @@ pub fn init() {
             store(off, v);
         }
     }
-    let mut heads = [None; MAX_CORES];
-    for (c, head) in heads.iter_mut().enumerate().take(cores) {
+    for (c, writer) in WRITERS.iter().enumerate().take(cores) {
         store(layout.ctl(c, hdr::CTL_MASK), cat::RECORDER);
         store(layout.ctl(c, hdr::CTL_MODE), abi::MODE_RECORDER);
-        *head = mem.word(layout.ctl(c, hdr::CTL_HEAD));
+        let Some(records) = layout.ring(c).and_then(|addr| mem.ring(addr)) else {
+            kprintln!("@aid:trace-init result=invalid_ring core={c}");
+            return;
+        };
+        let Some(head) = mem.word(layout.ctl(c, hdr::CTL_HEAD)) else {
+            kprintln!("@aid:trace-init result=invalid_head core={c}");
+            return;
+        };
+        assert!(writer.set(Writer { records, head }).is_ok());
     }
     let records = layout.records;
     let _ = BUF.set(Buf {
         mem,
         layout,
         memobj: id,
-        heads,
     });
     // Маски — после буфера и адресов колец: категория включена, только когда писать уже есть
     // куда.
-    for (c, ring) in RINGS.iter().enumerate().take(cores) {
-        let Some(r) = layout.ring(c) else {
-            continue;
-        };
-        ring.base.store(r.base, Ordering::Relaxed);
-        ring.records_mask.store(r.mask, Ordering::Relaxed);
+    for ring in RINGS.iter().take(cores) {
         ring.mode.store(abi::MODE_RECORDER, Ordering::Relaxed);
         ring.mask.store(cat::RECORDER, Ordering::Release);
     }

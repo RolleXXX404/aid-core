@@ -325,6 +325,18 @@ pub struct RingAddr {
 }
 
 impl RingAddr {
+    /// Целиком помещается в закреплённые `len` байт. Допускается
+    /// кольцо из одной строки (в том числе для доступа к заголовку).
+    pub fn fits(self, len: usize) -> bool {
+        self.base.is_multiple_of(RECORD)
+            && self.mask.checked_add(1)
+                .filter(|n| n.is_power_of_two())
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| n.checked_mul(RECORD))
+                .and_then(|bytes| self.base.checked_add(bytes))
+                .is_some_and(|end| end <= len)
+    }
+
     /// Смещение записи `index` (как `Layout::record`).
     #[inline(always)]
     pub fn record(&self, index: u64) -> usize {

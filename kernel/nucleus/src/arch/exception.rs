@@ -163,15 +163,17 @@ extern "C" fn aid_exception(frame: &mut TrapFrame, kind: u64) {
 /// Кадр передаётся сырым указателем: поток может завершиться, и его TCB — уйти другому.
 #[unsafe(no_mangle)]
 extern "C" fn aid_user_exception(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
-    crate::sched::metrics::from_user();
+    // Поток может смениться, сам обработчик остаётся на исходном ЦП.
+    let here = crate::percore::here().expect("вход из EL0 без номера ЦП");
+    crate::sched::metrics::from_user(here);
     let next = if Vector::from_kind(kind).index == 8
-        && let Some(next) = crate::user::fast_syscall(frame)
+        && let Some(next) = crate::user::fast_syscall(here, frame)
     {
         next
     } else {
         user_exception_slow(frame, kind)
     };
-    crate::sched::metrics::to_user();
+    crate::sched::metrics::to_user(here);
     next
 }
 

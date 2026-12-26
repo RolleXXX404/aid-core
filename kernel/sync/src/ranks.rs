@@ -26,7 +26,9 @@ impl Held {
 
     /// Старший взятый ранг; 0 — ничего не взято.
     pub fn highest(self) -> u8 {
-        (1..=MAX_RANK).rev().find(|&r| self.count(r) != 0).unwrap_or(0)
+        // По четыре бита на ранг. Младшая единица даёт нулевой
+        // результат для пустого набора, не меняя старших полубайтов.
+        ((63 - (self.0 | 1).leading_zeros()) / 4) as u8
     }
 
     /// Взять блокировку ранга `rank`; `nests` — блокировки этого ранга вкладываются.
@@ -86,5 +88,29 @@ mod tests {
         }
         assert!(h.acquire(MAX_RANK, true).is_err());
         assert_eq!(Held::default().release(4), Held::default());
+    }
+
+    #[test]
+    fn highest_matches_the_scan_for_every_rank_subset_and_count() {
+        // Все сочетания занятых рангов, все значения старшего счётчика.
+        for subset in 0..(1u64 << MAX_RANK) {
+            let mut bits = 0;
+            let mut expected = 0;
+            for rank in 1..=MAX_RANK {
+                if subset & (1 << (rank - 1)) != 0 {
+                    bits |= 1u64 << (4 * rank);
+                    expected = rank;
+                }
+            }
+            for n in 1..=15 {
+                let held = Held(bits * n);
+                assert_eq!(held.highest(), expected);
+                assert_eq!(Held(held.0 | 15).highest(), expected);
+                if expected > 0 {
+                    assert!(held.acquire(expected, false).is_err());
+                    assert_eq!(held.acquire(expected, true).is_ok(), n < 15);
+                }
+            }
+        }
     }
 }

@@ -676,7 +676,7 @@ pub fn idle() -> ! {
         // Обработчики прерываний в простое (снятие потоков) могли отложить работу.
         crate::user::deferred_work();
         if let Some(frame) = choose(false) {
-            metrics::to_user();
+            metrics::to_user(percore::here().expect("нет номера ЦП"));
             // SAFETY: кадр готового потока этого ЦП-ядра; адресное пространство и FP для
             // него настроил switch_to, стек ядра задан при запуске.
             unsafe { arch::resume(frame) }

@@ -273,6 +273,11 @@ impl Here {
     pub fn index(self) -> usize {
         self.index
     }
+
+    #[inline]
+    pub fn core(self) -> &'static PerCore {
+        &CORES[self.index]
+    }
 }
 
 /// Текущее ЦП-ядро, если его номер уже задан.

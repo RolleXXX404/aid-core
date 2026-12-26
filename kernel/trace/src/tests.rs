@@ -276,6 +276,33 @@ fn mutational_fuzz_reader_never_panics() {
 }
 
 #[test]
+fn writer_checks_the_whole_ring_before_its_first_access() {
+    for (base, mask, len, expected) in [
+        (0, 0, 64, true), (0, 0, 63, false), (1, 0, 128, false),
+        (64, 1, 192, true), (64, 1, 191, false), (64, 2, 1024, false),
+        (usize::MAX - 63, 0, usize::MAX, false), (0, u64::MAX, usize::MAX, false),
+        (0, (1 << 60) - 1, usize::MAX, false),
+    ] {
+        assert_eq!(RingAddr { base, mask }.fits(len), expected);
+    }
+    for cores in 1..=MAX_CORES {
+        let l = Layout::fit(cores, 2 << 20).unwrap();
+        for core in 0..cores {
+            let r = l.ring(core).unwrap();
+            assert!(r.fits(l.size()));
+            let end = l.record(core, u64::MAX) + RECORD;
+            assert!(r.fits(end));
+            assert!(!r.fits(end - 1));
+            for index in [0, 1, r.mask, r.mask + 1, u64::MAX] {
+                let offset = r.record(index);
+                assert!(offset.is_multiple_of(RECORD) && offset + RECORD <= end);
+                assert_eq!(offset, l.record(core, index));
+            }
+        }
+    }
+}
+
+#[test]
 fn writer_cursor_matches_reader_offsets() {
     // Писатель ядра адресует записи без деления: смещения — те же, что у читателя, на всех
     // раскладках, которые даёт `fit`, и для номеров далеко за кругом кольца.
