@@ -34,8 +34,8 @@ pub struct PerCore {
     pub wakeups: AtomicU64,
     /// Время простоя (WFI), такты счётчика: пишет только само ЦП-ядро (`add`).
     pub idle_ticks: AtomicU64,
-    /// Текущий поток + 1 (0 — простой): зеркало планировщика для снимка (ADR 060), пишет
-    /// само ЦП-ядро при смене текущего.
+    /// Текущий поток + 1 (0 — простой). Пишет само ЦП при смене
+    /// текущего. Читают снимок, учёт и диспетчер при входе из EL0.
     pub running: AtomicU32,
     /// Принятых звонков почтового ящика (SGI): пишет само ЦП-ядро.
     pub ipis: AtomicU64,
@@ -278,6 +278,11 @@ impl Here {
     pub fn core(self) -> &'static PerCore {
         &CORES[self.index]
     }
+
+    #[inline]
+    pub fn data(self) -> &'static CoreData {
+        data_of(self.index).expect("у ЦП-ядра нет CoreData")
+    }
 }
 
 /// Текущее ЦП-ядро, если его номер уже задан.
@@ -321,6 +326,16 @@ impl<T> CoreLocal<T> {
         let result = self.borrow(f);
         arch::irq_restore(daif);
         result
+    }
+
+    /// Общий шаг возврата и простоя. `Some` передаётся только из
+    /// обработчика EL0 с маской IRQ, `None` сохраняет маску сам.
+    #[inline(always)]
+    pub fn with_entry<R>(&self, entry: Option<Here>, f: impl FnOnce(&mut T) -> R) -> R {
+        match entry {
+            Some(here) => f(&mut self.borrow_masked(here)),
+            None => self.with(f),
+        }
     }
 
     /// Заём на время жизни ответа, когда ЦП-ядро уже известно (`Here`), а IRQ уже

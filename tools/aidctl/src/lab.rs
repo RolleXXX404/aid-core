@@ -292,6 +292,8 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool, profile: b
 /// Какое окно снимать.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
+    /// Один CLOCK_READ в цикле sys32 с проверкой обоих входов.
+    Sys,
     /// Круг IPC: вызов клиента, ответ сервера, до следующего вызова.
     Ipc,
     /// Вход в кольцо с 32 операциями (замер init) и цикл EL0 до следующего входа.
@@ -305,6 +307,7 @@ pub enum Scenario {
 impl Scenario {
     pub fn parse(s: &str) -> Option<Scenario> {
         match s {
+            "sys" => Some(Scenario::Sys),
             "ipc" => Some(Scenario::Ipc),
             "ring" => Some(Scenario::Ring),
             "ipccap" => Some(Scenario::IpcCap),
@@ -315,6 +318,7 @@ impl Scenario {
 
     fn title(self) -> &'static str {
         match self {
+            Scenario::Sys => "системный вызов CLOCK_READ в цикле sys32",
             Scenario::Ipc => "круг IPC (call → reply_recv)",
             Scenario::Ring => "вход в кольцо с 32 операциями и цикл EL0",
             Scenario::IpcCap => "круг вызова с capability между процессами",
@@ -325,7 +329,7 @@ impl Scenario {
     /// Где окно начинается.
     fn anchor(self) -> Anchor {
         match self {
-            Scenario::Ipc => Anchor::Kernel("aid_user_exception"),
+            Scenario::Ipc | Scenario::Sys => Anchor::Kernel("aid_user_exception"),
             Scenario::Ring => Anchor::Init("aid_init::bench_ring_enter"),
             Scenario::IpcCap => Anchor::Init("aid_init::bench_cap_call"),
             Scenario::RingIpc => Anchor::Init("aid_init::bench_ring_call"),
@@ -336,9 +340,9 @@ impl Scenario {
     /// потока при входе в `aid_user_exception`: x0 — адрес кадра, номер — младшие 16 бит x8.
     fn condition(self) -> Option<String> {
         match self {
-            Scenario::Ipc => Some(format!(
+            Scenario::Sys | Scenario::Ipc => Some(format!(
                 "(*(unsigned long *)($x0 + 64) & 0xffff) == {}",
-                sys::IPC_CALL
+                if self == Scenario::Ipc { sys::IPC_CALL } else { sys::CLOCK_READ }
             )),
             Scenario::Ring | Scenario::IpcCap | Scenario::RingIpc => None,
         }
@@ -350,6 +354,7 @@ impl Scenario {
     fn skip(self) -> u32 {
         match self {
             Scenario::Ipc => 1000,
+            Scenario::Sys => 16,
             Scenario::Ring | Scenario::IpcCap | Scenario::RingIpc => 9,
         }
     }
@@ -359,7 +364,7 @@ impl Scenario {
     fn entries(self) -> u32 {
         match self {
             Scenario::Ipc => 2,
-            Scenario::Ring | Scenario::IpcCap | Scenario::RingIpc => 1,
+            Scenario::Sys | Scenario::Ring | Scenario::IpcCap | Scenario::RingIpc => 1,
         }
     }
 }
@@ -387,6 +392,14 @@ gdb.execute("set language c")
 gdb.execute("target remote " + e["AID_TRACE_REMOTE"])
 anchor = int(e["AID_TRACE_ANCHOR"], 16)
 cond = e.get("AID_TRACE_COND", "")
+warm = int(e["AID_TRACE_WARM"], 16)
+if warm:
+    # В init два цикла по 64 входа в кольцо, затем sys32.
+    # Не меняем измеряемый цикл ради точки останова.
+    gdb.execute("hbreak *0x%x" % warm)
+    gdb.execute("ignore $bpnum 127")
+    gdb.execute("continue")
+    gdb.execute("delete")
 gdb.execute("hbreak *0x%x%s" % (anchor, " if " + cond if cond else ""))
 gdb.execute("ignore $bpnum " + e["AID_TRACE_SKIP"])
 gdb.execute("continue")
@@ -406,17 +419,29 @@ def pc():
     return int.from_bytes(bytes.fromhex(packet("p20")), "little")
 
 
+def check_syscall():
+    if not warm:
+        return
+    frame = int.from_bytes(bytes.fromhex(packet("p0")), "little")
+    vector = int.from_bytes(bytes.fromhex(packet("p1")), "little")
+    nr = int.from_bytes(bytes.fromhex(packet("m%x,8" % (frame + 64))), "little")
+    if vector & 15 != 8 or nr != int(e["AID_TRACE_SYSCALL"]):
+        raise gdb.GdbError("expected CLOCK_READ at both ends of sys32 window")
+
+
 # Шаг — пакетом «s» прямо в gdbstub QEMU: stepi gdb перешагивает пары LDXR/STXR
 # программно (точка за последовательностью и continue) и на спин-блокировках
 # отпускает машину.
 seen = 0
 n = 0
+check_syscall()
 with open(e["AID_TRACE_OUT"], "w") as out:
     while n < limit:
         here = pc()
         if n > 0 and here == anchor:
             seen += 1
             if seen == entries:
+                check_syscall()
                 print("AID-TRACE-COMPLETE %d" % n)
                 break
         out.write("%x\n" % here)
@@ -706,6 +731,15 @@ pub fn trace(
         r.error("AID-LAB-0003", format!("в образе нет символа {name}"));
         return r;
     };
+    let warm = if scenario == Scenario::Sys {
+        let Some(pc) = find_symbol(&syms.init, "aid_init::bench_ring_enter") else {
+            r.error("AID-LAB-0003", "в init нет точки входа замера кольца");
+            return r;
+        };
+        pc + USER_IMAGE_BASE
+    } else {
+        0
+    };
     let dir = lab_dir(root);
     let (script, trace_file, serial) = (
         dir.join("trace.py"),
@@ -748,6 +782,8 @@ pub fn trace(
         .arg(&built.elf)
         .env("AID_TRACE_REMOTE", &remote)
         .env("AID_TRACE_ANCHOR", format!("{anchor:x}"))
+        .env("AID_TRACE_WARM", format!("{warm:x}"))
+        .env("AID_TRACE_SYSCALL", sys::CLOCK_READ.to_string())
         .env("AID_TRACE_COND", scenario.condition().unwrap_or_default())
         .env("AID_TRACE_SKIP", scenario.skip().to_string())
         .env("AID_TRACE_ENTRIES", scenario.entries().to_string())
@@ -895,6 +931,7 @@ pub fn trace(
             "scenario",
             match scenario {
                 Scenario::Ipc => "ipc",
+                Scenario::Sys => "sys",
                 Scenario::Ring => "ring",
                 Scenario::IpcCap => "ipccap",
                 Scenario::RingIpc => "ringipc",
@@ -1001,6 +1038,9 @@ mod tests {
 
     #[test]
     fn scenario_conditions() {
+        assert_eq!(Scenario::parse("sys"), Some(Scenario::Sys));
+        assert_eq!(Scenario::Sys.entries(), 1);
+        assert!(Scenario::Sys.condition().unwrap().ends_with(&format!("== {}", sys::CLOCK_READ)));
         assert_eq!(Scenario::parse("ring"), Some(Scenario::Ring));
         assert_eq!(Scenario::parse("ipccap"), Some(Scenario::IpcCap));
         assert_eq!(Scenario::parse("ringipc"), Some(Scenario::RingIpc));

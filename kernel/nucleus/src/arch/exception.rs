@@ -171,7 +171,7 @@ extern "C" fn aid_user_exception(frame: *mut TrapFrame, kind: u64) -> *mut TrapF
     {
         next
     } else {
-        user_exception_slow(frame, kind)
+        user_exception_slow(here, frame, kind)
     };
     crate::sched::metrics::to_user(here);
     next
@@ -180,7 +180,7 @@ extern "C" fn aid_user_exception(frame: *mut TrapFrame, kind: u64) -> *mut TrapF
 /// Обычный путь исключения из EL0 — отдельной функцией: его пролог (большой кадр стека,
 /// все сохраняемые регистры) не должен доставаться быстрому пути IPC.
 #[inline(never)]
-fn user_exception_slow(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
+fn user_exception_slow(here: crate::percore::Here, frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
     let vector = Vector::from_kind(kind);
     #[cfg(debug_assertions)]
     let vector = if vector.index == 8
@@ -200,7 +200,7 @@ fn user_exception_slow(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
         vector
     };
     match vector.index {
-        8 => crate::user::on_sync(frame),
+        8 => crate::user::on_sync(here, frame),
         9 => crate::irq::handle(),
         // Асинхронная ошибка могла быть вызвана более ранним обращением
         // ядра или устройства. ELR не указывает на виновный процесс.
@@ -212,5 +212,5 @@ fn user_exception_slow(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
         _ => crate::user::on_async(frame, vector),
     }
     crate::user::deferred_work();
-    crate::sched::next_frame()
+    crate::sched::next_frame(here)
 }

@@ -632,7 +632,7 @@ pub fn fast_syscall(here: percore::Here, frame: *mut TrapFrame) -> Option<*mut T
 }
 
 /// Синхронное исключение из EL0: системный вызов, ловушка FP/SIMD или отказ.
-pub fn on_sync(frame: *mut TrapFrame) {
+pub fn on_sync(here: percore::Here, frame: *mut TrapFrame) {
     // SAFETY: кадр текущего потока этого ЦП-ядра; поток в ядре, других ссылок на кадр
     // нет. Копия снимается сразу: дальше поток может завершиться.
     let (esr, elr, far, nr, args) = unsafe {
@@ -649,7 +649,7 @@ pub fn on_sync(frame: *mut TrapFrame) {
     };
     let ec = (esr >> 26) & 0x3f;
     match ec {
-        0x15 => syscall(frame, nr, args),
+        0x15 => syscall(here, frame, nr, args),
         0x07 if sched::fp_trap() => {}
         0x20 | 0x24 if page_fault(esr, ec, far) => {}
         _ => fault(frame, ec, elr, far),
@@ -827,12 +827,11 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
     (init.exit)(code)
 }
 
-fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
-    let Some((tid, pid)) = current() else {
-        panic!("системный вызов без текущего потока");
-    };
+fn syscall(here: percore::Here, frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
+    let tid = sched::current_at(here, frame).expect("системный вызов без текущего потока");
+    let pid = thread::get(tid).expect("нет текущего потока").process.load(Ordering::Relaxed);
     let nr = aid_abi::ipc::syscall_nr(x8);
-    crate::trace::trace!(sys::enter { tid, nr });
+    crate::trace::trace!(here => sys::enter { tid, nr });
     if waiting_call(nr) {
         waiting_syscall(frame, tid, pid, nr, x8, a);
         return;
@@ -860,7 +859,7 @@ fn syscall(frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
         sched::exit_current(a[0] as i64);
         return;
     } else {
-        call(pid, nr, a)
+        call(pid, nr, &a)
     };
     // SAFETY: поток жив и в ядре — кадр по-прежнему его, и ссылок на него нет.
     let f = unsafe { &mut *frame };

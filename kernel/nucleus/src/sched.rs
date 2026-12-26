@@ -124,14 +124,16 @@ impl Store for Ents {
 }
 
 fn with<R>(f: impl FnOnce(&mut CoreSched) -> R) -> R {
-    percore::data().sched.with(|cs| {
-        let depth = cs.rq.len();
-        let result = f(cs);
-        if cs.rq.len() != depth {
-            cs.stats.runtime.queue(cs.rq.len(), arch::counter_relaxed());
-        }
-        result
-    })
+    percore::data().sched.with(|cs| tracked(cs, f))
+}
+
+fn tracked<R>(cs: &mut CoreSched, f: impl FnOnce(&mut CoreSched) -> R) -> R {
+    let depth = cs.rq.len();
+    let result = f(cs);
+    if cs.rq.len() != depth {
+        cs.stats.runtime.queue(cs.rq.len(), arch::counter_relaxed());
+    }
+    result
 }
 
 fn runnable(id: u32) -> bool {
@@ -180,6 +182,16 @@ fn effective_sc(id: u32) -> schedctx::Binding {
 /// Текущий поток этого ЦП-ядра.
 pub fn current() -> Option<u32> {
     with(|cs| cs.current)
+}
+
+/// Только в диспетчере вызовов до первой смены состояния потока.
+/// Между enter и входом из EL0 другое ЦП не меняет ни running,
+/// ни кадр. Даже в release проверяем принадлежность кадра.
+#[inline]
+pub fn current_at(here: percore::Here, frame: *const TrapFrame) -> Option<u32> {
+    let id = here.core().running.load(Ordering::Relaxed).checked_sub(1)?;
+    debug_assert_eq!(here.data().sched.borrow_masked(here).current, Some(id));
+    (thread::frame_ptr(id).cast_const() == frame).then_some(id)
 }
 
 /// Адресное пространство `ttbr0` разбирается: если оно загружено на этом ЦП-ядре —
@@ -309,9 +321,10 @@ impl Direct {
             return frame;
         }
         // Заём отпускается до `handoff`: тот берёт планировщик снова.
+        let here = self.here;
         drop(self);
         handoff(from, to, donor);
-        next_frame()
+        next_frame(here)
     }
 }
 
@@ -608,14 +621,17 @@ enum Step {
     Idle,
 }
 
-/// Кого исполнять. `keep` — текущий остаётся, если нет причины переключаться.
-fn choose(keep: bool) -> Option<*mut TrapFrame> {
+/// При возврате из EL0 текущий остаётся, если нет причины переключаться.
+/// Между шагами сохраняется только ссылка на неизменный блок ЦП.
+/// Заёмы очереди и планировщика возвращаются до каждого окна IRQ.
+fn choose(entry: Option<percore::Here>) -> Option<*mut TrapFrame> {
+    let data = entry.map_or_else(percore::data, percore::Here::data);
     loop {
-        let more = process::cleanup::service();
+        let more = process::cleanup::service(data, entry);
         let now = arch::counter_relaxed();
-        let step = with(|cs| {
+        let select = |cs: &mut CoreSched| {
             account(cs, now);
-            if keep
+            if entry.is_some()
                 && !cs.need_resched
                 && let Some(cur) = cs.current.filter(|&c| runnable(c) && queued(c))
             {
@@ -643,7 +659,8 @@ fn choose(keep: bool) -> Option<*mut TrapFrame> {
                     Step::Idle
                 }
             }
-        });
+        };
+        let step = data.sched.with_entry(entry, |cs| tracked(cs, select));
         match step {
             Step::Run(id, frame) => {
                 if !crate::vm::work::ready(id) {
@@ -663,8 +680,8 @@ fn choose(keep: bool) -> Option<*mut TrapFrame> {
 
 /// Кадр, в который вернуться из исключения EL0 (возможно, другого потока). Без готовых
 /// потоков — простой.
-pub fn next_frame() -> *mut TrapFrame {
-    match choose(true) {
+pub fn next_frame(here: percore::Here) -> *mut TrapFrame {
+    match choose(Some(here)) {
         Some(frame) => frame,
         None => idle(),
     }
@@ -681,7 +698,7 @@ pub fn idle() -> ! {
         percore::check_stack_end();
         // Обработчики прерываний в простое (снятие потоков) могли отложить работу.
         crate::user::deferred_work();
-        if let Some(frame) = choose(false) {
+        if let Some(frame) = choose(None) {
             metrics::to_user(percore::here().expect("нет номера ЦП"));
             // SAFETY: кадр готового потока этого ЦП-ядра; адресное пространство и FP для
             // него настроил switch_to, стек ядра задан при запуске.

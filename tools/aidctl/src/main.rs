@@ -75,7 +75,7 @@ const USAGE: &str = "\
   lab bench [--debug] [--profile] [--save] [--level L]
                             AID Labs: замер в инструкциях (QEMU -icount) — IPC, кольца,
                             --profile — гистограммы; release по умолчанию; --save — базовая линия
-  lab trace ipc|ring|ipccap|ringipc [--debug] [--level L] [--limit N]
+  lab trace ipc|ring|ipccap|ringipc|sys [--debug] [--level L] [--limit N]
                             AID Labs: пошаговая трасса окна — раскладка по функциям и строкам
   qr <видео|снимки>… [--session 0xНОМЕР] [--out ФАЙЛ]
                             журнал ядра из QR-кодов с экрана платы (ADR 049) → LOG-QR.TXT
@@ -502,10 +502,10 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             let scenario = match which.first().map(String::as_str) {
                 Some(s) => lab::Scenario::parse(s)
                     .ok_or_else(|| {
-                        format!("lab trace: неизвестное окно «{s}» (ipc|ring|ipccap|ringipc)")
+                        format!("lab trace: неизвестное окно «{s}» (ipc|ring|ipccap|ringipc|sys)")
                     })?,
                 None => {
-                    return Err("lab trace: нужно окно — ipc, ring, ipccap или ringipc".to_string());
+                    return Err("lab trace: нужно окно — ipc, ring, ipccap, ringipc или sys".to_string());
                 }
             };
             lab::trace(root, scenario, level, release, limit)

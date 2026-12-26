@@ -24,13 +24,15 @@ use super::{
 
 /// Вызов, который завершается сразу (без ожидания), — общий для системного вызова и
 /// операции кольца: одни и те же разбор и проверки (11.4).
-pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
+/// `a` указывает на локальный снимок регистров или копию SQE,
+/// действительную и после смены состояния потока.
+pub(super) fn call(pid: u32, nr: u64, a: &[u64; 8]) -> Result<[u64; 4], Error> {
     match nr {
         sys::DEBUG_WRITE => debug_write(pid, a[0], a[1], a[2]),
         sys::SYSTEM_ARGS => system_args(pid, a[0], a[1]),
         sys::POWER => power(pid, a[0], a[1]),
         sys::TRACE_INFO => trace_info(pid, a[0]),
-        sys::CONSOLE_WRITE => console_write(pid, a),
+        sys::CONSOLE_WRITE => console_write(pid, *a),
         sys::TRACE_CONTROL => lookup(pid, a[0], ObjKind::Trace, Rights::MANAGE)
             .and_then(|_| crate::trace::control(a[1], a[2], a[3]))
             .map(|prev| [prev, 0, 0, 0]),
@@ -85,14 +87,14 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         }
         sys::THREAD_INFO => thread_info(pid, a[0]),
         sys::SCHEDCTX_CREATE => schedctx_create(pid),
-        sys::SCHEDCTX_CONFIGURE => schedctx_configure(pid, a),
+        sys::SCHEDCTX_CONFIGURE => schedctx_configure(pid, *a),
         sys::SCHEDCTX_BIND => schedctx_bind(pid, a[0], a[1]),
-        sys::PROCESS_SPAWN => process_spawn(pid, a),
+        sys::PROCESS_SPAWN => process_spawn(pid, *a),
         sys::EXCEPTION_SET => exception_set(pid, a[0], a[1]),
         sys::CHANNEL_CREATE => channel_create(pid),
-        sys::CHANNEL_WRITE => channel_write(pid, a),
-        sys::CHANNEL_BIND => channel_bind(pid, a),
-        sys::TIMER_CREATE => timer_create(pid, a),
+        sys::CHANNEL_WRITE => channel_write(pid, *a),
+        sys::CHANNEL_BIND => channel_bind(pid, *a),
+        sys::TIMER_CREATE => timer_create(pid, *a),
         sys::TIMER_SET => lookup(pid, a[0], ObjKind::Timer, Rights::MANAGE)
             .and_then(|c| crate::ktimer::set(pid, c.obj.id, a[1], a[2], a[3]))
             .map(|_| [0; 4]),
@@ -133,7 +135,7 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         }
         sys::FB_PRESENT | sys::FB_FILL => {
             let _frame = lookup(pid, a[0], ObjKind::Framebuffer, Rights::WRITE)?;
-            crate::console::frame::draw(pid, a, nr == sys::FB_FILL)
+            crate::console::frame::draw(pid, *a, nr == sys::FB_FILL)
         }
         sys::MMIO_READ => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
             .and_then(|c| crate::dev::mmio_read(c.obj.id, a[1], a[2]))
@@ -142,7 +144,7 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|c| crate::dev::mmio_write(c.obj.id, a[1], a[2], a[3]))
             .map(|_| [0; 4]),
         sys::IRQ_BIND => irq_bind(pid, a[0], a[1], a[2]),
-        sys::IRQ_VECTOR_BIND => irq_vector_bind(pid, a),
+        sys::IRQ_VECTOR_BIND => irq_vector_bind(pid, *a),
         sys::IRQ_VECTOR_ROUTE => {
             let irq = lookup(pid, a[0], ObjKind::Interrupt, Rights::MANAGE)?;
             if a[3..].iter().any(|&v| v != 0) {
@@ -173,7 +175,7 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|()| lookup(pid, a[1], ObjKind::MemObj, DMA_RIGHTS))
             .and_then(|c| crate::vm::dma_addr(c.obj.id, a[2]))
             .map(|pa| [pa, 0, 0, 0]),
-        sys::DMA_MAP => dma_map(pid, a),
+        sys::DMA_MAP => dma_map(pid, *a),
         sys::DMA_UNMAP => lookup(pid, a[0], ObjKind::DmaDomain, Rights::MAP)
             .and_then(|c| crate::dma::unmap(c.obj.id, a[1], a[2]))
             .map(|_| {
@@ -184,7 +186,7 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|c| crate::dma::info(c.obj.id))
             .map(|(faults, last, maps)| [faults, last, maps, 0]),
         sys::DMA_BIND => dma_bind(pid, a[0], a[1], a[2]),
-        sys::DMA_WATCH => dma_watch(pid, a),
+        sys::DMA_WATCH => dma_watch(pid, *a),
         sys::PCI_HOST_INFO => lookup(pid, a[0], ObjKind::Mmio, Rights::READ)
             .and_then(|c| crate::dev::pci_host_info(c.obj.id, a[1]))
             .map(|(x, y, flags)| [x, y, flags, 0]),
@@ -202,11 +204,11 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::MMIO_REGION => lookup(pid, a[0], ObjKind::Mmio, Rights::INSPECT)
             .and_then(|c| crate::dev::region(c.obj.id, a[1]))
             .map(|(base, size)| [base, size, 0, 0]),
-        sys::PROCESS_CREATE => process_create(pid, a),
+        sys::PROCESS_CREATE => process_create(pid, *a),
         sys::HANDLE_GIVE => handle_give(pid, a[0], a[1], a[2], false).map(|(v, _)| v),
-        sys::BOOTPKG_READ => bootpkg_read(pid, a),
-        sys::BOOTPKG_LIST => bootpkg_list(pid, a),
-        sys::MEMOBJ_CREATE => memobj_create(pid, a),
+        sys::BOOTPKG_READ => bootpkg_read(pid, *a),
+        sys::BOOTPKG_LIST => bootpkg_list(pid, *a),
+        sys::MEMOBJ_CREATE => memobj_create(pid, *a),
         sys::MEMOBJ_PAGED => {
             let pool = lookup(pid, a[0], ObjKind::Pool, Rights::WRITE)?;
             let port = lookup(pid, a[2], ObjKind::Port, Rights::MANAGE)?;
@@ -266,10 +268,10 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
         sys::MEMOBJ_RESIZE => lookup(pid, a[0], ObjKind::MemObj, Rights::MANAGE)
             .and_then(|c| crate::vm::resize(c.obj.id, a[1]))
             .map(|size| [size, 0, 0, 0]),
-        sys::POOL_CREATE => pool_create(pid, a),
+        sys::POOL_CREATE => pool_create(pid, *a),
         sys::POOL_INFO => pool_info(pid, a[0], a[1]),
-        sys::ASPACE_MAP | sys::ASPACE_UNMAP | sys::ASPACE_PROTECT => region_call(pid, None, nr, a),
-        sys::PROCESS_TERMINATE => process_terminate(pid, a),
+        sys::ASPACE_MAP | sys::ASPACE_UNMAP | sys::ASPACE_PROTECT => region_call(pid, None, nr, *a),
+        sys::PROCESS_TERMINATE => process_terminate(pid, *a),
         sys::PROCESS_INFO => lookup(pid, a[0], ObjKind::Process, Rights::INSPECT).map(|c| {
             let (state, code, threads) = process::info(c.obj.id);
             [
@@ -297,7 +299,7 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             })?;
             grant_new(pid, ObjKind::Port, Some(id), PORT_RIGHTS)
         }
-        sys::PORT_BIND => port_bind(pid, a),
+        sys::PORT_BIND => port_bind(pid, *a),
         sys::PORT_QUEUE => lookup(pid, a[0], ObjKind::Port, Rights::SIGNAL)
             .and_then(|p| port::queue(p.obj.id, a[1], a[2]).map(|()| [0; 4])),
         sys::NOTIFY_SIGNAL => lookup(pid, a[0], ObjKind::Notification, Rights::SIGNAL)
@@ -325,7 +327,7 @@ pub(super) fn call(pid: u32, nr: u64, a: [u64; 8]) -> Result<[u64; 4], Error> {
             .and_then(|r| crate::ring::return_buffers(r.obj.id, pid, a[1], a[2]))
             .map(|()| [0; 4]),
         sys::RING_REGISTER => ring_register(pid, a[0], a[1], a[2]),
-        sys::RING_POLL => ring_poll(pid, a),
+        sys::RING_POLL => ring_poll(pid, *a),
         _ => Err(Error::NotSupported),
     }
 }

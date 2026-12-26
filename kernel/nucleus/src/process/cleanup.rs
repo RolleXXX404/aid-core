@@ -109,12 +109,8 @@ pub fn before_return() -> bool {
 /// круг не более одного шага для одного процесса. Результат — нужна
 /// ли ещё работа до перехода в WFI или возврата без таймера в EL0.
 #[inline]
-pub fn service() -> bool {
-    let here = percore::here().expect("нет номера ЦП");
-    let queue = &percore::data_of(here.index())
-        .expect("нет данных ЦП")
-        .cleanup;
-    let pid = queue.borrow_masked(here).next();
+pub fn service(data: &percore::CoreData, entry: Option<percore::Here>) -> bool {
+    let pid = data.cleanup.with_entry(entry, Queue::next);
     pid.is_some_and(step)
 }
 

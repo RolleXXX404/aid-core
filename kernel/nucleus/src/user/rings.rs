@@ -218,7 +218,7 @@ pub fn ring_op(
         | sys::RING_ENTER
         | sys::RING_REGISTER
         | sys::RING_POLL => Op::fail(Error::NotSupported),
-        _ => done(call(pid, nr, a)),
+        _ => done(call(pid, nr, &a)),
     }
 }
 
@@ -327,7 +327,7 @@ fn call_undo(pid: u32, nr: u64, a: [u64; 8]) -> Result<([u64; 4], Undo), Error> 
         | sys::THREAD_CREATE
         | sys::HANDLE_DUP
         | sys::HANDLE_MINT => {
-            let v = call(pid, nr, a)?;
+            let v = call(pid, nr, &a)?;
             // Второй дескриптор — только у канала (у потока в x2 — его номер).
             let second = if nr == sys::CHANNEL_CREATE {
                 v[1] as u32
