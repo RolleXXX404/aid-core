@@ -122,35 +122,37 @@ impl Mapper {
         None
     }
 
-    /// Шаг обхода `[va, va + size)` с позиции `off` (< `size`): конечная запись, покрывающая
-    /// `va + off` (если есть), и позиция за охватом записи, на которой путь кончился, — не
-    /// дальше `size`. Дыра перешагивается охватом недействительной записи (у пустой ветки
+    /// Шаг обхода `[va, va + size)` с позиции `off` (< `size`): блок либо слот L3,
+    /// покрывающий `va + off`, и позиция за охватом записи, на которой путь кончился, —
+    /// не дальше `size`. Дыра перешагивается охватом недействительной записи (у пустой ветки
     /// уровня 1 — гигабайты), а не по страницам: обход стоит по таблицам и записям, а не по
     /// размеру диапазона (AUD-03).
     fn step<S: TableStore>(&self, store: &S, va: u64, size: u64, off: u64) -> Step {
         let g = self.granule;
         let v = va.wrapping_add(off);
         let mut table = self.root;
-        let mut leaf = None;
+        let mut entry = None;
         let mut level_end = g.start_level(self.va_bits);
         for (level, idx) in g.walk(v, self.va_bits) {
             level_end = level;
             let d = store.read(table, idx);
-            if !pte::is_valid(d) {
+            // На L3 и пустая запись даёт позицию для прохода по
+            // соседним слотам без повторного поиска от корня.
+            if level != 3 && !pte::is_valid(d) {
                 break;
             }
             if pte::is_table(d, level) {
                 table = pte::output_address(d, g);
                 continue;
             }
-            leaf = Some((table, idx, level, d));
+            entry = Some((table, idx, level, d));
             break;
         }
         let span = g.level_size(level_end);
         let next = (v & !(span - 1)).wrapping_add(span).wrapping_sub(va);
         // За концом диапазона или по кругу у вершины пространства — конец.
         let next = if next <= off || next > size { size } else { next };
-        Step { leaf, next }
+        Step { entry, next }
     }
 
     /// Пройти не больше `budget` шагов `[va, va + size)` с позиции `from`: блок (не страница) —
@@ -170,7 +172,7 @@ impl Mapper {
         let (mut off, mut steps) = (from, 0);
         while off < size && steps < budget {
             let st = self.step(store, va, size, off);
-            match st.leaf {
+            match st.entry {
                 Some((_, _, 3, _)) => {
                     // Достигли L3: до границы этой таблицы могут быть
                     // только страницы и дыры по одной грануле. Каждая
@@ -302,15 +304,17 @@ impl Mapper {
         let (mut off, mut changed) = (from, 0);
         while off < end {
             let st = self.step(store, va, end, off);
-            let Some((table, idx, level, first)) = st.leaf else {
+            let Some((table, idx, level, first)) = st.entry else {
                 off = st.next;
                 continue;
             };
             debug_assert_eq!(level, 3);
             let pages = (end - off) >> self.granule.shift();
             let n = pages.min((self.entries_at(3) - idx) as u64) as usize;
-            store.write(table, idx, change(first));
-            changed += 1;
+            if pte::is_valid(first) {
+                store.write(table, idx, change(first));
+                changed += 1;
+            }
             for slot in idx + 1..idx + n {
                 let d = store.read(table, slot);
                 if pte::is_valid(d) {
@@ -326,8 +330,9 @@ impl Mapper {
 
 /// Шаг обхода диапазона (`Mapper::step`).
 struct Step {
-    /// Конечная запись: (таблица, индекс, уровень, дескриптор).
-    leaf: Option<(u64, usize, u32, u64)>,
+    /// (таблица, индекс, уровень, дескриптор). На L3 слот может быть
+    /// пустым. Выше возвращаем только действительный блок.
+    entry: Option<(u64, usize, u32, u64)>,
     /// Позиция за охватом записи (от начала диапазона).
     next: u64,
 }
@@ -1269,6 +1274,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// У первой дыры есть служебный бит. Её нельзя ни отобразить
+    /// при смене прав, ни переписать при снятии соседних страниц.
+    #[test]
+    fn leading_holes_keep_the_table_and_never_receive_a_write() {
+        const INVALID: u64 = 1 << 55;
+        for (g, bits) in CONFIGS {
+            let (page, span) = (g.size(), g.level_size(2));
+            for base in [4 * span, 0u64.wrapping_sub(span)] {
+                let mut s = VecStore::new(g);
+                let m = Mapper::new(&mut s, g, bits).unwrap();
+                let pa = 0x8000_0000;
+                for i in [9, 31, 32] {
+                    m.map(&mut s, base + i * page, pa + i * page, page, Attrs::USER_DATA).unwrap();
+                }
+                let (table, slot, level, _) = m.leaf_entry(&s, base + 9 * page).unwrap();
+                assert_eq!((slot, level), (9, 3));
+                s.write(table, 0, INVALID);
+                s.reads.set(0);
+                let mut seen = Vec::new();
+                let part = m.protect_part(&mut s, base, span, 0, 32, Attrs::USER_RODATA, |p| seen.push(p));
+                assert_eq!(part, Ok((32 * page, 2)));
+                assert_eq!(s.reads.get(), 2 * g.levels(bits) as usize + 31);
+                assert_eq!(seen, [pa + 9 * page, pa + 31 * page]);
+                assert_eq!(s.read(table, 0), INVALID);
+                assert_eq!(m.translate(&s, base), None);
+                let mut retired = Retired::new();
+                assert_eq!(m.unmap_part(&mut s, base, span, 0, 32, &mut retired), Ok((32 * page, 2)));
+                assert!(retired.is_empty());
+                assert_eq!(s.read(table, 0), INVALID);
+                assert_eq!(m.translate(&s, base + 32 * page), Some((pa + 32 * page, Attrs::USER_DATA)));
+                assert_eq!(m.unmap(&mut s, base + 32 * page, page, &mut retired), Ok(1));
+                assert!(retired.is_empty(), "в таблице остался служебный бит");
+                s.write(table, 0, 0);
+                assert_eq!(m.unmap(&mut s, base, page, &mut retired), Ok(0));
+                assert_eq!(s.release(&mut retired).len(), g.levels(bits) as usize - 1);
+            }
+        }
+    }
+
     /// Окно вокруг границы L3, с дырой внутри. Проверяем эффекты
     /// относительно исходной карты каждого адреса, в том числе у TTBR1.
     #[test]
@@ -1339,7 +1383,7 @@ pub(crate) mod tests {
                         let Ok(off) = expected else { break };
                         if off >= size { break; }
                         let step = m.step(&s, va, size, off);
-                        expected = if step.leaf.is_some_and(|(_, _, l, _)| l != 3) {
+                        expected = if step.entry.is_some_and(|(_, _, l, _)| l != 3) {
                             Err(MapError::WouldSplit)
                         } else { Ok(step.next) };
                     }
