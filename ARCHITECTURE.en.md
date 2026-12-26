@@ -53,7 +53,7 @@ sequenceDiagram
     Client->>Kernel: IPC call / ring request
     Note over Kernel: Validate capability and request
     alt Eligible synchronous fast path
-        Kernel->>Server: Switch to server context
+        Kernel->>Server: Switch to server thread using the client scheduling context (same CPU)
         Server->>Kernel: Reply
         Kernel->>Client: Return result
     else Queued / asynchronous path
@@ -67,7 +67,7 @@ This is a conceptual interaction diagram, not a complete ABI or a timing guarant
 
 ### Per-CPU organisation
 
-Scheduling and selected runtime structures are organised around CPU-local state. The architecture aims to reduce unnecessary global coordination, while preserving explicit synchronization for operations such as revocation, object teardown, and cross-CPU requests. It does not claim that all shared state or all global synchronization have been eliminated.
+Scheduling and selected runtime structures are organised around CPU-local state. The architecture aims to reduce unnecessary global coordination, while preserving explicit synchronization for operations such as revocation, object teardown, and cross-CPU requests. It does not claim that all shared state or all global synchronization have been eliminated. The current [placement mechanism](kernel/nucleus/src/sched.rs) chooses an online CPU by load and ring-polling state, unless a scheduling context selects a CPU. Measured CPU classes are not yet used to place threads; full heterogeneous placement, QoS policy and energy modelling are M4 goals.
 
 ### Memory and resource accounting
 
@@ -87,7 +87,7 @@ Start an interactive UART session with `cargo aidctl console`. The [screen termi
 
 In [service mode](docs/adr/080-device-services.md), `devmgr` selects devices and transfers their handles to `supervisor`. The supervisor starts drivers and manages terminal sessions. Init retains references to direct DMA queues while recovering the service tree.
 
-The [file service](docs/adr/067-files.md) can mount a RAM filesystem or a partition formatted with [FAT32 or exFAT](docs/adr/082-writable-fat.md). Writes require a partition that supports cache flushes. The [Rust port](docs/adr/083-aid-std.md) routes `std::fs` through `aidfs-client` using the directory granted at process start. A [user-space pager](docs/adr/068-pager.md) brings pages from read-only volumes into a process on demand. With `aid.ramfs=uart` the supervisor starts a [private RAM filesystem](docs/adr/084-session-files.md) for each UART shell session and removes it on exit.
+The [file service](docs/adr/067-files.md) can mount a RAM filesystem or a partition formatted with [FAT32 or exFAT](docs/adr/082-writable-fat.md). Writes require a partition that supports cache flushes. The [Rust port](docs/adr/083-aid-std.md) routes `std::fs` through `aidfs-client` using the directory granted at process start. A [user-space pager](docs/adr/068-pager.md) brings pages into a process on demand. [Read-only views on RAM, FAT32 and exFAT](docs/adr/118-file-views.md) also work on writable volumes: affected clean pages are evicted before a write, and the next access after the operation completes observes updated contents. Writable mappings and private copy-on-write views are not part of this interface. With `aid.ramfs=uart` the supervisor starts a [private RAM filesystem](docs/adr/084-session-files.md) for each UART shell session and removes it on exit.
 
 See the [board log](AID%20Labs/Запуск-на-плате.md) for the configurations tested on physical hardware.
 
