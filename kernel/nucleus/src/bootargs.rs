@@ -119,6 +119,8 @@ static SMP_DELAY: AtomicU32 = AtomicU32::new(0);
 /// точки — пауза растягивает окно, если порядок нарушат (проверка init `exit_release_test`).
 static EXIT_PAUSE_US: AtomicU32 = AtomicU32::new(0);
 #[cfg(debug_assertions)]
+static SPAWN_PAUSE_US: AtomicU32 = AtomicU32::new(0);
+#[cfg(debug_assertions)]
 static WAIT_HANDOFF: AtomicU32 = AtomicU32::new(0);
 /// `aid.pause=<с>`: пауза перед перезагрузкой или выключением (0 — без неё).
 static PAUSE_S: AtomicU32 = AtomicU32::new(0);
@@ -232,6 +234,11 @@ pub fn parse(args: &str) {
             },
             #[cfg(debug_assertions)]
             "aid.terminate_test" if value == "wait" => WAIT_HANDOFF.store(1, Ordering::Relaxed),
+            #[cfg(debug_assertions)]
+            "aid.spawn_pause" => match value.parse::<u32>() {
+                Ok(us) => SPAWN_PAUSE_US.store(us.min(20_000), Ordering::Relaxed),
+                Err(_) => kprintln!("Предупреждение: aid.spawn_pause «{value}» — не число микросекунд"),
+            },
             "aid.exit_pause" if cfg!(debug_assertions) => match value.parse::<u32>() {
                 Ok(us) => EXIT_PAUSE_US.store(us.min(1_000_000), Ordering::Relaxed),
                 Err(_) => kprintln!("Предупреждение: aid.exit_pause «{value}» — не число микросекунд"),
@@ -318,6 +325,12 @@ pub fn spi_alias() -> Option<usize> {
 /// `aid.exit_pause=<мкс>` (отладочное ядро): пауза разбора процесса после `publish_dead`.
 pub fn exit_pause_us() -> u32 {
     EXIT_PAUSE_US.load(Ordering::Relaxed)
+}
+
+#[cfg(debug_assertions)]
+pub fn spawn_pause_us() -> Option<u32> {
+    let us = SPAWN_PAUSE_US.load(Ordering::Relaxed);
+    (us != 0).then_some(us)
 }
 
 /// Заказать один возврат токена с другого ЦП (только стенд).

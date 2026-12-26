@@ -33,6 +33,45 @@ fn one<'a>(events: &'a [Event], name: &str) -> Result<&'a Event, String> {
         .ok_or_else(|| format!("ожидалась ровно одна запись {name}"))
 }
 
+/// PROCESS_CREATE допускает отказ от незапущенного процесса без
+/// proc-exit. Для успешного PROCESS_SPAWN выход обязателен до нового
+/// использования слота. POWER может застать работающие службы.
+pub fn processes(events: &[Event]) -> Result<(), String> {
+    let mut live = BTreeMap::new();
+    for event in events {
+        match event.name.as_str() {
+            "proc-create" | "proc-spawn" => {
+                let pid = number(event, "pid")?;
+                let name = event.get("name").ok_or("нет имени при создании процесса")?;
+                if let Some(Some(old)) =
+                    live.insert(pid, (event.name == "proc-spawn").then_some(name))
+                {
+                    return Err(format!("pid {pid}: запуск {name} до завершения {old}"));
+                }
+            }
+            "proc-exit" => {
+                let pid = number(event, "pid")?;
+                if live.remove(&pid).is_none() {
+                    return Err(format!("pid {pid}: выход до запуска или повтор выхода"));
+                }
+                if event.get("code").is_none() || number(event, "leaked_pages")? != 0 {
+                    return Err(format!(
+                        "pid {pid}: нет кода выхода или не возвращены страницы"
+                    ));
+                }
+            }
+            "init" if event.get("exit") == Some("0") => {
+                if let Some((pid, Some(name))) = live.iter().find(|(_, n)| n.is_some()) {
+                    return Err(format!("pid {pid}: {name} не завершился к выходу init"));
+                }
+            }
+            "done" => live.clear(),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn profile(events: &[Event]) -> Result<(), String> {
     if !events
         .iter()
@@ -173,6 +212,9 @@ fn check(events: &[Event]) -> Result<(), String> {
                 > 1000 * u128::from(number(l, "runnable_peak")?)
             || number(l, "wake_max_ns")? > number(l, "wake_ns")?
             || number(l, "masked_over_10us")? > number(l, "masked")?
+            || (l.get("masked_injected").is_some()
+                && (number(l, "masked_injected")? > number(l, "masked")?
+                    || number(l, "masked_other_max_ns")? > number(l, "masked_max_ns")?))
         {
             return Err(format!(
                 "ЦП {core}: непоследовательные счётчики очереди или задержек"
@@ -258,6 +300,33 @@ mod tests {
 
     fn parse(s: &str) -> Result<Json, String> {
         sessions(&s.lines().flat_map(Event::parse_all).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn spawn_must_precede_exit_even_for_very_short_processes() {
+        let parse = |s: &str| Event::parse(s).unwrap();
+        let begin = parse("@aid:proc-spawn pid=2 name=wasm caps=4 pages=224 thread=122");
+        let end = parse("@aid:proc-exit pid=2 code=125 closed=3 leaked_pages=0");
+        let next = parse("@aid:proc-spawn pid=2 name=wasm caps=4 pages=224 thread=123");
+        let init = parse("@aid:init exit=0");
+        let new = parse("@aid:proc-create pid=2 name=unused");
+        let log = [
+            new.clone(),
+            new,
+            begin.clone(),
+            end.clone(),
+            next.clone(),
+            end.clone(),
+            init.clone(),
+        ];
+        assert!(processes(&log).is_ok());
+        assert!(processes(&[end.clone(), begin.clone(), next.clone()]).is_err());
+        assert!(processes(&[begin.clone(), next]).is_err());
+        assert!(processes(&[begin.clone(), init]).is_err());
+        assert!(processes(&[begin.clone(), end.clone(), end]).is_err());
+        let leak = parse("@aid:proc-exit pid=2 code=125 leaked_pages=1");
+        assert!(processes(&[begin.clone(), leak]).is_err());
+        assert!(processes(&[begin.clone(), parse("@aid:done status=ok"), begin]).is_ok());
     }
 
     #[test]

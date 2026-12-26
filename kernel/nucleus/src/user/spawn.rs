@@ -137,7 +137,32 @@ pub(super) fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
     // Дальше отказ откатывает собранное: ссылку на поток держит скрытый дескриптор.
     let wrote = fault != spawn_fault::START_INFO
         && copy_in(&process::mapper(child), info_va, &info.to_bytes()).is_ok();
-    let started = wrote && fault != spawn_fault::START && sched::start(tid);
+    let started = wrote
+        && fault != spawn_fault::START
+        && sched::start_with(tid, || {
+            kprintln!(
+                "процесс {child} ({name}): {} байт ELF, кадров {pages}, передано capabilities {n}, главный поток {tid}",
+                elf.data.len()
+            );
+            #[cfg(debug_assertions)]
+            if let Some(us) = crate::bootargs::spawn_pause_us() {
+                // Если бы публикация шла после Wake, быстрый потомок
+                // мог бы завершиться раньше события о своём запуске.
+                crate::sched::metrics::test_pause();
+                let until = crate::timer::now_ns().saturating_add(u64::from(us) * 1000);
+                while crate::timer::now_ns() < until {
+                    core::hint::spin_loop();
+                }
+                kprintln!("@aid:spawn-hold pid={child} us={us}");
+            }
+            crate::trace::trace!(proc::spawn {
+                pid: child,
+                thread: tid
+            });
+            kprintln!(
+                "@aid:proc-spawn pid={child} name={name} caps={n} pages={pages} thread={tid}"
+            );
+        });
     {
         let mut pcs = cspace(pid).lock();
         let mut objs = OBJECTS.lock();
@@ -166,15 +191,6 @@ pub(super) fn process_spawn(pid: u32, a: [u64; 8]) -> Result<[u64; 4], Error> {
         }
         return Err(Error::Internal);
     }
-    kprintln!(
-        "процесс {child} ({name}): {} байт ELF, кадров {pages}, передано capabilities {n}, главный поток {tid}",
-        elf.data.len()
-    );
-    crate::trace::trace!(proc::spawn {
-        pid: child,
-        thread: tid
-    });
-    kprintln!("@aid:proc-spawn pid={child} name={name} caps={n} pages={pages} thread={tid}");
     Ok([ph.raw(), th.raw(), 0, 0])
 }
 

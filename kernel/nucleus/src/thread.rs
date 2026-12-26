@@ -420,7 +420,7 @@ pub fn release(id: u32) {
 /// `New → Runnable` с домашним ЦП-ядром `home` и вершиной его стека ядра `kstack`
 /// (потоки не мигрируют — стек ядра у потока один); запущенный поток держит ссылку на
 /// себя. Домашнее ЦП-ядро занимает первый из одновременных запусков, остальным — `false`.
-pub fn mark_started(id: u32, home: usize, kstack: u64) -> bool {
+pub fn mark_started(id: u32, home: usize, kstack: u64, publish: impl FnOnce()) -> bool {
     let t = tcb(id);
     if t.state() != State::New
         || t.home
@@ -438,6 +438,9 @@ pub fn mark_started(id: u32, home: usize, kstack: u64) -> bool {
     // с другого ЦП станет виден Runnable (в том числе для снятия).
     t.refs.fetch_add(1, Ordering::Relaxed);
     t.claims.open();
+    // Успех уже необратим, но даже запоздавший Wake на домашнем
+    // ЦП не сможет запустить этот поток до записи о его создании.
+    publish();
     t.state.store(State::Runnable as u32, Ordering::Release);
     true
 }

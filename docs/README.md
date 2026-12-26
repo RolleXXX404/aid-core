@@ -164,3 +164,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [123](adr/123-scheduling-account.md) | Nested IPC, budget ownership and replenishment | Вложенный IPC, владение бюджетом и пополнение |
 | [124](adr/124-board-capture.md) | PCI capture, offline replay and Linux observations | Снимок PCI, повтор и сопоставление с Linux |
 | [125](adr/125-measurements.md) | CPU accounting, traces and reproducible runs | Учёт времени, трассы и серии измерений |
+| [126](adr/126-spawn-event.md) | Process announcement before Runnable | Публикация запуска до исполнения потока |

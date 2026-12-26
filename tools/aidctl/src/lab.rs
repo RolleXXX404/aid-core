@@ -66,22 +66,27 @@ fn instructions(n: u64) -> String {
 /// Метрики прогона init: ключ (так он пишется в базовую линию) и значение.
 fn metrics(out: &Outcome) -> Vec<(&'static str, u64)> {
     let num = |e: Option<&Event>, key: &str| {
-        e.and_then(|e| e.get(key))
-            .and_then(|v| v.parse::<u64>().ok())
+        let mut values = e?.fields.iter().filter(|(k, _)| k == key);
+        values.next()?.1.parse::<u64>().ok().filter(|_| values.next().is_none())
+    };
+    let init = |name: &str| {
+        let mut samples = out.events.windows(2)
+            .filter(|w| w[0].name == "user" && w[0].get("name") == Some("init") && w[1].name == name);
+        samples.next().filter(|_| samples.next().is_none()).map(|w| &w[1])
     };
     // `@ipc` — метрика init, `ipc` — счётчики ядра (`fast`, `slow`).
-    let user = out.event("@ipc");
+    let user = init("@ipc");
     let kernel = out.event("ipc");
-    let ring = out.event("@ring");
+    let ring = init("@ring");
     let mut m = Vec::new();
     for (key, value) in [
         ("ipc", num(user, "fast_ns")),
-        ("ipcx", num(out.event("@ipcx"), "fast_ns")),
+        ("ipcx", num(init("@ipcx"), "fast_ns")),
         ("ring32", num(ring, "enter32_ns")),
         ("sys32", num(ring, "sys32_ns")),
         ("fixed32", num(ring, "fixed32_ns")),
-        ("ipccap", num(out.event("@ipccap"), "call_ns")),
-        ("ringipc", num(out.event("@ringipc"), "call_ns")),
+        ("ipccap", num(init("@ipccap"), "call_ns")),
+        ("ringipc", num(init("@ringipc"), "call_ns")),
         ("fast", num(kernel, "fast")),
         ("slow", num(kernel, "slow")),
     ] {
@@ -145,22 +150,31 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool, profile: b
         return r;
     }
     // Событий `init` несколько (запуск, завершение): код выхода — в том, где есть `exit`.
-    match out.events_named("init").find_map(|e| e.get("exit")) {
-        Some("0") => r.ok("init", "все проверки прошли — цифры достоверны"),
+    let mut exits = out.events_named("init").filter_map(|e| e.get("exit"));
+    match exits.next() {
+        Some("0") if exits.next().is_none() && !out.timed_out
+            && out.events_named("done").count() == 1
+            && out.event("done").and_then(|e| e.get("status")) == Some("ok")
+            && out.events_named("selftest").all(|e| e.get("result") == Some("ok")) => {
+                r.ok("init", "ядро и init подтвердили завершение проверок")
+            }
         other => {
             r.error(
                 "AID-LAB-0001",
-                format!("init завершился с кодом {}", other.unwrap_or("?")),
+                format!("не подтверждено завершение проверок, первый код init: {}", other.unwrap_or("?")),
             )
             .details = out.lines.iter().rev().take(6).rev().cloned().collect();
         }
     }
     let m = metrics(&out);
+    if let Err(why) = crate::runtime::processes(&out.events) {
+        r.error("AID-RUN-0016", why);
+    }
     let get = |key: &str| m.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     for key in [
         "ipc", "ipcx", "ring32", "sys32", "fixed32", "ipccap", "ringipc", "fast", "slow",
     ] {
-        if get(key).is_none() {
+        if get(key).is_none() || (get(key) == Some(0) && !matches!(key, "fast" | "slow")) {
             r.error("AID-LAB-0002", format!("в выводе нет метрики «{key}»"));
         }
     }
@@ -238,7 +252,9 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool, profile: b
             Json::Null
         }
     };
-    let _ = write_metrics(&dir.join("bench-last.txt"), &m);
+    if !r.has_errors() {
+        let _ = write_metrics(&dir.join("bench-last.txt"), &m);
+    }
     if save && !r.has_errors() {
         match write_metrics(&baseline, &m) {
             Ok(()) => r.ok(
@@ -401,6 +417,7 @@ with open(e["AID_TRACE_OUT"], "w") as out:
         if n > 0 and here == anchor:
             seen += 1
             if seen == entries:
+                print("AID-TRACE-COMPLETE %d" % n)
                 break
         out.write("%x\n" % here)
         if not packet("s").startswith(("S", "T")):
@@ -626,8 +643,8 @@ fn disassembly(elf: &Path) -> HashMap<u64, String> {
 fn wait_for(child: &mut Child, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     loop {
-        if let Ok(Some(_)) = child.try_wait() {
-            return true;
+        if let Ok(Some(exit)) = child.try_wait() {
+            return exit.success();
         }
         if Instant::now() > deadline {
             let _ = child.kill();
@@ -759,22 +776,20 @@ pub fn trace(
     };
     let _ = vm.kill();
     let _ = vm.wait();
-    let pcs: Vec<u64> = std::fs::read_to_string(&trace_file)
-        .unwrap_or_default()
+    let raw = std::fs::read_to_string(&trace_file).unwrap_or_default();
+    let pcs: Vec<u64> = raw
         .lines()
         .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
         .collect();
-    if pcs.is_empty() {
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let complete = finished && pcs.len() == raw.lines().count()
+        && log.lines().any(|s| s.trim() == format!("AID-TRACE-COMPLETE {}", pcs.len()));
+    if pcs.is_empty() || (!complete && pcs.len() < limit as usize) {
         let lines: Vec<String> = log.lines().map(str::to_string).collect();
         let tail = lines[lines.len().saturating_sub(8)..].to_vec();
         r.error(
             "AID-LAB-0003",
-            if finished {
-                "точка входа окна не сработала: трасса пуста".to_string()
-            } else {
-                "gdb не уложился в час: трасса пуста".to_string()
-            },
+            "gdb не подтвердил конец окна трассы",
         )
         .details = tail;
         return r;
@@ -809,7 +824,14 @@ pub fn trace(
     let lines = source_lines(root, &built.elf, &unique);
     let insns = disassembly(&built.elf);
 
-    let names: Vec<String> = pcs.iter().map(|&pc| syms.name(pc)).collect();
+    // IPC с capability проходит через другой ELF, загруженный по той
+    // же базе. По одному PC нельзя различить адресные пространства.
+    let function = |pc| if scenario == Scenario::IpcCap && pc < KERNEL_VA {
+        "EL0 (init/echo)".to_string()
+    } else {
+        syms.name(pc)
+    };
+    let names: Vec<String> = pcs.iter().map(|&pc| function(pc)).collect();
     let by_function = ranked(names.iter().map(String::as_str));
     let by_line = ranked(pcs.iter().filter(|&&pc| pc >= KERNEL_VA).map(|pc| {
         lines
@@ -847,7 +869,7 @@ pub fn trace(
         .map(|(i, pc)| {
             format!(
                 "{i:6} {pc:016x} {:40.40} {:44.44} {}\n",
-                syms.name(*pc),
+                names[i],
                 insns.get(pc).map_or("", String::as_str),
                 lines.get(pc).map_or("", String::as_str)
             )
@@ -883,6 +905,7 @@ pub fn trace(
         .with("image", built.to_json(root))
         .with("machine", run::machine_json(&machine, &built.image))
         .with("unit", "guest_instructions")
+        .with("complete", complete)
         .with("total", total)
         .with("kernel", kernel)
         .with("el0", el0)
@@ -894,6 +917,20 @@ pub fn trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bench_accepts_each_sample_from_init_once() {
+        let input = |s: &str| Outcome {
+            events: s.lines().flat_map(Event::parse_all).collect(),
+            ..Outcome::default()
+        };
+        let ok = "@aid:user name=init text=\"@ipc fast_ns=45\"\n";
+        let other = "@aid:user name=echo text=\"@ipc fast_ns=3\"\n";
+        assert_eq!(metrics(&input(&format!("{other}{ok}"))), [("ipc", 45)]);
+        assert!(metrics(&input(&ok.repeat(2))).is_empty());
+        assert!(metrics(&input(other)).is_empty());
+        assert!(metrics(&input(&ok.replace("45", "45 fast_ns=5"))).is_empty());
+    }
 
     #[test]
     fn plural_and_versus() {

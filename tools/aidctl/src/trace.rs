@@ -48,11 +48,16 @@ fn parse(text: &str) -> Result<Capture, &'static str> {
     let mut result = Capture::default();
     let mut boots = 0;
     for line in text.lines() {
-        let line = line.trim_start();
-        let line = line.strip_prefix("│ ").unwrap_or(line);
-        let line = line
-            .strip_prefix('"')
-            .map_or(line, |s| s.split('"').next().unwrap_or(s));
+        // Строки порта начинаются в столбце 0. Отступ допустим только
+        // перед элементом массива JSON. Внутри text= события не ищем.
+        let line = if let Some(s) = line.trim_start().strip_prefix('"') {
+            let Some(item) = s.strip_suffix("\",").or_else(|| s.strip_suffix('"')) else {
+                continue;
+            };
+            item
+        } else {
+            line.strip_prefix("│ ").unwrap_or(line)
+        };
         if line.starts_with("@aid:boot ") {
             boots += 1;
             if boots > 1 {
@@ -65,6 +70,16 @@ fn parse(text: &str) -> Result<Capture, &'static str> {
         let Some(e) = Event::parse(line) else {
             continue;
         };
+        if e.fields.len() > aid_trace::FIELDS + 4 {
+            return Err("слишком много полей трассы");
+        }
+        if e.fields
+            .iter()
+            .enumerate()
+            .any(|(i, (key, _))| e.fields[..i].iter().any(|(prev, _)| prev == key))
+        {
+            return Err("повтор поля трассы");
+        }
         let num = |k: &str| e.get(k).and_then(|v| v.parse::<u64>().ok());
         let core = num("core")
             .filter(|&v| v < aid_trace::MAX_CORES as u64)
@@ -86,6 +101,8 @@ fn parse(text: &str) -> Result<Capture, &'static str> {
             };
             if window.head < window.first
                 || window.shown > window.head - window.first
+                || window.lost_before > window.head
+                || window.dropped == 0 && window.lost_before != 0
                 || window.head - window.first > u64::from(aid_trace::MAX_RECORDS)
                 || result
                     .windows
@@ -105,6 +122,14 @@ fn parse(text: &str) -> Result<Capture, &'static str> {
             result.malformed += 1;
             continue;
         };
+        if ev == "sched.switch"
+            && ["prev", "next", "reason"]
+                .iter()
+                .any(|key| e.get(key).is_none_or(|s| field_u32(s).is_none()))
+        {
+            result.malformed += 1;
+            continue;
+        }
         let fields = e
             .fields
             .iter()
@@ -124,7 +149,20 @@ fn parse(text: &str) -> Result<Capture, &'static str> {
         seen.insert((core, seq), rec);
     }
     result.records = seen.into_values().collect();
+    if result.records.iter().any(|r| {
+        result
+            .windows
+            .get(&r.core)
+            .is_some_and(|w| !(w.first..w.head).contains(&r.seq))
+    }) {
+        return Err("запись вне заявленного окна трассы");
+    }
     Ok(result)
+}
+
+fn field_u32(s: &str) -> Option<u32> {
+    s.strip_prefix("0x")
+        .map_or_else(|| s.parse().ok(), |v| u32::from_str_radix(v, 16).ok())
 }
 
 impl Rec {
@@ -155,10 +193,7 @@ fn close(events: &mut Vec<Json>, start: Option<&Rec>, end: &Rec) {
     if end.t_ns <= r.t_ns {
         return;
     }
-    let tid = next.strip_prefix("0x").map_or_else(
-        || next.parse::<u32>().ok(),
-        |s| u32::from_str_radix(s, 16).ok(),
-    );
+    let tid = field_u32(next);
     let name = match tid {
         Some(aid_trace::IDLE) => "без потока".to_string(),
         Some(_) => format!("поток {next}"),
@@ -179,8 +214,10 @@ fn close(events: &mut Vec<Json>, start: Option<&Rec>, end: &Rec) {
 fn to_chrome(capture: &Capture) -> (Json, usize) {
     let mut events = Vec::new();
     let mut gaps = 0;
+    let mut present = [false; aid_trace::MAX_CORES];
     for records in capture.records.chunk_by(|a, b| a.core == b.core) {
         let c = records[0].core;
+        present[c as usize] = true;
         events.push(
             Json::obj()
                 .with("name", "thread_name")
@@ -208,7 +245,7 @@ fn to_chrome(capture: &Capture) -> (Json, usize) {
         }
         if let Some(w) = window {
             let missing = (w.head - w.first).saturating_sub(records.len() as u64);
-            if missing != 0 {
+            if missing != 0 || records.len() as u64 != w.shown {
                 gaps += 1;
                 events.push(mark(
                     c,
@@ -225,7 +262,10 @@ fn to_chrome(capture: &Capture) -> (Json, usize) {
                 && (prev.seq.checked_add(1) != Some(r.seq)
                     || r.t_ns < prev.t_ns
                     || (r.ev == "sched.switch"
-                        && open.is_some_and(|s| s.value("next") != r.value("prev"))))
+                        && open.is_some_and(|s| {
+                            s.value("next").and_then(field_u32)
+                                != r.value("prev").and_then(field_u32)
+                        })))
             {
                 close(&mut events, open.take(), prev);
                 gaps += 1;
@@ -253,6 +293,23 @@ fn to_chrome(capture: &Capture) -> (Json, usize) {
         }
         if let Some(end) = last {
             close(&mut events, open, end);
+        }
+    }
+    // Окно могло исчезнуть целиком. Привязка к первому времени всей
+    // выгрузки только для отметки потери: длительностей здесь нет.
+    let first_ns = capture.records.iter().map(|r| r.t_ns).min().unwrap_or(0);
+    for (&core, window) in &capture.windows {
+        if !present[core as usize] && (window.head != window.first || window.dropped != 0) {
+            gaps += 1;
+            events.push(mark(
+                core,
+                first_ns,
+                "trace.incomplete",
+                Json::obj()
+                    .with("missing", window.head - window.first)
+                    .with("shown", window.shown)
+                    .with("dropped", window.dropped),
+            ));
         }
     }
     (
@@ -426,6 +483,21 @@ mod tests {
                 .records
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn missing_cpu_and_damaged_switch_never_create_runtime() {
+        let text = "@aid:trace core=0 seq=4 t_ns=700 ev=irq.enter intid=0x20\n\
+                    @aid:trace-window core=1 first=4 head=6 shown=2 dropped=0 lost_before=0\n";
+        let (trace, gaps) = to_chrome(&parse(text).unwrap());
+        assert_eq!(gaps, 1);
+        assert!(trace.pretty().contains("trace.incomplete"));
+        assert!(parse(&text.replace("core=0", "core=0 core=1")).is_err());
+        assert!(parse(&text.replace("core=1 first=4", "core=0 first=5")).is_err());
+        assert!(parse(&text.replace("lost_before=0", "lost_before=7")).is_err());
+        let bad = "@aid:trace core=0 seq=5 t_ns=1000 ev=sched.switch next=0xff\n";
+        assert_eq!(parse(bad).unwrap().malformed, 1);
+        assert!(parse(&format!("  {bad}")).unwrap().records.is_empty());
     }
 
     #[test]

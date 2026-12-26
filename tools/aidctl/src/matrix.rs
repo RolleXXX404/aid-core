@@ -368,6 +368,19 @@ pub const CASES: &[Case] = &[
         ],
         ..BASE
     },
+    // Короткий потомок на соседнем ЦП не обгоняет публикацию запуска.
+    Case {
+        name: "spawn-order",
+        smp: 4,
+        debug_only: true,
+        append: "aid.spawn_pause=5000",
+        expect: &[
+            ("spawn-hold", "us", "5000"), ("proc-exit", "code", "91"),
+            INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN,
+            MEMOBJS_CLEAN, POOLS_LIVE, OK,
+        ],
+        ..BASE
+    },
     // Снятие echo, уже ждущего в IPC_RECV на другом ЦП-ядре.
     // После публикации смерти задержан только завершающий путь ядра.
     Case {

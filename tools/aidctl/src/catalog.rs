@@ -16,6 +16,12 @@ pub fn lookup(code: &str) -> Option<&'static Entry> {
 
 pub const CATALOG: &[Entry] = &[
     Entry {
+        code: "AID-RUN-0016",
+        title: "несогласованная история дочернего процесса",
+        why: "Запуск должен предшествовать выходу, выход — повторному занятию слота. При завершении проверяется возврат страниц.",
+        fix: "Сверить proc-create, proc-spawn и proc-exit одного pid. Повторить spawn-order и terminate-blocked с несколькими ЦП.",
+    },
+    Entry {
         code: "AID-RUN-0015",
         title: "несогласованные показатели работы ЦП",
         why: "Каждому ЦП в сети соответствуют runtime и latency. Сумма интервалов и переключений сверяется с итогом отдельной загрузки.",

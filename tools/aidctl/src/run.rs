@@ -1649,6 +1649,9 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
             data.set(name, event_json(e));
         }
     }
+    if let Err(why) = crate::runtime::processes(&out.events) {
+        r.error("AID-RUN-0016", why);
+    }
     match crate::runtime::sessions(&out.events) {
         Ok(sessions) => data.set("sessions", sessions),
         Err(reason) => {

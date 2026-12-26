@@ -406,6 +406,12 @@ fn candidate(i: usize) -> Option<placement::Candidate> {
 /// Запустить новый поток; `false` — он уже запущен или его процесс завершается. Звать без
 /// блокировок: проигравший запуск снимает учёт и может разобрать процесс.
 pub fn start(id: u32) -> bool {
+    start_with(id, || {})
+}
+
+/// Публикация запуска процесса после последнего возможного отказа,
+/// но до Runnable, без заёма планировщика или блокировок процессов.
+pub fn start_with(id: u32, publish: impl FnOnce()) -> bool {
     let Some(t) = thread::get(id) else {
         return false;
     };
@@ -431,7 +437,7 @@ pub fn start(id: u32) -> bool {
     }
     // Снятие может начаться сразу после публикации Runnable.
     core.load.fetch_add(1, Ordering::Relaxed);
-    if !thread::mark_started(id, home, kstack as u64) {
+    if !thread::mark_started(id, home, kstack as u64, publish) {
         core.load.fetch_sub(1, Ordering::Relaxed);
         process::drop_thread(pid);
         return false;
