@@ -69,13 +69,13 @@ For a video, use `cargo aidctl qr boot.mp4 --out LOG-QR.TXT`. If the recording c
 
 Для видео нужен ffmpeg. Команда `cargo aidctl qr boot.mp4 --out LOG-QR.TXT` собирает страницы без каталога временных кадров. Если найдены два полных журнала, укажите номер с экрана через `--session`. Сопоставьте файлы той же загрузки командой `cargo aidctl board путь/к/AID --log LOG-QR.TXT`.
 
-Each test run replaces `target/aidctl/last-report.json`. Save a copy before the next command. Check for skipped cases and warnings before reporting a result.
+Each test run replaces `target/aidctl/last-report.json`. Save a copy before the next command. For milestone acceptance, use the unfiltered `cargo aidctl run all`, verify that the `test integ` subreport exists, every required case has `ok: true`, no case has `skipped: true`, and there is no `AID-TST-0015` warning. Exit code 0 alone does not establish full coverage. KVM, the SDK and performance benchmarks are separate runs. See the [milestone rules](../AID-Kernel-Design.md#22-дорожная-карта).
 
-Каждый прогон перезаписывает `target/aidctl/last-report.json`. Сохраните отчёт перед следующей командой. При публикации результата укажите пропущенные сценарии и предупреждения.
+Каждый прогон перезаписывает `target/aidctl/last-report.json`. Сохраните отчёт перед следующей командой. Для приёмки вехи запустите `cargo aidctl run all` без `AIDCTL_CASES`, убедитесь в наличии вложенного отчёта `test integ`: все необходимые сценарии с `ok: true`, нет `skipped: true` и `AID-TST-0015`. Нулевого кода выхода недостаточно. KVM, SDK и бенчмарки — отдельные прогоны. См. [правила вех](../AID-Kernel-Design.md#22-дорожная-карта).
 
 ## Architecture decisions · Архитектурные решения
 
-[The decision log in section 23](../AID-Kernel-Design.md#23-журнал-архитектурных-решений-adr) includes the earlier decisions. Полный журнал решений ведётся в разделе 23.
+[The decision log in section 23](../AID-Kernel-Design.md#23-журнал-архитектурных-решений-adr) includes the earlier decisions. Полный журнал решений ведётся в разделе 23. Historical ADRs describe the accepted solution at their date; follow notes and later ADRs for superseding changes. Датированные ADR сохраняют исходное решение; актуальные изменения описаны последующими ADR и пометками в начале документов.
 
 | ADR | English | Русский |
 | --- | --- | --- |

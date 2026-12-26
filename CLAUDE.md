@@ -26,6 +26,10 @@
     `cargo aidctl run` (одна машина) или `cargo aidctl test integ` (матрица). Только часть
     кейсов (мутант, разбор одного кейса) — `AIDCTL_CASES=имя,имя cargo aidctl test integ`
     (предупреждение `AID-TST-0015`; вывод «матрица зелёная» — только по полной).
+    При приёмке вехи (22) проверить сохранённый отчёт `run all`: вложенный `test integ`,
+    все требуемые кейсы `ok: true`, ни одного `skipped: true` или `AID-TST-0015`,
+    без `AIDCTL_CASES`. Нулевой код выхода и зелёный push-CI без полной матрицы
+    не являются доказательством приёмки. KVM, SDK и `lab bench` проверяются отдельно.
   - Для ручной работы есть `cargo aidctl console` (UART, выход через `poweroff`
     или Ctrl+A, x). Для автоматических проверок нужен `run --service`.
   - На Linux AArch64 с KVM для проверки хоста есть `cargo aidctl run --kvm`

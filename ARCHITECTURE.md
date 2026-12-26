@@ -2,6 +2,10 @@
 
 [English](ARCHITECTURE.en.md) · [На главную](README.ru.md) · [Документация](docs/README.md) · [Проект ядра и ABI](AID-Kernel-Design.md)
 
+Диаграммы показывают текущие механизмы M0–M3 и отдельно помеченные проектные
+расширения. Полный нормативный контракт и статус реализации — в
+[проекте ядра](AID-Kernel-Design.md#22-дорожная-карта).
+
 ## Общая схема слоёв
 
 ```mermaid
@@ -18,7 +22,7 @@ graph TB
         CAP["Capabilities\n(CSpace, отзыватели, бэджи)"]
         IPC["IPC и кольца\n(быстрый путь, LINK/UNDO/DRAIN)"]
         MEM["Память\n(пулы, квоты, W^X, возврат таблиц)"]
-        SCHED["Планировщик\n(EEVDF, гетерогенность, QoS)"]
+        SCHED["Планировщик\n(EEVDF на ЦП-ядро, SchedCtx)"]
         HWG["HwGraph\n(топология, классы ЦП, эрраты)"]
         IRQ["Прерывания\n(GICv2/v3, ITS, таймеры, IPI)"]
         SMMU["SMMUv3 / DMA\n(домены, MSI, PCIe)"]
@@ -48,7 +52,7 @@ sequenceDiagram
     Note over Kernel: Поиск endpoint в CSpace клиента
     Kernel->>Kernel: Проверка прав + clamp индекса
     alt Быстрый путь
-        Kernel->>Server: Переключение на контекст сервера\n(тот же поток планирования, то же ЦП)
+        Kernel->>Server: Переключение на поток сервера\n(контекст планирования клиента, то же ЦП-ядро)
         Server->>Server: Обработка запроса
         Server->>Kernel: SVC IPC_REPLY
         Kernel->>Client: Возврат результата в регистры
@@ -112,7 +116,7 @@ graph TD
     HWG --> FEAT["Features\n(FEAT_*, ID_REGs)"]
     
     CPU --> CLASS["Классы ЦП\n(по замеряемой емкости,\nне по маркетингу)"]
-    CLASS --> SCHED["Планировщик EEVDF\n(вес = емкость)"]
+    CLASS -.->|M4: планируемая политика| SCHED["Гетерогенное размещение / QoS"]
     
     ERRATA --> VECTORS["Варианты векторов\n_bhb, _clr, _fws, _su"]
     
@@ -120,6 +124,11 @@ graph TD
     style CLASS fill:#e8f5e9,stroke:#2e7d32
     style VECTORS fill:#ffebee,stroke:#c62828
 ```
+
+Сейчас выбор домашнего ЦП-ядра для нового потока учитывает доступность,
+нагрузку и режим опроса колец либо явное ЦП-ядро из `SchedCtx`
+([реализация](kernel/nucleus/src/sched.rs)). Измеренные классы не управляют
+размещением; использование классов, все полосы QoS и энергомодель — M4.
 
 ## Загрузка (UEFI путь)
 
@@ -154,7 +163,7 @@ graph LR
 ```mermaid
 graph TD
     CSP["CSpace процесса\n(слоты с поколениями)"]
-    CAP["Capability\n(handle = slot_gen | index)"]
+    CAP["Capability\n(handle = (generation << index_bits) | index)"]
     OBJ["Kernel Object\n(Process, Thread, Port, Ring,\nMemObj, Endpoint, IRQ, DMA…)"]
     REV["Revoker\n(цепочка делегирования)"]
     BADGE["Badge\n(идентификатор отправителя)"]
@@ -162,7 +171,7 @@ graph TD
     CSP -->|содержит| CAP
     CAP -->|указывает на| OBJ
     CAP -->|права| RIGHTS["R/W/MAP/INSPECT/\nTRANSFER/DUPLICATE/MANAGE"]
-    OBJ -->|может иметь| REV
+    CAP -->|цепочка отзыва| REV
     REV -->|цепочка| REV
     CAP -->|при IPC| BADGE
     
@@ -177,7 +186,7 @@ graph TD
 
 ```mermaid
 graph LR
-    SUBMIT["Submit Queue (SQ)\n(заявки от клиента)"] --> POLL["Poll цикл\n(на ЦП-ядре сервера)"]
+    SUBMIT["Submit Queue (SQ)\n(заявки от клиента)"] --> POLL["Ядро: RING_ENTER или RING_POLL\n(ЦП-ядро входа или выбранное ЦП-ядро опроса)"]
     POLL --> COMPLETE["Complete Queue (CQ)\n(завершения к клиенту)"]
     COMPLETE --> CLIENT["Клиент\n(чтение CQ)"]
     
@@ -206,7 +215,11 @@ graph LR
 передаёт операции `std::fs` через `aidfs-client`. Сервис `fs` проверяет права,
 а `block` ограничивает ввод-вывод границами выданного раздела.
 [Для записи FAT32 и exFAT](docs/adr/082-writable-fat.md) нужен раздел
-с поддержкой `FLUSH`. Изменяемый том не раздаёт отображения пейджера.
+с поддержкой `FLUSH`. [ADR 118](docs/adr/118-file-views.md) разрешает `View`
+на RAM-ФС, FAT32 и exFAT, в том числе на изменяемых томах: клиентское окно
+остаётся только для чтения, а `fs` перед записью сбрасывает затронутые чистые
+страницы (`MEMOBJ_EVICT`). Следующий доступ после завершения операции получает
+актуальные данные. Записываемые отображения и CoW в протокол не входят.
 По `aid.ramfs=uart` супервизор выдаёт только оболочке UART
 [каталог сеанса в памяти](docs/adr/084-session-files.md).
 
