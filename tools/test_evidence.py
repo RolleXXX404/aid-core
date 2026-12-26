@@ -26,6 +26,18 @@ def report():
 
 
 class Evidence(unittest.TestCase):
+    def test_explicit_qemu_module_directory_is_part_of_the_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(ev.os.environ, {"QEMU_MODULE_DIR": tmp}):
+            gpu = Path(tmp) / "hw-display-virtio-gpu.so"
+            self.assertEqual(ev.qemu_modules(), {"path": tmp, "virtio_gpu_sha256": None})
+            gpu.write_bytes(b"gpu v1")
+            stamp = ev.qemu_modules()
+            self.assertEqual(stamp["virtio_gpu_sha256"], ev.sha(gpu))
+            gpu.write_bytes(b"gpu v2")
+            self.assertNotEqual(stamp, ev.qemu_modules())
+            del ev.os.environ["QEMU_MODULE_DIR"]
+            self.assertIsNone(ev.qemu_modules())
+
     def test_uefi_records_both_inputs_and_checks_the_actual_bios_argument(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ev, "ROOT", Path(tmp)):
             bios = Path(tmp) / "QEMU_EFI.fd"

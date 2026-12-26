@@ -75,6 +75,15 @@ SHA-256 загрузчика AID. У двух сравниваемых сери�
 При ошибке в явном пути прошивки запуск UEFI отклоняется. Если
 переменная не задана, действуют стандартные пути Debian и Fedora.
 
+При параллельной установке нескольких версий QEMU укажите также
+`QEMU_MODULE_DIR` из той же сборки, что и `AID_QEMU`. Например, для
+распакованных пакетов Debian arm64 это `…/usr/lib/aarch64-linux-gnu/qemu`.
+В `cargo aidctl doctor` должна быть доступна модель `virtio-gpu-device`.
+При `AID-ENV-0014` проверьте, что вывод
+`"$AID_QEMU" -machine virt -device virtio-gpu-device,help` содержит
+заголовок `virtio-gpu-device options:`. QEMU 10 может вернуть код 0
+и при отсутствии модели.
+
 ```sh
 cargo aidctl record before --repeat 3 -- lab bench --debug
 cargo aidctl record after --repeat 3 -- lab bench --debug

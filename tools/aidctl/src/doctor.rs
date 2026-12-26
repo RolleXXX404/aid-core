@@ -57,6 +57,16 @@ pub fn run(_root: &Path) -> Report {
                 r.warn("AID-ENV-0007", format!("{line} — желательно 7.2 или новее"));
             }
             data.set("qemu", line);
+            let gpu = qemu::gpu_available();
+            data.set("virtio_gpu", gpu);
+            if gpu {
+                r.ok("QEMU virtio-gpu", "доступна модель virtio-gpu-device");
+            } else {
+                r.error(
+                    "AID-ENV-0014",
+                    "QEMU не открыл virtio-gpu-device для virtio-reset и max-granule-4k",
+                );
+            }
             let models = qemu::cpu_models().unwrap_or_default();
             let (have, miss): (Vec<&str>, Vec<&str>) = WANTED_MODELS
                 .iter()

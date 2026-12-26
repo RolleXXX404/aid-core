@@ -11,6 +11,7 @@ use crate::util;
 
 /// Адрес загрузки образа в QEMU `virt`: начало ОЗУ + 2 МиБ (text_offset = 0).
 pub const LOAD_BASE: u64 = 0x4000_0000 + 0x20_0000;
+const GPU: &str = "virtio-gpu-device";
 
 pub fn binary() -> String {
     std::env::var("AID_QEMU").unwrap_or_else(|_| "qemu-system-aarch64".to_string())
@@ -33,6 +34,25 @@ pub fn cpu_models() -> Option<Vec<String>> {
         .map(str::to_string)
         .collect();
     (!models.is_empty()).then_some(models)
+}
+
+/// Запрос свойств загружает модуль устройства. QEMU 10 даже при
+/// `Device ... not found` завершает этот запрос с кодом 0.
+pub fn gpu_available() -> bool {
+    util::capture(
+        Command::new(binary())
+            .env("LC_ALL", "C")
+            .args(["-machine", "virt", "-device", &format!("{GPU},help")]),
+    )
+    .is_some_and(|out| {
+        out.status.success() && (gpu_help(&out.stdout) || gpu_help(&out.stderr))
+    })
+}
+
+fn gpu_help(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .any(|line| line.trim().strip_prefix(GPU) == Some(" options:"))
 }
 
 /// Устройство ввода экранного терминала.
@@ -603,7 +623,7 @@ impl Machine {
             }
         }
         if self.gpu {
-            args.extend(["-device", "virtio-gpu-device"].map(String::from));
+            args.extend(["-device", GPU].map(String::from));
         }
         if self.keyboard == Some(Keyboard::Virtio) {
             args.extend(["-device", "virtio-keyboard-device,id=aid-kbd"].map(String::from));
@@ -1095,6 +1115,14 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_probe_requires_options_of_the_requested_model() {
+        assert!(gpu_help(b"virtio-gpu-device options:\r\n  blob=<bool>\n"));
+        assert!(!gpu_help(b""));
+        assert!(!gpu_help(b"virtio-gpu-pci options:\n"));
+        assert!(!gpu_help(b"qemu-system-aarch64: -device virtio-gpu-device,help: Device 'virtio-gpu-device' not found\n"));
+    }
 
     #[test]
     fn explicit_firmware_never_falls_back_to_another_file() {

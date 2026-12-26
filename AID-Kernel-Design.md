@@ -3636,7 +3636,7 @@ virtio-console, UART или сеть).
 | Команда | Что делает |
 |---|---|
 | `aidctl help` | Список текущих команд и параметров |
-| `aidctl doctor` | Проверить rustc, цели AArch64, QEMU и модели ЦП, EDK2, средства диагностики и память с учётом ограничений proot |
+| `aidctl doctor` | Проверить rustc, цель ядра AArch64, QEMU, модели ЦП, доступность `virtio-gpu-device`, средства диагностики и память с учётом ограничений proot. Прошивка EDK2 и загрузчик сверяются при запуске UEFI ([ADR 125](docs/adr/125-measurements.md)) |
 | `aidctl check` | быстрая проверка после правки: модульные тесты хоста, clippy ядра и хоста с `-D warnings`, `unsafe-audit` |
 | `aidctl build [--level A0..A3\|all] [--release]` | Собрать ядро и пакет, проверить заголовок arm64 Image, охват `.bss`, релокации и состав исходников |
 | `aidctl esp --level a2 --out каталог` | Собрать загрузчик, arm64 Image, пакет, параметры и лицензию шрифта |

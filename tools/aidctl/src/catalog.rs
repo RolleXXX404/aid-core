@@ -109,6 +109,13 @@ pub const CATALOG: &[Entry] = &[
         fix: "Проверить наличие устройства и права текущего сеанса. После смены групп войти заново. Для запуска в TCG убрать --kvm и --cpu host.",
     },
     Entry {
+        code: "AID-ENV-0014",
+        title: "нет модели virtio-gpu-device",
+        why: "Для двух сценариев TCG требуется virtio-gpu. В сборках с модулями исполняемый файл QEMU и модуль устройства должны быть одной сборки.",
+        fix: "Проверить вывод qemu-system-aarch64 -machine virt -device virtio-gpu-device,help. \
+              Для отдельного AID_QEMU задать QEMU_MODULE_DIR из того же комплекта. В Debian модуль поставляет qemu-system-common.",
+    },
+    Entry {
         code: "AID-BLD-0001",
         title: "сборка не удалась",
         why: "cargo вернул ошибку; в находке — первые строки с ошибками.",

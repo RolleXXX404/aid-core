@@ -212,6 +212,15 @@ def host(args):
             "sha256": sha(folder / "linux.json")}
 
 
+def qemu_modules():
+    """Явно выбранный каталог модулей. Модель может быть и встроенной."""
+    directory = os.environ.get("QEMU_MODULE_DIR")
+    if not directory:
+        return None
+    gpu = Path(directory) / "hw-display-virtio-gpu.so"
+    return {"path": str(gpu.parent.absolute()), "virtio_gpu_sha256": sha(gpu) if gpu.is_file() else None}
+
+
 def toolchain():
     qemu = os.environ.get("AID_QEMU", "qemu-system-aarch64")
     return {
@@ -223,6 +232,7 @@ def toolchain():
         "rustc": output("rustc", "-vV"), "cargo": output("cargo", "-V"),
         "qemu": output(qemu, "--version"),
         "qemu_sha256": sha(Path(shutil.which(qemu))) if shutil.which(qemu) else None,
+        "qemu_modules": qemu_modules(),
         "guests": {key: sha(Path(os.environ[key])) for key in ("AID_STD_PROBE", "AID_WASM_PROBE", "AID_WASM_MODULE")
                    if os.environ.get(key)},
     }
@@ -579,6 +589,8 @@ def record(args):
                 print(f"{finding['code']} {finding['message']!r}", file=sys.stderr)
         require(sources(ROOT) == before, "во время прогона изменились исходники, серия не завершена")
         require(git_state() == (rev, clean), "во время прогона изменились ревизия или состояние Git")
+        require(qemu_modules() == meta["configuration"]["qemu_modules"],
+                "во время прогона изменился каталог модулей QEMU или virtio-gpu")
         if "board_inputs" in meta:
             require(board_inputs(command) == meta["board_inputs"], "изменились входные файлы платы")
     save(folder / "manifest.json", meta)
