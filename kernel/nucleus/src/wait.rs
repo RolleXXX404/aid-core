@@ -79,6 +79,7 @@ pub fn prepare(id: u32, kind: u32, on: u32) -> u32 {
         return 0;
     };
     t.blocked_on.store(on, Ordering::Relaxed);
+    t.wait_at.store(crate::arch::counter_relaxed(), Ordering::Relaxed);
     let seq = ((t.block.load(Ordering::Relaxed) >> 32) as u32).wrapping_add(1);
     t.block
         .store((u64::from(seq) << 32) | u64::from(kind), Ordering::Release);
@@ -336,6 +337,11 @@ pub fn ready(c: Claimed) -> Result<Readied, Claimed> {
 #[inline(always)]
 fn mark_ready(id: u32) -> bool {
     if let Some(t) = thread::get(id) {
+        // Метка принадлежит тому же ожиданию. После публикации Runnable
+        // домашнее ЦП уже может начать исполнение и следующее ожидание.
+        if t.wait_at.load(Ordering::Relaxed) != 0 {
+            t.ready_at.store(crate::arch::counter_relaxed(), Ordering::Relaxed);
+        }
         let v = t.block.load(Ordering::Relaxed);
         t.block.store(v & !KIND, Ordering::Release);
     }
@@ -350,6 +356,7 @@ pub fn ready_local(c: LocalClaim) -> u32 {
     let id = c.0;
     core::mem::forget(c);
     if let Some(t) = thread::get(id) {
+        t.ready_at.store(crate::arch::counter_relaxed(), Ordering::Relaxed);
         let v = t.block.load(Ordering::Relaxed);
         t.block.store(v & !KIND, Ordering::Release);
         thread::set_runnable_local(id);
@@ -365,6 +372,9 @@ pub fn abandon(c: Claimed) {
 /// Отменить ожидание, подготовленное текущим потоком `me` (`prepare`), — оно не
 /// состоялось (срок не взвести). `false` — поток тем временем снят.
 pub fn cancel(me: u32) -> bool {
+    if let Some(t) = thread::get(me) {
+        t.wait_at.store(0, Ordering::Relaxed);
+    }
     mark_ready(me)
 }
 

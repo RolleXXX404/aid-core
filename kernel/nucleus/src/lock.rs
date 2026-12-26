@@ -36,6 +36,10 @@ pub mod rank {
     pub const ITS: u8 = 8;
     /// Построение отображений ядра вызывает аллокатор кадров.
     pub const KERNEL_MAP: u8 = 8;
+    /// Редкая смена связей TCB ↔ SchedCtx, затем счёт одного контекста.
+    /// Эти блокировки не вкладываются в аппаратные. Перед Update сняты.
+    pub const SC_BINDINGS: u8 = 8;
+    pub const SC_ACCOUNT: u8 = 9;
     /// Кадры — лист записанного порядка.
     pub const FRAMES: u8 = 9;
     /// `Process::life` — лист: под ней только атомики.

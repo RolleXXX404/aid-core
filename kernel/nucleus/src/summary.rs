@@ -485,6 +485,8 @@ pub fn print_time() {
         crate::timer::callbacks(),
         crate::timer::pending()
     );
+    crate::timer::print_capacity();
+    crate::sched::metrics::report();
     crate::trace::print_stats();
 }
 

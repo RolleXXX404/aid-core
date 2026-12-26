@@ -156,8 +156,7 @@ fn step(pid: usize) -> bool {
     };
     if more {
         WINDOWS.fetch_add(1, Ordering::Relaxed);
-        arch::irq_enable();
-        arch::irq_disable();
+        crate::sched::metrics::irq_window();
     }
     crate::user::deferred_work();
     more

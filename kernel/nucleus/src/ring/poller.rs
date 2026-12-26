@@ -83,13 +83,18 @@ pub fn set_poll(id: u32, pid: u32, target: Option<(usize, u64)>) -> Result<(), E
 /// занят (подал заявки или ещё не выждал срок до сна): WFI не нужен.
 pub fn poll(core: usize) -> bool {
     let mut set = POLL_SET.get(core).map_or(0, |s| s.load(Ordering::Acquire));
-    let mut busy = false;
-    while set != 0 {
-        let id = set.trailing_zeros();
-        set &= set - 1;
-        busy |= poll_ring(id, core);
+    if set == 0 {
+        return false;
     }
-    busy
+    crate::sched::metrics::poll(core, || {
+        let mut busy = false;
+        while set != 0 {
+            let id = set.trailing_zeros();
+            set &= set - 1;
+            busy |= poll_ring(id, core);
+        }
+        busy
+    })
 }
 
 /// Ссылка на ещё живое кольцо: последнюю (разбор уже идёт) не воскрешает. Цикл CAS, а не

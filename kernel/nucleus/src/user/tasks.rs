@@ -103,7 +103,7 @@ pub(super) fn thread_info(pid: u32, h: u64) -> Result<[u64; 4], Error> {
     Ok([
         state,
         t.exit_code.load(Ordering::Relaxed) as u64,
-        t.cpu_ns.load(Ordering::Relaxed),
+        t.cpu_ns(),
         t.home().map_or(u64::MAX, |h| h as u64),
     ])
 }

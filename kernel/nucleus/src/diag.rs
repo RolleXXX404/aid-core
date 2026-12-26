@@ -209,7 +209,7 @@ fn cpu_section(o: &mut Out, mode: Mode) -> Result<(), Error> {
         r.set(&cpu::MHZ, u64::from(crate::calib::mhz(i)));
         let mut current = u64::from(u32::MAX);
         if let Some(pc) = percore::get(i) {
-            r.set(&cpu::SWITCHES, n(&pc.switches));
+            r.set(&cpu::SWITCHES, n(&pc.switches).saturating_add(n(&pc.ipc_fast)));
             r.set(&cpu::PREEMPTIONS, n(&pc.preemptions));
             r.set(&cpu::WAKEUPS, n(&pc.wakeups));
             r.set(&cpu::IDLE_NS, c.ns(n(&pc.idle_ticks)));
@@ -329,7 +329,7 @@ fn proc_section(o: &mut Out, mode: Mode) -> Result<(), Error> {
             .filter_map(thread::get)
             .filter(|t| matches!(t.state(), State::New | State::Runnable | State::Blocked))
             .filter(|t| t.process.load(Relaxed) == pid)
-            .map(|t| t.cpu_ns.load(Relaxed))
+            .map(thread::Tcb::cpu_ns)
             .sum();
         let mut r = Rec::new();
         r.set(&sproc::PID, u64::from(pid));
@@ -385,7 +385,7 @@ fn thread_section(o: &mut Out) -> Result<(), Error> {
         r.set(&sthread::BLOCKED_ON, u64::from(on));
         r.set(&sthread::HOME, t.home().map_or(u64::from(u16::MAX), |h| h as u64));
         r.set(&sthread::SC, u64::from(t.sc.load(Relaxed)));
-        r.set(&sthread::CPU_NS, t.cpu_ns.load(Relaxed));
+        r.set(&sthread::CPU_NS, t.cpu_ns());
         let mut flags = 0;
         if t.replenish_timer.load(Relaxed) != 0 {
             flags |= sthread::THROTTLED;

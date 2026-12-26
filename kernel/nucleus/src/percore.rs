@@ -60,6 +60,7 @@ pub struct PerCore {
     pub stack_peak: AtomicUsize,
     /// Замеров стека: растёт после каждого — по нему ждут ответа на просьбу замерить.
     pub stack_marks: AtomicU64,
+    pub runtime: sched::metrics::Cpu,
     /// `CoreData` этого ЦП-ядра (адрес в линейном отображении), 0 — ещё нет.
     data: AtomicUsize,
 }
@@ -103,6 +104,7 @@ impl PerCore {
             timer_irqs: AtomicU64::new(0),
             stack_peak: AtomicUsize::new(0),
             stack_marks: AtomicU64::new(0),
+            runtime: sched::metrics::Cpu::new(),
             data: AtomicUsize::new(0),
         }
     }
@@ -444,7 +446,7 @@ impl ReservedData {
         // адрес никому не доступен, после публикации блок не возвращается.
         unsafe {
             ptr.write(CoreData {
-                timers: CoreLocal::new(index, timer::Timers::new()),
+                timers: CoreLocal::new(index, timer::Timers::new(sched::on_replenish)),
                 sched: CoreLocal::new(index, sched::CoreSched::new(core)),
                 cleanup: CoreLocal::new(index, crate::process::cleanup::Queue::new()),
             })

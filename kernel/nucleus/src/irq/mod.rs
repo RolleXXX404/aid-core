@@ -539,6 +539,10 @@ const DRIVER_PRIORITY: u8 = 0xa0;
 
 /// Из вектора IRQ: подтвердить, вызвать обработчик, завершить (по одному за вход).
 pub fn handle() {
+    crate::sched::metrics::irq(dispatch);
+}
+
+fn dispatch() {
     let Some(irq) = irq() else { return };
     let (raw, intid) = match &irq.driver {
         Driver::V2(g) => g.ack(),

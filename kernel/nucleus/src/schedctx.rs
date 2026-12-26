@@ -15,7 +15,7 @@ use aid_sched::{
     SLICE_DEFAULT_NS, SLICE_MAX_NS, SLICE_MIN_NS, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN,
 };
 
-use crate::lock::SpinLock;
+use crate::lock::{SpinLock, rank};
 use crate::{sched, thread, timer};
 
 pub const MAX_SCHEDCTX: usize = 256;
@@ -91,23 +91,29 @@ impl Params {
 /// того как отвязал поток, так что занятый слот никогда не делят два контекста.
 const FREE: u32 = 0;
 const LIVE: u32 = 1;
+const INITIALIZING: u32 = 2;
+
+/// Одно целое при одновременных перенастройке и списании на другом ЦП.
+/// Версии одной привязки образуют интервал, начинающийся с `first`.
+struct Account {
+    params: Params,
+    first: u32,
+    used_ns: u64,
+    period_start: u64,
+}
+
+/// Сериализует только смену пар `bound`/`sc`. На пути списания и IPC
+/// эта блокировка не нужна. Ни одного обращения к планировщику под ней.
+static BINDINGS: SpinLock<()> = SpinLock::ranked(rank::SC_BINDINGS, ());
 
 pub struct SchedCtx {
     state: AtomicU32,
     refs: AtomicU32,
     /// Версия параметров: растёт при каждой настройке.
     version: AtomicU32,
-    params: SpinLock<Params>,
-    /// Копии бюджета и периода для учёта времени без блокировки (пишутся под `params`).
-    /// На миг перенастройки пара может быть рассогласована — учёт это переживает.
-    budget_ns: AtomicU64,
-    period_ns: AtomicU64,
+    account: SpinLock<Account>,
     /// Поток, исполняющий контекст, или `NONE`.
     bound: AtomicU32,
-    // Бюджет: трогает домашнее ЦП-ядро привязанного потока.
-    used_ns: AtomicU64,
-    /// Начало текущего периода (значение счётчика).
-    period_start: AtomicU64,
     total_ns: AtomicU64,
     throttles: AtomicU64,
 }
@@ -118,12 +124,13 @@ impl SchedCtx {
             state: AtomicU32::new(FREE),
             refs: AtomicU32::new(0),
             version: AtomicU32::new(0),
-            params: SpinLock::new(Params::ZERO),
-            budget_ns: AtomicU64::new(0),
-            period_ns: AtomicU64::new(0),
+            account: SpinLock::ranked(rank::SC_ACCOUNT, Account {
+                params: Params::ZERO,
+                first: 0,
+                used_ns: 0,
+                period_start: 0,
+            }),
             bound: AtomicU32::new(0),
-            used_ns: AtomicU64::new(0),
-            period_start: AtomicU64::new(0),
             total_ns: AtomicU64::new(0),
             throttles: AtomicU64::new(0),
         }
@@ -135,8 +142,8 @@ impl SchedCtx {
 
     /// Параметры и их версия — согласованно.
     pub fn params(&self) -> (Params, u32) {
-        let p = self.params.lock();
-        (*p, self.version.load(Ordering::Relaxed))
+        let a = self.account.lock();
+        (a.params, self.version.load(Ordering::Relaxed))
     }
 
     /// Израсходовано всего и сколько раз бюджет исчерпан.
@@ -168,14 +175,15 @@ pub fn get(id: u32) -> Option<&'static SchedCtx> {
 pub fn create() -> Option<u32> {
     for (id, c) in TABLE.iter().enumerate() {
         if c.state
-            .compare_exchange(FREE, LIVE, Ordering::AcqRel, Ordering::Relaxed)
+            .compare_exchange(FREE, INITIALIZING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
             c.refs.store(1, Ordering::Relaxed);
-            set_params(c, Params::DEFAULT);
+            reset(c, Some(Params::DEFAULT), true);
             c.bound.store(NONE, Ordering::Relaxed);
             c.total_ns.store(0, Ordering::Relaxed);
             c.throttles.store(0, Ordering::Relaxed);
+            c.state.store(LIVE, Ordering::Release);
             return Some(id as u32);
         }
     }
@@ -198,12 +206,16 @@ pub fn release(id: u32) {
         return;
     }
     // Ссылок больше нет — слот наш: отвязать поток и только потом отдать слот.
+    let bindings = BINDINGS.lock();
     let tid = c.bound.swap(NONE, Ordering::AcqRel);
     if tid != NONE
         && let Some(t) = thread::get(tid)
     {
         let _ =
             t.sc.compare_exchange(id, NONE, Ordering::AcqRel, Ordering::Relaxed);
+    }
+    drop(bindings);
+    if tid != NONE {
         sched::update(tid);
     }
     // Владелец — до того, как слот снова станет свободным, квота — после (ADR 057).
@@ -217,22 +229,25 @@ pub fn configure(id: u32, p: Params) {
     let Some(c) = get(id) else {
         return;
     };
-    set_params(c, p);
+    reset(c, Some(p), false);
     let tid = c.bound.load(Ordering::Acquire);
     if tid != NONE {
         sched::update(tid);
     }
 }
 
-/// Новые параметры, их копии для учёта и новая версия — под блокировкой параметров.
-fn set_params(c: &SchedCtx, p: Params) {
-    let mut params = c.params.lock();
-    *params = p;
-    c.budget_ns.store(p.budget_ns, Ordering::Relaxed);
-    c.period_ns.store(p.period_ns, Ordering::Relaxed);
-    c.used_ns.store(0, Ordering::Relaxed);
-    c.period_start.store(crate::arch::counter(), Ordering::Relaxed);
-    c.version.fetch_add(1, Ordering::Release);
+fn reset(c: &SchedCtx, params: Option<Params>, binding: bool) {
+    let mut a = c.account.lock();
+    if let Some(p) = params {
+        a.params = p;
+    }
+    a.used_ns = 0;
+    a.period_start = crate::arch::counter();
+    let next = c.version.load(Ordering::Relaxed).wrapping_add(1);
+    if binding {
+        a.first = next;
+    }
+    c.version.store(next, Ordering::Release);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,6 +275,7 @@ fn alive(t: &thread::Tcb) -> bool {
 pub fn bind(id: u32, tid: u32) -> Result<(), BindError> {
     let c = get(id).ok_or(BindError::NoSuchThread)?;
     let t = thread::get(tid).ok_or(BindError::NoSuchThread)?;
+    let bindings = BINDINGS.lock();
     if !alive(t) {
         return Err(BindError::NoSuchThread);
     }
@@ -273,9 +289,7 @@ pub fn bind(id: u32, tid: u32) -> Result<(), BindError> {
         Err(cur) if cur == tid => {}
         Err(_) => return Err(BindError::Busy),
     }
-    c.used_ns.store(0, Ordering::Relaxed);
-    c.period_start
-        .store(crate::arch::counter(), Ordering::Relaxed);
+    reset(c, None, true);
     let old = t.sc.swap(id, Ordering::AcqRel);
     if old != NONE
         && old != id
@@ -295,6 +309,7 @@ pub fn bind(id: u32, tid: u32) -> Result<(), BindError> {
             .compare_exchange(tid, NONE, Ordering::AcqRel, Ordering::Relaxed);
         return Err(BindError::NoSuchThread);
     }
+    drop(bindings);
     sched::update(tid);
     Ok(())
 }
@@ -305,6 +320,7 @@ pub fn unbind_thread(tid: u32) {
     let Some(t) = thread::get(tid) else {
         return;
     };
+    let _bindings = BINDINGS.lock();
     core::sync::atomic::fence(Ordering::SeqCst);
     let id = t.sc.swap(NONE, Ordering::AcqRel);
     if let Some(c) = TABLE.get(id as usize) {
@@ -323,20 +339,20 @@ pub fn core_of(tid: u32) -> Option<usize> {
 
 /// Учесть отрезок исполнения длиной `ns` до `now`. Возвращает остаток бюджета в нс и
 /// конец периода в тиках. При бюджете на весь период таймер ограничения не нужен.
-fn account_period(c: &SchedCtx, ns: u64, now: u64) -> Option<(u64, u64)> {
-    let budget = c.budget_ns.load(Ordering::Relaxed);
-    let period_ns = c.period_ns.load(Ordering::Relaxed);
+fn account_period(a: &mut Account, ns: u64, now: u64) -> Option<(u64, u64)> {
+    let budget = a.params.budget_ns;
+    let period_ns = a.params.period_ns;
     if budget == 0 || budget >= period_ns {
         return None;
     }
     let clock = timer::clock();
     let period = clock.ticks(period_ns).max(1);
-    let mut start = c.period_start.load(Ordering::Relaxed);
+    let mut start = a.period_start;
     let elapsed = now.saturating_sub(start);
     // Привязка или перенастройка могла прийти посреди исполнения. В общий счётчик
     // время уже вошло целиком, на новый бюджет идёт только часть с его начала.
     let ns = ns.min(clock.ns(elapsed));
-    let prior = c.used_ns.load(Ordering::Relaxed);
+    let prior = a.used_ns;
     let used = if elapsed < period {
         prior.saturating_add(ns)
     } else {
@@ -345,39 +361,58 @@ fn account_period(c: &SchedCtx, ns: u64, now: u64) -> Option<(u64, u64)> {
         let passed = elapsed / period;
         let phase = elapsed % period;
         start = now - phase;
-        c.period_start.store(start, Ordering::Relaxed);
+        a.period_start = start;
         let current = ns.min(clock.ns(phase));
         let debt = aid_sched::budget_debt(budget, period_ns, passed, prior, ns - current);
         current.saturating_add(debt)
     };
     if used != prior {
-        c.used_ns.store(used, Ordering::Relaxed);
+        a.used_ns = used;
     }
     Some((budget.saturating_sub(used), start.saturating_add(period)))
 }
 
-/// Списать `ns` исполнения с контекста. `Some(t)` — бюджет исчерпан, пополнение в
-/// момент `t` (значение счётчика).
-pub fn charge(id: u32, ns: u64, now: u64) -> Option<u64> {
-    let c = get(id)?;
-    c.total_ns.fetch_add(ns, Ordering::Relaxed);
-    let (left, at) = account_period(c, ns, now)?;
-    if left != 0 {
+pub const fn tag(id: u32, version: u32) -> u64 {
+    ((id as u64) << 32) | version as u64
+}
+
+/// Списываем с контекста, на котором началось исполнение. К моменту
+/// ответа ожидание клиента уже могло завершиться. Обновление параметров
+/// сохраняет общий счёт, новая привязка или занятие слота — другой владелец.
+fn access<R>(tag: u64, f: impl FnOnce(&SchedCtx, &mut Account) -> R) -> Option<R> {
+    let c = get((tag >> 32) as u32)?;
+    let mut a = c.account.lock();
+    let current = c.version.load(Ordering::Relaxed);
+    if c.state.load(Ordering::Acquire) != LIVE
+        || (tag as u32).wrapping_sub(a.first) > current.wrapping_sub(a.first)
+    {
         return None;
     }
-    c.throttles.fetch_add(1, Ordering::Relaxed);
-    Some(at)
+    Some(f(c, &mut a))
+}
+
+/// `Some(t)` — бюджет исчерпан до `t` (значение счётчика).
+pub fn charge(tag: u64, ns: u64, now: u64) -> Option<u64> {
+    access(tag, |c, a| {
+        c.total_ns.fetch_add(ns, Ordering::Relaxed);
+        let (left, at) = account_period(a, ns, now)?;
+        if left != 0 {
+            return None;
+        }
+        c.throttles.fetch_add(1, Ordering::Relaxed);
+        Some(at)
+    })?
 }
 
 /// Сколько бюджета осталось в текущем периоде; `None` — бюджет не ограничен.
-pub fn budget_left_ns(id: u32, now: u64) -> Option<u64> {
-    account_period(get(id)?, 0, now).map(|(left, _)| left)
+pub fn budget_left_ns(tag: u64, now: u64) -> Option<u64> {
+    access(tag, |_, a| account_period(a, 0, now))?.map(|(left, _)| left)
 }
 
 /// Погасить долг за прошедшие периоды. Если бюджет всё ещё исчерпан, вернуть
 /// следующий срок пополнения в тиках.
-pub fn replenish(id: u32, now: u64) -> Option<u64> {
-    let (left, at) = account_period(get(id)?, 0, now)?;
+pub fn replenish(tag: u64, now: u64) -> Option<u64> {
+    let (left, at) = access(tag, |_, a| account_period(a, 0, now))??;
     (left == 0).then_some(at)
 }
 
@@ -391,34 +426,41 @@ pub fn selftest() -> Result<(), &'static str> {
     let step = timer::clock().ticks(MS);
     let reset = |budget_ns| {
         configure(id, Params { budget_ns, period_ns: 10 * MS, ..Params::DEFAULT });
-        c.period_start.load(Ordering::Relaxed)
+        c.account.lock().period_start
     };
+    let ticket = || tag(id, c.version());
     let start = reset(10 * MS);
-    let full = charge(id, 10 * MS, start + period).is_none() && c.stats() == (10 * MS, 0);
+    let full = charge(ticket(), 10 * MS, start + period).is_none() && c.stats() == (10 * MS, 0);
 
     // Поток исполнялся 5 мс, но новые параметры действуют только последнюю миллисекунду.
     let now = reset(2 * MS) + step;
     let remaining = (2 * MS).saturating_sub(timer::clock().ns(step));
-    let fresh = charge(id, 5 * MS, now).is_none() && budget_left_ns(id, now) == Some(remaining);
+    let fresh = charge(ticket(), 5 * MS, now).is_none() && budget_left_ns(ticket(), now) == Some(remaining);
 
     // Задержка до 11 мс: первые 9 мс покрывает старый бюджет, в новом списано 2 мс.
     let now = reset(9 * MS) + period + step;
-    let late = charge(id, 11 * MS, now).is_none() && budget_left_ns(id, now) == Some(7 * MS);
+    let late = charge(ticket(), 11 * MS, now).is_none() && budget_left_ns(ticket(), now) == Some(7 * MS);
 
     // Исполнение только с 9-й до 11-й мс. Свободный остаток прошлого периода сгорает.
     let now = reset(2 * MS) + period + step;
-    let split = charge(id, 2 * MS, now).is_none() && budget_left_ns(id, now) == Some(remaining);
+    let split = charge(ticket(), 2 * MS, now).is_none() && budget_left_ns(ticket(), now) == Some(remaining);
 
     // Из 7 мс три полных периода погасили 6 мс. Следующий срок всё ещё на исходной сетке.
     let start = reset(2 * MS);
-    let due = charge(id, 7 * MS, start + 7 * step);
+    let due = charge(ticket(), 7 * MS, start + 7 * step);
     let now = start + 3 * period + step;
     let debt = due == Some(start + period)
-        && replenish(id, now).is_none()
-        && budget_left_ns(id, now) == Some(MS)
-        && charge(id, MS, now + step) == Some(start + 4 * period);
+        && replenish(ticket(), now).is_none()
+        && budget_left_ns(ticket(), now) == Some(MS)
+        && charge(ticket(), MS, now + step) == Some(start + 4 * period);
+    let old = ticket();
+    let before = c.stats();
+    self::reset(c, None, true);
+    let stale = charge(old, 20 * MS, now).is_some() || c.stats() != before;
     release(id);
-    if !full {
+    if stale {
+        Err("старая привязка изменила бюджет следующей")
+    } else if !full {
         Err("ограничен бюджет на весь период")
     } else if !fresh {
         Err("на новый бюджет списано время до перенастройки")

@@ -97,8 +97,11 @@ pub struct Tcb {
     /// собственную ссылку, в том числе после перехода в Dead.
     pub claims: aid_sync::claims::Claims,
     pub exit_code: AtomicI64,
-    /// Процессорное время, нс.
-    pub cpu_ns: AtomicU64,
+    /// Интервалы между выходом к этому потоку и следующим входом
+    /// в ядро. Накапливаем тики без округления каждого отрезка.
+    pub cpu_ticks: AtomicU64,
+    pub wait_at: AtomicU64,
+    pub ready_at: AtomicU64,
     /// Привязанный контекст планирования (`schedctx::NONE` — параметры по умолчанию).
     pub sc: AtomicU32,
     /// Какие параметры применены к сущности: `(контекст << 32) | версия`;
@@ -173,7 +176,9 @@ impl Tcb {
             refs: AtomicU32::new(0),
             claims: aid_sync::claims::Claims::closed(),
             exit_code: AtomicI64::new(0),
-            cpu_ns: AtomicU64::new(0),
+            cpu_ticks: AtomicU64::new(0),
+            wait_at: AtomicU64::new(0),
+            ready_at: AtomicU64::new(0),
             sc: AtomicU32::new(u32::MAX),
             applied: AtomicU64::new(APPLIED_DEFAULT),
             replenish_timer: AtomicU32::new(0),
@@ -196,6 +201,10 @@ impl Tcb {
 
     pub fn state(&self) -> State {
         State::from_u32(self.state.load(Ordering::Acquire))
+    }
+
+    pub fn cpu_ns(&self) -> u64 {
+        crate::timer::clock().ns(self.cpu_ticks.load(Ordering::Relaxed))
     }
 
     pub fn home(&self) -> Option<usize> {
@@ -335,7 +344,9 @@ fn take_slot(process: u32, refs: u32, start: Start) -> Option<u32> {
             t.ttbr0
                 .store(crate::process::ttbr0(process), Ordering::Relaxed);
             t.exit_code.store(0, Ordering::Relaxed);
-            t.cpu_ns.store(0, Ordering::Relaxed);
+            t.cpu_ticks.store(0, Ordering::Relaxed);
+            t.wait_at.store(0, Ordering::Relaxed);
+            t.ready_at.store(0, Ordering::Relaxed);
             t.sc.store(u32::MAX, Ordering::Relaxed);
             t.applied.store(APPLIED_DEFAULT, Ordering::Relaxed);
             t.replenish_timer.store(0, Ordering::Relaxed);

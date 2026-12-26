@@ -6,33 +6,27 @@
 use super::smp;
 use super::{
     CoreSched, Ents, KILLED, Ordering, State, Work, account, arch, cancel_replenish, homed_here,
-    ipc, ipi, percore, process, process_alive, schedctx, thread, timer, wait, with,
+    ipc, ipi, leave_current, percore, process, process_alive, schedctx, thread, update_borrowers,
+    wait, with,
 };
 
 /// Снять поток этого ЦП-ядра с очереди как завершённый. `false` — он уже не исполнялся.
 fn retire(cs: &mut CoreSched, id: u32, code: i64, now: u64) -> bool {
     if cs.current == Some(id) {
         account(cs, now);
-        cs.current = None;
-        cs.stats.running.store(0, Ordering::Relaxed);
-        if let Some(t) = cs.slice_timer.take() {
-            timer::cancel(t);
-        }
-        // Таблицы процесса могут освободиться сразу после этого потока (он мог быть
-        // последним): ЦП-ядро не должно обходить их даже спекулятивно.
-        if cs.ttbr0 != 0 {
-            arch::park_ttbr0();
-            cs.ttbr0 = 0;
-        }
+        leave_current(cs);
     }
     if !thread::mark_dead(id, code) {
         return false;
     }
     cs.rq.dequeue(&mut Ents, id);
     if let Some(t) = thread::get(id) {
-        cancel_replenish(t);
+        cancel_replenish(id, t);
     }
     schedctx::unbind_thread(id);
+    // Пока claim на ожидание ещё жив, сервер можно найти по точной
+    // ссылке на исходный вызов. Срок ушедшего клиента его не задержит.
+    update_borrowers(cs, id);
     if cs.fp_owner == Some(id) {
         cs.fp_owner = None;
     }
@@ -71,7 +65,7 @@ pub fn finish_thread(id: u32) {
     crate::vm::ucb::release(t, pid);
     thread::exited(id, code);
     // Время ЦП ушедшего потока — процессу (слот потока скоро достанется другому).
-    process::add_cpu(pid, t.cpu_ns.load(Ordering::Relaxed));
+    process::add_cpu(pid, t.cpu_ns());
     thread::release(id);
     process::thread_exited(pid, code);
 }

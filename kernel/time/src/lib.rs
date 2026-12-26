@@ -8,6 +8,7 @@
 
 pub mod queue;
 pub mod rate;
+pub mod replenish;
 pub mod share;
 
 pub use queue::{Timer, TimerId, TimerQueue};

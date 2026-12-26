@@ -32,6 +32,9 @@ pub const MAX_RECORDS: u32 = 1024;
 pub const MIN_RECORDS: u32 = 16;
 /// ЦП-ядер в заголовке не больше.
 pub const MAX_CORES: usize = 128;
+/// В `sched.switch` слот 0 — настоящий поток. ЦП без текущего
+/// потока (WFI, опрос или работа ядра между запусками) отмечен отдельно.
+pub const IDLE: u32 = u32::MAX;
 
 /// Категории событий — биты маски ЦП-ядра.
 pub mod cat {
@@ -65,7 +68,8 @@ pub mod events {
 
     pub mod sched {
         use super::*;
-        /// Переключение потоков на ЦП-ядре: прежний и следующий поток (0 — простой), причина.
+        /// Прежний и следующий поток (`IDLE` вне потока). Причина:
+        /// 0 — handoff, 1 — EEVDF, 2/3 — прямой вызов/ответ, 4 — выход из потока.
         pub const switch: Event = Event {
             id: 1,
             cat: cat::SCHED,

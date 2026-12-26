@@ -10,9 +10,11 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use aid_time::queue::CAPACITY;
+use aid_time::replenish::{Alarm, Alarms};
 use aid_time::{Clock, TimerId, TimerQueue};
 
 use crate::process::MAX_PROCESSES;
+use crate::thread::MAX_THREADS;
 
 use crate::platform::Platform;
 use crate::racy::InitCell;
@@ -29,6 +31,7 @@ pub type Callback = fn(TimerId, u64);
 /// ожиданий, объекты-таймеры) не вытесняют таймеры ядра, а срезу планировщика место
 /// есть всегда. На ЦП-ядре не больше одного среза и одной заявки
 /// передатчика. Две последние записи оставлены этим двум источникам.
+/// Сроки пополнения бюджетов имеют отдельные места по номерам TCB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     User,
@@ -65,14 +68,18 @@ pub struct Entry {
 /// Очередь таймеров ЦП-ядра и учёт пользовательских записей по процессам (AUD-06).
 pub struct Timers {
     q: TimerQueue<Entry>,
+    budgets: Alarms<MAX_THREADS>,
+    replenish: fn(Alarm),
     /// Пользовательских записей в очереди у процесса.
     user: [u16; MAX_PROCESSES],
 }
 
 impl Timers {
-    pub const fn new() -> Timers {
+    pub const fn new(replenish: fn(Alarm)) -> Timers {
         Timers {
             q: TimerQueue::new(),
+            budgets: Alarms::new(),
+            replenish,
             user: [0; MAX_PROCESSES],
         }
     }
@@ -93,6 +100,8 @@ static CLOCK: InitCell<Clock> = InitCell::new();
 static INTID: AtomicU64 = AtomicU64::new(0);
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static BUDGET_PEAK: AtomicU64 = AtomicU64::new(0);
 
 pub fn init(p: &Platform, vhe: bool, handlers: &mut irq::Setup) -> Result<u32, &'static str> {
     let intid = if vhe {
@@ -205,7 +214,7 @@ pub fn add_at(
 }
 
 fn insert(class: Class, deadline: u64, slack: u64, period: u64, e: Entry) -> Option<TimerId> {
-    with_queue(|t| {
+    let id = with_queue(|t| {
         if t.q.len() >= class.limit() {
             return None;
         }
@@ -221,8 +230,37 @@ fn insert(class: Class, deadline: u64, slack: u64, period: u64, e: Entry) -> Opt
         if let Some(n) = pid.and_then(|pid| t.user.get_mut(pid)) {
             *n += 1;
         }
-        reprogram(&t.q);
+        reprogram(t);
         Some(id)
+    });
+    if id.is_none() {
+        REFUSED[class as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    id
+}
+
+/// Слот проверен при получении TCB. Отказ по заполнению исключён:
+/// срок принадлежит ровно одному потоку, перевзвод заменяет прежний.
+pub fn set_budget(slot: u32, incarnation: u32, at: u64) -> TimerId {
+    with_queue(|t| {
+        let id = t.budgets.arm(slot, incarnation, at).expect("срок вне таблицы потоков");
+        let used = t.budgets.len() as u64;
+        if used > BUDGET_PEAK.load(Ordering::Relaxed) {
+            BUDGET_PEAK.fetch_max(used, Ordering::Relaxed);
+        }
+        reprogram(t);
+        id
+    })
+}
+
+/// Номера в этой очереди независимы от `q` (таймаут ожидания, срез).
+pub fn cancel_budget(slot: u32, id: TimerId) -> bool {
+    with_queue(|t| {
+        let found = t.budgets.cancel(slot, id);
+        if found {
+            reprogram(t);
+        }
+        found
     })
 }
 
@@ -232,7 +270,7 @@ pub fn cancel(id: TimerId) -> bool {
         if let Some(timer) = &found {
             t.forget(&timer.payload);
         }
-        reprogram(&t.q);
+        reprogram(t);
         found.is_some()
     })
 }
@@ -240,7 +278,7 @@ pub fn cancel(id: TimerId) -> bool {
 /// Снять таймеры этого ЦП-ядра, подходящие под `f`; сколько снято.
 pub fn cancel_where(mut f: impl FnMut(&(Callback, u64)) -> bool) -> usize {
     with_queue(|t| {
-        let Timers { q, user } = t;
+        let Timers { q, user, .. } = t;
         let n = q.cancel_where(|e| {
             let hit = f(&(e.callback, e.arg));
             if hit && let Some(c) = usize::from(e.owner).checked_sub(1).and_then(|p| user.get_mut(p)) {
@@ -248,18 +286,18 @@ pub fn cancel_where(mut f: impl FnMut(&(Callback, u64)) -> bool) -> usize {
             }
             hit
         });
-        reprogram(q);
+        reprogram(t);
         n
     })
 }
 
 /// Сколько таймеров ждёт.
 pub fn pending() -> usize {
-    with_queue(|t| t.q.len())
+    with_queue(|t| t.q.len() + t.budgets.len())
 }
 
-fn reprogram(q: &TimerQueue<Entry>) {
-    match q.next_fire() {
+fn reprogram(t: &Timers) {
+    match t.q.next_fire().into_iter().chain(t.budgets.next_fire()).min() {
         Some(at) => arm(at),
         None => disarm(),
     }
@@ -282,7 +320,53 @@ fn on_irq(_intid: u32) {
         CALLBACKS.fetch_add(1, Ordering::Relaxed);
         (fired.payload.callback)(fired.id, fired.payload.arg);
     }
-    with_queue(|t| reprogram(&t.q));
+    // Обработчик может перевзвести срок или отменить другой. Извлекаем
+    // ровно одну запись и освобождаем заём до вызова планировщика.
+    while let Some((callback, alarm)) = with_queue(|t| {
+        t.budgets.pop_expired(now).map(|a| (t.replenish, a))
+    }) {
+        CALLBACKS.fetch_add(1, Ordering::Relaxed);
+        callback(alarm);
+    }
+    with_queue(|t| reprogram(t));
+}
+
+/// Во время самопроверок BSP работает с замаскированными IRQ. Держим
+/// занятыми все оставшиеся места вплоть до резервов среза и консоли.
+pub fn check_full(check: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str> {
+    let mut ids = [TimerId(0); CAPACITY];
+    let start = with_queue(|t| t.q.len());
+    let mut used = 0;
+    for i in start..CAPACITY {
+        let class = match CAPACITY - i {
+            1 => Class::Slice,
+            2 => Class::Console,
+            _ => Class::Kernel,
+        };
+        let Some(id) = add_class(class, 60_000_000_000, 0, 0, |_, _| {}, 0) else { break };
+        ids[used] = id;
+        used += 1;
+    }
+    let result = if used + start == CAPACITY {
+        check()
+    } else {
+        Err("не удалось заполнить очередь перед проверкой пополнения")
+    };
+    for &id in ids[..used].iter().rev() {
+        if !cancel(id) {
+            return Err("пополнение затронуло общую очередь таймеров");
+        }
+    }
+    result
+}
+
+pub fn print_capacity() {
+    let denied = |class: Class| REFUSED[class as usize].load(Ordering::Relaxed);
+    crate::kprintln!(
+        "@aid:timer-capacity general={CAPACITY} budgets={MAX_THREADS} budget_peak={} user_refused={} kernel_refused={} slice_refused={} console_refused={}",
+        BUDGET_PEAK.load(Ordering::Relaxed), denied(Class::User), denied(Class::Kernel),
+        denied(Class::Slice), denied(Class::Console)
+    );
 }
 
 fn arm(deadline: u64) {

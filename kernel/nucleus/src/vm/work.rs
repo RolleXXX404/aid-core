@@ -381,8 +381,7 @@ pub fn window(_tid: u32) {
         }
     };
     let before = timer::irqs_here();
-    arch::irq_enable();
-    arch::irq_disable();
+    crate::sched::metrics::irq_window();
     #[cfg(debug_assertions)]
     if let Some(id) = stimulus {
         timer::cancel(id);

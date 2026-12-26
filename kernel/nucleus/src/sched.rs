@@ -21,9 +21,10 @@
 //! и его контексте планирования; с ответом место возвращается. Очередь не перебирается.
 
 mod budget;
+pub mod metrics;
 mod retire;
 
-pub use budget::check_blocked_replenish;
+pub use budget::{check_blocked_replenish, on_replenish};
 use budget::{account, arm_slice, cancel_replenish, sync_params};
 use retire::kill_local;
 pub use retire::{exit_current, finish_thread, kill, kill_requested};
@@ -54,6 +55,8 @@ pub struct CoreSched {
     current: Option<u32>,
     /// Значение счётчика, с которого `current` исполняется.
     since: u64,
+    /// Учтённое к `since` время IRQ, включая текущий обработчик.
+    irq_since: u64,
     need_resched: bool,
     slice_timer: Option<TimerId>,
     /// Чьи значения сейчас в регистрах FP/SIMD.
@@ -74,6 +77,7 @@ impl CoreSched {
             rq: RunQueue::new(),
             current: None,
             since: 0,
+            irq_since: 0,
             need_resched: false,
             slice_timer: None,
             fp_owner: None,
@@ -120,7 +124,14 @@ impl Store for Ents {
 }
 
 fn with<R>(f: impl FnOnce(&mut CoreSched) -> R) -> R {
-    percore::data().sched.with(f)
+    percore::data().sched.with(|cs| {
+        let depth = cs.rq.len();
+        let result = f(cs);
+        if cs.rq.len() != depth {
+            cs.stats.runtime.queue(cs.rq.len(), arch::counter_relaxed());
+        }
+        result
+    })
 }
 
 fn runnable(id: u32) -> bool {
@@ -144,20 +155,26 @@ fn homed_here(id: u32) -> bool {
     me.is_some() && thread::get(id).and_then(|t| t.home()) == me
 }
 
-/// Контекст планирования, на котором поток исполняется: у сервера на быстром пути IPC —
-/// контекст клиента.
+/// Локальная цепочка A → B → C одалживает одну сущность. `donor` хранит
+/// непосредственное ребро (нужно вернуть место B), счёт выставляется A.
+/// Разрыв на снятом клиенте завершает обход. Рекурсии на стеке ядра нет.
 fn effective_sc(id: u32) -> u32 {
-    let Some(t) = thread::get(id) else {
-        return schedctx::NONE;
-    };
-    // Одолженный контекст — пока клиент всё в том же ожидании ответа: снятый клиент (и
-    // поток, занявший его слот) свой контекст больше не одалживает.
-    let donor = wait::Link(t.donor.load(Ordering::Acquire));
-    if wait::is_waiting(donor, wait::REPLY) {
-        thread::get(donor.tid()).map_or(schedctx::NONE, |d| d.sc.load(Ordering::Acquire))
-    } else {
-        t.sc.load(Ordering::Acquire)
+    let mut cur = id;
+    for _ in 0..thread::MAX_THREADS {
+        let Some(t) = thread::get(cur) else {
+            return schedctx::NONE;
+        };
+        let donor = wait::Link(t.donor.load(Ordering::Acquire));
+        if !wait::is_waiting(donor, wait::REPLY)
+            || !thread::get(donor.tid()).is_some_and(|d| d.state() == State::Blocked)
+        {
+            return t.sc.load(Ordering::Acquire);
+        }
+        cur = donor.tid();
     }
+    // Одалживать может только исполняющийся поток: замкнуть такую
+    // цепочку, пока все её клиенты ждут REPLY, невозможно.
+    unreachable!("цикл одолженных контекстов планирования")
 }
 
 /// Текущий поток этого ЦП-ядра.
@@ -218,15 +235,33 @@ fn switch_to(cs: &mut CoreSched, next: u32, now: u64, rearm: bool) -> *mut TrapF
     if cs.current != Some(next) {
         percore::bump(&cs.stats.switches);
         // Причина: 1 — выбор планировщика, 0 — передача места (IPC, `handoff`).
-        let prev = cs.current.unwrap_or(0);
+        let prev = cs.current.unwrap_or(aid_trace::IDLE);
         crate::trace::trace!(sched::switch { prev, next, reason: u8::from(rearm) });
     }
     cs.since = now;
+    cs.irq_since = cs.stats.runtime.irq_ticks(now);
     sync_params(cs, next);
     if rearm || cs.slice_timer.is_none() {
         arm_slice(cs, next, now);
     }
     enter(cs, next)
+}
+
+/// Без текущего потока ни срез, ни корень процесса этому ЦП не нужны.
+/// При выходе последнего потока таблицы могут быть освобождены немедленно.
+fn leave_current(cs: &mut CoreSched) {
+    if let Some(prev) = cs.current.take() {
+        cs.stats.runtime.idle();
+        crate::trace::trace!(sched::switch { prev, next: aid_trace::IDLE, reason: 4u8 });
+        cs.stats.running.store(0, Ordering::Relaxed);
+    }
+    if let Some(t) = cs.slice_timer.take() {
+        timer::cancel(t);
+    }
+    if cs.ttbr0 != 0 {
+        arch::park_ttbr0();
+        cs.ttbr0 = 0;
+    }
 }
 
 /// Быстрый путь IPC (11.1, 6.4) держит планировщик своего ЦП-ядра от начала до
@@ -237,6 +272,7 @@ fn switch_to(cs: &mut CoreSched, next: u32, now: u64, rearm: bool) -> *mut TrapF
 pub struct Direct {
     cs: percore::LocalMut<'static, CoreSched>,
     me: u32,
+    here: percore::Here,
 }
 
 /// Начать быстрый путь для исключения с кадром `frame`: его поток — текущий, и
@@ -249,7 +285,7 @@ pub fn begin_direct(here: percore::Here, frame: *const TrapFrame) -> Option<Dire
     if cs.need_resched || thread::frame_ptr(me).cast_const() != frame {
         return None;
     }
-    Some(Direct { cs, me })
+    Some(Direct { cs, me, here })
 }
 
 impl Direct {
@@ -259,14 +295,17 @@ impl Direct {
     }
 
     /// Готовый `to` (вне очереди) встаёт на место текущего и исполняется сразу — без
-    /// выбора следующего и без учёта времени: сущность планирования и контекст те же,
-    /// накопленное время доучтётся при следующем учёте. `donor` — как у `handoff`. Если
+    /// выбора следующего. Время EL0 уже записано исполнявшемуся потоку;
+    /// время одной сущности EEVDF списывается вместе. `donor` — как у `handoff`. Если
     /// так нельзя (текущий не в очереди), передача места идёт обычным порядком, и
     /// следующего выбирает планировщик — с теми же итогами.
     #[inline(always)]
     pub fn switch(mut self, to: u32, donor: Option<wait::Link>) -> *mut TrapFrame {
         let from = self.me;
         if let Some(frame) = direct(&mut self.cs, from, to, donor) {
+            crate::trace::trace!(self.here => sched::switch {
+                prev: from, next: to, reason: if donor.is_some() { 2u8 } else { 3u8 }
+            });
             return frame;
         }
         // Заём отпускается до `handoff`: тот берёт планировщик снова.
@@ -288,7 +327,7 @@ fn direct(
     if !cs.rq.transfer(&mut Ents, from, to) {
         return None;
     }
-    inherit_slot(f, t, donor);
+    inherit_slot(f, t, to, donor);
     percore::bump(&cs.stats.ipc_fast);
     Some(enter(cs, to))
 }
@@ -296,7 +335,10 @@ fn direct(
 /// Только после успешного `RunQueue::transfer`. Обе формы передачи
 /// места обязаны одновременно сменить параметры и владельца бюджета.
 #[inline(always)]
-fn inherit_slot(f: &thread::Tcb, t: &thread::Tcb, donor: Option<wait::Link>) {
+fn inherit_slot(f: &thread::Tcb, t: &thread::Tcb, to: u32, donor: Option<wait::Link>) {
+    if t.replenish_timer.load(Ordering::Relaxed) != 0 {
+        cancel_replenish(to, t);
+    }
     t.applied
         .store(f.applied.load(Ordering::Relaxed), Ordering::Relaxed);
     if let Some(link) = donor {
@@ -332,12 +374,16 @@ pub fn handoff(from: u32, to: u32, donor: Option<wait::Link>) -> bool {
         };
         if !cs.rq.transfer(&mut Ents, from, to) {
             cs.rq.dequeue(&mut Ents, from);
-            sync_params(cs, to);
-            cs.rq.enqueue(&mut Ents, to);
+            if let Some(link) = donor {
+                t.donor.store(link.0, Ordering::Release);
+            } else {
+                f.donor.store(wait::Link::NONE.0, Ordering::Release);
+            }
+            budget::enqueue(cs, to, now);
             cs.need_resched = true;
             return false;
         }
-        inherit_slot(f, t, donor);
+        inherit_slot(f, t, to, donor);
         cs.hint = Some(to);
         cs.need_resched = true;
         true
@@ -422,11 +468,7 @@ pub fn enqueue_local(id: u32) {
     let now = arch::counter_relaxed();
     with(|cs| {
         account(cs, now);
-        if thread::get(id).is_none_or(|t| t.replenish_timer.load(Ordering::Acquire) != 0) {
-            return;
-        }
-        sync_params(cs, id);
-        if !cs.rq.enqueue(&mut Ents, id) {
+        if !budget::enqueue(cs, id, now) {
             return;
         }
         match cs.current.filter(|&c| runnable(c) && queued(c)) {
@@ -466,18 +508,38 @@ pub fn update_local(id: u32) {
     with(|cs| {
         account(cs, now);
         update_entity(cs, id);
-        // Место одалживают только на одном ЦП-ядре. Ищем сервер при редкой смене
-        // параметров во время вызова, чтобы не вести обратную связь на каждом IPC.
-        let link = wait::Link::new(id, wait::seq_of(id));
-        if wait::is_waiting(link, wait::REPLY)
-            && let Some(server) = (0..thread::MAX_THREADS as u32).find(|&peer| {
-                thread::get(peer).is_some_and(|s| s.donor.load(Ordering::Acquire) == link.0)
-                    && homed_here(peer)
-            })
-        {
-            update_entity(cs, server);
-        }
+        update_borrowers(cs, id);
     });
+}
+
+/// Редкая смена параметров и отзыв займа. Только конечный сервер
+/// исполняет контекст; посредники вернутся с его сущностью при ответе.
+/// Снимок обратных рёбер строится за один проход, без записи на пути IPC.
+fn update_borrowers(cs: &mut CoreSched, id: u32) {
+    let link = wait::Link::new(id, wait::seq_of(id));
+    if !wait::is_waiting(link, wait::REPLY) {
+        return;
+    }
+    const _: () = assert!(thread::MAX_THREADS < u16::MAX as usize);
+    let mut borrowers = [u16::MAX; thread::MAX_THREADS];
+    for peer in 0..thread::MAX_THREADS as u32 {
+        let Some(s) = thread::get(peer) else { continue };
+        let src = wait::Link(s.donor.load(Ordering::Acquire));
+        if !src.is_none() && homed_here(peer) && wait::is_waiting(src, wait::REPLY) {
+            borrowers[src.tid() as usize] = peer as u16;
+        }
+    }
+    let mut leaf = id;
+    for _ in 0..thread::MAX_THREADS {
+        let next = borrowers[leaf as usize];
+        if next == u16::MAX {
+            break;
+        }
+        leaf = u32::from(next);
+    }
+    if leaf != id {
+        update_entity(cs, leaf);
+    }
 }
 
 fn update_entity(cs: &mut CoreSched, id: u32) {
@@ -489,10 +551,10 @@ fn update_entity(cs: &mut CoreSched, id: u32) {
     }
     // Перенастройка начинает новый период. Повторный Update для тех же параметров
     // не должен снимать ограничение, уже заработанное в новом периоде.
-    let resume = sync_params(cs, id) && cancel_replenish(t);
+    let resume = sync_params(cs, id) && cancel_replenish(id, t);
     if runnable(id) {
         if resume {
-            cs.rq.enqueue(&mut Ents, id);
+            budget::enqueue(cs, id, arch::counter_relaxed());
         }
         cs.need_resched = true;
     }
@@ -571,16 +633,7 @@ fn choose(keep: bool) -> Option<*mut TrapFrame> {
                 }
                 Some(next) => Step::Reap(next),
                 None => {
-                    cs.current = None;
-                    cs.stats.running.store(0, Ordering::Relaxed);
-                    if let Some(t) = cs.slice_timer.take() {
-                        timer::cancel(t);
-                    }
-                    // Простаивающее ЦП-ядро не держит таблиц процесса: их можно разобрать.
-                    if cs.ttbr0 != 0 {
-                        arch::park_ttbr0();
-                        cs.ttbr0 = 0;
-                    }
+                    leave_current(cs);
                     Step::Idle
                 }
             }
@@ -614,30 +667,25 @@ pub fn next_frame() -> *mut TrapFrame {
 /// Простой ЦП-ядра: WFI при замаскированных IRQ, затем окно с разрешёнными IRQ —
 /// обработчики ставят работу в очередь, цикл её забирает.
 pub fn idle() -> ! {
+    if let Some(c) = percore::current() {
+        c.runtime.start(arch::counter_relaxed());
+    }
     loop {
         arch::irq_disable();
         percore::check_stack_end();
         // Обработчики прерываний в простое (снятие потоков) могли отложить работу.
         crate::user::deferred_work();
         if let Some(frame) = choose(false) {
+            metrics::to_user();
             // SAFETY: кадр готового потока этого ЦП-ядра; адресное пространство и FP для
             // него настроил switch_to, стек ядра задан при запуске.
             unsafe { arch::resume(frame) }
         }
         // Режим опроса колец (11.4): пока опрос занят, WFI нет, но окно для прерываний
         // открывается на каждом круге — таймеры и просьбы других ЦП-ядер не ждут.
-        if percore::current_index().is_some_and(crate::ring::poll) {
-            arch::irq_enable();
-            arch::irq_disable();
-            continue;
+        if !percore::current_index().is_some_and(crate::ring::poll) {
+            metrics::sleep();
         }
-        let slept = arch::counter_relaxed();
-        arch::wfi();
-        if let Some(core) = percore::current() {
-            core.wakeups.fetch_add(1, Ordering::Relaxed);
-            percore::add(&core.idle_ticks, arch::counter_relaxed().saturating_sub(slept));
-        }
-        arch::irq_enable();
-        arch::irq_disable();
+        metrics::irq_window();
     }
 }

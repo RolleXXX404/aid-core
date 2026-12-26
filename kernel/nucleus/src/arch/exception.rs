@@ -163,12 +163,16 @@ extern "C" fn aid_exception(frame: &mut TrapFrame, kind: u64) {
 /// Кадр передаётся сырым указателем: поток может завершиться, и его TCB — уйти другому.
 #[unsafe(no_mangle)]
 extern "C" fn aid_user_exception(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
-    if Vector::from_kind(kind).index == 8
+    crate::sched::metrics::from_user();
+    let next = if Vector::from_kind(kind).index == 8
         && let Some(next) = crate::user::fast_syscall(frame)
     {
-        return next;
-    }
-    user_exception_slow(frame, kind)
+        next
+    } else {
+        user_exception_slow(frame, kind)
+    };
+    crate::sched::metrics::to_user();
+    next
 }
 
 /// Обычный путь исключения из EL0 — отдельной функцией: его пролог (большой кадр стека,
