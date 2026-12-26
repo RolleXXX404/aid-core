@@ -157,8 +157,13 @@ pub fn elapsed(kind: Kind, ns: u64) {
 #[inline]
 pub fn ticks(kind: Kind, n: u64) {
     if ACTIVE.load(Relaxed) {
-        sample(kind, timer::clock().ns(n));
+        sample_ticks(kind, n);
     }
+}
+
+#[inline(never)]
+fn sample_ticks(kind: Kind, n: u64) {
+    sample(kind, timer::clock().ns(n));
 }
 
 /// Ожидание начинается только при занятом билете. Для неподвижной

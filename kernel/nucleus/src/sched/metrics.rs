@@ -33,7 +33,7 @@ pub struct Cpu {
     phase: AtomicU64,
     ticks: [AtomicU64; PHASES],
     masked_at: AtomicU64,
-    masked_max: AtomicU64,
+    injected_max: AtomicU64,
     masked_runs: AtomicU64,
     masked_over: AtomicU64,
     mask_limit: AtomicU64,
@@ -66,7 +66,7 @@ impl Cpu {
             phase: AtomicU64::new(0),
             ticks: [const { AtomicU64::new(0) }; PHASES],
             masked_at: AtomicU64::new(0),
-            masked_max: AtomicU64::new(0),
+            injected_max: AtomicU64::new(0),
             masked_runs: AtomicU64::new(0),
             masked_over: AtomicU64::new(0),
             mask_limit: AtomicU64::new(0),
@@ -101,12 +101,19 @@ impl Cpu {
     /// предыдущей отметки. Границу назад не двигаем.
     #[inline(always)]
     fn change(&self, next: Phase, now: u64) -> u64 {
+        self.transition(self.phase.load(Relaxed) as usize, next, now)
+    }
+
+    /// Предыдущая фаза известна при входе из EL0 и при возврате.
+    /// Порядок публикации для параллельного снимка общий у всех фаз.
+    #[inline(always)]
+    fn transition(&self, prev: usize, next: Phase, now: u64) -> u64 {
+        debug_assert_eq!(self.phase.load(Relaxed) as usize, prev);
         let start = self.stamp.load(Relaxed);
         if start == 0 {
             return 0;
         }
         let elapsed = now.saturating_sub(start);
-        let prev = self.phase.load(Relaxed) as usize;
         percore::add(&self.ticks[prev], elapsed);
         self.phase.store(next as u64, Release);
         self.stamp.store(start + elapsed, Release);
@@ -124,6 +131,7 @@ impl Cpu {
 
     /// Время под маской во время самой работы. Ожидание WFI завершает
     /// интервал отдельно: процессор на IRQ просыпается даже с маской.
+    #[inline(always)]
     fn finish_mask(&self, now: u64) {
         let start = self.masked_at.load(Relaxed);
         if start == 0 {
@@ -136,10 +144,10 @@ impl Cpu {
         if self.test_pause.load(Relaxed) != 0 {
             self.test_pause.store(0, Relaxed);
             percore::bump(&self.test_masks);
+            maximum(&self.injected_max, duration);
         } else {
             maximum(&self.other_max, duration);
         }
-        maximum(&self.masked_max, duration);
         percore::bump(&self.masked_runs);
         if duration >= self.mask_limit.load(Relaxed) {
             percore::bump(&self.masked_over);
@@ -172,6 +180,7 @@ impl Cpu {
         percore::bump(&self.idle_entries);
     }
 
+    #[inline(always)]
     fn woke(&self, t: &thread::Tcb, now: u64) {
         let ready = t.ready_at.load(Relaxed);
         if ready == 0 {
@@ -235,7 +244,7 @@ fn running(c: &percore::PerCore) -> Option<&'static thread::Tcb> {
 pub fn from_user(here: percore::Here) {
     let c = here.core();
     let now = arch::counter_relaxed();
-    let elapsed = c.runtime.change(Phase::Kernel, now);
+    let elapsed = c.runtime.transition(Phase::User as usize, Phase::Kernel, now);
     c.runtime.masked_at.store(now, Relaxed);
     if let Some(t) = running(c) {
         percore::add(&t.cpu_ticks, elapsed);
@@ -251,7 +260,7 @@ pub fn to_user(here: percore::Here) {
         c.runtime.woke(t, now);
     }
     c.runtime.finish_mask(now);
-    c.runtime.change(Phase::User, now);
+    c.runtime.transition(Phase::Kernel as usize, Phase::User, now);
 }
 
 pub fn irq(handle: impl FnOnce()) {
@@ -334,6 +343,7 @@ pub fn report() {
             c.ipc_fast.load(Relaxed),
             r.idle_entries.load(Relaxed)
         );
+        let other_max = ns(&r.other_max);
         kprintln!(
             "@aid:latency core={core} runnable={depth} runnable_peak={} runnable_milli={} wakes={} wait_ns={} wake_ns={} wake_max_ns={} masked={} masked_max_ns={} masked_over_10us={} masked_injected={} masked_other_max_ns={}",
             r.queue_peak.load(Relaxed),
@@ -343,10 +353,10 @@ pub fn report() {
             ns(&r.wake_ticks),
             ns(&r.wake_max),
             r.masked_runs.load(Relaxed),
-            ns(&r.masked_max),
+            other_max.max(ns(&r.injected_max)),
             r.masked_over.load(Relaxed),
             r.test_masks.load(Relaxed),
-            ns(&r.other_max)
+            other_max
         );
     }
     if profiled {
