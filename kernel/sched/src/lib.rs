@@ -142,7 +142,11 @@ impl Entity {
     }
 
     /// Виртуальное время за `ns` реального исполнения.
+    #[inline]
     fn vdelta(&self, ns: u64) -> u64 {
+        if self.weight == WEIGHT_DEFAULT {
+            return ns;
+        }
         mul_div_sat(ns, W0, u64::from(self.weight))
     }
 
@@ -300,10 +304,18 @@ impl RunQueue {
             e.deadline = e.vruntime.saturating_add(e.vslice());
         }
         self.sum_wv += u128::from(e.weight) * u128::from(dv);
-        if self.vtime() > REBASE_AT {
+        if self.needs_rebase() {
             self.rebase(store);
         }
         done
+    }
+
+    /// Вызывается только при списании с участника непустой очереди.
+    /// floor(S / W) > R эквивалентно S >= (R + 1) * W при W > 0.
+    #[inline]
+    fn needs_rebase(&self) -> bool {
+        debug_assert_ne!(self.sum_w, 0);
+        self.sum_wv >= u128::from(REBASE_AT + 1) * u128::from(self.sum_w)
     }
 
     /// Сдвинуть виртуальное время всех сущностей очереди к нулю: важны только разности.
@@ -729,6 +741,26 @@ mod tests {
     /// Прежние формулы (деление u128): быстрые пути обязаны давать то же до бита.
     fn mul_div_u128(a: u64, b: u64, d: u64) -> u64 {
         u64::try_from(u128::from(a) * u128::from(b) / u128::from(d)).unwrap_or(u64::MAX)
+    }
+
+    #[test]
+    fn accounting_rounds_identically_at_the_rebase_boundary() {
+        for weight in [WEIGHT_MIN, WEIGHT_DEFAULT - 1, WEIGHT_DEFAULT,
+                       WEIGHT_DEFAULT + 1, WEIGHT_MAX] {
+            let e = Entity::new(weight, SLICE_DEFAULT_NS);
+            for ns in [0, 1, u64::MAX / W0, u64::MAX / W0 + 1, u64::MAX] {
+                assert_eq!(e.vdelta(ns), mul_div_u128(ns, W0, u64::from(weight)));
+            }
+            for n in [1, 2, 255, 256, 65536] {
+                let w = u64::from(weight) * n;
+                let boundary = u128::from(REBASE_AT + 1) * u128::from(w);
+                for sum in [0, boundary - u128::from(w), boundary - 1, boundary,
+                            boundary + 1, u128::from(u64::MAX) * u128::from(w)] {
+                    let q = RunQueue { sum_w: w, sum_wv: sum, ..RunQueue::new() };
+                    assert_eq!(q.needs_rebase(), q.vtime() > REBASE_AT, "S={sum} W={w}");
+                }
+            }
+        }
     }
 
     #[test]

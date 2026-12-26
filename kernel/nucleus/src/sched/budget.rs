@@ -19,16 +19,20 @@ pub(super) fn account(cs: &mut CoreSched, now: u64) {
     let ticks = now
         .saturating_sub(cs.since)
         .saturating_sub(irq.saturating_sub(cs.irq_since));
-    let ns = timer::clock().ns(ticks);
     cs.since = now;
     cs.irq_since = irq;
+    // После block_current при выборе следующего потока может остаться
+    // прежний current. Границы уже обновлены, платить второй раз некому.
+    if !queued(cur) {
+        return;
+    }
+    let ns = timer::clock().ns(ticks);
     if cs.rq.charge(&mut Ents, cur, ns) {
         cs.need_resched = true;
     }
     // `wait::ready` уже мог снять REPLY у клиента. Контекст завершившегося
     // отрезка остаётся у сущности до возврата места.
-    if queued(cur)
-        && let Some(t) = thread::get(cur)
+    if let Some(t) = thread::get(cur)
         && let Some(at) = schedctx::charge(t.applied.load(Ordering::Relaxed), ns, now)
     {
         throttle(cs, cur, at);
