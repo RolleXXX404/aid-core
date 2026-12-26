@@ -70,6 +70,16 @@ cargo aidctl record release -- build --release --level all
 cargo aidctl verify release --suite release
 ```
 
+For acceptance on a committed revision, add `--require-clean` to each
+`verify`. It checks Git status at both ends of the run and again when
+you verify the archive. Snapshots without `.git` still support ordinary
+`verify` by source hashes.
+
+Для приёмки на одном коммите добавьте `--require-clean` к каждой
+команде `verify`. Сверяются исходники, SHA коммита и чистота дерева
+при записи и проверке. Для [образа A2 с QR и журналом на ESP](adr/124-board-capture.md#проверка-образа-а2)
+служит `verify МЕТКА --suite a2 --image ФАЙЛ --require-clean`.
+
 Для отдельной выгрузки с платы используйте `record board09 -- board путь/к/AID --log LOG-QR.TXT` и `host linux09 --board target/aidctl/runs/board09/001/report.json` после `cargo aidctl`. [ADR 124](adr/124-board-capture.md) описывает сопоставление разных загрузок и границы проверки устройств.
 
 The KVM tests require read and write access to `/dev/kvm` in the current session, GICv3 with ITS and AArch64 EDK2. QEMU runs at EL1 with `-cpu host`. For CPU models and instruction counting use TCG.

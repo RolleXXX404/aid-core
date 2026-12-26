@@ -70,7 +70,7 @@ def sources(root):
         for d in dirs:
             require(not (Path(parent) / d).is_symlink(), f"неоднозначный каталог: {d}")
         for name in leaves:
-            if name.endswith((".swp", ".swo", "~", ".pyc")):
+            if name == ".git" or name.endswith((".swp", ".swo", "~", ".pyc")):
                 continue
             f = Path(parent) / name
             require(f.is_file() and not f.is_symlink(), f"необычный файл исходников: {f}")
@@ -243,8 +243,11 @@ def validate(report, names, suite):
             "команда завершилась с ошибкой")
     require(all(f["severity"] != "error" and f["code"] != "AID-TST-0015" for f in report["findings"]),
             "ошибка или неполная матрица")
-    cmd = {"all": "run all", "release": "build"}.get(suite, "test " + suite)
+    cmd = {"all": "run all", "release": "build", "a2": "run"}.get(suite, "test " + suite)
     require(report["command"] == cmd, f"нужен отчёт {cmd}")
+    if suite == "a2":
+        validate_a2(report)
+        return 1
     if suite in ("release", "all"):
         data = report["data"]
         images = (data if suite == "release" else data["build"])["images"]
@@ -272,6 +275,44 @@ def validate(report, names, suite):
                 f"{name}: другой ускоритель")
         require(row["data"]["timed_out"] is False and row["data"]["log"], f"{name}: нет журнала или таймаут")
     return len(rows)
+
+
+def validate_a2(report):
+    """Проверка точного образа A2 с QR и повторным входом UEFI."""
+    data = report["data"]
+    m = data["machine"]
+    require(data["image"]["profile"] == "release" and data["image"]["level"] == "A2"
+            and m["accelerator"] == "tcg" and m["uefi"] is True and m["smp"] == 12
+            and data["verified_image_bytes"] > 0 and data["timed_out"] is False
+            and data["exit_code"] == 0 and data["done"]["status"] == "ok",
+            "нужен успешный запуск копии A2 release в UEFI на 12 ЦП")
+    required = {"контрольный образ", "журнал на ESP", "журнал QR-кодами", "virtio-console",
+                "стек ядра", "загрузка"}
+    require(required <= {c["name"] for c in report["checks"] if c["ok"] is True},
+            "нет сверки образа, обоих журналов, консоли, стека или загрузки")
+    # Нужны итоги ядра. Слова EL0, в том числе внутри @aid:user, не подходят.
+    for event, expected in {
+        "boot": {"image": "A2"},
+        "smp": {"online": "12", "cores": "12", "failed": "0", "held": "0"},
+        "mm": {"granule": "16K", "early": "1"},
+        "policy": {"name": "baseline", "queue": "eevdf", "placement": "static", "migration": "0"},
+        "caps": {"revokers": "0"},
+        "sched": {"live_threads": "0"},
+        "proc": {"live": "0", "leaked_pages": "0"},
+        "ipc": {"leased": "0", "payload_pages": "0"},
+        "vm": {"memobjs": "0"},
+        "pools": {"live": "1", "root_used": "0", "objs": "0", "user_leaked": "0"},
+        "objs": dict.fromkeys("channels timers rings sleeps polls dma_domains dma_held ports its_held".split(), "0"),
+        "done": {"status": "ok"},
+        "init": {"exit": "0"},
+    }.items():
+        rows = [s.split()[1:] for s in data["log"] if s.startswith(f"@aid:{event} ")]
+        if event == "init":
+            rows = [r for r in rows if any(t.startswith("exit=") for t in r)]
+        require(len(rows) == 1, f"нужен ровно один итог {event}")
+        for key, value in expected.items():
+            require([t for t in rows[0] if t.startswith(key + "=")] == [f"{key}={value}"],
+                    f"не подтверждено {event}.{key}={value}")
 
 
 def metrics(report):
@@ -381,6 +422,24 @@ def board_inputs(command):
     return stamps
 
 
+def image_input(command):
+    """Указанный файл никогда не передаётся гостю. Запоминаем, что сравнивали."""
+    for i, token in enumerate(command):
+        if token == "--verify-image":
+            require(i + 1 < len(command), "требуется путь к образу")
+            return Path(command[i + 1])
+        if token.startswith("--verify-image="):
+            return Path(token.split("=", 1)[1])
+    return None
+
+
+def git_state():
+    if not (ROOT / ".git").exists():
+        return None, None
+    revision = output("git", "rev-parse", "--verify", "HEAD")
+    return revision, bool(revision) and output("git", "status", "--porcelain") == ""
+
+
 def record(args):
     command = args.command
     require(command and command[0] in COMMANDS, "укажите команду aidctl после --")
@@ -390,9 +449,9 @@ def record(args):
     before = sources(ROOT)
     (folder / "source.sha256").write_bytes(before)
     digest = sha(folder / "source.sha256")
-    rev = output("git", "rev-parse", "--verify", "HEAD") if (ROOT / ".git").exists() else None
+    rev, clean = git_state()
     meta = {
-        "schema": SCHEMA, "revision": rev, "source_sha256": digest, "command": command,
+        "schema": SCHEMA, "revision": rev, "clean": clean, "source_sha256": digest, "command": command,
         "configuration": toolchain(), "environment": {k: os.environ[k] for k in VARIABLES if k in os.environ},
         "samples": [],
     }
@@ -401,6 +460,10 @@ def record(args):
         # AID из другого запуска идентифицируют только сами входные файлы.
         meta["scope"] = "offline-board"
         meta["board_inputs"] = board_inputs(command)
+    original = image_input(command) if command[0] == "run" else None
+    if original:
+        require(original.is_file() and not original.is_symlink(), "ожидался обычный файл образа")
+        meta["image_sha256"] = sha(original)
     binary = os.environ["AIDCTL_BIN"]
     for i in range(1, args.repeat + 1):
         sample = folder / f"{i:03}"
@@ -414,6 +477,11 @@ def record(args):
         raw = matrix_data(report).get("cases", [])
         ok = rc == 0 and report["status"] == "ok" and all(
             c.get("ok") is True and not c.get("skipped") for c in raw)
+        if original:
+            ok &= (report["data"].get("verified_image_bytes") == original.stat().st_size
+                   and sha(original) == meta["image_sha256"])
+        if report["command"] == "lab trace":
+            ok &= report["data"].get("complete") is True
         save(sample / "metrics.json", metrics(report))
         binaries = artefacts(report, sample)
         files = {f.name: sha(f) for f in sorted(sample.iterdir())}
@@ -425,6 +493,7 @@ def record(args):
             if finding["severity"] == "error":
                 print(f"{finding['code']} {finding['message']!r}", file=sys.stderr)
         require(sources(ROOT) == before, "во время прогона изменились исходники, серия не завершена")
+        require(git_state() == (rev, clean), "во время прогона изменились ревизия или состояние Git")
         if "board_inputs" in meta:
             require(board_inputs(command) == meta["board_inputs"], "изменились входные файлы платы")
     save(folder / "manifest.json", meta)
@@ -459,6 +528,10 @@ def verify(args):
     require(meta["source_sha256"] == hashlib.sha256(sources(ROOT)).hexdigest(),
             "отчёт относится к другому дереву исходников")
     require("AIDCTL_CASES" not in meta["environment"], "обнаружен фильтр AIDCTL_CASES")
+    if args.require_clean:
+        require(meta.get("clean") is True and (meta["revision"], True) == git_state(),
+                "для приёмки нужны текущая ревизия и чистое дерево Git при записи и сверке")
+    require((args.image is not None) == (args.suite == "a2"), "--image требуется только для --suite a2")
     guests = set(meta["configuration"]["guests"])
     needed = set()
     if args.suite == "sdk":
@@ -466,7 +539,12 @@ def verify(args):
     elif args.suite in ("wasm", "wasm-kvm"):
         needed = {"AID_WASM_PROBE", "AID_WASM_MODULE"}
     require(guests == needed, "другой набор внешних программ")
-    if args.suite == "release":
+    if args.suite == "a2":
+        names = ["A2"]
+        require(image_input(meta["command"]) is not None and args.image.is_file()
+                and not args.image.is_symlink() and sha(args.image) == meta["image_sha256"],
+                "не совпадает проверенный файл образа A2")
+    elif args.suite == "release":
         names = sorted(LEVELS)
     elif args.suite in APPS:
         names = APPS[args.suite]
@@ -477,14 +555,19 @@ def verify(args):
     for i, row in enumerate(meta["samples"], 1):
         report = load(run_path(args.label) / f"{i:03}" / "report.json")
         validate(report, names, args.suite)
-        levels = LEVELS if args.suite in ("all", "release") else {
-            case["level"] for case in matrix_data(report)["cases"]}
-        suffix = "-release" if args.suite == "release" else ""
+        if args.suite == "a2":
+            levels = {"A2"}
+            require(report["data"]["verified_image_bytes"] == args.image.stat().st_size,
+                    "проверен другой размер образа")
+        else:
+            levels = LEVELS if args.suite in ("all", "release") else {
+                case["level"] for case in matrix_data(report)["cases"]}
+        suffix = "-release" if args.suite in ("release", "a2") else ""
         for name in [f"boot{suffix}.pkg", *(f"aid-{lev.lower()}{suffix}.img" for lev in levels)]:
             require(re.fullmatch("[0-9a-f]{64}", row["binaries"].get(name, "")),
                     f"нет контрольной суммы {name}")
     return {"status": "ok", "suite": args.suite, "cases": len(names), "samples": len(meta["samples"]),
-            "source_sha256": meta["source_sha256"]}
+            "source_sha256": meta["source_sha256"], "revision": meta.get("revision"), "clean": meta.get("clean")}
 
 
 def distribution(numbers):
@@ -543,7 +626,9 @@ def main():
     p.set_defaults(func=compare)
     p = sub.add_parser("verify")
     p.add_argument("label")
-    p.add_argument("--suite", choices=("all", "integ", "kvm", "release", *APPS), default="all")
+    p.add_argument("--suite", choices=("all", "integ", "kvm", "release", "a2", *APPS), default="all")
+    p.add_argument("--image", type=Path)
+    p.add_argument("--require-clean", action="store_true")
     p.set_defaults(func=verify)
     args = parser.parse_args()
     try:

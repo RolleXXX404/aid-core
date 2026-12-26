@@ -83,3 +83,36 @@ UID родителя `CIXH2030` и GSIV позволяет выбрать кан
 синтетические отказы каждого этапа, мутации, `uefi-pci-observe`,
 `uefi-platform`, `uefi-standalone`, `uefi-acpi-pci-roots` и
 `uefi-log`. Подробности: [журнал M3-R](../../AID%20Labs/M3-R.md).
+
+## Проверка образа А2
+
+Для подготовки и сверки на хосте нужны QEMU, EDK2, Python с Pillow
+и zxing-cpp. Каталог `target/board-a2` и метка серии должны быть новыми.
+Параметры записываются в `CMDLINE.TXT` в указанном порядке:
+
+```sh
+opts='aid.uart=0x040d0000 aid.pci=observe aid.sched=baseline aid.profile=1'
+cargo aidctl esp --level a2 --release --out target/board-a2/esp --append "$opts aid.log=esp aid.qr=1"
+cargo aidctl image target/board-a2/esp --out target/board-a2/board.img
+cargo aidctl record board-a2 -- run --level a2 --release --cpu max --smp 12 \
+  --qr --timeout 900 --verify-image target/board-a2/board.img --append "$opts"
+cargo aidctl verify board-a2 --suite a2 --image target/board-a2/board.img --require-clean
+```
+
+`--qr` сам добавляет `aid.log=esp aid.qr=1`. `--verify-image` требует
+обычный файл вне заменяемых рабочих каталогов. Перед запуском все
+байты диска стенда сравниваются с этим файлом. При расхождении QEMU
+не запускается. Оригинал открывается для чтения, гость изменяет
+только свой `target/aidctl/esp/media.img`. Для платы параметр
+`aid.require_vcon=1` в образ не добавляется. В QEMU проверяются
+событие запуска драйвера, отсутствие сообщения о пропаже консоли
+и весь диалог по `virtio-console`. Для приёмки нужны совпадение
+журнала QR с портом, сохранение журнала после тёплого сброса, 12
+ЦП, гранула 16 КиБ, базовая политика, нулевой код init и возврат
+ресурсов. Команда `record` сохраняет SHA-256 исходного диска и
+проверяет неизменность файла. `verify` принимает и его точную копию.
+
+Этот сценарий использует DT виртуальной машины. На плате путь ACPI
+нужно проверять отдельно. У Orange Pi 6 Plus по прежним наблюдениям
+после сброса содержимое ОЗУ теряется. Для захвата исхода запуска на
+плате требуется запись QR или UART.

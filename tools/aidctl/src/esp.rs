@@ -162,7 +162,31 @@ fn remove_layout(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn same(a: &Path, b: &Path) -> io::Result<u64> {
+/// Входную копию нельзя брать из заменяемого при сборке каталога,
+/// с устройства или по символьной ссылке. Гость видит только свой диск.
+pub(crate) fn input_image(root: &Path, image: &Path) -> io::Result<PathBuf> {
+    let metadata = fs::symlink_metadata(image)?;
+    if !metadata.is_file() {
+        return Err(invalid("ожидался обычный файл образа"));
+    }
+    // У второй жёсткой ссылки может быть имя заменяемого при сборке
+    // файла. Канонизация пути такую связь не обнаруживает.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+        return Err(invalid("нужна независимая копия образа без жёстких ссылок"));
+    }
+    let path = image.canonicalize()?;
+    let target = root.join("target").canonicalize()?;
+    for dir in ["aid", "aidctl", "kernel", "user", "debug", "release", "aarch64-unknown-uefi"] {
+        let output = target.join(dir);
+        if path.starts_with(output.canonicalize().unwrap_or(output)) {
+            return Err(invalid("сохраните образ вне рабочих каталогов сборки и запуска"));
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn same(a: &Path, b: &Path) -> io::Result<u64> {
     let mut left = fs::File::open(a)?;
     let mut right = fs::File::open(b)?;
     let mut rest = left.metadata()?.len();
@@ -301,6 +325,33 @@ mod tests {
             fs::remove_file(log).unwrap();
             fs::OpenOptions::new().write(true).open(image).unwrap().set_len(512).unwrap();
             assert!(collect_reports(&esp).is_err());
+        });
+    }
+
+    #[test]
+    fn verification_never_uses_an_input_from_the_guest_directory() {
+        trial("image-check", |root| {
+            let esp = root.join("target/aidctl/esp");
+            fs::create_dir_all(&esp).unwrap();
+            let image = root.join("board.img");
+            let working = log_disk(&esp);
+            fs::write(&image, b"board").unwrap();
+            fs::copy(&image, &working).unwrap();
+            assert!(input_image(root, &esp).is_err());
+            assert!(input_image(root, &working).is_err());
+            assert_eq!(same(&input_image(root, &image).unwrap(), &working).unwrap(), 5);
+            #[cfg(unix)]
+            {
+                let alias = root.join("alias.img");
+                std::os::unix::fs::symlink(&image, &alias).unwrap();
+                assert!(input_image(root, &alias).is_err());
+                fs::remove_file(&alias).unwrap();
+                fs::hard_link(&working, &alias).unwrap();
+                assert!(input_image(root, &alias).is_err());
+            }
+            fs::write(&working, b"boarD").unwrap();
+            assert!(same(&image, &working).is_err());
+            assert_eq!(fs::read(image).unwrap(), b"board");
         });
     }
 

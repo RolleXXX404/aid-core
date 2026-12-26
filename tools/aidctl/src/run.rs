@@ -665,6 +665,10 @@ impl Expected {
     /// Одни и те же устройства для одиночного запуска и кейса матрицы. Если файл
     /// создать не удалось, проверка не должна молча пропасть (S10).
     pub fn setup_virtio(self, root: &Path, machine: &mut Machine, uefi: bool) -> bool {
+        self.setup_transports(root, machine, uefi, true)
+    }
+
+    fn setup_transports(self, root: &Path, machine: &mut Machine, uefi: bool, vcon_arg: bool) -> bool {
         if machine.keyboard == Some(Keyboard::Usb) {
             machine.append.push_str(" aid.kbd=usb");
         }
@@ -709,7 +713,7 @@ impl Expected {
             machine.screenshots = Some(screens);
         }
         machine.console = input.and_then(|s| console_files_with(root, s));
-        if self == Expected::Clean && machine.console.is_some() {
+        if vcon_arg && self == Expected::Clean && machine.console.is_some() {
             machine.append.push_str(" aid.require_vcon=1");
         }
         let fat = machine.append.split_whitespace().any(|a| a == "aid.fat_test=1");
@@ -919,7 +923,9 @@ pub(crate) fn check_decoded_boot(log: &str, r: &mut Report) {
         match obs.get("state") {
             Some("matched") if obs.get("different") == Some("0") => {}
             Some("partial" | "unavailable" | "empty") if obs.get("different") == Some("0") => {
-                r.warn("AID-BRD-0002","сверка PCIe не завершена для всех функций, проверьте снимок через aidctl board --log");
+                if r.command == "qr" {
+                    r.warn("AID-BRD-0002","сверка PCIe не завершена для всех функций, проверьте снимок через aidctl board --log");
+                }
             }
             _ => {
                 r.error(
@@ -1281,8 +1287,15 @@ pub fn console(root: &Path, opts: &RunOptions) -> Report {
     r
 }
 
-pub fn run(root: &Path, opts: &RunOptions) -> Report {
+pub fn run(root: &Path, opts: &RunOptions, image: Option<&Path>) -> Report {
     let mut r = Report::new("run");
+    let original = match image.map(|p| crate::esp::input_image(root, p)).transpose() {
+        Ok(file) => file,
+        Err(e) => {
+            r.error("AID-BLD-0008", format!("контрольный образ: {e}"));
+            return r;
+        }
+    };
     let Some((built, mut machine)) = prepare(root, opts, &mut r) else {
         return r;
     };
@@ -1314,7 +1327,14 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     } else {
         Expected::from_selftest(opts.selftest.as_deref().unwrap_or(""))
     };
-    if !expected.setup_virtio(root, &mut machine, opts.uefi) {
+    // У образа платы нет требования иметь virtio-console. Не добавляем
+    // в CMDLINE.TXT параметр стенда: при точной сверке запуск драйвера
+    // обязателен по журналу ядра, а диалог с ним проверяется по vcon.out.
+    if original.is_some() && (expected != Expected::Clean || !dma_allowed(&machine)) {
+        r.error("AID-BLD-0008", "--verify-image требует режима проверок с доступным DMA");
+        return r;
+    }
+    if !expected.setup_transports(root, &mut machine, opts.uefi, original.is_none()) {
         r.error("AID-ENV-0011", "не созданы файлы консоли или образ диска в target/aidctl");
         return r;
     }
@@ -1325,7 +1345,29 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
             return r;
         }
     }
+    let compared = if let Some(path) = original {
+        let disk = crate::esp::log_disk(&root.join("target/aidctl/esp"));
+        match crate::esp::same(&path, &disk) {
+            Ok(n) => {
+                r.ok("контрольный образ", format!("перед запуском совпали все {n} байт"));
+                Some(n)
+            }
+            Err(e) => {
+                r.error("AID-BLD-0008", format!("диск QEMU отличается от контрольного образа: {e}"));
+                return r;
+            }
+        }
+    } else {
+        None
+    };
     let outcome = qemu::run(&machine, &built.image, &[], opts.echo);
+    if compared.is_some()
+        && (machine.console.is_none()
+            || !outcome.events_named("proc-spawn").any(|e| e.get("name") == Some("vcon"))
+            || outcome.events_named("@vcon").any(|e| e.get("state") == Some("absent")))
+    {
+        r.error("AID-TST-0002", "нет подтверждения запуска обязательной virtio-console на копии образа");
+    }
     if opts.esp_log {
         check_esp_log(&root.join("target").join("aidctl").join("esp"), expected, &mut r);
     }
@@ -1345,6 +1387,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     let data = analyze(root, &built.elf, &outcome, expected, &mut r);
     r.data = data
         .with("image", built.to_json(root))
+        .with("verified_image_bytes", compared)
         .with("machine", machine_json(&machine, &built.image))
         .with("qemu", machine.args(&built.image).join(" "));
     r

@@ -80,6 +80,73 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ev.board_inputs(cmd)
 
+    def test_verified_disk_is_stamped_for_both_argument_forms(self):
+        path = Path("builds/AID board.img")
+        for options in [["--verify-image", str(path)], ["--verify-image=" + str(path)]]:
+            self.assertEqual(ev.image_input(["run", "--qr", *options]), path)
+        self.assertIsNone(ev.image_input(["run", "--esp-log"]))
+        with self.assertRaises(ValueError):
+            ev.image_input(["run", "--verify-image"])
+
+    def test_image_acceptance_needs_both_logs_and_no_leaks(self):
+        boot = {
+            "tool": "aidctl", "command": "run", "status": "ok", "exit_code": 0, "findings": [],
+            "checks": [{"name": n, "ok": True} for n in
+                       ("контрольный образ", "журнал на ESP", "журнал QR-кодами", "virtio-console",
+                        "стек ядра", "загрузка")],
+            "data": {
+                "machine": {"accelerator": "tcg", "uefi": True, "smp": 12},
+                "image": {"level": "A2", "profile": "release"},
+                "done": {"status": "ok"}, "exit_code": 0, "timed_out": False, "verified_image_bytes": 6,
+                "log": [
+                    "@aid:boot image=A2", "@aid:mm early=1 granule=16K",
+                    "@aid:smp online=12 cores=12 failed=0 held=0",
+                    "@aid:policy name=baseline queue=eevdf placement=static migration=0",
+                    "@aid:init start", "@aid:caps revokers=0", "@aid:sched live_threads=0",
+                    "@aid:proc live=0 leaked_pages=0", "@aid:ipc leased=0 payload_pages=0",
+                    "@aid:vm memobjs=0", "@aid:pools live=1 root_used=0 objs=0 user_leaked=0",
+                    "@aid:objs channels=0 timers=0 rings=0 sleeps=0 polls=0 dma_domains=0 dma_held=0 ports=0 its_held=0",
+                    "@aid:init exit=0", "@aid:done status=ok",
+                ],
+            },
+        }
+        self.assertEqual(ev.validate(boot, ["A2"], "a2"), 1)
+        for change in (
+            lambda x: x["checks"].pop(1),
+            lambda x: x["checks"][2].update(ok=False),
+            lambda x: x["data"]["machine"].update(smp=4),
+            lambda x: x["data"]["image"].update(profile="debug"),
+            lambda x: x["data"].update(verified_image_bytes=0),
+            lambda x: x["data"]["log"].append("@aid:init exit=1"),
+            lambda x: x["data"]["log"].__setitem__(7, "@aid:proc live=0 leaked_pages=1"),
+            lambda x: x["data"]["log"].__setitem__(5, '@aid:user name=init text="@aid:caps revokers=0"'),
+            lambda x: x["data"]["log"].__setitem__(9, "@aid:vm memobjs=3 memobjs=0"),
+        ):
+            candidate = copy.deepcopy(boot)
+            change(candidate)
+            with self.assertRaises(ValueError):
+                ev.validate(candidate, ["A2"], "a2")
+
+    def test_acceptance_binds_a_clean_revision_to_the_supplied_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "copy.img"
+            path.write_bytes(b"sample")
+            args = SimpleNamespace(suite="a2", image=path, label="sample", require_clean=True)
+            meta = {"source_sha256": ev.hashlib.sha256(b"src").hexdigest(), "configuration": {"guests": {}},
+                    "clean": True, "revision": "new", "environment": {}, "image_sha256": ev.sha(path),
+                    "command": ["run", "--verify-image", "original.img"],
+                    "samples": [{"binaries": dict.fromkeys(("boot-release.pkg", "aid-a2-release.img"), "5" * 64)}]}
+            with patch.object(ev, "read_series", return_value=meta), patch.object(ev, "sources", return_value=b"src"), \
+                    patch.object(ev, "git_state", return_value=("new", True)), patch.object(ev, "validate"), \
+                    patch.object(ev, "load", return_value={"data": {"verified_image_bytes": 6}}):
+                self.assertEqual(ev.verify(args)["cases"], 1)
+                for key, value in [("revision", "old"), ("clean", False), ("image_sha256", "5" * 64)]:
+                    with patch.dict(meta, {key: value}), self.assertRaises(ValueError):
+                        ev.verify(args)
+                path.write_bytes(b"other!")
+                with self.assertRaises(ValueError):
+                    ev.verify(args)
+
     def test_linux_inventory_keeps_unknown_and_avoids_private_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -197,6 +264,7 @@ class Evidence(unittest.TestCase):
             (root / "target").mkdir()
             (root / "путь с пробелами").write_bytes(b"abc")
             before = ev.sources(root)
+            (root / ".git").write_text("gitdir: ../repo/.git/worktrees/test\n")
             (root / "target" / "log").write_bytes(b"abc")
             self.assertEqual(before, ev.sources(root))
             (root / "путь с пробелами").write_bytes(b"xyz")

@@ -29,7 +29,7 @@ mod test;
 mod trace;
 mod util;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
@@ -60,8 +60,9 @@ const USAGE: &str = "\
   record МЕТКА [--repeat N] -- КОМАНДА
                             сохранить серию запусков, состав исходников, конфигурации и метрики
   compare БАЗА СЕРИЯ        сравнить две серии на одинаковой конфигурации
-  verify МЕТКА [--suite all|integ|kvm|sdk|wasm|wasm-kvm|release]
+  verify МЕТКА [--suite all|integ|kvm|sdk|wasm|wasm-kvm|release|a2] [--require-clean]
                             сверить целостность серии и полный набор сценариев без пропусков
+                            a2 требует --image ФАЙЛ: сверка с проверенным в QEMU образом платы
   fuzz [--seed N] [--time СЕК] [--iters M] [--threads T] [параметры машины]
                             прогнать фаззер системных вызовов (user/fuzz) дольше и по
                             зерну из строки @fuzz: пересобирает его с AID_FUZZ_* и запускает
@@ -103,7 +104,10 @@ const USAGE: &str = "\
   --usb-keyboard (тот же сценарий с USB HID через PCI xHCI и SMMUv3, нужен GICv3)
   --edu-pair (SMMUv3 и две функции edu с общим StreamID и DeviceID: aid.pci_rid_mask=0xfff8)
   --esp-log (путь UEFI с aid.log=esp: журнал ядра в ОЗУ, тёплая перезагрузка, aid-boot
-            сохраняет его в AID/LOG.TXT на ESP — проверка записи журнала для настоящей платы)
+             сохраняет его в AID/LOG.TXT на ESP — проверка записи журнала для настоящей платы)
+  --qr (UEFI, журнал ESP, проверка QR с экрана; для длинной записи задайте --timeout 900)
+  --verify-image ФАЙЛ (только run с --esp-log или --qr: перед запуском сравнить
+                        свежий диск QEMU с указанным образом целиком, оригинал только читать)
   --icount (QEMU -icount shift=0: время гостя — инструкция за наносекунду; калибровка
             ЦП-ядер без шума TCG, ADR 052)
   --append \"параметры ядра\"
@@ -414,9 +418,15 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             run_all(root, release, !json)
         }
         "run" => {
+            let image = args.value("--verify-image")?.map(PathBuf::from);
             let opts = run_options(&mut args, !json)?;
-            args.finish()?;
-            run::run(root, &opts)
+            if !args.finish()?.is_empty() {
+                return Err("run: неожиданный позиционный аргумент".into());
+            }
+            if image.is_some() && !opts.esp_log {
+                return Err("--verify-image требует --esp-log или --qr".into());
+            }
+            run::run(root, &opts, image.as_deref())
         }
         "fuzz" => {
             let seed = args.value("--seed")?;
@@ -608,7 +618,7 @@ fn fuzz_cmd(
         .machine
         .timeout
         .max(Duration::from_secs(secs.saturating_add(90)));
-    let mut r = run::run(root, &opts);
+    let mut r = run::run(root, &opts, None);
     check_fuzz(&mut r);
     Ok(r)
 }
