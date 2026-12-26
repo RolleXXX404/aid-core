@@ -84,6 +84,12 @@ See the [board checklist](AID%20Labs/Запуск-на-плате.md#6-памя�
 
 ## Verify a change
 
+The [M3-R log](AID%20Labs/M3-R.md) records baseline measurements and
+reproduced failures. The [testing guide](docs/README.md#testing) covers
+archiving and comparing runs. To test the optional [WASI Preview 1
+host](docs/adr/127-wasm-host.md), install clang and lld, then run
+`python3 tools/aidwasm.py --test`. The default build has no Wasmi dependency.
+
 | Command | Scope |
 | --- | --- |
 | `cargo aidctl doctor` | Check the host tools and optional diagnostics |

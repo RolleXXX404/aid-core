@@ -96,6 +96,7 @@ pub const WASM_CASES: [Case; 2] = [
         expect: &[
             ("@wasi", "files", "2"), ("@wasi", "bytes", "16384"), ("@wasi", "random", "64"),
             ("@wasi", "limited", "1"), ("@wasi", "trapped", "1"), ("@wasi", "returned", "1"),
+            ("@wasi", "open_trap_bytes", "7"),
             INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN, CHANNELS_CLEAN,
             TIMERS_CLEAN, RINGS_CLEAN, PORTS_CLEAN, MEMOBJS_CLEAN, DEVICES_CLEAN, OK,
         ],

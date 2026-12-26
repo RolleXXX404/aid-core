@@ -37,6 +37,8 @@ AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
 | UEFI and ACPI · Загрузка по ACPI | `cargo aidctl run --acpi --cpu max --smp 2` |
 | [Shell files · Файлы сеанса](adr/084-session-files.md) | `AIDCTL_CASES=service-files,service-files-uefi,service-files-sak,service-files-stop,service-files-three cargo aidctl test integ` |
 | [Rust std · Файлы, потоки и терминал](adr/089-std-io.md) | `python3 tools/aidstd.py --test` |
+| [Wasmi · Пример WASI в EL0](adr/127-wasm-host.md) | `python3 tools/aidwasm.py --test --record wasm-tcg` |
+| WASI with KVM · WASI на KVM | `python3 tools/aidwasm.py --test --kvm --record wasm-kvm` |
 | [File views · Отображения файлов](adr/118-file-views.md) | `AID_MEDIA_CHECK=1 AIDCTL_CASES=fat32-write,exfat-write cargo aidctl test integ` |
 | [VM and process exit · Память и завершение процессов](adr/112-process-reclaim.md) | `AIDCTL_CASES=vm-steps-4k,vm-steps-16k,terminate-blocked cargo aidctl test integ` |
 | [IRQ routing · Перенос векторов](adr/114-irq-vector-route.md) | `AIDCTL_CASES=pci-msix,its-second,gicv2m-edu-4k,gicv2m-msix-16k,gicv2m-blocked cargo aidctl test integ` |
@@ -165,3 +167,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [124](adr/124-board-capture.md) | PCI capture, offline replay and Linux observations | Снимок PCI, повтор и сопоставление с Linux |
 | [125](adr/125-measurements.md) | CPU accounting, traces and reproducible runs | Учёт времени, трассы и серии измерений |
 | [126](adr/126-spawn-event.md) | Process announcement before Runnable | Публикация запуска до исполнения потока |
+| [127](adr/127-wasm-host.md) | Optional Wasmi host and WASI Preview 1 | Хост Wasmi и профиль WASI Preview 1 |

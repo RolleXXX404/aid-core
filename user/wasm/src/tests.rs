@@ -3,11 +3,12 @@ use super::*;
 use std::{vec, vec::Vec};
 
 #[derive(Default)]
-struct TestHost {
-    file: Vec<u8>,
-    output: Vec<u8>,
+pub(super) struct TestHost {
+    pub(super) file: Vec<u8>,
+    pub(super) output: Vec<u8>,
     directory: bool,
     cancel: bool,
+    entropy: usize,
 }
 
 impl Host for TestHost {
@@ -37,8 +38,10 @@ impl Host for TestHost {
         if self.cancel {
             return Err(Errno::Intr);
         }
-        dst[..3].copy_from_slice(if self.directory { b"go\n" } else { b"ok\n" });
-        Ok(3)
+        let src = if self.directory { b"go\n" } else { b"ok\n" };
+        let n = dst.len().min(src.len());
+        dst[..n].copy_from_slice(&src[..n]);
+        Ok(n)
     }
     fn output(&mut self, _: bool, bytes: &[u8]) -> Result<(), Errno> {
         self.output.extend_from_slice(bytes);
@@ -48,9 +51,7 @@ impl Host for TestHost {
         Ok(123)
     }
     fn random(&mut self, bytes: &mut [u8]) -> Result<(), Errno> {
-        if !self.directory {
-            return Err(Errno::Again);
-        }
+        self.entropy = self.entropy.checked_sub(bytes.len()).ok_or(Errno::Again)?;
         bytes.fill(1);
         Ok(())
     }
@@ -105,13 +106,15 @@ fn guest_cases(module: &[u8]) {
         ("input", 0),
         ("cpu", EXHAUSTED),
         ("trap", TRAP),
+        ("trap-open", TRAP),
         ("memory", 0),
         ("exit", 37),
         ("writer-a", 0),
         ("writer-b", 0),
     ] {
         let mut h = TestHost {
-            directory: mode.starts_with("writer"),
+            directory: mode.starts_with("writer") || mode == "trap-open",
+            entropy: if mode.starts_with("writer") { 32 } else { 0 },
             ..Default::default()
         };
         assert_eq!(
@@ -119,8 +122,11 @@ fn guest_cases(module: &[u8]) {
             code,
             "{mode}"
         );
-        if h.directory {
+        if mode == "trap-open" {
+            assert_eq!(h.file, b"partial");
+        } else if h.directory {
             assert_eq!(h.file.len(), 8192);
+            assert_eq!(h.entropy, 0);
             assert_eq!(h.file[0], if mode == "writer-a" { b'A' } else { b'K' });
         }
         if mode == "input" {

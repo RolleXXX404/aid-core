@@ -472,7 +472,109 @@ pub(super) fn link<H: Host>(l: &mut Linker<State<'_, H>>) -> core::result::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec;
+    use crate::tests::TestHost;
+    use std::{vec, vec::Vec};
+
+    fn state(host: &mut TestHost) -> State<'_, TestHost> {
+        State {
+            host,
+            args: &[],
+            limits: wasmi::StoreLimitsBuilder::new().build(),
+            files: core::array::from_fn(|_| None),
+            closed: 0,
+            remaining_io: 65536,
+            calls: 512,
+        }
+    }
+
+    #[test]
+    fn read_uses_a_snapshot_even_if_the_first_buffer_overwrites_the_iovecs() {
+        let mut host = TestHost::default();
+        host.file.extend_from_slice(b"abcdefghijkl");
+        let mut s = state(&mut host);
+        s.files[0] = Some(File {
+            inner: (),
+            cursor: 0,
+            rights: READ,
+        });
+        let mut mem = [0u8; 32];
+        for (i, v) in [8u32, 8, 24, 4].into_iter().enumerate() {
+            mem[i * 4..][..4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(s.transfer(&mut mem, FIRST, 0, 2, 20, false), Ok(()));
+        assert_eq!(&mem[8..16], b"abcdefgh");
+        assert_eq!(&mem[24..28], b"ijkl");
+        assert_eq!(word(&mem, 20), 12);
+        assert_eq!(
+            s.transfer(&mut mem, FIRST, 0, 1, 20, true),
+            Err(Errno::Denied)
+        );
+        s.close(FIRST).unwrap();
+        assert_eq!(
+            s.transfer(&mut mem, FIRST, 0, 1, 20, false),
+            Err(Errno::BadFd)
+        );
+        assert_eq!(s.remaining_io, 65536 - 12);
+    }
+
+    #[test]
+    fn vector_faults_are_reported_before_any_output() {
+        // Первое слово — число диапазонов, последнее — место ответа.
+        let mut valid = vec![2, 0, 0, 0, 20, 0, 0, 0, 3, 0, 0, 0, 23, 0, 0, 0, 2, 0, 0, 0];
+        valid.extend_from_slice(b"data!\0\0\0\0");
+        let mut invalid = valid.clone();
+        invalid[12] = 100;
+        let mut host = TestHost::default();
+        assert_eq!(
+            state(&mut host).transfer(&mut invalid, 1, 4, 2, 25, true),
+            Err(Errno::Fault)
+        );
+        assert!(host.output.is_empty());
+        aid_mutfuzz::run(
+            "wasi-iov",
+            &[valid, invalid, vec![0; 8], vec![255; 32]],
+            3000,
+            aid_mutfuzz::as_is,
+            |data| {
+                if data.len() < 4 {
+                    return;
+                }
+                let count = word(data, 0);
+                let mut host = TestHost::default();
+                let mut mem = data.to_vec();
+                let result =
+                    state(&mut host).transfer(&mut mem, 1, 4, count, (data.len() - 4) as i32, true);
+                let mut expected = Vec::new();
+                let mut total = 0usize;
+                let mut short = false;
+                let good = (0..=16).contains(&count)
+                    && (0..count as usize).all(|i| {
+                        if data.len() < 4 + 8 * (i + 1) {
+                            return false;
+                        }
+                        let at = word(data, 4 + 8 * i) as u32 as usize;
+                        let n = word(data, 8 + 8 * i) as u32 as usize;
+                        let Some(b) = data.get(at..).and_then(|s| s.get(..n)) else {
+                            return false;
+                        };
+                        total = total.saturating_add(n);
+                        if !short {
+                            expected.extend_from_slice(&b[..b.len().min(4000)]);
+                        }
+                        short |= n > 4000;
+                        total <= 65536
+                    });
+                assert_eq!(result.is_ok(), good);
+                if good {
+                    assert_eq!(host.output, expected);
+                    assert_eq!(word(&mem, data.len() - 4) as usize, expected.len());
+                } else {
+                    assert!(host.output.is_empty());
+                    assert_eq!(mem, data);
+                }
+            },
+        );
+    }
 
     #[test]
     fn name_and_pointer_boundaries() {

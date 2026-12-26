@@ -43,6 +43,7 @@ static void file_work(char tag) {
     check(fd_prestat_get(3, pre) == 0 && pre[0] == 0 && pre[1] == 1, 31);
     check(fd_prestat_dir_name(3, &name, 1) == 0 && name == '.', 32);
     check(random_get(random, 32) == 0, 33);
+    check(random_get(random, 1) == 6, 46); // EAGAIN: выданная порция исчерпана
     PRINT("WASI ready\n");
     Iov go = {back, 3};
     check(fd_read(0, &go, 1, &n) == 0 && n == 3 && back[0] == 'g' && back[1] == 'o', 45);
@@ -78,6 +79,13 @@ __attribute__((export_name("_start"))) void start(void) {
     const char *cmd = argc > 1 ? args[1] : "hello";
     if (same(cmd, "writer-a") || same(cmd, "writer-b")) {
         file_work(same(cmd, "writer-a") ? 'A' : 'K');
+    } else if (same(cmd, "trap-open")) {
+        int fd;
+        check(random_get(buf, 1) == 6, 47);
+        check(path_open(3, 0, "data", 4, 5, 64, 0, 0, &fd) == 0, 48);
+        put(fd, "partial", 7);
+        // Ловушка с незакрытым файлом. Родитель проверит содержимое и возврат пула.
+        __builtin_trap();
     } else if (same(cmd, "memory")) {
         check(__builtin_wasm_memory_grow(0, 1) != (u32)-1, 14);
         check(__builtin_wasm_memory_grow(0, 8) == (u32)-1, 15);

@@ -502,7 +502,7 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
 fn check_wasm(case: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
     let files = case == "wasm-services";
     let expected: &[(&str, &str)] = if files {
-        &[("8", "0"), ("8", "0"), ("4", "0"), ("4", "124"), ("4", "125"), ("4", "37")]
+        &[("8", "0"), ("8", "0"), ("5", "125"), ("4", "0"), ("4", "124"), ("4", "125"), ("4", "37")]
     } else {
         &[("5", "0"), ("5", "130"), ("5", "124"), ("5", "0")]
     };
@@ -1223,6 +1223,8 @@ mod tests {
             "@aid:proc-spawn pid=5 name=wasm caps=8",
             "@aid:proc-exit pid=5 code=0 leaked_pages=0",
             "@aid:proc-exit pid=4 code=0 leaked_pages=0",
+            "@aid:proc-spawn pid=4 name=wasm caps=5",
+            "@aid:proc-exit pid=4 code=125 leaked_pages=0",
             "@aid:proc-spawn pid=4 name=wasm caps=4",
             "@aid:proc-exit pid=4 code=0 leaked_pages=0",
             "@aid:proc-spawn pid=4 name=wasm caps=4",
@@ -1237,14 +1239,15 @@ mod tests {
         for (index, value) in [
             (1, "@aid:proc-spawn pid=4 name=wasm caps=8"),
             (3, "@aid:proc-exit pid=4 code=0 leaked_pages=1"),
-            (7, "@aid:proc-exit pid=4 code=0 leaked_pages=0"),
-            (8, "@aid:proc-spawn pid=4 name=wasm caps=5"),
+            (5, "@aid:proc-exit pid=4 code=0 leaked_pages=0"),
+            (9, "@aid:proc-exit pid=4 code=0 leaked_pages=0"),
+            (10, "@aid:proc-spawn pid=4 name=wasm caps=5"),
         ] {
             let mut bad = events.clone();
             bad[index] = qemu::Event::parse(value).unwrap();
             assert!(check_wasm("wasm-services", &bad).is_err());
         }
-        assert!(check_wasm("wasm-services", &events[..11]).is_err());
+        assert!(check_wasm("wasm-services", &events[..13]).is_err());
     }
 
     #[test]

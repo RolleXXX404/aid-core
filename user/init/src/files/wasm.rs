@@ -26,22 +26,27 @@ impl App {
         clock: u64,
         pkg: u64,
         mode: &str,
-        work: Option<(&Reference, &[u8; ENTROPY])>,
+        directory: Option<&Reference>,
+        random: Option<&[u8; ENTROPY]>,
     ) -> Option<Self> {
         let mut args = Builder::new();
         if !args.push(mode) {
             return None;
         }
-        let mut io = Peer::open(if work.is_some() { "streams" } else { "" })?;
+        let mut io = Peer::open(if mode.starts_with("writer-") {
+            "streams"
+        } else {
+            ""
+        })?;
         // Пул — позиция 0. У клиентов ФС позиции 1–3 заняты журналом,
         // часами и каталогом. Код всегда передаётся последним.
         let block = SpawnBlock::with_roles(args.as_bytes(), io.roles(4))?;
-        let code = source(pkg, work.map(|(_, bytes)| bytes))?;
+        let code = source(pkg, random)?;
         let mut handles = [0u32; 7];
         handles[0] = new_handle(dup(log, rights::WRITE | rights::TRANSFER)) as u32;
         handles[1] = new_handle(dup(clock, rights::READ | rights::TRANSFER)) as u32;
-        let n = match work {
-            Some((dir, _)) => {
+        let n = match directory {
+            Some(dir) => {
                 handles[2] = new_handle(dup(dir.handle(), rights::WRITE | rights::TRANSFER)) as u32;
                 3
             }
@@ -122,10 +127,11 @@ fn writers(log: u64, clock: u64, pkg: u64, root: &Reference, random: &[[u8; ENTR
         return false;
     };
     drop(parent);
-    let Some(mut left) = App::start(log, clock, pkg, "writer-a", Some((&a, &random[0]))) else {
+    let Some(mut left) = App::start(log, clock, pkg, "writer-a", Some(&a), Some(&random[0])) else {
         return false;
     };
-    let Some(mut right) = App::start(log, clock, pkg, "writer-b", Some((&b, &random[1]))) else {
+    let Some(mut right) = App::start(log, clock, pkg, "writer-b", Some(&b), Some(&random[1]))
+    else {
         left.io.go();
         left.finish(clock);
         return false;
@@ -137,33 +143,67 @@ fn writers(log: u64, clock: u64, pkg: u64, root: &Reference, random: &[[u8; ENTR
     ready && sent && first == Some(0) && second == Some(0) && data(&a, b'A') && data(&b, b'K')
 }
 
+/// Отдельный каталог без чтения, поиска, удаления и переименования.
+/// Успевшая завершиться запись остаётся видимой после выхода гостя.
+fn trap_open(log: u64, clock: u64, pkg: u64, root: &Reference) -> bool {
+    let rights = file::CREATE | file::WRITE | file::META_READ;
+    let Ok(dir) = root
+        .open()
+        .and_then(|mut d| d.create("crash", Kind::Directory, rights))
+    else {
+        return false;
+    };
+    if App::start(log, clock, pkg, "trap-open", Some(&dir), None).and_then(|a| a.finish(clock))
+        != Some(125)
+    {
+        return false;
+    }
+    let Ok(mut f) = root
+        .resolve("crash/data", file::READ | file::META_READ)
+        .and_then(|r| r.open())
+    else {
+        return false;
+    };
+    let mut bytes = [0; 8];
+    f.info().is_ok_and(|info| info.size == 7)
+        && f.read_at(0, &mut bytes) == Ok(7)
+        && &bytes[..7] == b"partial"
+}
+
 pub(crate) fn check(t: &mut Checks, log: u64, clock: u64, pkg: u64, random: &[[u8; ENTROPY]; 2]) {
     let before = crate::pool_used(pool());
     let Some(mount) = Mount::start(log, clock, pkg, b"ram1", &[]) else {
         t.check("WASI: том RAM-ФС запущен", false);
         return;
     };
-    let files = mount
-        .root(clock)
-        .is_some_and(|root| writers(log, clock, pkg, &root, random));
+    let (files, trapped) = mount.root(clock).map_or((false, false), |root| {
+        (
+            writers(log, clock, pkg, &root, random),
+            trap_open(log, clock, pkg, &root),
+        )
+    });
     t.check(
         "WASI: два клиента, разные каталоги, 2 × 8192 байт и проверка прав",
         files,
+    );
+    t.check(
+        "WASI: ловушка с открытым файлом, запись видна родителю",
+        trapped,
     );
     let stopped = mount.stop(clock) == Some(0);
     t.check("WASI: файловый сервис завершён", stopped);
     let mut limits = true;
     for (mode, code) in [("memory", 0), ("cpu", 124), ("trap", 125), ("exit", 37)] {
-        let got = App::start(log, clock, pkg, mode, None).and_then(|a| a.finish(clock));
+        let got = App::start(log, clock, pkg, mode, None, None).and_then(|a| a.finish(clock));
         t.check(mode, got == Some(code));
         limits &= got == Some(code);
     }
     let returned = crate::pool_used(pool()) == before;
     t.check("WASI: память всех приложений возвращена", returned);
-    if files && stopped && limits && returned {
+    if files && trapped && stopped && limits && returned {
         write(
             log,
-            "@wasi files=2 bytes=16384 random=64 limited=1 trapped=1 returned=1",
+            "@wasi files=2 bytes=16384 random=64 limited=1 trapped=1 open_trap_bytes=7 returned=1",
         );
     }
 }
