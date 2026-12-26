@@ -79,10 +79,13 @@
   диск не подключается (EDK2 искал бы на нём загрузчик). Протокол — `aid_abi::blk`
   (ADR 040): `ATTACH` — барьер, запросов без ответа у клиента не больше `MAX_INFLIGHT`.
 - `bench_ring_enter`, `bench_cap_call` и `bench_ring_call` в init — точки входа окон `aidctl lab
-  trace ring|ipccap|ringipc`: не встраивать и не переименовывать без правки
+  trace ring|ipccap|ringipc` и начало прогрева `sys`: не встраивать и не переименовывать без правки
   `tools/aidctl/src/lab.rs`. Замеры `lab bench` (ADR 055): `ipc`, `ipcx` — быстрый путь;
   `ipccap` — круг с capability туда и обратно между процессами (обычный путь, echo
   `LABEL_BOUNCE`); `ringipc` — `IPC_CALL` из кольца потоку-серверу; `ring32`, `sys32`, `fixed32`.
+  Окно `lab trace sys` пропускает 127 из 128 вызовов `bench_ring_enter`
+  двух циклов, затем проверяет CLOCK_READ на обеих границах. Меняя
+  `ROUNDS` в `ring_test`, синхронно править сценарий GDB.
   Разметка трассы по строкам принимает и относительные пути (`./kernel/…` — так rustc пишет
   файлы членов workspace).
 - В gdb Rust-функции называются полностью: `break aid_nucleus::kmain_va`; короткие имена — только
