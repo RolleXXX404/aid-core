@@ -123,6 +123,26 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ev.validate(candidate, names, "all")
 
+    def test_release_and_external_guests_have_separate_suites(self):
+        r = report()
+        r["command"] = "build"
+        r["data"] = r["data"]["build"]
+        with self.assertRaises(ValueError):
+            ev.validate(r, [], "release")
+        for image in r["data"]["images"]:
+            image["profile"] = "release"
+        self.assertEqual(ev.validate(r, [], "release"), 4)
+        r = report()
+        r["command"] = "test wasm"
+        r["data"] = ev.matrix_data(r)
+        r["data"]["expected"] = ev.APPS["wasm"]
+        for name, case in zip(ev.APPS["wasm"], r["data"]["cases"]):
+            case["case"] = name
+        self.assertEqual(ev.validate(r, ev.APPS["wasm"], "wasm"), 2)
+        r["command"] = "test wasm-kvm"
+        with self.assertRaises(ValueError):
+            ev.validate(r, ev.APPS["wasm-kvm"], "wasm-kvm")
+
     def test_does_not_mix_boots_or_reread_stdout_as_kernel_data(self):
         values = {"sessions": [{"time": [{"kernel_ns": "4"}]}, {"time": [{"kernel_ns": "8"}]}],
                   "log": ['@aid:user name=init text="@ipc fast_ns=35"', "@aid:done status=ok",

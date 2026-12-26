@@ -132,6 +132,34 @@ pub fn kvm(root: &Path, release: bool, echo: bool) -> Report {
     matrix(root, release, echo, "test kvm", KVM_CASES)
 }
 
+/// Эталоны гостевых программ проверяются отдельно от обычного
+/// загрузочного пакета. Имена и состав не зависят от AIDCTL_CASES.
+pub fn applications(root: &Path, suite: &str, release: bool, echo: bool) -> Report {
+    let sdk = kbuild::std_probe().is_some();
+    let host = kbuild::wasm_probe().is_some();
+    let module = std::env::var_os("AID_WASM_MODULE").is_some();
+    let title = format!("test {suite}");
+    let cases = match suite {
+        "sdk" if sdk && !host && !module => CASES.iter()
+            .filter(|c| matches!(c.name, "fat32-write" | "exfat-write"))
+            .copied().chain([crate::matrix::STD_SERVICE]).collect::<Vec<_>>(),
+        "wasm" | "wasm-kvm" if host && module && !sdk => crate::matrix::WASM_CASES
+            .into_iter().map(|case| if suite == "wasm-kvm" {
+                Case { cpu: "host", el2: false, ..case }
+            } else { case }).collect(),
+        _ => {
+            let mut r = Report::new(&title);
+            r.error("AID-BLD-0002", if suite == "sdk" {
+                "test sdk требует только AID_STD_PROBE (tools/aidstd.py --test)"
+            } else {
+                "test wasm требует только AID_WASM_PROBE и AID_WASM_MODULE (tools/aidwasm.py --test)"
+            });
+            return r;
+        }
+    };
+    matrix(root, release, echo, &title, &cases)
+}
+
 fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) -> Report {
     let mut r = Report::new(name);
     let Some((ver, _)) = qemu::version() else {

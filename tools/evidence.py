@@ -22,8 +22,10 @@ ARCHIVE = OUT / "runs"
 SCHEMA = 1
 COMMANDS = {"doctor", "check", "build", "run", "test", "fuzz", "lab", "trace", "unsafe-audit", "board"}
 VARIABLES = ("AIDCTL_CASES", "AID_FUZZ_SEED", "AID_FUZZ_ITERS", "AID_FUZZ_THREADS",
-             "AID_FUZZ_BUDGET_MS", "AID_MUTFUZZ_ITERS", "AID_MUTFUZZ_SEED", "AID_MEDIA_CHECK")
+             "AID_FUZZ_BUDGET_MS", "AID_MUTFUZZ_ITERS", "AID_MUTFUZZ_SEED", "AID_MEDIA_CHECK", "AID_STD_COMPILER")
 LEVELS = {"A0", "A1", "A2", "A3"}
+APPS = {"sdk": ["fat32-write", "exfat-write", "service-std"],
+        "wasm": ["wasm-services", "service-wasm"], "wasm-kvm": ["wasm-services", "service-wasm"]}
 
 
 def require(ok, reason):
@@ -241,18 +243,21 @@ def validate(report, names, suite):
             "команда завершилась с ошибкой")
     require(all(f["severity"] != "error" and f["code"] != "AID-TST-0015" for f in report["findings"]),
             "ошибка или неполная матрица")
-    cmd = {"all": "run all", "integ": "test integ", "kvm": "test kvm"}[suite]
+    cmd = {"all": "run all", "release": "build"}.get(suite, "test " + suite)
     require(report["command"] == cmd, f"нужен отчёт {cmd}")
-    if suite == "all":
+    if suite in ("release", "all"):
         data = report["data"]
+        images = (data if suite == "release" else data["build"])["images"]
+        profile = "release" if suite == "release" else "debug"
+        require(len(images) == 4 and {i["level"] for i in images} == LEVELS
+                and all(i["bytes"] > 0 and i["profile"] == profile for i in images),
+                f"нужны все четыре образа {profile}")
+        if suite == "release":
+            return len(images)
         unit = data["check"]["test unit"]
         require(unit["failed"] == 0 and unit["passed"] > 0, "нет успешных модульных тестов")
         require("doctor" in data and "unsafe-audit" in data["check"] and "clippy" in data["check"],
                 "не хватает результатов doctor/check")
-        images = data["build"]["images"]
-        require(len(images) == 4 and {i["level"] for i in images} == LEVELS
-                and all(i["bytes"] > 0 and i["profile"] == "debug" for i in images),
-                "нужны все четыре отладочных образа")
         require("test integ" in data, "нет вложенного test integ")
     table = matrix_data(report)
     require(names and len(names) == len(set(names)), "пустой или неоднозначный состав матрицы")
@@ -263,7 +268,7 @@ def validate(report, names, suite):
         name = row["case"]
         require(row.get("ok") is True and row.get("skipped", False) is False, f"{name}: пропуск или отказ")
         require(row["level"] in LEVELS and row["profile"] == "debug", f"{name}: неверная сборка")
-        require(row["machine"]["accelerator"] == ("kvm" if suite == "kvm" else "tcg"),
+        require(row["machine"]["accelerator"] == ("kvm" if suite in ("kvm", "wasm-kvm") else "tcg"),
                 f"{name}: другой ускоритель")
         require(row["data"]["timed_out"] is False and row["data"]["log"], f"{name}: нет журнала или таймаут")
     return len(rows)
@@ -454,18 +459,30 @@ def verify(args):
     require(meta["source_sha256"] == hashlib.sha256(sources(ROOT)).hexdigest(),
             "отчёт относится к другому дереву исходников")
     require("AIDCTL_CASES" not in meta["environment"], "обнаружен фильтр AIDCTL_CASES")
-    require(not meta["configuration"]["guests"], "SDK и внешние программы проверяются отдельно")
-    key = "AIDCTL_KVM_MATRIX" if args.suite == "kvm" else "AIDCTL_TCG_MATRIX"
-    names = os.environ[key].split(",")
-    require(all(names), "нет перечня сценариев")
+    guests = set(meta["configuration"]["guests"])
+    needed = set()
+    if args.suite == "sdk":
+        needed = {"AID_STD_PROBE"}
+    elif args.suite in ("wasm", "wasm-kvm"):
+        needed = {"AID_WASM_PROBE", "AID_WASM_MODULE"}
+    require(guests == needed, "другой набор внешних программ")
+    if args.suite == "release":
+        names = sorted(LEVELS)
+    elif args.suite in APPS:
+        names = APPS[args.suite]
+    else:
+        key = "AIDCTL_KVM_MATRIX" if args.suite == "kvm" else "AIDCTL_TCG_MATRIX"
+        names = os.environ[key].split(",")
+        require(all(names), "нет перечня сценариев")
     for i, row in enumerate(meta["samples"], 1):
         report = load(run_path(args.label) / f"{i:03}" / "report.json")
         validate(report, names, args.suite)
-        levels = {case["level"] for case in matrix_data(report)["cases"]}
-        if args.suite == "all":
-            levels |= LEVELS
-        for name in ["boot.pkg", *(f"aid-{lev.lower()}.img" for lev in levels)]:
-            require(name in row["binaries"], f"нет контрольной суммы {name}")
+        levels = LEVELS if args.suite in ("all", "release") else {
+            case["level"] for case in matrix_data(report)["cases"]}
+        suffix = "-release" if args.suite == "release" else ""
+        for name in [f"boot{suffix}.pkg", *(f"aid-{lev.lower()}{suffix}.img" for lev in levels)]:
+            require(re.fullmatch("[0-9a-f]{64}", row["binaries"].get(name, "")),
+                    f"нет контрольной суммы {name}")
     return {"status": "ok", "suite": args.suite, "cases": len(names), "samples": len(meta["samples"]),
             "source_sha256": meta["source_sha256"]}
 
@@ -526,7 +543,7 @@ def main():
     p.set_defaults(func=compare)
     p = sub.add_parser("verify")
     p.add_argument("label")
-    p.add_argument("--suite", choices=("all", "integ", "kvm"), default="all")
+    p.add_argument("--suite", choices=("all", "integ", "kvm", "release", *APPS), default="all")
     p.set_defaults(func=verify)
     args = parser.parse_args()
     try:

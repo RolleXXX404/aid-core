@@ -242,15 +242,23 @@ def build(work, toolchain, src):
     return elf
 
 
-def test(elf):
+def test(elf, label, version):
     required = ["fat32-write", "exfat-write", "service-std"]
-    env = dict(os.environ, AID_STD_PROBE=str(elf), AIDCTL_CASES=",".join(required))
-    subprocess.run(["cargo", "aidctl", "test", "integ"], cwd=ROOT, env=env, check=True)
+    env = dict(os.environ, AID_STD_PROBE=str(elf), AID_STD_COMPILER=version)
+    for key in ("AIDCTL_CASES", "AID_WASM_PROBE", "AID_WASM_MODULE"):
+        env.pop(key, None)
+    record = ["record", label, "--"] if label else []
+    subprocess.run(["cargo", "aidctl", *record, "test", "sdk"], cwd=ROOT, env=env, check=True)
     # Отсутствие модели CPU в обычной матрице даёт предупреждение и пропуск.
     # Для подтверждения порта нужны файловые проверки и сценарий оболочки.
+    if label:
+        subprocess.run(["cargo", "aidctl", "verify", label, "--suite", "sdk"], cwd=ROOT, env=env, check=True)
+        return
     report = json.loads((ROOT / "target/aidctl/last-report.json").read_text())
     cases = report.get("data", {}).get("cases", [])
-    if [c.get("case") for c in cases if c.get("ok") is True] != required:
+    if report["command"] != "test sdk" or report["data"]["filtered"] \
+            or [c.get("case") for c in cases] != required \
+            or any(c.get("ok") is not True or c.get("skipped") for c in cases):
         raise ValueError("QEMU не подтвердил все проверки aid-std")
 
 
@@ -259,9 +267,12 @@ def main():
     parser.add_argument("source", nargs="?", type=Path, help="исходник fn main() без внешних крейтов")
     parser.add_argument("--toolchain", default="nightly", help="установленный nightly с rust-src")
     parser.add_argument("--test", action="store_true", help="проверить пример files.rs в QEMU")
+    parser.add_argument("--record", help="сохранить и сверить серию aidctl для --test")
     args = parser.parse_args()
     if args.test and args.source is not None:
         parser.error("--test запускает только встроенный пример files.rs")
+    if args.record is not None and (not args.test or not args.record):
+        parser.error("--record требует --test и непустую метку")
     src = args.source.resolve() if args.source is not None else EXAMPLE
     if not src.is_file():
         parser.error(f"нет исходника {src}")
@@ -277,7 +288,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="build-", dir=dest) as tmp:
         elf = build(Path(tmp), toolchain, src)
         if args.test:
-            test(elf)
+            test(elf, args.record, version)
         elf.replace(output)
     print(output.relative_to(ROOT))
 

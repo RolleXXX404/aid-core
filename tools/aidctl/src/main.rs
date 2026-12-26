@@ -60,13 +60,14 @@ const USAGE: &str = "\
   record МЕТКА [--repeat N] -- КОМАНДА
                             сохранить серию запусков, состав исходников, конфигурации и метрики
   compare БАЗА СЕРИЯ        сравнить две серии на одинаковой конфигурации
-  verify МЕТКА [--suite all|integ|kvm]
+  verify МЕТКА [--suite all|integ|kvm|sdk|wasm|wasm-kvm|release]
                             сверить целостность серии и полный набор сценариев без пропусков
   fuzz [--seed N] [--time СЕК] [--iters M] [--threads T] [параметры машины]
                             прогнать фаззер системных вызовов (user/fuzz) дольше и по
                             зерну из строки @fuzz: пересобирает его с AID_FUZZ_* и запускает
   test [unit|integ]         модульные тесты хоста и/или интеграционная матрица TCG
   test kvm                  отдельный прогон KVM на Linux arm64 (требуется EDK2)
+  test sdk|wasm|wasm-kvm    только матрица встроенного примера внешнего SDK или Wasmi
   gdb [параметры машины]    QEMU на паузе и gdb с символами ядра
   symbolize <адрес>… [--level L] [--release] [--exact]
                             адреса из @aid:bt → функция и строка (вычитает 4)
@@ -430,7 +431,7 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             let release = args.flag("--release");
             let which = args.finish()?;
             if which.len() > 1 {
-                return Err("test: выберите один набор (unit|integ|kvm)".into());
+                return Err("test: выберите один набор (unit|integ|kvm|sdk|wasm|wasm-kvm)".into());
             }
             match which.first().map(String::as_str) {
                 None => {
@@ -442,8 +443,11 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
                 Some("unit") => test::unit(root),
                 Some("integ") => test::integ(root, release, !json),
                 Some("kvm") => test::kvm(root, release, !json),
+                Some(suite @ ("sdk" | "wasm" | "wasm-kvm")) => {
+                    test::applications(root, suite, release, !json)
+                }
                 Some(other) => {
-                    return Err(format!("test: неизвестный набор «{other}» (unit|integ|kvm)"));
+                    return Err(format!("test: неизвестный набор «{other}» (unit|integ|kvm|sdk|wasm|wasm-kvm)"));
                 }
             }
         }
