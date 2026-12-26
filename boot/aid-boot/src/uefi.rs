@@ -481,27 +481,23 @@ impl Efi {
             &mut bytes,
             handles.as_mut_ptr(),
         );
-        if status != SUCCESS
-            || bytes == 0
-            || bytes > core::mem::size_of_val(&handles)
-            || !bytes.is_multiple_of(size_of::<Handle>())
-        {
-            return false;
-        }
-        let mut complete = true;
-        for &h in &handles[..bytes / size_of::<Handle>()] {
-            if h.is_null() || !self.pci_info(h).is_some_and(|f| out.push(f)) {
-                complete = false;
+        const _: () = assert!(size_of::<Handle>() == 8);
+        out.capture_pci(status as u64, bytes, |index| {
+            let h = handles[index];
+            if h.is_null() {
+                return Err(board::PciFailure::NullHandle);
             }
-        }
-        complete
+            self.pci_info(h)
+        })
     }
 
-    fn pci_info(&self, h: Handle) -> Option<board::Function> {
+    fn pci_info(&self, h: Handle) -> Result<board::Function, board::PciFailure> {
+        use board::PciFailure;
         const UINT32: u32 = 2;
         let mut p = ptr::null_mut();
-        if (self.bs.handle_protocol)(h, &PCI_IO, &mut p) != SUCCESS || p.is_null() {
-            return None;
+        let status = (self.bs.handle_protocol)(h, &PCI_IO, &mut p);
+        if status != SUCCESS || p.is_null() {
+            return Err(PciFailure::Protocol(status as u64));
         }
         let io = p.cast::<PciIo>();
         let (mut segment, mut bus, mut dev, mut func) = (0, 0, 0, 0);
@@ -509,18 +505,26 @@ impl Efi {
         // SAFETY: Boot Services ещё доступны. Прошивка вернула протокол
         // PCI_IO на этом дескрипторе. Указатель не сохраняется. GetLocation
         // получает четыре UINTN, Pci.Read получает ровно четыре UINT32.
-        let ok = unsafe {
-            ((*io).location)(io, &mut segment, &mut bus, &mut dev, &mut func) == SUCCESS
-                && ((*io).read)(io, UINT32, 0, w.len(), w.as_mut_ptr().cast()) == SUCCESS
+        let status = unsafe {
+            ((*io).location)(io, &mut segment, &mut bus, &mut dev, &mut func)
         };
-        if !ok {
-            return None;
+        if status != SUCCESS {
+            return Err(PciFailure::Location(status as u64));
         }
-        Some(board::Function {
-            segment: segment.try_into().ok()?,
-            bus: bus.try_into().ok()?,
-            device: dev.try_into().ok()?,
-            function: func.try_into().ok()?,
+        if segment > u16::MAX as usize || bus > 255 || dev >= 32 || func >= 8 {
+            return Err(PciFailure::Invalid);
+        }
+        // SAFETY: тот же живой интерфейс PCI_IO; w выровнен на
+        // UINT32 и вмещает запрошенные четыре слова.
+        let status = unsafe { ((*io).read)(io, UINT32, 0, w.len(), w.as_mut_ptr().cast()) };
+        if status != SUCCESS {
+            return Err(PciFailure::Read(status as u64));
+        }
+        Ok(board::Function {
+            segment: segment as u16,
+            bus: bus as u8,
+            device: dev as u8,
+            function: func as u8,
             header: (w[3] >> 16) as u8,
             command: w[1] as u16,
             vendor: w[0] as u16,

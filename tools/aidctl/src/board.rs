@@ -402,14 +402,33 @@ fn inspect(
                     .with("in_dt", route),
             );
         }
-        if require_capture && (!s.built_from_acpi() || !s.complete() || !edu) {
+        if require_capture && (!s.built_from_acpi() || !s.complete() || !edu || s.capture.is_none()) {
             return Err("EDK2 не передал полный список PCI с edu в диапазоне ECAM".into());
+        }
+        if let Some(a) = s.capture {
+            let mut failed = Json::obj();
+            for (name, count) in board::PCI_STAGES.into_iter().zip(a.failures) {
+                failed.set(name, u32::from(count));
+            }
+            data.set("pci_capture", Json::obj()
+                .with("handles", a.handles)
+                .with("bytes", a.bytes)
+                .with("first_stage", a.first_stage)
+                .with("first_index", a.first_index)
+                .with("first_status", format!("{:#x}", a.first_status))
+                .with("failures", failed));
         }
         if !s.complete() {
             let count = functions.len();
             r.warn(
                 "AID-BRD-0002",
-                if count == 0 {
+                if let Some(a) = s.capture {
+                    let index = a.first_index.map_or_else(|| "—".into(), |i| i.to_string());
+                    format!(
+                        "PCIe: сохранено {count}, получено дескрипторов {}, первый отказ: {}, индекс {index}, EFI_STATUS={:#x}, размер {} Б",
+                        a.handles, a.first_stage.unwrap_or("неизвестно"), a.first_status, a.bytes
+                    )
+                } else if count == 0 {
                     "нет полного перечня EFI_PCI_IO, в снимке нет записей".to_string()
                 } else {
                     format!(

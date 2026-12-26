@@ -4,9 +4,11 @@
 use crate::memlog::{SUM_INIT, sum};
 
 const OLD_MAGIC: &[u8; 8] = b"AIDBRD01";
-const MAGIC: &[u8; 8] = b"AIDBRD02";
+const USB_MAGIC: &[u8; 8] = b"AIDBRD02";
+const MAGIC: &[u8; 8] = b"AIDBRD03";
 const PREFIX: usize = 40;
-const HEADER: usize = 64;
+const USB_HEADER: usize = 64;
+const HEADER: usize = 96;
 const ENTRY: usize = 16;
 pub const CAPACITY: usize = 128;
 pub const LIMIT: usize = HEADER + CAPACITY * ENTRY;
@@ -15,6 +17,71 @@ const USB_FLAGS: usize = 13;
 pub const FLAGS: usize = PORTS + USB_FLAGS;
 pub const PCI_PROPERTY: &str = "aid,uefi-pci-v1";
 pub const OBSERVE: &str = "aid.pci=observe";
+
+/// Стадия, на которой остановился опрос одного EFI_PCI_IO_PROTOCOL.
+/// Статус прошивки сохраняется отдельно. Адреса Handle в файл не попадают.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PciFailure {
+    NullHandle,
+    Protocol(u64),
+    Location(u64),
+    Read(u64),
+    Invalid,
+}
+
+pub const PCI_STAGES: [&str; 8] = [
+    "locate", "buffer", "null_handle", "protocol", "location", "config", "invalid", "duplicate",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Capture {
+    pub bytes: u64,
+    pub handles: usize,
+    pub failures: [u8; PCI_STAGES.len()],
+    pub first_stage: Option<&'static str>,
+    /// Индекс в результате LocateHandle, с нуля. Для общего отказа его нет.
+    pub first_index: Option<usize>,
+    pub first_status: u64,
+}
+
+impl Capture {
+    fn parse(b: &[u8], saved: usize, complete: bool) -> Option<Self> {
+        let handles = usize::from(b[65]);
+        let first = usize::from(b[66]);
+        let index = usize::from(b[67]);
+        let failures: [u8; 8] = b[68..76].try_into().ok()?;
+        let status = u64::from_le_bytes(b[80..88].try_into().ok()?);
+        let bytes = u64::from_le_bytes(b[88..96].try_into().ok()?);
+        let errors = failures.iter().map(|&n| usize::from(n)).sum::<usize>();
+        if b[64] != 1 || b[76..80] != [0; 4] || handles > CAPACITY
+            || complete != (errors == 0) || (first == 0) != complete
+            || first > failures.len() || (first != 0 && failures[first - 1] == 0)
+        {
+            return None;
+        }
+        if first == 1 || first == 2 {
+            // LocateHandle не дал обходить массив.
+            if saved != 0 || handles != 0 || index != 0 || errors != 1
+                || (first == 1) != (status != 0)
+                || (first == 2 && bytes.is_multiple_of(8) && (8..=CAPACITY as u64 * 8).contains(&bytes))
+            {
+                return None;
+            }
+        } else if handles == 0 || bytes != handles as u64 * 8 || handles != saved + errors
+            || failures[..2] != [0; 2] || (index == 0) != complete
+            || index > saved + 1 || index > handles
+            || (!matches!(first, 4..=6) && status != 0)
+        {
+            return None;
+        }
+        Some(Self {
+            bytes, handles, failures,
+            first_stage: first.checked_sub(1).map(|i| PCI_STAGES[i]),
+            first_index: index.checked_sub(1),
+            first_status: status,
+        })
+    }
+}
 
 /// Состояние запроса _STA на Sky1. Отсутствие значения не равно нулю.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +263,50 @@ impl Snapshot {
         true
     }
 
+    /// Обход AArch64 UEFI: каждый Handle занимает 8 байт. При некорректной
+    /// длине не вызываем `read` даже для префикса массива. Частичный
+    /// перечень нужен только для отчёта, публиковать его в DT нельзя.
+    pub fn capture_pci(
+        &mut self,
+        status: u64,
+        bytes: usize,
+        mut read: impl FnMut(usize) -> Result<Function, PciFailure>,
+    ) -> bool {
+        if self.count != 0 || self.data[64] != 0 {
+            return false;
+        }
+        self.data[64] = 1;
+        self.data[88..96].copy_from_slice(&(bytes as u64).to_le_bytes());
+        if status != 0 || bytes == 0 || !bytes.is_multiple_of(8) || bytes > CAPACITY * 8 {
+            self.note_pci_failure(if status != 0 { 1 } else { 2 }, 0, status);
+            return false;
+        }
+        self.data[65] = (bytes / 8) as u8;
+        for i in 0..bytes / 8 {
+            let (stage, status) = match read(i) {
+                Err(PciFailure::NullHandle) => (3, 0),
+                Err(PciFailure::Protocol(code)) => (4, code),
+                Err(PciFailure::Location(code)) => (5, code),
+                Err(PciFailure::Read(code)) => (6, code),
+                Err(PciFailure::Invalid) => (7, 0),
+                Ok(f) if !f.valid() => (7, 0),
+                Ok(f) if !self.push(f) => (8, 0),
+                Ok(_) => continue,
+            };
+            self.note_pci_failure(stage, i + 1, status);
+        }
+        self.data[66] == 0
+    }
+
+    fn note_pci_failure(&mut self, stage: usize, index: usize, status: u64) {
+        if self.data[66] == 0 {
+            self.data[66] = stage as u8;
+            self.data[67] = index as u8;
+            self.data[80..88].copy_from_slice(&status.to_le_bytes());
+        }
+        self.data[68 + stage - 1] += 1;
+    }
+
     pub fn bind_tree(&mut self, dt: &[u8], from_acpi: bool) {
         self.data[27] = 2 | u8::from(from_acpi) << 2;
         self.data[32..36].copy_from_slice(&sum(SUM_INIT, dt).to_le_bytes());
@@ -211,7 +322,7 @@ impl Snapshot {
 
     /// complete относится только к списку PCI-функций прошивки.
     pub fn finish(&mut self, complete: bool) -> &[u8] {
-        self.data[27] = (self.data[27] & 6) | u8::from(complete);
+        self.data[27] = (self.data[27] & 6) | u8::from(complete && self.data[66] == 0);
         self.data[28..32].copy_from_slice(&(self.count as u32).to_le_bytes());
         let end = HEADER + self.count * ENTRY;
         let stamp = sum(sum(SUM_INIT, &self.data[..36]), &self.data[PREFIX..end]);
@@ -223,6 +334,7 @@ impl Snapshot {
 pub struct Report<'a> {
     header: &'a [u8],
     functions: &'a [[u8; ENTRY]],
+    pub capture: Option<Capture>,
 }
 
 impl<'a> Report<'a> {
@@ -232,7 +344,11 @@ impl<'a> Report<'a> {
         }
         let header = if b[..8] == *OLD_MAGIC {
             PREFIX
-        } else if b[..8] == *MAGIC && b.len() >= HEADER {
+        } else if b[..8] == *USB_MAGIC || b[..8] == *MAGIC {
+            let size = if b[..8] == *MAGIC { HEADER } else { USB_HEADER };
+            if b.len() < size {
+                return None;
+            }
             if b[41] & !31 != 0
                 || b[42] & !b[40] != 0
                 || b[43] & !b[41] != 0
@@ -241,7 +357,7 @@ impl<'a> Report<'a> {
             {
                 return None;
             }
-            HEADER
+            size
         } else {
             return None;
         };
@@ -265,9 +381,15 @@ impl<'a> Report<'a> {
         if u32::from_le_bytes(b[28..32].try_into().ok()?) as usize != functions.len() {
             return None;
         }
+        let capture = if header == HEADER && b[USB_HEADER..HEADER] != [0; HEADER - USB_HEADER] {
+            Some(Capture::parse(b, functions.len(), b[27] & 1 != 0)?)
+        } else {
+            None
+        };
         Some(Self {
             header: &b[..header],
             functions,
+            capture,
         })
     }
     pub fn complete(&self) -> bool {
@@ -295,7 +417,7 @@ impl<'a> Report<'a> {
         self.functions.iter().map(Function::read)
     }
     pub fn flags(&self) -> usize {
-        if self.header.len() == HEADER {
+        if self.header.len() >= USB_HEADER {
             FLAGS
         } else {
             PORTS
@@ -339,6 +461,90 @@ mod tests {
             let hash = sum(sum(SUM_INIT, &b[..36]), &b[PREFIX..]);
             b[36..40].copy_from_slice(&hash.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn capture_reports_each_failure_and_does_not_publish_a_partial_inventory() {
+        let mut s = Snapshot::new(&[b"tables"]);
+        let failed = 0x8000_0000_0000_0007;
+        let complete = s.capture_pci(0, 8 * 8, |i| match i {
+            0 => Ok(DEV),
+            1 => Err(PciFailure::Protocol(failed)),
+            2 => Err(PciFailure::NullHandle),
+            3 => Err(PciFailure::Location(2)),
+            4 => Err(PciFailure::Read(3)),
+            5 => Ok(Function { device: 32, ..DEV }),
+            6 => Ok(DEV),
+            _ => Ok(Function { device: 4, ..DEV }),
+        });
+        assert!(!complete);
+        assert_eq!(s.inventory().functions().len(), 2);
+        // Даже ошибочный аргумент finish не превращает неполный список в полный.
+        let bytes = s.finish(true);
+        let decoded = Report::parse(bytes, b"tables").unwrap();
+        assert!(!decoded.complete());
+        let c = decoded.capture.unwrap();
+        assert_eq!((c.handles, c.bytes, c.first_index), (8, 64, Some(1)));
+        assert_eq!(c.first_stage, Some("protocol"));
+        assert_eq!(c.first_status, failed);
+        assert_eq!(c.failures, [0, 0, 1, 1, 1, 1, 1, 1]);
+        for (offset, value) in [(27, 1), (64, 0), (65, 7), (66, 9), (67, 6), (72, 0), (79, 3), (88, 56)] {
+            let mut broken = bytes.to_vec();
+            broken[offset] = value;
+            seal(&mut broken);
+            assert!(Report::parse(&broken, b"tables").is_none(), "{offset}");
+        }
+        aid_mutfuzz::run("pci-capture", &[bytes.to_vec()], 5000, |_, b| seal(b), |b| {
+            if let Some(r) = Report::parse(b, b"tables")
+                && let Some(c) = r.capture
+            {
+                assert!(c.handles <= CAPACITY);
+                assert!(c.first_index.is_none_or(|i| i < c.handles));
+                assert_eq!(c.first_stage.is_none(), r.complete());
+                if c.handles != 0 {
+                    assert_eq!(r.pci().len() + c.failures.iter().map(|&v| usize::from(v)).sum::<usize>(), c.handles);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn failed_locate_and_bad_size_never_call_firmware_reader() {
+        for (status, bytes, stage) in [
+            (5, 2048, "locate"), (0, 0, "buffer"), (0, 1, "buffer"),
+            (0, (CAPACITY + 1) * 8, "buffer"), (0, usize::MAX, "buffer"),
+        ] {
+            let mut s = Snapshot::new(&[b"X"]);
+            assert!(!s.capture_pci(status, bytes, |_| unreachable!()));
+            let r = Report::parse(s.finish(false), b"X").unwrap();
+            let c = r.capture.unwrap();
+            assert!(!r.complete());
+            assert_eq!(c.handles, 0);
+            assert_eq!(c.first_stage, Some(stage));
+            assert_eq!(c.first_status, status);
+            assert_eq!(c.bytes, bytes as u64);
+            assert_eq!(c.first_index, None);
+        }
+    }
+
+    #[test]
+    fn complete_capture_and_legacy_usb_snapshot() {
+        let mut s = Snapshot::new(&[b"X"]);
+        assert!(s.capture_pci(0, CAPACITY * 8, |i| Ok(Function { bus: i as u8, ..DEV })));
+        s.note(30, Some(7));
+        s.bind_tree(b"dt", true);
+        let bytes = s.finish(true);
+        let report = Report::parse(bytes, b"X").unwrap();
+        assert_eq!(report.capture.unwrap().handles, CAPACITY);
+        assert_eq!(report.capture.unwrap().first_stage, None);
+        assert!(report.complete());
+        let mut v2 = [&bytes[..USB_HEADER], &bytes[HEADER..]].concat();
+        v2[..8].copy_from_slice(USB_MAGIC);
+        seal(&mut v2);
+        let old = Report::parse(&v2, b"X").unwrap();
+        assert!(old.capture.is_none() && old.complete() && old.matches_tree(b"dt"));
+        assert_eq!(old.nvs(30), Flag::Read(7));
+        assert!(old.pci().eq(report.pci()));
     }
 
     #[test]
