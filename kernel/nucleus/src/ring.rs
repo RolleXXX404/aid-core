@@ -62,7 +62,7 @@ pub use messages::{
 use poller::unpoll;
 pub use poller::{poll, polled, polling, set_poll};
 pub use registers::{fixed, nested, register, result};
-pub use submission::enter;
+pub use submission::{enter, extended_passes};
 use submission::{submit, submitted_of, wake_waiters};
 use timers::{arm_deadline, drop_timer, on_sleep, sleep_arg};
 pub use timers::sweep_timers;

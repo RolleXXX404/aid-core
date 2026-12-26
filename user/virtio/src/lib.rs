@@ -191,6 +191,7 @@ pub struct Device {
     irq: u64,
     events: Reactor<aid_sys::Ring>,
     first_irq: core::cell::Cell<bool>,
+    first_recheck: core::cell::Cell<bool>,
     client: u64,
     log: u64,
     mem: Memory,
@@ -398,6 +399,7 @@ impl Device {
         self.ready();
         let mut batch = [[0; input::BYTES]; input::N];
         loop {
+            self.drain_ready();
             self.update_leds(&mut leds, desired);
             let Ok(n) = events.count(self.mem.read16(USED + 2)) else {
                 self.fail("virtio-input — неверный индекс used")
@@ -450,12 +452,37 @@ impl Device {
     }
 
     fn wait(&self, timeout_ns: u64) {
-        let Ok(Event::Port { key, info }) = self.events.wait(timeout_ns) else {
-            self.fail("virtio — ожидание события в кольце прервано");
+        self.event(self.events.wait(timeout_ns));
+    }
+
+    /// used может быть готов ещё до первого ожидания. Тогда пакет
+    /// порта всё равно нужно забрать и подтвердить до следующего обмена.
+    /// Ограничиваем один проход ёмкостью CQ даже при потоке событий.
+    fn drain_ready(&self) {
+        for _ in 0..2 * aid_driver::ENTRIES {
+            match self.events.try_next() {
+                Ok(None) => break,
+                Ok(Some(e)) => self.event(Ok(e)),
+                Err(e) => self.event(Err(e)),
+            }
+        }
+    }
+
+    fn event(&self, event: Result<Event, Error>) {
+        let (key, info) = match event {
+            Ok(Event::Port { key, info }) => (key, info),
+            Ok(Event::Signal(_)) => self.fail("virtio — неожиданный сигнал в кольце"),
+            Err(Error::TimedOut) => self.fail("virtio — истёк срок ожидания завершения"),
+            Err(Error::BadState) => self.fail("virtio — нарушена подписка MULTISHOT порта"),
+            Err(Error::NoResources) => self.fail("virtio — переполнена очередь завершений"),
+            Err(_) => self.fail("virtio — ожидание события в кольце прервано"),
         };
         if key == KEY_IRQ {
             let isr = self.r32(reg::IRQ_STATUS);
             self.w32(reg::IRQ_ACK, isr);
+            // Снятие причины на устройстве предшествует повторной
+            // активации линии в GIC и чтению следующего used.
+            barrier();
             if !ok(call1(sys::IRQ_ACK, self.irq))
                 || self.r32(reg::STATUS) & (NEEDS_RESET | FAILED) != 0
             {
@@ -483,6 +510,7 @@ impl Device {
 
     /// Заявки без capabilities. Пока очередной заявки нет, поток ждёт на порту.
     pub fn receive(&self, data: &mut [u8]) -> usize {
+        self.drain_ready();
         loop {
             let r = syscall8(
                 sys::CHANNEL_READ,
@@ -525,6 +553,7 @@ impl Device {
     /// затем буфер для записи. Оба адреса — из DMA_ADDR, без предположения о смежности.
     pub fn submit(&mut self, q: usize, input: &[u8], capacity: usize) {
         assert!(q < self.count);
+        self.drain_ready();
         let Some(offer) = self.queues[q].transfer.issue(input.len(), capacity) else {
             self.fail("virtio — неверный размер или очередь занята");
         };
@@ -563,13 +592,37 @@ impl Device {
     /// Срок ограничивает молчащее устройство. Число пробуждений ограничивает
     /// непрерывный поток посторонних событий при зависшей очереди.
     pub fn complete(&mut self, q: usize, output: &mut [u8]) -> usize {
-        for _ in 0..64 {
+        // Состояние DMA определяет used, прерывание только будит.
+        // При слиянии уведомлений нельзя спать до самого конца срока
+        // с уже возвращённым устройством буфером. Суммарный предел
+        // ожидания в тишине остаётся 2 с, проходов не больше 64.
+        const STEPS: u64 = 64;
+        const INTERVAL_NS: u64 = 2_000_000_000 / STEPS;
+        for _ in 0..STEPS {
             if let Some(n) = self.try_complete(q, output) {
                 return n;
             }
-            self.wait(2_000_000_000);
+            let event = self.events.wait(INTERVAL_NS);
+            if event == Err(Error::TimedOut) {
+                self.drain_ready();
+                if self.r32(reg::STATUS) & (NEEDS_RESET | FAILED) != 0 {
+                    self.fail("virtio — устройство запросило сброс при проверке used");
+                }
+                if let Some((id, len)) = self.used(q) {
+                    // Сначала обычная сверка номера, длины и владельца
+                    // дескриптора. Пакеты IRQ подтверждаются только в event.
+                    let n = self.receive_buffers(q, id, len, output);
+                    if self.first_recheck.replace(false) {
+                        self.log("@driver-recheck used=1 interval_ns=31250000");
+                    }
+                    return n;
+                }
+                continue;
+            }
+            self.event(event);
         }
-        self.fail("virtio — очередь не продвигается")
+        self.try_complete(q, output)
+            .unwrap_or_else(|| self.fail("virtio — очередь не продвигается"))
     }
 
     /// Чтение записи used после проверки индекса и барьера DMA.
@@ -698,6 +751,7 @@ pub unsafe fn run(
         irq,
         events,
         first_irq: core::cell::Cell::new(true),
+        first_recheck: core::cell::Cell::new(true),
         client,
         log: log.into(),
         count,

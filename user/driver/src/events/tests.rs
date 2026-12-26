@@ -95,6 +95,25 @@ fn pending_events_rearm_without_resubmitting() {
     assert_eq!(closed.get(), 2);
 }
 #[test]
+fn polling_a_busy_device_drains_without_wait_or_resubmission() {
+    let e = Reactor::new(Model::default(), 1, None).unwrap();
+    e.queue.borrow_mut().pending.push_back(cqe(PORT, [9, 1]));
+    for key in 0..128 {
+        assert_eq!(e.try_next(), Ok(None), "нет системного ожидания");
+        e.queue.borrow_mut().ready.push_back(cqe(PORT, [key, 2]));
+        assert_eq!(e.try_next(), Ok(Some(Event::Port { key, info: 2 })));
+    }
+    assert_eq!(e.queue.borrow().armed.len(), 1);
+    assert_eq!(e.drive(0, async { e.try_next() }), Err(Error::BadState));
+    assert_eq!(e.wait(1), Ok(Event::Port { key: 9, info: 1 }));
+    let mut last = cqe(PORT, [8, 2]);
+    last.flags = 0;
+    e.queue.borrow_mut().ready.push_back(last);
+    assert_eq!(e.try_next(), Err(Error::BadState));
+    assert_eq!(e.wait(1), Err(Error::BadState));
+}
+
+#[test]
 fn terminal_errors_do_not_accept_a_later_packet() {
     let e = Reactor::new(Model::default(), 1, None).unwrap();
     e.queue

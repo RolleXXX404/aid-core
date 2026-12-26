@@ -6462,8 +6462,8 @@ static POLL_STOP: AtomicBool = AtomicBool::new(false);
 const FEED_PLAIN: u32 = 0;
 /// Первое место — сон 1 мс с меткой `POLL_MARK`.
 const FEED_SLEEP: u32 = 1;
-/// Последнее место — голова цепочки `HANDLE_DUP` часов (`LINK | UNDO`, метка `POLL_MARK`),
-/// первое — её конец `HANDLE_CLOSE` результата головы: голова — последняя заявка прохода.
+/// После начальной заявки голова SQ равна 1. В ячейке 0 — голова
+/// цепочки `HANDLE_DUP` часов (`LINK | UNDO`), в ячейке 1 — HANDLE_CLOSE.
 const FEED_CHAIN: u32 = 2;
 /// Вместо `RING_POLL` — `NOTIFY_CREATE`: опрос создаёт объекты от имени владельца (AUD-04).
 const FEED_CREATE: u32 = 3;
@@ -6474,6 +6474,7 @@ static POLL_MARK: AtomicU64 = AtomicU64::new(0);
 static POLL_CLOCK: AtomicU64 = AtomicU64::new(0);
 static POLL_SEEN: AtomicBool = AtomicBool::new(false);
 static POLL_BAD: AtomicBool = AtomicBool::new(false);
+static POLL_PRIMED: AtomicBool = AtomicBool::new(false);
 
 /// Слово заголовка кольца проверки опроса.
 fn poll_word(offset: usize) -> &'static AtomicU32 {
@@ -6505,12 +6506,6 @@ extern "C" fn poll_feeder(rh: u64) -> ! {
     let clock = POLL_CLOCK.load(Ordering::Relaxed);
     match mode {
         FEED_SLEEP => r.push(&sqe(sys::CLOCK_SLEEP, 0, mark, [clock, 1_000_000, 0, 0, 0, 0])),
-        FEED_CHAIN => r.push(&sqe(
-            sys::HANDLE_CLOSE,
-            0,
-            mark + 1,
-            [ring::result(0, 0), 0, 0, 0, 0, 0],
-        )),
         _ => true,
     };
     let op = if mode == FEED_CREATE {
@@ -6522,11 +6517,30 @@ extern "C" fn poll_feeder(rh: u64) -> ! {
     while r.sq_space() > keep && r.push(&op) {}
     if mode == FEED_CHAIN {
         let dup = [clock, u64::from(rights::SAME), 0, 0, 0, 0];
-        r.push(&sqe(sys::HANDLE_DUP, ring::LINK | ring::UNDO, mark, dup));
+        let pair = [
+            sqe(sys::HANDLE_DUP, ring::LINK | ring::UNDO, mark, dup),
+            sqe(sys::HANDLE_CLOSE, 0, mark + 1, [ring::result(0, 0), 0, 0, 0, 0, 0]),
+        ];
+        // Пока свободно ровно одно место. Старый тест публиковал
+        // HANDLE_DUP отдельно: если подающий поток вытеснили, ядро
+        // законно откатывало недописанную цепочку (ADR 031).
+        if r.push_batch(&pair) {
+            POLL_BAD.store(true, Ordering::Release);
+            exit(1);
+        }
+        POLL_PRIMED.store(true, Ordering::Release);
+        while !r.push_batch(&pair) {
+            if POLL_STOP.load(Ordering::Acquire) { exit(1); }
+            r.kick();
+        }
     }
     let (sq_tail, cq_head) = (poll_word(ring::SQ_TAIL), poll_word(ring::CQ_HEAD));
     let cq_tail = poll_word(ring::CQ_TAIL);
-    while !POLL_STOP.load(Ordering::Acquire) {
+    let mut closing = false;
+    let mut finish_by = 0;
+    loop {
+        let stop = POLL_STOP.load(Ordering::Acquire);
+        if stop && mode != FEED_CHAIN { break; }
         let tail = cq_tail.load(Ordering::Acquire);
         let mut i = cq_head.load(Ordering::Relaxed);
         while mark != 0 && i != tail {
@@ -6535,18 +6549,47 @@ extern "C" fn poll_feeder(rh: u64) -> ! {
             // SAFETY: завершение — внутри отображения кольца, выровнено на 32; ядро его не
             // трогает, пока голова CQ не сдвинута, а хвост прочитан с Acquire.
             let (ud, st) = unsafe { (cqe.read_volatile(), cqe.add(1).read_volatile()) };
-            if ud == mark && st as u32 == 0 {
+            if mode == FEED_CHAIN {
+                if closing {
+                    if ud == mark + 1 && st as u32 == 0 {
+                        POLL_SEEN.store(true, Ordering::Release);
+                    } else {
+                        POLL_BAD.store(true, Ordering::Release);
+                    }
+                    closing = false;
+                } else if ud == mark {
+                    if st as u32 != 0 { POLL_BAD.store(true, Ordering::Release); }
+                    closing = true;
+                } else if ud == mark + 1 {
+                    POLL_BAD.store(true, Ordering::Release);
+                }
+            } else if ud == mark && st as u32 == 0 {
                 POLL_SEEN.store(true, Ordering::Release);
-            } else if ud == mark && mode == FEED_CHAIN {
-                POLL_BAD.store(true, Ordering::Release);
             }
             i = i.wrapping_add(1);
         }
         cq_head.store(tail, Ordering::Release);
-        sq_tail.store(
-            poll_sq_head().wrapping_add(POLL_RING_ENTRIES),
-            Ordering::Release,
-        );
+        if stop {
+            // У всех заявок ровно одно завершение. Убедиться в исходе
+            // последней пары до отключения опроса, даже если CQ пришла частями.
+            if tail == sq_tail.load(Ordering::Relaxed) {
+                if closing { POLL_BAD.store(true, Ordering::Release); }
+                break;
+            }
+            let at = now(clock);
+            if finish_by == 0 { finish_by = at.saturating_add(5_000_000_000); }
+            if at >= finish_by {
+                POLL_BAD.store(true, Ordering::Release);
+                exit(1);
+            }
+        } else {
+            let mut next = poll_sq_head().wrapping_add(POLL_RING_ENTRIES);
+            if mode == FEED_CHAIN && next % POLL_RING_ENTRIES == 1 {
+                // Нельзя открыть ячейку 0 до освобождения ячейки 1.
+                next = next.wrapping_sub(1);
+            }
+            sq_tail.store(next, Ordering::Release);
+        }
         r.kick();
     }
     exit(0)
@@ -6846,13 +6889,16 @@ fn start_feeder(proc_h: u64, ctl_h: u64, rh: u64, sc: u64, core: u64) -> (u64, b
     (th, started)
 }
 
-/// SQ кольца проверки опроса полна (подающий поток всё положил), `false` — не за 5 с.
+/// Ждать начального заполнения SQ. Для целой пары оставляем одну
+/// ячейку: вторая освободится с первым продвижением головы.
 fn poll_sq_full(clock: u64) -> bool {
     let t0 = now(clock);
-    while poll_word(ring::SQ_TAIL)
+    let chain = POLL_MODE.load(Ordering::Acquire) == FEED_CHAIN;
+    let initial = POLL_RING_ENTRIES - u32::from(chain);
+    while (chain && !POLL_PRIMED.load(Ordering::Acquire)) || poll_word(ring::SQ_TAIL)
         .load(Ordering::Acquire)
         .wrapping_sub(poll_sq_head())
-        != POLL_RING_ENTRIES
+        != initial
     {
         if now(clock).saturating_sub(t0) > 5_000_000_000 {
             return false;
@@ -6925,12 +6971,9 @@ fn ring_submit_bound_test(
         t.check("предел подачи: кольцо создано", false);
     }
 
-    // Опрос: одна заявка подана входом (голова SQ — 1), так что голова цепочки в последнем
-    // месте SQ — последняя, 256-я, заявка первого прохода, а её конец — уже следующая.
-    // Проверка параллельная: конец цепочки попадает в SQ, только если подающий поток сдвинул
-    // хвост, пока идёт проход (иначе цепочку по ADR 031 законно откатывают). Под QEMU `-icount`
-    // ЦП-ядра исполняются по очереди, и проход целиком проходит без подающего потока — там
-    // проверку не гонять (кейс `calib-icount` — в режиме службы).
+    // Опрос: после начального входа голова SQ — 1. Пара публикуется
+    // сразу после освобождения второй ячейки. При непрерывном проходе
+    // это 256-я и 257-я заявки. Счётчик ядра подтверждает переход.
     let Some((rh, mo, mut r)) = ring_at(proc_h, POLL_RING_VA, POLL_RING_ENTRIES) else {
         t.check("предел подачи: кольцо создано", false);
         return;
@@ -6941,6 +6984,7 @@ fn ring_submit_bound_test(
     POLL_STOP.store(false, Ordering::Release);
     POLL_SEEN.store(false, Ordering::Release);
     POLL_BAD.store(false, Ordering::Release);
+    POLL_PRIMED.store(false, Ordering::Release);
     POLL_MARK.store(MARK, Ordering::Relaxed);
     POLL_MODE.store(FEED_CHAIN, Ordering::Release);
     let sc = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
@@ -6960,7 +7004,7 @@ fn ring_submit_bound_test(
             call1(sys::THREAD_YIELD, 0);
         };
     POLL_STOP.store(true, Ordering::Release);
-    let feeder_done = fed && wait_dead(clock, &[feeder]);
+    let feeder_done = fed && wait_dead(clock, &[feeder]) && thread_code(feeder) == 0;
     let off = ok(r.poll(ctl_h, ANY_CORE, 0));
     POLL_MODE.store(FEED_PLAIN, Ordering::Release);
     let parts = [

@@ -284,6 +284,19 @@ const STACK_FAILURE: Case = Case {
 };
 
 pub const CASES: &[Case] = &[
+    Case {
+        name: "rng-burst",
+        smp: 4,
+        rng: true,
+        append: "aid.rng_test=1 aid.rng_burst=1",
+        expect: &[
+            ("@rng-burst", "reads", "64"), ("@rng-burst", "bytes", "64"),
+            ("user", "text", "virtio-rng проверен, устройство сброшено и повторно открыто"),
+            INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN,
+            CHANNELS_CLEAN, RINGS_CLEAN, PORTS_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     // Вытеснение на одном ядре. Во время операции второй поток
     // должен увидеть занятое отображение во всех четырёх фазах.
     Case {

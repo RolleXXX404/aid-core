@@ -348,17 +348,26 @@ impl Ring {
 
     /// Поставить заявку, не входя в ядро; `false` — SQ полна.
     pub fn push(&mut self, sqe: &aid_abi::ring::Sqe) -> bool {
-        if self.sq_space() == 0 {
+        self.push_batch(core::slice::from_ref(sqe))
+    }
+
+    /// Опубликовать весь пакет одной записью хвоста, в том числе
+    /// при переходе через ноль. Опрос не увидит префикс LINK | UNDO.
+    /// При отказе ни одна ячейка не изменяется.
+    pub fn push_batch(&mut self, entries: &[aid_abi::ring::Sqe]) -> bool {
+        if entries.len() > self.sq_space() as usize {
             return false;
         }
-        let at = aid_abi::ring::sq_offset(self.sq_tail & (self.entries - 1));
-        let words = sqe.to_words();
-        // SAFETY: место в SQ — внутри отображения (контракт `new`), выровнено на 64; ядро
-        // его не читает, пока хвост SQ не сдвинут.
-        unsafe {
-            core::ptr::copy_nonoverlapping(words.as_ptr(), self.base.add(at).cast(), words.len())
-        };
-        self.sq_tail = self.sq_tail.wrapping_add(1);
+        for sqe in entries {
+            let at = aid_abi::ring::sq_offset(self.sq_tail & (self.entries - 1));
+            let words = sqe.to_words();
+            // SAFETY: свободное место SQ внутри отображения (контракт
+            // new), выровнено на 64. Чтение ядром — после общего Release.
+            unsafe {
+                core::ptr::copy_nonoverlapping(words.as_ptr(), self.base.add(at).cast(), words.len())
+            };
+            self.sq_tail = self.sq_tail.wrapping_add(1);
+        }
         self.word(aid_abi::ring::SQ_TAIL)
             .store(self.sq_tail, core::sync::atomic::Ordering::Release);
         true

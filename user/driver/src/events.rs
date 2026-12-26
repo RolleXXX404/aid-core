@@ -118,26 +118,45 @@ impl<Q: Queue> Reactor<Q> {
 
     /// Переполнение или потеря подписки останавливают обработку.
     /// Пропущенное событие не позволяет объявить буфер свободным.
-    fn poll(&self) -> Poll<Result<Event, Error>> {
+    fn ready_event(&self) -> Result<Option<Event>, Error> {
         if let Some(e) = self.failed.get() {
-            return Poll::Ready(Err(e));
-        }
-        if !self.running.get() {
-            return Poll::Ready(Err(Error::BadState));
+            return Err(e);
         }
         let mut q = self.queue.borrow_mut();
         let result = if q.overflow() != 0 {
             Err(Error::NoResources)
         } else if let Some(c) = q.pop() {
-            event(c, self.notify)
+            event(c, self.notify).map(Some)
         } else {
-            self.waiting.set(true);
-            return Poll::Pending;
+            Ok(None)
         };
         if let Err(e) = result {
             self.failed.set(Some(e));
         }
-        Poll::Ready(result)
+        result
+    }
+
+    /// Забрать уже доставленное событие, не входя в RING_ENTER. Пока
+    /// работает drive, только оно может забирать события своей подписки.
+    pub fn try_next(&self) -> Result<Option<Event>, Error> {
+        if self.running.get() {
+            return Err(Error::BadState);
+        }
+        self.ready_event()
+    }
+
+    fn poll(&self) -> Poll<Result<Event, Error>> {
+        if !self.running.get() {
+            return Poll::Ready(Err(Error::BadState));
+        }
+        match self.ready_event() {
+            Ok(None) => {
+                self.waiting.set(true);
+                Poll::Pending
+            }
+            Ok(Some(e)) => Poll::Ready(Ok(e)),
+            Err(e) => Poll::Ready(Err(e)),
+        }
     }
 
     /// Будущее текущего исполнителя. Повторный опрос делает drive

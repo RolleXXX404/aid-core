@@ -7,6 +7,14 @@ use super::{
     abi, arm_deadline, get, ipi, percore, sched, thread, wait,
 };
 
+static EXTENDED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Проходы, в которых за последней обычной заявкой взято продолжение
+/// уже опубликованной цепочки. Только одно увеличение на такой проход.
+pub fn extended_passes() -> u64 {
+    EXTENDED.load(Ordering::Relaxed)
+}
+
 /// `RING_ENTER` потоком `tid` процесса `pid`: подать до `to_submit` заявок и ждать, пока
 /// в CQ не станет `min_complete` завершений (`timeout_ns` — 0 без таймаута). Вызывающий
 /// держит ссылку на кольцо.
@@ -109,7 +117,12 @@ pub(super) fn submit(
                     match g.peek() {
                         // Барьер или ждущее звено: заявка остаётся в SQ, подача кончается.
                         Ok(Some(words)) if !g.may_take((words[0] >> 16) as u16) => {}
-                        Ok(Some(words)) => next = Some(g.take(words)),
+                        Ok(Some(words)) => {
+                            if submitted == g.entries && poll.is_some() {
+                                EXTENDED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            next = Some(g.take(words));
+                        }
                         Ok(None) => {}
                         Err(e) => failure = Some(e),
                     }

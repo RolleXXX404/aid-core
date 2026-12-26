@@ -119,6 +119,7 @@ pub fn sessions(events: &[Event]) -> Result<Json, String> {
             "policy",
             "timer-capacity",
             "timer-empty",
+            "poll-boundary",
             "trace-stats",
             "trace-window",
             "sched",
