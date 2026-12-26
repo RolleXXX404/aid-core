@@ -473,7 +473,19 @@ impl Mapper {
             // Уровень записи, на которой путь кончился (у таблицы последнего уровня — её охват).
             let mut stop = (start + depth as u32 - 1).min(2);
             let mut k = depth - 1;
-            while k > 0 && path[k].0 != known_full && self.table_empty(store, path[k].0) {
+            while k > 0 && path[k].0 != known_full {
+                // Снятие длинного региона продолжается со следующей
+                // страницы. Если она тут же в L3, сначала проверяем
+                // её, чтобы не перечитывать с начала обнулённый префикс.
+                let after = va.wrapping_add(size);
+                if start + k as u32 == 3 && (after ^ v) < g.level_size(2)
+                    && store.read(path[k].0, g.index(after, 3, self.va_bits)) != 0
+                {
+                    break;
+                }
+                if !self.table_empty(store, path[k].0) {
+                    break;
+                }
                 let (parent, idx) = path[k - 1];
                 store.write(parent, idx, 0);
                 retired.push(store, path[k].0);
@@ -1187,6 +1199,35 @@ pub(crate) mod tests {
             pages.push(at);
         }
         pages
+    }
+
+    #[test]
+    fn pruning_a_prefix_does_not_rescan_it_or_forget_earlier_pages() {
+        for (g, bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, bits).unwrap();
+            let (page, span) = (g.size(), g.level_size(2));
+            let base = 4 * span;
+            let tail = span / 2;
+            let mut retired = Retired::new();
+            m.map(&mut s, base, 0x4000_0000, tail, Attrs::USER_DATA).unwrap();
+            let initial = s.tables.len();
+            let mut from = page; // Самая первая страница принадлежит соседу.
+            while from < tail {
+                s.reads.set(0);
+                let (next, count) = m.unmap_part(&mut s, base, tail, from, 32, &mut retired).unwrap();
+                if next != tail {
+                    assert_eq!(count, 32);
+                    assert!(s.reads.get() <= 32 + 3 * g.levels(bits) as usize);
+                }
+                assert!(retired.is_empty());
+                assert_eq!(s.tables.len(), initial);
+                assert_eq!(m.translate(&s, base), Some((0x4000_0000, Attrs::USER_DATA)));
+                from = next;
+            }
+            assert_eq!(m.unmap(&mut s, base, page, &mut retired), Ok(1));
+            assert_eq!(s.release(&mut retired).len(), initial - 1);
+        }
     }
 
     /// Окно вокруг границы L3, с дырой внутри. Проверяем эффекты
