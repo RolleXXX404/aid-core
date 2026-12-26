@@ -170,13 +170,25 @@ impl Mapper {
         let (mut off, mut steps) = (from, 0);
         while off < size && steps < budget {
             let st = self.step(store, va, size, off);
-            if let Some((_, _, level, _)) = st.leaf
-                && level != 3
-            {
-                return Err(MapError::WouldSplit);
+            match st.leaf {
+                Some((_, _, 3, _)) => {
+                    // Достигли L3: до границы этой таблицы могут быть
+                    // только страницы и дыры по одной грануле. Каждая
+                    // по-прежнему стоит ровно один шаг. Выше границы
+                    // обязательно заново проверить путь от корня.
+                    let span = self.granule.level_size(2);
+                    let left = span - (va.wrapping_add(off) & (span - 1));
+                    let n = ((size - off).min(left) >> self.granule.shift()) as usize;
+                    let count = n.min(budget - steps);
+                    off += (count as u64) << self.granule.shift();
+                    steps += count;
+                }
+                Some(_) => return Err(MapError::WouldSplit),
+                None => {
+                    off = st.next;
+                    steps += 1;
+                }
             }
-            off = st.next;
-            steps += 1;
         }
         Ok(off)
     }
@@ -235,7 +247,7 @@ impl Mapper {
         each: impl FnMut(u64),
     ) -> Result<usize, MapError> {
         self.check_pages(store, va, size, 0, usize::MAX)?;
-        Ok(self.protect_checked(store, va, size, 0, size, attrs, each))
+        Ok(self.protect_checked(store, va, 0, size, attrs, each))
     }
 
     /// Сменить атрибуты страниц части `[va, va + size)`: с позиции `from` — не больше `budget`
@@ -255,31 +267,58 @@ impl Mapper {
         each: impl FnMut(u64),
     ) -> Result<(u64, usize), MapError> {
         let end = self.check_pages(store, va, size, from, budget)?;
-        Ok((end, self.protect_checked(store, va, size, from, end, attrs, each)))
+        Ok((end, self.protect_checked(store, va, from, end, attrs, each)))
     }
 
     /// Сменить атрибуты страниц `[from, end)` диапазона, уже проверенного `check_pages`.
-    #[allow(clippy::too_many_arguments)]
     fn protect_checked<S: TableStore>(
         &self,
         store: &mut S,
         va: u64,
-        size: u64,
         from: u64,
         end: u64,
         attrs: Attrs,
         mut each: impl FnMut(u64),
     ) -> usize {
+        self.change_pages(store, va, from, end, |d| {
+            let pa = pte::output_address(d, self.granule);
+            each(pa);
+            pte::leaf(pa, attrs, true)
+        })
+    }
+
+    /// `check_pages` уже проверил всю часть, а `prune` начнётся
+    /// только после последней записи. Таблица не меняет владельца.
+    /// У границы таблицы повторяем обход; внутри читаем каждый PTE,
+    /// пропускаем дыры и вызываем `change` строго перед записью.
+    fn change_pages<S: TableStore>(
+        &self,
+        store: &mut S,
+        va: u64,
+        from: u64,
+        end: u64,
+        mut change: impl FnMut(u64) -> u64,
+    ) -> usize {
         let (mut off, mut changed) = (from, 0);
         while off < end {
-            let st = self.step(store, va, size, off);
-            if let Some((table, idx, _, d)) = st.leaf {
-                let pa = pte::output_address(d, self.granule);
-                each(pa);
-                store.write(table, idx, pte::leaf(pa, attrs, true));
-                changed += 1;
+            let st = self.step(store, va, end, off);
+            let Some((table, idx, level, first)) = st.leaf else {
+                off = st.next;
+                continue;
+            };
+            debug_assert_eq!(level, 3);
+            let pages = (end - off) >> self.granule.shift();
+            let n = pages.min((self.entries_at(3) - idx) as u64) as usize;
+            store.write(table, idx, change(first));
+            changed += 1;
+            for slot in idx + 1..idx + n {
+                let d = store.read(table, slot);
+                if pte::is_valid(d) {
+                    store.write(table, slot, change(d));
+                    changed += 1;
+                }
             }
-            off = st.next;
+            off += (n as u64) << self.granule.shift();
         }
         changed
     }
@@ -361,7 +400,7 @@ impl Mapper {
         retired: &mut Retired,
     ) -> Result<usize, MapError> {
         self.check_pages(store, va, size, 0, usize::MAX)?;
-        Ok(self.unmap_checked(store, va, size, 0, size, retired))
+        Ok(self.unmap_checked(store, va, 0, size, retired))
     }
 
     /// Снять часть `[va, va + size)`: с позиции `from` — не больше `budget` шагов обхода
@@ -381,7 +420,7 @@ impl Mapper {
         retired: &mut Retired,
     ) -> Result<(u64, usize), MapError> {
         let end = self.check_pages(store, va, size, from, budget)?;
-        Ok((end, self.unmap_checked(store, va, size, from, end, retired)))
+        Ok((end, self.unmap_checked(store, va, from, end, retired)))
     }
 
     /// Снять страницы `[from, end)` диапазона, уже проверенного `check_pages`, и вынуть
@@ -390,20 +429,11 @@ impl Mapper {
         &self,
         store: &mut S,
         va: u64,
-        size: u64,
         from: u64,
         end: u64,
         retired: &mut Retired,
     ) -> usize {
-        let (mut off, mut cleared) = (from, 0);
-        while off < end {
-            let st = self.step(store, va, size, off);
-            if let Some((table, idx, _, _)) = st.leaf {
-                store.write(table, idx, 0);
-                cleared += 1;
-            }
-            off = st.next;
-        }
+        let cleared = self.change_pages(store, va, from, end, |_| 0);
         if end > from {
             self.prune(store, va.wrapping_add(from), end - from, retired);
         }
@@ -1157,6 +1187,93 @@ pub(crate) mod tests {
             pages.push(at);
         }
         pages
+    }
+
+    /// Окно вокруг границы L3, с дырой внутри. Проверяем эффекты
+    /// относительно исходной карты каждого адреса, в том числе у TTBR1.
+    #[test]
+    fn ranges_in_two_tables_change_only_valid_entries_in_order() {
+        for (g, bits) in CONFIGS {
+            let page = g.size();
+            let span = g.level_size(2);
+            for base in [4 * span, 0u64.wrapping_sub(span)] {
+                let mut s = VecStore::new(g);
+                let m = Mapper::new(&mut s, g, bits).unwrap();
+                let va = base - 40 * page;
+                let pa = 0x8000_0000;
+                for i in 0..80 {
+                    if !matches!(i, 35 | 40 | 44 | 67) {
+                        m.map(&mut s, va.wrapping_add(i * page), pa + i * page, page, Attrs::USER_DATA).unwrap();
+                    }
+                }
+                let before: Vec<_> = (0..80).map(|i| m.translate(&s, va.wrapping_add(i * page))).collect();
+                let mut seen = Vec::new();
+                s.reads.set(0);
+                let part = m.protect_part(&mut s, va, 80 * page, 0, 32, Attrs::USER_RODATA, |p| seen.push(p));
+                assert_eq!(part, Ok((32 * page, 32)));
+                assert_eq!(s.reads.get(), 2 * g.levels(bits) as usize + 31);
+                let part = m.protect_part(&mut s, va, 80 * page, 32 * page, 32,
+                                          Attrs::USER_RODATA, |p| seen.push(p));
+                assert_eq!(part, Ok((64 * page, 29)));
+                assert_eq!(seen, before[..64].iter().flatten().map(|(p, _)| *p).collect::<Vec<_>>());
+                let mut retired = Retired::new();
+                let part = m.unmap_part(&mut s, va, 80 * page, 25 * page, 33, &mut retired);
+                assert_eq!(part, Ok((58 * page, 30)));
+                assert!(retired.is_empty());
+                for (i, &entry) in before.iter().enumerate() {
+                    let want = if (25..58).contains(&i) { None }
+                        else if i < 64 { entry.map(|(p, _)| (p, Attrs::USER_RODATA)) }
+                        else { entry };
+                    assert_eq!(m.translate(&s, va.wrapping_add(i as u64 * page)), want, "страница {i}");
+                }
+            }
+        }
+    }
+
+    /// Сравнить с обходом по одной записи, включая отказ до первой записи.
+    #[test]
+    fn page_validation_keeps_exact_budget_and_stops_before_blocks() {
+        for (g, bits) in CONFIGS {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, bits).unwrap();
+            let unit = g.size();
+            let span = g.level_size(2);
+            let va = 4 * span;
+            let pa = 0x4000_0000;
+            // Два края таблицы, в середине пропуски. За ней целая
+            // пустая ветка, в следующей таблице страница перед блоком.
+            m.map(&mut s, va, pa, 32 * unit, Attrs::USER_DATA).unwrap();
+            for i in [span - unit, 2 * span, 3 * span - unit] {
+                m.map(&mut s, va + i, pa + i, unit, Attrs::USER_DATA).unwrap();
+            }
+            m.map(&mut s, va + 3 * span, pa, span, Attrs::DATA).unwrap();
+            let size = 4 * span;
+            s.reads.set(0);
+            assert_eq!(m.check_pages(&s, va, size, 0, 32), Ok(32 * unit));
+            assert_eq!(s.reads.get(), g.levels(bits) as usize);
+            for start in [0, unit, 32 * unit, span - unit, span, span + unit,
+                          2 * span, 3 * span - unit, 3 * span, size] {
+                for budget in [0, 1, 2, 31, 32, g.entries(), 2 * g.entries() + 1, usize::MAX] {
+                    let mut expected = Ok(start);
+                    for _ in 0..budget {
+                        let Ok(off) = expected else { break };
+                        if off >= size { break; }
+                        let step = m.step(&s, va, size, off);
+                        expected = if step.leaf.is_some_and(|(_, _, l, _)| l != 3) {
+                            Err(MapError::WouldSplit)
+                        } else { Ok(step.next) };
+                    }
+                    assert_eq!(m.check_pages(&s, va, size, start, budget), expected,
+                        "{g:?}/{bits}, начало {start:#x}, бюджет {budget}");
+                }
+            }
+            let old = s.tables.clone();
+            let mut retired = Retired::new();
+            assert_eq!(m.unmap_part(&mut s, va, size, 3 * span - unit, 2, &mut retired),
+                       Err(MapError::WouldSplit));
+            assert!(retired.is_empty());
+            assert_eq!(s.tables, old);
+        }
     }
 
     /// Снятие частями (AUD-03): каждая часть — не больше `budget` шагов (страница или
