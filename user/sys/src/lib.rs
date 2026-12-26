@@ -9,6 +9,7 @@ pub mod message;
 pub mod runtime;
 pub mod session;
 pub mod ucb;
+pub mod wasm;
 
 use core::arch::asm;
 

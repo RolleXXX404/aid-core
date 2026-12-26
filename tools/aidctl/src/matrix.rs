@@ -86,6 +86,30 @@ pub const STD_SERVICE: Case = Case {
     ..BASE
 };
 
+/// Отдельный профиль SDK. Обычная матрица не требует внешних крейтов.
+pub const WASM_CASES: [Case; 2] = [
+    Case {
+        name: "wasm-services",
+        smp: 4,
+        rng: true,
+        append: "aid.wasm_test=1 aid.rng_test=1",
+        expect: &[
+            ("@wasi", "files", "2"), ("@wasi", "bytes", "16384"), ("@wasi", "random", "64"),
+            ("@wasi", "limited", "1"), ("@wasi", "trapped", "1"), ("@wasi", "returned", "1"),
+            INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN, CHANNELS_CLEAN,
+            TIMERS_CLEAN, RINGS_CLEAN, PORTS_CLEAN, MEMOBJS_CLEAN, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
+        name: "service-wasm",
+        smp: 2,
+        service: Some(&run::SERVICE_WASM),
+        expect: &[("power", "op", "off"), OK],
+        ..BASE
+    },
+];
+
 const OK: Expect = ("done", "status", "ok");
 /// Консоль на кадровом буфере GOP (`ramfb` в машинах UEFI, ADR 046).
 const FB_ON: Expect = ("fb", "console", "on");

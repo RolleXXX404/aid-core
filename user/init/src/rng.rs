@@ -104,6 +104,27 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pk
         .into_iter()
         .all(|n| read(clock, &d, &(n as u32).to_le_bytes(), n));
     t.check("virtio-rng возвращает запрошенное число байтов", received);
+    if super::has_arg("aid.rng_burst=1") {
+        // Много коротких ответов подряд. Клиент может принести
+        // следующую заявку прежде, чем драйвер уснёт на порту.
+        let burst = (0..64).all(|_| read(clock, &d, &1u32.to_le_bytes(), 1));
+        t.check("virtio-rng: 64 коротких запроса подряд", burst);
+        if burst {
+            write(log, "@rng-burst reads=64 bytes=64");
+        }
+    }
+    if super::has_arg("aid.wasm_test=1") {
+        let mut entropy = [[0; aid_sys::wasm::ENTROPY]; 2];
+        let ready = entropy.iter_mut().all(|buf| {
+            let n = buf.len();
+            ok(ch_write(d.client, &(n as u32).to_le_bytes(), &[]))
+                && matches!(tt_recv(clock, d.client, buf, &mut [], TT_WAIT_NS), Got::Msg(m) if m == n)
+        });
+        t.check("WASI: отдельная порция virtio-rng для каждого клиента", ready);
+        if ready {
+            super::files::wasm::check(t, log, clock, pkg, &entropy);
+        }
+    }
     let stopped = finish_driver(clock, d);
     t.check("после закрытия канала virtio-rng сброшен", stopped);
     let restart = claim_virtio(devs, entropy::DEVICE_ID)

@@ -1,0 +1,40 @@
+[package]
+name = "aid-wasm"
+description = "AID: хост WASI Preview 1 в отдельном процессе EL0"
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.88"
+license = "Apache-2.0"
+publish = false
+
+# Отдельный граф зависимостей. Сборка обычного образа AID работает
+# без сети и не разрешает зависимости интерпретатора.
+[workspace]
+resolver = "3"
+
+[dependencies]
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "validate", "portable-dispatch", "prefer-btree-collections"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+aid-abi = { path = "../../abi" }
+aid-sys = { path = "../sys" }
+aidfs-client = { path = "../aidfs-client" }
+
+[dev-dependencies]
+aid-mutfuzz = { path = "../../tools/mutfuzz" }
+
+[[bin]]
+name = "aid-wasm"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+opt-level = 2
+overflow-checks = true
+debug-assertions = true
+strip = "debuginfo"
+
+[profile.test]
+opt-level = 1

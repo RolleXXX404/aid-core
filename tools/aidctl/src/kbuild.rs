@@ -152,6 +152,10 @@ pub fn std_probe() -> Option<PathBuf> {
     std::env::var_os("AID_STD_PROBE").map(PathBuf::from)
 }
 
+pub fn wasm_probe() -> Option<PathBuf> {
+    std::env::var_os("AID_WASM_PROBE").map(PathBuf::from)
+}
+
 /// Строка TOML в кавычках.
 fn toml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -287,10 +291,41 @@ pub fn build_package(root: &Path, release: bool, r: &mut Report) -> Option<(Path
         }
         blobs.push(("stdcheck", bytes));
     }
-    let entries: Vec<(&str, aid_bootpkg::Kind, &[u8])> = blobs
+    // Интерпретатор и модуль — разные записи. Бинарный код wasm32 не
+    // является ELF и никогда не передаётся PROCESS_SPAWN как программа.
+    let wasm = match (wasm_probe(), std::env::var_os("AID_WASM_MODULE")) {
+        (None, None) => None,
+        (Some(host), Some(module)) => {
+            let Ok(bytes) = std::fs::read(host) else {
+                r.error("AID-BLD-0002", "не прочитан AID_WASM_PROBE");
+                return None;
+            };
+            if aid_elf::Program::parse(&bytes).is_err() {
+                r.error("AID-BLD-0002", "AID_WASM_PROBE: требуется ELF AID для AArch64");
+                return None;
+            }
+            if local_paths(root, "wasm", &bytes, r) { return None; }
+            let Some(data) = std::fs::read(module).ok().filter(|v| {
+                v.len() <= 12 * 1024 && v.starts_with(b"\0asm\x01\0\0\0")
+            }) else {
+                r.error("AID-BLD-0002", "AID_WASM_MODULE: требуется модуль wasm32 до 12 КиБ");
+                return None;
+            };
+            blobs.push(("wasm", bytes));
+            Some(data)
+        }
+        _ => {
+            r.error("AID-BLD-0002", "AID_WASM_PROBE и AID_WASM_MODULE задаются вместе");
+            return None;
+        }
+    };
+    let mut entries: Vec<(&str, aid_bootpkg::Kind, &[u8])> = blobs
         .iter()
         .map(|(name, bytes)| (*name, aid_bootpkg::Kind::Program, bytes.as_slice()))
         .collect();
+    if let Some(data) = wasm.as_deref() {
+        entries.push(("wasi.wasm", aid_bootpkg::Kind::Data, data));
+    }
     let pkg = match aid_bootpkg::build(&entries) {
         Ok(p) => p,
         Err(e) => {
@@ -499,7 +534,7 @@ pub fn build(root: &Path, level: IsaLevel, release: bool, r: &mut Report) -> Opt
             flat.len().div_ceil(1024),
             header.image_size,
             util::rel(root, &package),
-            PROGRAMS.len() + usize::from(std_probe().is_some()),
+            PROGRAMS.len() + usize::from(std_probe().is_some()) + usize::from(wasm_probe().is_some()),
             package_bytes.div_ceil(1024),
             started.elapsed().as_secs_f32()
         ),

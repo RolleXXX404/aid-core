@@ -13,6 +13,7 @@ use aidfs_client::{Failure, Reference};
 
 mod stdio;
 mod views;
+pub(super) mod wasm;
 
 const APP_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const SDK_QUOTA: [u32; aid_abi::pool::KINDS] = [1, 8, 24, 0, 2, 0, 0, 0, 1, 0, 0, 0];

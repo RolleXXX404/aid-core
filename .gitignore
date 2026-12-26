@@ -1,4 +1,5 @@
 /target
+/user/wasm/target
 # Файлы подкачки редакторов
 *.swp
 *.swo

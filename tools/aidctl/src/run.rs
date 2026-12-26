@@ -335,6 +335,29 @@ pub const SERVICE_EDIT: Service = Service {
     console: None,
 };
 
+/// Приложения WASI: обычный терминал, Ctrl+C во время fd_read,
+/// исчерпание топлива и успешный повторный запуск после двух отказов.
+pub const SERVICE_WASM: Service = Service {
+    steps: &[
+        Step::shell("run wasm input\n"),
+        Step { after: qemu::Trigger::Line("WASI input ready"), send: qemu::Send::Text("aid\n") },
+        Step { after: qemu::Trigger::Line("WASI echo: aid"), send: qemu::Send::Text("") },
+        Step { after: qemu::Trigger::Typed("aid> "), send: qemu::Send::Text("run wasm input\n") },
+        Step { after: qemu::Trigger::Line("WASI input ready"), send: qemu::Send::Text("\x03") },
+        Step { after: qemu::Trigger::Line("wasm: код 130"), send: qemu::Send::Text("run wasm cpu\n") },
+        Step { after: qemu::Trigger::Line("wasm: код 124"), send: qemu::Send::Text("run wasm hello\n") },
+        Step { after: qemu::Trigger::Line("WASI hello from EL0"), send: qemu::Send::Text("") },
+        Step { after: qemu::Trigger::Typed("aid> "), send: qemu::Send::Text("poweroff\n") },
+    ],
+    markers: &["WASI echo: aid", "WASI hello from EL0", "система: poweroff"],
+    absent: &[LOST_OUTPUT, "tty: ввод отброшен", "uart: ввод отброшен", "wasm: код 137"],
+    power: &["off"],
+    power_by: "shell",
+    children: &[("tty", "—"), ("wasm", "0"), ("wasm", "130"), ("wasm", "124"), ("wasm", "0")],
+    redraw: None,
+    console: None,
+};
+
 /// Rust std в подсеансе терминала и в конвейере двух программ.
 pub const SERVICE_STD: Service = Service {
     steps: &[

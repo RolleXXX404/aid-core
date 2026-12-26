@@ -769,6 +769,14 @@ impl Shell {
                 }
             }
         };
+        // Модулю доступны только обычные потоки и часы. В частности,
+        // `+std` дал бы ссылку с MANAGE на собственный процесс.
+        if st.name == "wasm" && (st.extra.std || st.extra.devices || st.extra.log
+            || st.extra.diag != 0 || st.extra.trace)
+        {
+            close_given();
+            return Err(Error::AccessDenied.status() as u64);
+        }
         let quota = if session.is_some() { &RUN_QUOTA } else { &RUN_QUOTA_STREAM };
         let p = syscall8(
             sys::POOL_CREATE,
@@ -836,6 +844,18 @@ impl Shell {
         } else {
             None
         };
+        if st.name == "wasm" {
+            let Some(module) = aid_sys::wasm::source(self.pkg, None) else {
+                for &h in &caps[..n] {
+                    close(u64::from(h));
+                }
+                close(pool);
+                return Err(Error::NotFound.status() as u64);
+            };
+            // Последняя запись — только чтение; обычные каналы
+            // и роли aid.stream до неё переданы без изменений.
+            add(module, role::NONE);
+        }
         let Some(block) = SpawnBlock::with_roles(st.args.as_bytes(), roles) else {
             for &h in &caps[..n] {
                 close(u64::from(h));

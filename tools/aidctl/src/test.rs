@@ -116,12 +116,14 @@ fn case_filter(cases: &[Case], spec: &str) -> Result<Vec<&'static str>, Vec<Stri
 }
 
 pub fn integ(root: &Path, release: bool, echo: bool) -> Report {
+    let mut cases = CASES.to_vec();
     if kbuild::std_probe().is_some() {
-        let mut cases = CASES.to_vec();
         cases.push(crate::matrix::STD_SERVICE);
-        return matrix(root, release, echo, "test integ", &cases);
     }
-    matrix(root, release, echo, "test integ", CASES)
+    if kbuild::wasm_probe().is_some() {
+        cases.extend(crate::matrix::WASM_CASES);
+    }
+    matrix(root, release, echo, "test integ", &cases)
 }
 
 pub fn kvm(root: &Path, release: bool, echo: bool) -> Report {
@@ -391,6 +393,11 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         if std_files && let Err(why) = check_std(&outcome.events) {
             failures.push(why.into());
         }
+        if matches!(case.name, "wasm-services" | "service-wasm")
+            && let Err(why) = check_wasm(case.name, &outcome.events)
+        {
+            failures.push(why.into());
+        }
         if let Some(symbol) = case.crash_symbol {
             let found = matches!(data.get("backtrace"), Some(Json::Arr(frames))
                 if frames.iter().any(|f| matches!(f, Json::Str(s) if s.contains(symbol))));
@@ -455,6 +462,48 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
         .with("filtered", only.is_some())
         .with("cases", results);
     r
+}
+
+/// Свидетельство ядра: оба клиента ФС живы одновременно. Выходы
+/// сопоставляются с текущим использованием слота, в том числе при trap.
+fn check_wasm(case: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
+    let files = case == "wasm-services";
+    let expected: &[(&str, &str)] = if files {
+        &[("8", "0"), ("8", "0"), ("4", "0"), ("4", "124"), ("4", "125"), ("4", "37")]
+    } else {
+        &[("5", "0"), ("5", "130"), ("5", "124"), ("5", "0")]
+    };
+    let mut active = HashMap::new();
+    let mut count = 0;
+    for event in events {
+        let Some(pid) = event.get("pid") else { continue };
+        match event.name.as_str() {
+            "proc-create" | "proc-spawn" if active.contains_key(pid) => {
+                return Err("WASI: повторное занятие слота без выхода");
+            }
+            "proc-spawn" if event.get("name") == Some("wasm") => {
+                let &(caps, code) = expected.get(count).ok_or("WASI: лишний процесс")?;
+                let peers = usize::from(files && count == 1);
+                if active.len() != peers || event.get("caps") != Some(caps) {
+                    return Err("WASI: неверный набор прав или порядок запуска клиентов");
+                }
+                active.insert(pid, code);
+                count += 1;
+            }
+            "proc-exit" => {
+                if let Some(code) = active.remove(pid)
+                    && (event.get("code") != Some(code) || event.get("leaked_pages") != Some("0"))
+                {
+                    return Err("WASI: неожиданный код выхода или незакрытые страницы");
+                }
+            }
+            _ => {}
+        }
+    }
+    if !active.is_empty() || count != expected.len() {
+        return Err("WASI: неполный набор процессов");
+    }
+    Ok(())
 }
 
 /// Три запуска с каталогом, один без него, потоки и терминал. Строки
@@ -1131,6 +1180,37 @@ mod tests {
             assert!(case_filter(CASES, c.name).is_err());
         }
         assert!(case_filter(KVM_CASES, CASES[0].name).is_err());
+    }
+
+    #[test]
+    fn wasm_requires_concurrent_clients_and_full_reclaim() {
+        let lines = [
+            "@aid:proc-spawn pid=4 name=wasm caps=8",
+            "@aid:proc-spawn pid=5 name=wasm caps=8",
+            "@aid:proc-exit pid=5 code=0 leaked_pages=0",
+            "@aid:proc-exit pid=4 code=0 leaked_pages=0",
+            "@aid:proc-spawn pid=4 name=wasm caps=4",
+            "@aid:proc-exit pid=4 code=0 leaked_pages=0",
+            "@aid:proc-spawn pid=4 name=wasm caps=4",
+            "@aid:proc-exit pid=4 code=124 leaked_pages=0",
+            "@aid:proc-spawn pid=4 name=wasm caps=4",
+            "@aid:proc-exit pid=4 code=125 leaked_pages=0",
+            "@aid:proc-spawn pid=4 name=wasm caps=4",
+            "@aid:proc-exit pid=4 code=37 leaked_pages=0",
+        ];
+        let events: Vec<_> = lines.iter().filter_map(|s| qemu::Event::parse(s)).collect();
+        assert_eq!(check_wasm("wasm-services", &events), Ok(()));
+        for (index, value) in [
+            (1, "@aid:proc-spawn pid=4 name=wasm caps=8"),
+            (3, "@aid:proc-exit pid=4 code=0 leaked_pages=1"),
+            (7, "@aid:proc-exit pid=4 code=0 leaked_pages=0"),
+            (8, "@aid:proc-spawn pid=4 name=wasm caps=5"),
+        ] {
+            let mut bad = events.clone();
+            bad[index] = qemu::Event::parse(value).unwrap();
+            assert!(check_wasm("wasm-services", &bad).is_err());
+        }
+        assert!(check_wasm("wasm-services", &events[..11]).is_err());
     }
 
     #[test]

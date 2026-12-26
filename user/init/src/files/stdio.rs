@@ -73,6 +73,21 @@ impl Peer {
     pub(super) fn moved(&mut self) {
         self.child.fill(0);
     }
+    /// Два процесса Wasm должны объявить готовность прежде, чем
+    /// родитель откроет обоим ввод. Ошибка протокола не считается EOF.
+    pub(super) fn ready(&self, clock: u64) -> bool {
+        let mut m = Message::new();
+        next(clock, self.ends[1], &mut m)
+            && stream::parse(m.data(), m.caps().len()) == Ok(b"WASI ready\n")
+    }
+
+    pub(super) fn go(&mut self) -> bool {
+        let mut buf = [0; 32];
+        let Some(n) = stream::encode(b"go\n", &mut buf) else { return false };
+        let ok = send(self.ends[0], &buf[..n], &[]).is_ok();
+        close(core::mem::take(&mut self.ends[0]));
+        ok
+    }
     pub(super) fn check(&mut self, clock: u64) -> bool {
         match self.count {
             1 => self.terminal(clock),
