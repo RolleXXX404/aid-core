@@ -35,6 +35,15 @@ impl Clock {
         self.freq
     }
 
+    /// Дальний программный срок может не помещаться в диапазон
+    /// сравнения аппаратного таймера или интервал хоста KVM. Оставляем
+    /// его в очереди; по промежуточному IRQ заново выбираем ближайший.
+    /// Для частоты из CNTFRQ (32 бита) шаг не превышает суток и 2^48 тиков.
+    pub fn compare_at(&self, now: u64, deadline: u64) -> u64 {
+        let step = self.freq.saturating_mul(86_400).min(1 << 48);
+        deadline.min(now.saturating_add(step))
+    }
+
     /// Тики → наносекунды.
     pub const fn ns(&self, ticks: u64) -> u64 {
         match (ticks as u128).checked_mul(self.mult) {
@@ -67,6 +76,29 @@ impl Clock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn distant_comparison_does_not_expire_or_shorten_the_logical_timer() {
+        for hz in [1, 24_000_000, 62_500_000, 1_000_000_000, u32::MAX as u64] {
+            let c = super::Clock::new(hz);
+            let now = 12_220_000_000_000;
+            let checkpoint = c.compare_at(now, u64::MAX);
+            assert!(checkpoint > now && checkpoint - now <= 1 << 48);
+            assert!(c.ns(checkpoint - now) <= 86_400_000_000_000);
+            assert_eq!(c.compare_at(now, now - 1), now - 1);
+            assert_eq!(c.compare_at(now, now + 1), now + 1);
+            assert_eq!(c.compare_at(u64::MAX - 1, u64::MAX), u64::MAX);
+            let mut queue = super::TimerQueue::new();
+            let far = queue.insert(u64::MAX, 0, 0, ()).unwrap();
+            let near = queue.insert(now + 7, 0, 0, ()).unwrap();
+            assert_eq!(c.compare_at(now, queue.next_fire().unwrap()), now + 7);
+            assert_eq!(queue.pop_expired(now + 7).unwrap().id, near);
+            assert!(queue.pop_expired(checkpoint).is_none());
+            assert_eq!(queue.next_fire(), Some(u64::MAX));
+            assert!(queue.cancel(far));
+            assert_eq!(queue.next_fire(), None);
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -1159,6 +1159,15 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     let seed = fixed_seed().unwrap_or(t0) | 1;
     SEED.store(seed, Ordering::Relaxed);
     let budget = budget_ns();
+    // Для повтора нужны исходные параметры даже при прерывании до
+    // итоговой строки. Пространство имён отделено от итогового @fuzz.
+    let (mut a, mut b, mut c, mut d) = ([0; 20], [0; 20], [0; 20], [0; 20]);
+    write_parts(log, &[
+        "@fuzz-start seed=", decimal(seed, &mut a),
+        " iters=", decimal(max_calls(), &mut b),
+        " budget_ms=", decimal(budget / 1_000_000, &mut c),
+        " workers=", decimal(want_threads() as u64, &mut d),
+    ]);
     LOG_RAW.store(log, Ordering::Relaxed);
     CLOCK_H.store(clock, Ordering::Relaxed);
     CLOCK_RAW.store(clock, Ordering::Relaxed);

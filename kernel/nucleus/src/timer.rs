@@ -100,6 +100,9 @@ static CLOCK: InitCell<Clock> = InitCell::new();
 static INTID: AtomicU64 = AtomicU64::new(0);
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static CALLBACKS: AtomicU64 = AtomicU64::new(0);
+static EMPTY_IRQS: AtomicU64 = AtomicU64::new(0);
+static EMPTY_FURTHEST: AtomicU64 = AtomicU64::new(0);
+static FAR_ARMS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static BUDGET_PEAK: AtomicU64 = AtomicU64::new(0);
 
@@ -296,8 +299,12 @@ pub fn pending() -> usize {
     with_queue(|t| t.q.len() + t.budgets.len())
 }
 
+fn next_deadline(t: &Timers) -> Option<u64> {
+    t.q.next_fire().into_iter().chain(t.budgets.next_fire()).min()
+}
+
 fn reprogram(t: &Timers) {
-    match t.q.next_fire().into_iter().chain(t.budgets.next_fire()).min() {
+    match next_deadline(t) {
         Some(at) => arm(at),
         None => disarm(),
     }
@@ -309,6 +316,7 @@ fn on_irq(_intid: u32) {
         percore::bump(&core.timer_irqs);
     }
     let now = arch::counter();
+    let mut dispatched = false;
     while let Some(fired) = with_queue(|t| {
         let fired = t.q.pop_expired(now)?;
         // Периодический остаётся в очереди (новый срок) — его запись всё ещё за владельцем.
@@ -317,6 +325,7 @@ fn on_irq(_intid: u32) {
         }
         Some(fired)
     }) {
+        dispatched = true;
         CALLBACKS.fetch_add(1, Ordering::Relaxed);
         (fired.payload.callback)(fired.id, fired.payload.arg);
     }
@@ -325,10 +334,20 @@ fn on_irq(_intid: u32) {
     while let Some((callback, alarm)) = with_queue(|t| {
         t.budgets.pop_expired(now).map(|a| (t.replenish, a))
     }) {
+        dispatched = true;
         CALLBACKS.fetch_add(1, Ordering::Relaxed);
         callback(alarm);
     }
-    with_queue(|t| reprogram(t));
+    with_queue(|t| {
+        if !dispatched {
+            EMPTY_IRQS.fetch_add(1, Ordering::Relaxed);
+            let ticks = next_deadline(t).unwrap_or(now).saturating_sub(now);
+            if ticks > EMPTY_FURTHEST.load(Ordering::Relaxed) {
+                EMPTY_FURTHEST.fetch_max(ticks, Ordering::Relaxed);
+            }
+        }
+        reprogram(t);
+    });
 }
 
 /// Во время самопроверок BSP работает с замаскированными IRQ. Держим
@@ -367,10 +386,21 @@ pub fn print_capacity() {
         BUDGET_PEAK.load(Ordering::Relaxed), denied(Class::User), denied(Class::Kernel),
         denied(Class::Slice), denied(Class::Console)
     );
+    crate::kprintln!(
+        "@aid:timer-empty irqs={} furthest_ticks={} far_arms={}",
+        EMPTY_IRQS.load(Ordering::Relaxed), EMPTY_FURTHEST.load(Ordering::Relaxed),
+        FAR_ARMS.load(Ordering::Relaxed)
+    );
 }
 
 fn arm(deadline: u64) {
-    arch::timer_arm(deadline);
+    // Урезается только расстояние до следующей аппаратной проверки.
+    // При срабатывании pop_expired сверяет исходные абсолютные сроки.
+    let compare = clock().compare_at(arch::counter_relaxed(), deadline);
+    if compare != deadline {
+        FAR_ARMS.fetch_add(1, Ordering::Relaxed);
+    }
+    arch::timer_arm(compare);
 }
 
 fn disarm() {

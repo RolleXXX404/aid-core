@@ -992,12 +992,20 @@ pub fn timer_disarm() {
     };
 }
 
-/// Взведён ли таймер.
-pub fn timer_armed() -> bool {
+fn timer_control() -> u64 {
     let ctl: u64;
     // SAFETY: чтение CNTP_CTL_EL0.
     unsafe { asm!("mrs {}, cntp_ctl_el0", out(reg) ctl, options(nomem, nostack, preserves_flags)) };
-    ctl & 1 != 0
+    ctl
+}
+
+pub fn timer_armed() -> bool {
+    timer_control() & 1 != 0
+}
+
+/// ISTATUS определён только при ENABLE.
+pub fn timer_due() -> bool {
+    timer_control() & 5 == 5
 }
 
 /// Сделать недействительными строки D-кэша до PoC (DC IVAC) — для памяти,

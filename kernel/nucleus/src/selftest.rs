@@ -966,6 +966,18 @@ fn timers_check() -> Result<(u64, u64), &'static str> {
     if timer::pending() != 0 || timer::armed() {
         return Err("очередь пуста, а аппаратный таймер взведён");
     }
+    // Проверяем CVAL при закрытых IRQ. Слишком далёкий срок не
+    // должен выглядеть уже истёкшим при знаковом сравнении в таймере.
+    for delta in [1u64 << 55, 1 << 56, 1 << 62, 1 << 63, u64::MAX] {
+        let deadline = arch::counter().saturating_add(delta);
+        let far = timer::add_at(timer::Class::Kernel, deadline, 0, 0, wake, 0)
+            .ok_or("нет места для дальнего срока")?;
+        let future = timer::armed() && !arch::timer_due();
+        if !timer::cancel(far) || !future || timer::armed() {
+            kprintln!("@aid:timer-early delta={delta}");
+            return Err("дальний срок вызвал немедленное прерывание таймера");
+        }
+    }
     // Без тика: 10 мс с разрешёнными IRQ — ни одного прерывания таймера.
     let idle0 = timer::irqs_here();
     let freq = arch::counter_freq().max(1);
