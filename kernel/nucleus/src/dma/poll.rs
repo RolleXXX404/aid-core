@@ -29,7 +29,8 @@ fn tick(id: TimerId, _: u64) {
             return;
         }
     }
-    smmu::poll_errors();
+    super::drain();
+    smmu::poll_global_errors();
 }
 
 pub(super) struct Watch;

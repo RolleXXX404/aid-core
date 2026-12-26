@@ -195,7 +195,7 @@ fn prepare_lpis(prop: u64, pend: u64, bits: u32) -> Result<Target, &'static str>
 use std::println as kprintln;
 
 #[allow(dead_code)]
-#[path = "../../../kernel/nucleus/src/irq/its.rs"]
+#[path = "../../../kernel/nucleus/src/irq/its/mod.rs"]
 mod its;
 
 #[test]
@@ -218,7 +218,7 @@ fn two_controllers_share_only_the_property_table_and_lpi_numbers() {
     assert!(its::Device::at(99, 7, 8).is_err());
     let mut a = its::Device::at(16, 7, 8).unwrap();
     let mut b = its::Device::at(17, 7, 8).unwrap();
-    let x = a.add(4, Some(1)).unwrap();
+    let x: its::Vector = a.add(4, Some(1)).unwrap();
     assert!(b.add(4, Some(1)).is_err());
     let y = b.add(4, None).unwrap();
     assert_ne!(x.lpi, y.lpi);
@@ -308,6 +308,23 @@ fn two_controllers_share_only_the_property_table_and_lpi_numbers() {
     assert!(b.remove());
     assert_eq!(its::held(), 0);
     assert!(!BUS.lock().unwrap().ram.contains_key(&right));
+
+    #[cfg(debug_assertions)]
+    {
+        // Два разных маршрута тестового INT. После DISCARD+SYNC
+        // номер можно сразу использовать в другой коллекции.
+        let first = its::map_on(10, Some(1)).unwrap();
+        let lpi = first.lpi;
+        its::send_test(&first).unwrap();
+        its::unmap_vector(first);
+        let second = its::map_vector(10).unwrap();
+        assert_eq!(second.lpi, lpi);
+        its::send_test(&second).unwrap();
+        its::unmap_vector(second);
+        let m = BUS.lock().unwrap();
+        assert_eq!(m.commands[0].iter().filter(|c| c[0] == (3 | (10 << 32))).count(), 2);
+        assert!(!m.commands[1].iter().any(|c| c[0] == (3 | (10 << 32))));
+    }
 
     // Неподтверждённое снятие в правом ITS удерживает номер во всём
     // пространстве LPI. Соседний контроллер по-прежнему работает.

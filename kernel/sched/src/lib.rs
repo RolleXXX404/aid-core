@@ -19,6 +19,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod placement;
+
 /// Вес сущности с QoS по умолчанию (как nice 0 в Linux).
 pub const WEIGHT_DEFAULT: u32 = 1024;
 pub const WEIGHT_MIN: u32 = 16;

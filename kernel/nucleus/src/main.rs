@@ -454,6 +454,7 @@ fn kmain_va() -> ! {
         &io,
         &mut handlers,
         msi_frame.as_ref().map(irq::v2m::Controller::span),
+        dma::on_eventq,
     ) {
         Ok(Some(i)) => {
             kprintln!(
@@ -513,6 +514,15 @@ fn kmain_va() -> ! {
     // Классы ЦП-ядер по измерениям (ADR 052): вторичные ЦП-ядра в сети и принимают просьбы.
     calib::run_all(state.platform.pmu);
     summary::stage("calib");
+    let policy = aid_sched::placement::BASELINE;
+    let requested = bootargs::cmdline()
+        .split_ascii_whitespace()
+        .filter_map(|arg| arg.strip_prefix("aid.sched="))
+        .next_back();
+    if requested.is_some_and(|name| name != policy) {
+        kprintln!("Неизвестная политика aid.sched, выбрана {policy}");
+    }
+    kprintln!("@aid:policy name={policy} queue=eevdf placement=static migration=0");
     watchdog::progress();
     // Эрраты ЦП-ядер (aid_hwgraph::errata): на плате с Cortex-A520 видно, затронута ли
     // ревизия, — обход выбирает себе каждое ЦП-ядро (arch::vectors).

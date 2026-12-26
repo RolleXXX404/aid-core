@@ -186,31 +186,46 @@ mod timer {
     }
 }
 mod irq {
-    pub struct Setup(pub Vec<u32>);
+    #[derive(Default)]
+    pub struct Setup(pub Vec<u32>, Vec<fn(u32)>);
     impl Setup {
+        pub fn fire(&self, id: u32) {
+            let index = self.0.iter().position(|&n| n == id).expect("нет обработчика IRQ");
+            self.1[index](id);
+        }
         pub fn checkpoint(&self) -> usize {
             self.0.len()
         }
         pub fn rollback(&mut self, mark: usize, held: bool) {
             if !held {
                 self.0.truncate(mark);
+                self.1.truncate(mark);
             }
         }
-        pub fn register_spi(&mut self, i: u32, _: bool, _: fn(u32), _: u8) -> Result<(), ()> {
+        pub fn register_spi(&mut self, i: u32, _: bool, callback: fn(u32), _: u8) -> Result<(), ()> {
             self.0.push(i);
+            self.1.push(callback);
             Ok(())
         }
     }
 }
 mod dma {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
     pub fn on_fault(e: &super::smmu::Event) {
+        COUNT.fetch_add(1, Ordering::Relaxed);
+        LAST.store(e.addr, Ordering::Relaxed);
         super::BUS
             .lock()
             .unwrap()
             .faults
             .push((e.owner, e.sid, e.addr));
     }
-    pub fn deliver_faults() {}
+    pub fn on_eventq(_: u32) {
+        assert_eq!(super::smmu::drain(on_fault), 2);
+        assert_eq!(super::smmu::fault_pair(&COUNT, &LAST), (2, 0x4321));
+    }
 }
 #[path = "../../../kernel/nucleus/src/platform/smmus.rs"]
 mod discovery;
@@ -267,7 +282,7 @@ mod platform {
     }
 }
 #[allow(dead_code)]
-#[path = "../../../kernel/nucleus/src/smmu.rs"]
+#[path = "../../../kernel/nucleus/src/smmu/mod.rs"]
 mod smmu;
 
 
@@ -322,23 +337,23 @@ fn same_sid_and_asid_on_distinct_controllers() {
         }),
     };
     let mut io = platform::Io(desc, [host]);
-    let mut irqs = irq::Setup(Vec::new());
+    let mut irqs = irq::Setup::default();
     // Маршруты от PCI не дают права на контроллер, оставленный прошивке.
     for d in &mut io.0 {
         d.foreign = true;
     }
-    assert!(smmu::init(&io, &mut irqs, None).unwrap().is_none());
+    assert!(smmu::init(&io, &mut irqs, None, dma::on_eventq).unwrap().is_none());
     assert!(irqs.0.is_empty());
     assert!(BUS.lock().unwrap().mapped.is_empty());
     assert!(BUS.lock().unwrap().reg.iter().all(BTreeMap::is_empty));
     assert!(BUS.lock().unwrap().blocks.is_empty());
     io.0 = desc;
     io.0[1].phandle = 41;
-    assert!(smmu::init(&io, &mut irqs, None).is_err());
+    assert!(smmu::init(&io, &mut irqs, None, dma::on_eventq).is_err());
     assert!(BUS.lock().unwrap().reg.iter().all(BTreeMap::is_empty));
     io.0[1].phandle = 42;
     let polling = std::env::var_os("AID_TEST_SMMU_POLL").is_some();
-    let info = smmu::init(&io, &mut irqs, polling.then_some(66..128))
+    let info = smmu::init(&io, &mut irqs, polling.then_some(66..128), dma::on_eventq)
         .unwrap()
         .unwrap();
     assert_eq!(info.ready, 2);
@@ -367,10 +382,12 @@ fn same_sid_and_asid_on_distinct_controllers() {
     fault(0, 7, 0x1234);
     fault(1, 7, 0x4321);
     if polling {
-        smmu::poll_errors();
+        dma::on_eventq(0);
+        smmu::poll_global_errors();
     } else {
-        assert_eq!(smmu::drain(), 2);
+        irqs.fire(64);
     }
+    assert_eq!(smmu::drain(dma::on_fault), 0);
     assert_eq!(smmu::faults(41), (1, 7, 0x1234));
     assert_eq!(smmu::faults(42), (1, 7, 0x4321));
     assert_eq!(
@@ -389,7 +406,7 @@ fn same_sid_and_asid_on_distinct_controllers() {
     smmu::detach(7, &mut b).unwrap();
     b.unmap(0x10000, 4096).unwrap();
     assert!(b.destroy().is_ok());
-    assert!(smmu::init(&io, &mut irqs, None).is_err());
+    assert!(smmu::init(&io, &mut irqs, None, dma::on_eventq).is_err());
 }
 
 // Каждый запуск использует свой набор статических регистров и

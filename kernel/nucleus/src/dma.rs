@@ -22,6 +22,13 @@
 //! (под ним SMMU не берётся).
 #![forbid(unsafe_code)]
 
+mod poll;
+mod quarantine;
+use quarantine::{Held, hold, recover};
+pub use quarantine::held;
+#[cfg(debug_assertions)]
+pub use quarantine::held_selftest;
+
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use aid_abi::Error;
@@ -29,7 +36,6 @@ use aid_abi::Error;
 use crate::lock::SpinLock;
 use crate::port::Target;
 use crate::{dev, kprintln, smmu, vm};
-mod poll;
 
 pub const MAX_DOMAINS: usize = 16;
 /// Удержанных доменов: не больше одного на поток (`create` сначала доводит разбор удержанного
@@ -107,81 +113,6 @@ impl Slot {
 }
 
 static DOMAINS: [Slot; MAX_DOMAINS] = [const { Slot::new() }; MAX_DOMAINS];
-
-/// Удержанный домен: поток, сам домен и отображения, чьи объекты памяти не отпущены.
-struct Held {
-    sid: u32,
-    domain: smmu::Domain,
-    maps: [Option<Map>; MAX_MAPS],
-}
-
-static HELD: SpinLock<[Option<Held>; MAX_HELD]> = SpinLock::new([const { None }; MAX_HELD]);
-/// Удержанных сверх таблицы — забытых навсегда (не должно случаться: учёт для отчёта).
-static LOST: AtomicU32 = AtomicU32::new(0);
-
-fn hold(h: Held) {
-    kprintln!(
-        "DMA: домен потока {} удержан — SMMU не подтвердила разбор",
-        h.sid
-    );
-    let mut t = HELD.lock();
-    match t.iter_mut().find(|x| x.is_none()) {
-        Some(slot) => *slot = Some(h),
-        None => {
-            LOST.fetch_add(1, Ordering::Relaxed);
-            core::mem::forget(h);
-        }
-    }
-}
-
-/// Удержанный домен потока `sid` — довести разбор до конца: «abort» с подтверждением,
-/// снятие отображений (объекты отпускаются после подтверждённого), домен. Не вышло —
-/// домен снова удержан (с тем, что не отпущено), `BAD_STATE`.
-fn recover(owner: u32, sid: u32) -> Result<(), Error> {
-    let found = HELD
-        .lock()
-        .iter_mut()
-        .find(|x| {
-            x.as_ref()
-                .is_some_and(|h| h.domain.owner() == owner && h.sid == sid)
-        })
-        .and_then(Option::take);
-    let Some(mut h) = found else {
-        return Ok(());
-    };
-    let mut safe = smmu::detach(sid, &mut h.domain).is_ok();
-    for slot in h.maps.iter_mut() {
-        let Some(m) = *slot else {
-            continue;
-        };
-        safe = safe && h.domain.unmap(m.iova, m.len).is_ok();
-        if !safe {
-            break;
-        }
-        vm::release(m.obj);
-        *slot = None;
-    }
-    if !safe {
-        hold(h);
-        return Err(Error::BadState);
-    }
-    match h.domain.destroy() {
-        Ok(()) => {
-            kprintln!("DMA: удержанный домен потока {sid} разобран");
-            Ok(())
-        }
-        Err(domain) => {
-            hold(Held { domain, ..h });
-            Err(Error::BadState)
-        }
-    }
-}
-
-/// Удержанных доменов (и забытых сверх таблицы).
-pub fn held() -> (usize, u32) {
-    let n = HELD.lock().iter().filter(|x| x.is_some()).count();
-    (n, LOST.load(Ordering::Relaxed))
-}
 
 fn slot(id: u32) -> Result<&'static Slot, Error> {
     DOMAINS.get(id as usize).ok_or(Error::Internal)
@@ -273,12 +204,12 @@ pub fn teardown() {
         let id = bits.trailing_zeros();
         bits &= bits - 1;
         if let Ok(s) = slot(id) {
-            teardown_one(id, s);
+            teardown_one(s);
         }
     }
 }
 
-fn teardown_one(id: u32, s: &Slot) {
+fn teardown_one(s: &Slot) {
     let old = {
         let mut routes = s.bind.lock();
         s.stream.store(NO_STREAM, Ordering::Release);
@@ -289,41 +220,17 @@ fn teardown_one(id: u32, s: &Slot) {
         target.release();
     }
     let inner = s.inner.lock().take();
-    if let Some(mut inner) = inner {
-        // Сначала поток: устройство больше ничего не видит, — потом память. Не вышло (SMMU
-        // не исполнила команду) — память и таблицы не отдавать: лучше утечка, чем DMA в
-        // кадры, отданные другим.
-        let mut safe = smmu::detach(inner.sid, &mut inner.domain).is_ok();
-        for slot in inner.maps.iter_mut() {
-            let Some(m) = *slot else {
-                continue;
-            };
-            safe = safe && inner.domain.unmap(m.iova, m.len).is_ok();
-            if !safe {
-                break;
-            }
-            vm::release(m.obj);
-            *slot = None;
-        }
-        if !safe {
-            kprintln!("домен DMA {id}: SMMU не подтвердила снятие — память домена удержана");
-            hold(Held {
-                sid: inner.sid,
-                domain: inner.domain,
-                maps: inner.maps,
-            });
-        } else if let Err(domain) = inner.domain.destroy() {
-            safe = false;
-            hold(Held {
-                sid: inner.sid,
-                domain,
-                maps: [None; MAX_MAPS],
-            });
-        }
+    if let Some(inner) = inner {
+        let safe = quarantine::retire(Held {
+            sid: inner.sid,
+            domain: inner.domain,
+            maps: inner.maps,
+        })
+        .is_ok();
         // После CFGI/SYNC дочитать записи прежнего потока до того,
         // как устройство снова станет доступно. Реестр привязок,
         // домен и блокировка SMMU здесь уже освобождены.
-        smmu::drain();
+        drain();
         dev::release_dma(inner.dev, safe);
     }
     s.state.store(FREE, Ordering::Release);
@@ -472,7 +379,7 @@ pub fn unmap(id: u32, iova: u64, len: u64) -> Result<(), Error> {
 /// здесь же: счёт не зависит от того, успело ли прерывание.
 pub fn info(id: u32) -> Result<(u64, u64, u64), Error> {
     let s = slot(id)?;
-    smmu::drain();
+    drain();
     let maps = s
         .inner
         .lock()
@@ -486,9 +393,21 @@ pub fn info(id: u32) -> Result<(u64, u64, u64), Error> {
     Ok((count, addr, maps))
 }
 
+pub fn on_eventq(_: u32) {
+    drain();
+}
+
+/// Общая точка для прерывания, опроса, снятия домена и чтения DMA_INFO.
+/// При вызове `deliver_faults` блокировка контроллера уже освобождена.
+pub fn drain() {
+    if smmu::drain(on_fault) != 0 {
+        deliver_faults();
+    }
+}
+
 /// Отказ из очереди событий SMMU — домену его потока (без блокировок: зовётся и из
 /// прерывания, под блокировкой SMMU).
-pub fn on_fault(e: &smmu::Event) {
+fn on_fault(e: &smmu::Event) {
     let key = stream(e.owner, e.sid);
     if key == NO_STREAM {
         return;
@@ -506,7 +425,7 @@ pub fn on_fault(e: &smmu::Event) {
 /// блокировки SMMU; значение — младшие биты IOVA последнего). Событие — под блокировкой
 /// привязки: снятие привязки (и с ним освобождение цели) не проскочит между поиском и
 /// событием.
-pub fn deliver_faults() {
+fn deliver_faults() {
     for s in &DOMAINS {
         if !s.pending.load(Ordering::Acquire) {
             continue;
@@ -534,40 +453,6 @@ pub fn bind(id: u32, who: Recipient, target: Option<Target>) -> Result<Option<Ta
         return Err(Error::BadState);
     }
     Ok(core::mem::replace(&mut routes[who as usize], target))
-}
-
-/// Самопроверка удержания (отладочное ядро, заказанные отказы SMMU): домен, чей поток не
-/// вернулся в «abort», удержан; повторные взятия того же потока отказывают, не выделяя ни
-/// доменов, ни ASID; команды снова исполняются — разбор доводится, и поток берётся.
-#[cfg(debug_assertions)]
-pub fn held_selftest(owner: u32, sid: u32) -> Result<(), &'static str> {
-    const NO_DEV: u32 = u32::MAX;
-    let base = (held().0, smmu::asids_in_use(), live());
-    smmu::inject_failures(0, u32::MAX);
-    let first = create(NO_DEV, owner, sid);
-    let after_first = (held().0, smmu::asids_in_use());
-    let mut refused = true;
-    for _ in 0..3 {
-        refused &= create(NO_DEV, owner, sid) == Err(Error::BadState);
-    }
-    let after_retries = (held().0, smmu::asids_in_use(), live());
-    smmu::inject_failures(0, 0);
-    if first.is_ok() || after_first.0 != base.0 + 1 || after_first.1 != base.1 + 1 {
-        return Err("неподтверждённый отказ: домен не удержан");
-    }
-    if !refused || after_retries != (after_first.0, after_first.1, base.2) {
-        return Err("повторные взятия потока с удержанным доменом выделяли домены или ASID");
-    }
-    let id = create(NO_DEV, owner, sid).map_err(|_| "после восстановления SMMU поток не взят")?;
-    let recovered = held().0 == base.0;
-    release(id);
-    // Разбор последней ссылки отложен (MDI-12): самопроверка — вне вызова, доводит его сама
-    // (и тот, что забрало ЦП-ядро в простое).
-    crate::user::settle_teardowns();
-    if !recovered || (held().0, smmu::asids_in_use(), live()) != base {
-        return Err("удержанный домен не разобран после восстановления");
-    }
-    Ok(())
 }
 
 /// Живых доменов.

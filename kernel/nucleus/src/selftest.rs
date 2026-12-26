@@ -330,7 +330,7 @@ fn edu_dma(regs: &Window, src: u64, dst: u64, len: u64, to_ram: bool) -> bool {
 /// Новые отказы потока `sid` по странице `iova` с отметки `before` (очередь событий могло
 /// разобрать и прерывание — сводка общая).
 fn new_faults(owner: u32, before: u64, sid: u32, iova: u64, page: u64) -> usize {
-    smmu::drain();
+    crate::dma::drain();
     let (n, last_sid, last) = smmu::faults(owner);
     if last_sid == sid && last & !(page - 1) == iova {
         (n - before) as usize
@@ -514,7 +514,7 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
         smmu::attach(sid, d).map_err(|_| "поток не привязан к домену")?;
         d.map(IOVA, page.pa(), len, true)
             .map_err(|_| "IOVA не отображён")?;
-        smmu::drain();
+        crate::dma::drain();
         let before = smmu::faults(owner).0;
         for i in 0..8 {
             page.write(i, PATTERN | i as u64);
@@ -531,7 +531,7 @@ fn smmu_check() -> Result<SmmuReport, &'static str> {
         if (0..8).any(|i| page.read(32 + i) != PATTERN | i as u64) {
             return Err("данные не прошли через домен");
         }
-        smmu::drain();
+        crate::dma::drain();
         if smmu::faults(owner).0 != before {
             return Err("отказы трансляции на отображённом IOVA");
         }

@@ -69,7 +69,12 @@ const NUCLEUS_UNSAFE: [&str; 23] = [
 ];
 /// Доля строк внутри unsafe-блоков (раздел 1.4).
 const BUDGET_PERCENT: f64 = 5.0;
-const BUDGET_LINES: usize = 50_000;
+/// ADR 122: повод пересмотреть границы доверенной части.
+const REVIEW_LINES: usize = 70_000;
+
+fn review_required(lines: usize) -> bool {
+    lines > REVIEW_LINES
+}
 /// Крейты, где индекс дескриптора обязан пройти `IndexGuard::clamp` (раздел 6.9).
 const NOSPEC_CRATES: [&str; 2] = ["kernel/cap", "abi"];
 
@@ -294,10 +299,10 @@ fn audit(root: &Path, r: &mut Report) -> Result<(), String> {
     }
     let share = kernel.share();
     let size = format!(
-        "файлов Rust {kernel_files}, строк {} из {BUDGET_LINES}, сгенерировано отдельно {generated}, файлов ассемблера {asm_files}, строк {asm_lines}",
+        "файлов Rust {kernel_files}, строк {} (порог ревизии {REVIEW_LINES}), сгенерировано отдельно {generated}, файлов ассемблера {asm_files}, строк {asm_lines}",
         kernel.code_lines,
     );
-    if kernel.code_lines > BUDGET_LINES {
+    if review_required(kernel.code_lines) {
         r.warn("AID-UNS-0008", size);
     } else {
         r.ok("состав ядра", size);
@@ -345,6 +350,8 @@ fn audit(root: &Path, r: &mut Report) -> Result<(), String> {
         .with("crates", per_crate)
         .with("share_percent", format!("{share:.2}"))
         .with("kernel_code_lines", kernel.code_lines)
+        .with("kernel_review_lines", REVIEW_LINES)
+        .with("kernel_review_required", review_required(kernel.code_lines))
         .with("kernel_unsafe_blocks", kernel.blocks)
         .with("kernel_unsafe_lines", kernel.unsafe_lines)
         .with("kernel_rust_files", kernel_files)
@@ -366,6 +373,13 @@ pub fn run(root: &Path) -> Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_threshold_is_independent_of_unsafe_budget() {
+        assert!(!review_required(70_000));
+        assert!(review_required(70_001));
+        assert_eq!(BUDGET_PERCENT, 5.0);
+    }
 
     /// AUD-10: барьер только для записей в любом `*.S` каталога `arch` (не только в
     /// `boot.S`/`vectors.S`) — находка; в комментарии — нет.

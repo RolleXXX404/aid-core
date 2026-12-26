@@ -20,9 +20,19 @@
 //! место клиента в очереди (`RunQueue::transfer`) и исполняется сразу, на его сущности
 //! и его контексте планирования; с ответом место возвращается. Очередь не перебирается.
 
+mod budget;
+mod retire;
+
+pub use budget::check_blocked_replenish;
+use budget::{account, arm_slice, cancel_replenish, sync_params};
+use retire::kill_local;
+pub use retire::{exit_current, finish_thread, kill, kill_requested};
+#[cfg(debug_assertions)]
+pub use retire::return_wait;
+
 use core::sync::atomic::Ordering;
 
-use aid_sched::{Entity, RunQueue, Store};
+use aid_sched::{Entity, RunQueue, Store, placement};
 use aid_time::TimerId;
 
 use crate::arch::{self, TrapFrame};
@@ -171,191 +181,6 @@ pub fn is_queued(id: u32) -> bool {
     with(|_| queued(id))
 }
 
-/// Учесть время текущего потока до `now`.
-fn account(cs: &mut CoreSched, now: u64) {
-    let Some(cur) = cs.current else {
-        return;
-    };
-    let ns = timer::clock().ns(now.saturating_sub(cs.since));
-    cs.since = now;
-    if let Some(t) = thread::get(cur) {
-        t.cpu_ns.fetch_add(ns, Ordering::Relaxed);
-    }
-    if cs.rq.charge(&mut Ents, cur, ns) {
-        cs.need_resched = true;
-    }
-    let sc = effective_sc(cur);
-    if sc != schedctx::NONE
-        && queued(cur)
-        && let Some(at) = schedctx::charge(sc, ns, now)
-    {
-        throttle(cs, cur, at, now);
-    }
-}
-
-/// Бюджет исчерпан: снять поток с очереди до момента `at` (значение счётчика).
-fn throttle(cs: &mut CoreSched, id: u32, at: u64, now: u64) {
-    let Some(t) = thread::get(id) else {
-        return;
-    };
-    cs.rq.dequeue(&mut Ents, id);
-    cs.need_resched = true;
-    percore::bump(&cs.stats.throttles);
-    let arg = (u64::from(t.incarnation.load(Ordering::Relaxed)) << 32) | u64::from(id);
-    if !arm_replenish(t, at, now, arg) && runnable(id) {
-        // Очередь таймеров полна: пополнить сразу — честность хуже, но поток не потерян.
-        cs.rq.enqueue(&mut Ents, id);
-    }
-}
-
-/// Взвод и снятие — на домашнем ЦП-ядре при замаскированных IRQ.
-fn arm_replenish(t: &thread::Tcb, at: u64, now: u64, arg: u64) -> bool {
-    // Поток мог исчерпать одолженный бюджет до пополнения своего. У исполняемого
-    // контекста один срок, оставшийся долг хранится в самом SchedCtx.
-    cancel_replenish(t);
-    let slack = at.saturating_sub(now) / 64;
-    let Some(timer) = timer::add_at(timer::Class::Kernel, at, slack, 0, on_replenish, arg) else {
-        return false;
-    };
-    t.replenish_timer.store(timer.0, Ordering::Release);
-    true
-}
-
-/// Срок старого бюджета больше не нужен (смена параметров, отвязка или выход).
-fn cancel_replenish(t: &thread::Tcb) -> bool {
-    let tm = t.replenish_timer.swap(0, Ordering::AcqRel);
-    if tm == 0 {
-        return false;
-    }
-    timer::cancel(TimerId(tm));
-    true
-}
-
-fn applied_tag(sc: u32, version: u32) -> u64 {
-    (u64::from(sc) << 32) | u64::from(version)
-}
-
-/// В `block_current` бюджет может закончиться уже после `wait::prepare`. Пополнение
-/// снимает ограничение и у ждущего, а вернуть его в очередь вправе только пробуждение.
-fn on_replenish(timer: TimerId, arg: u64) {
-    let (id, incarnation) = (arg as u32, (arg >> 32) as u32);
-    let Some(t) = thread::get(id) else {
-        return;
-    };
-    if t.incarnation.load(Ordering::Relaxed) != incarnation
-        || !homed_here(id)
-        || t.replenish_timer
-            .compare_exchange(timer.0, 0, Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
-    let sc = effective_sc(id);
-    let now = arch::counter_relaxed();
-    if let Some(ctx) = schedctx::get(sc)
-        && t.applied.load(Ordering::Relaxed) == applied_tag(sc, ctx.version())
-        && let Some(at) = schedctx::replenish(sc, now)
-        && arm_replenish(t, at, now, arg)
-    {
-        return;
-    }
-    enqueue_local(id);
-}
-
-/// Самопроверка timers. Два независимых срока: пополнение бюджета наступило первым,
-/// затем пришла запоздалая просьба Wake. До завершения сна его таймаут должен остаться.
-pub fn check_blocked_replenish(id: u32, t: &thread::Tcb) -> Result<(), &'static str> {
-    let sleep = timer::add(1_000_000_000, 0, 0, |_, _| {}).ok_or("нет таймера сна")?;
-    let arg = (u64::from(t.incarnation.load(Ordering::Relaxed)) << 32) | u64::from(id);
-    let now = arch::counter();
-    if !arm_replenish(t, now + timer::clock().ticks(1_000_000), now, arg) {
-        timer::cancel(sleep);
-        return Err("нет таймера пополнения");
-    }
-    // У сервера мог остаться срок своего бюджета, когда закончился одолженный.
-    // Старая запись должна освободиться, а её обработчик не вправе снять новую.
-    let old = TimerId(t.replenish_timer.load(Ordering::Relaxed));
-    if !arm_replenish(t, now + timer::clock().ticks(2_000_000), now, arg) {
-        cancel_replenish(t);
-        timer::cancel(sleep);
-        return Err("не удалось заменить таймер пополнения");
-    }
-    t.wait_timer.store(sleep.0, Ordering::Relaxed);
-    let tm = TimerId(t.replenish_timer.load(Ordering::Relaxed));
-    let stale = timer::cancel(old);
-    on_replenish(old, arg);
-    let replaced = t.replenish_timer.load(Ordering::Relaxed) == tm.0;
-    // Как в прерывании: сперва запись вынута из очереди, затем вызван обработчик.
-    let removed = timer::cancel(tm);
-    on_replenish(tm, arg);
-    enqueue_local(id);
-    let stuck = t.replenish_timer.swap(0, Ordering::AcqRel) != 0;
-    let pending = t.wait_timer.swap(0, Ordering::Relaxed);
-    let armed = timer::cancel(sleep);
-    if stale {
-        Err("при перевзводе остался старый срок пополнения")
-    } else if !replaced {
-        Err("запоздалое пополнение сняло новый срок")
-    } else if !removed || stuck {
-        Err("пополнение оставило ждущий поток без бюджета")
-    } else if pending != sleep.0 || !armed {
-        Err("пополнение или запоздалое пробуждение сняло таймаут сна")
-    } else {
-        Ok(())
-    }
-}
-
-/// Применить к сущности параметры контекста потока. Ответ — сменилась ли их версия.
-fn sync_params(cs: &mut CoreSched, id: u32) -> bool {
-    let Some(t) = thread::get(id) else {
-        return false;
-    };
-    let sc = effective_sc(id);
-    let (tag, p) = match schedctx::get(sc) {
-        Some(ctx) => {
-            let tag = applied_tag(sc, ctx.version());
-            if tag == t.applied.load(Ordering::Relaxed) {
-                return false;
-            }
-            let (p, version) = ctx.params();
-            (applied_tag(sc, version), p)
-        }
-        None => (APPLIED_DEFAULT, Params::DEFAULT),
-    };
-    if tag == t.applied.load(Ordering::Relaxed) {
-        return false;
-    }
-    cs.rq.reweight(&mut Ents, id, p.weight, p.slice_ns);
-    t.applied.store(tag, Ordering::Relaxed);
-    true
-}
-
-/// Таймер конца среза текущего потока — только если есть кому уступить, — или конца
-/// его бюджета. Один готовый поток без бюджета — ноль прерываний таймера (9.8).
-fn arm_slice(cs: &mut CoreSched, cur: u32, now: u64) {
-    if let Some(t) = cs.slice_timer.take() {
-        timer::cancel(t);
-    }
-    let mut left = (cs.rq.len() > 1).then(|| cs.rq.slice_left_ns(&Ents, cur));
-    if let Some(budget) = schedctx::budget_left_ns(effective_sc(cur), now) {
-        left = Some(left.map_or(budget, |l| l.min(budget)));
-    }
-    if let Some(left) = left {
-        let left = left.max(SLICE_TIMER_MIN_NS);
-        cs.slice_timer = timer::add_class(timer::Class::Slice, left, left / 16, 0, on_slice_end, 0);
-    }
-}
-
-fn on_slice_end(id: TimerId, _: u64) {
-    with(|cs| {
-        if cs.slice_timer == Some(id) {
-            cs.slice_timer = None;
-            cs.need_resched = true;
-            percore::bump(&cs.stats.preemptions);
-        }
-    });
-}
-
 /// Войти в поток `next` на этом ЦП-ядре: адресное пространство и FP для EL0 (стек ядра
 /// у потока задан при запуске). Системные регистры пишутся, только если меняются, и без
 /// ISB: их синхронизирует ERET.
@@ -463,162 +288,24 @@ fn direct(
     if !cs.rq.transfer(&mut Ents, from, to) {
         return None;
     }
+    inherit_slot(f, t, donor);
+    percore::bump(&cs.stats.ipc_fast);
+    Some(enter(cs, to))
+}
+
+/// Только после успешного `RunQueue::transfer`. Обе формы передачи
+/// места обязаны одновременно сменить параметры и владельца бюджета.
+#[inline(always)]
+fn inherit_slot(f: &thread::Tcb, t: &thread::Tcb, donor: Option<wait::Link>) {
     t.applied
         .store(f.applied.load(Ordering::Relaxed), Ordering::Relaxed);
     if let Some(link) = donor {
         t.donor.store(link.0, Ordering::Release);
     } else {
         f.donor.store(wait::Link::NONE.0, Ordering::Release);
+        // Сервер вернул место. При следующей постановке применит свои параметры.
         f.applied.store(APPLIED_DEFAULT - 1, Ordering::Relaxed);
     }
-    percore::bump(&cs.stats.ipc_fast);
-    Some(enter(cs, to))
-}
-
-/// Снять поток этого ЦП-ядра с очереди как завершённый. `false` — он уже не исполнялся.
-fn retire(cs: &mut CoreSched, id: u32, code: i64, now: u64) -> bool {
-    if cs.current == Some(id) {
-        account(cs, now);
-        cs.current = None;
-        cs.stats.running.store(0, Ordering::Relaxed);
-        if let Some(t) = cs.slice_timer.take() {
-            timer::cancel(t);
-        }
-        // Таблицы процесса могут освободиться сразу после этого потока (он мог быть
-        // последним): ЦП-ядро не должно обходить их даже спекулятивно.
-        if cs.ttbr0 != 0 {
-            arch::park_ttbr0();
-            cs.ttbr0 = 0;
-        }
-    }
-    if !thread::mark_dead(id, code) {
-        return false;
-    }
-    cs.rq.dequeue(&mut Ents, id);
-    if let Some(t) = thread::get(id) {
-        cancel_replenish(t);
-    }
-    schedctx::unbind_thread(id);
-    if cs.fp_owner == Some(id) {
-        cs.fp_owner = None;
-    }
-    if let Some(core) = percore::current() {
-        core.load.fetch_sub(1, Ordering::Relaxed);
-    }
-    true
-}
-
-/// Новых обращений к кадру больше нет. Если другой ЦП уже
-/// забрал ожидание, он пришлёт Finish после своего последнего доступа.
-/// Пока разбор отложен, живы и собственная ссылка, и учёт в процессе.
-fn after_retire(id: u32) {
-    if thread::get(id)
-        .expect("снят несуществующий поток")
-        .claims
-        .close()
-    {
-        finish_thread(id);
-    }
-}
-
-/// Единственный завершающий путь, всегда на домашнем ЦП без блокировок.
-/// К этому моменту все Claimed и Readied отданы.
-pub fn finish_thread(id: u32) {
-    let t = thread::get(id).expect("завершение несуществующего потока");
-    assert!(homed_here(id) && t.state() == State::Dead);
-    let code = t.exit_code.load(Ordering::Acquire);
-    ipc::server_died(id);
-    crate::excmsg::forget_thread(id);
-    let pid = t.process.load(Ordering::Relaxed);
-    if t.ucb_va.load(Ordering::Relaxed) != 0 {
-        ipc::release_thread(id);
-    }
-    crate::vm::work::cancel(id, pid);
-    crate::vm::ucb::release(t, pid);
-    thread::exited(id, code);
-    // Время ЦП ушедшего потока — процессу (слот потока скоро достанется другому).
-    process::add_cpu(pid, t.cpu_ns.load(Ordering::Relaxed));
-    thread::release(id);
-    process::thread_exited(pid, code);
-}
-
-/// Текущий поток завершается с кодом `code`.
-pub fn exit_current(code: i64) {
-    let now = arch::counter_relaxed();
-    let retired = with(|cs| {
-        let id = cs.current?;
-        retire(cs, id, code, now).then_some(id)
-    });
-    if let Some(id) = retired {
-        after_retire(id);
-    }
-}
-
-/// Снять поток принудительно — на его домашнем ЦП-ядре, всегда позже, через набор
-/// просьб (и на своём ЦП-ядре тоже): вызывающий может держать блокировки CSpace и
-/// таблицы объектов, а снятие последнего потока разбирает процесс.
-pub fn kill(id: u32) {
-    if let Some(home) = thread::get(id).and_then(|t| t.home()) {
-        ipi::post(home, Work::Kill, id);
-    }
-}
-
-/// Просьба снять поток (из набора просьб). Снимают только потоки завершающихся
-/// процессов: просьба для слота, уже отданного потоку живого процесса, устарела.
-pub fn kill_requested(id: u32) {
-    if homed_here(id) && !process_alive(id) {
-        kill_local(id);
-    }
-}
-
-/// Снять поток этого ЦП-ядра. Ждущий — сначала забрать из ожидания и убрать из очереди
-/// объекта. Звать только в точке без блокировок: снятие последнего потока разбирает
-/// процесс.
-fn kill_local(id: u32) {
-    let claimed = ipc::cancel_wait(id);
-    wait::cancel_timeout(id);
-    let now = arch::counter_relaxed();
-    let retired = with(|cs| retire(cs, id, KILLED, now));
-    // claim_any держит поток, а через него процесс и квоту пула.
-    // После снятия ожидания этот токен больше не нужен. При успехе
-    // retire собственная ссылка потока жива вплоть до finish_thread.
-    if let Some(c) = claimed {
-        #[cfg(debug_assertions)]
-        if retired && crate::bootargs::take_wait_handoff()
-            && let Some(other) = (0..smp::table().count).find(|&i| {
-                Some(i) != percore::current_index()
-                    && percore::get(i).is_some_and(|p| p.online.load(Ordering::Acquire) != 0)
-                    && percore::data_of(i).is_some()
-            })
-        {
-            // Реальный токен сохраняется до закрытия входа. Прямой
-            // вызов finish_thread здесь был бы преждевременным.
-            after_retire(id);
-            *REMOTE_WAIT.lock() = Some(c);
-            ipi::post(other, Work::ReturnWait, 0);
-            return;
-        }
-        wait::abandon(c);
-    }
-    if retired {
-        after_retire(id);
-    }
-}
-
-#[cfg(debug_assertions)]
-static REMOTE_WAIT: crate::lock::SpinLock<Option<wait::Claimed>> = crate::lock::SpinLock::new(None);
-
-/// Стенд: после возврата последнего токена Finish должен исполниться
-/// на домашнем ЦП, а не в контексте этого обработчика.
-#[cfg(debug_assertions)]
-pub fn return_wait(_: u32) {
-    let c = REMOTE_WAIT.lock().take().expect("нет переданного ожидания");
-    let id = c.tid();
-    let owner = thread::get(id).and_then(|t| t.home()).expect("нет владельца");
-    let peer = percore::current_index().expect("не задан номер ЦП");
-    assert_ne!(peer, owner);
-    crate::kprintln!("@aid:wait-handoff remote=1 thread={id} owner={owner} peer={peer}");
-    wait::abandon(c);
 }
 
 /// Текущий поток ушёл в ожидание (вид уже записан под блокировкой объекта): снять его
@@ -650,44 +337,24 @@ pub fn handoff(from: u32, to: u32, donor: Option<wait::Link>) -> bool {
             cs.need_resched = true;
             return false;
         }
-        // Параметры сущности теперь те, что применялись у `from`.
-        t.applied
-            .store(f.applied.load(Ordering::Relaxed), Ordering::Relaxed);
-        if let Some(link) = donor {
-            t.donor.store(link.0, Ordering::Release);
-        } else {
-            f.donor.store(wait::Link::NONE.0, Ordering::Release);
-            // У сервера своя сущность снова «неизвестна»: при следующей постановке в
-            // очередь — свои параметры.
-            f.applied.store(APPLIED_DEFAULT - 1, Ordering::Relaxed);
-        }
+        inherit_slot(f, t, donor);
         cs.hint = Some(to);
         cs.need_resched = true;
         true
     })
 }
 
-/// Выбрать домашнее ЦП-ядро нового потока: наименее нагруженное в сети; при равенстве —
-/// ближайшее после текущего, чтобы потоки расходились по ЦП-ядрам. ЦП-ядра, опрашивающие
-/// кольца, — только если других нет (11.4).
-fn place() -> usize {
-    let me = percore::current_index().unwrap_or(0);
-    let n = smp::table().count.clamp(1, smp::MAX_CORES);
-    let mut best: Option<(bool, u32, usize)> = None;
-    for k in 1..=n {
-        let i = (me + k) % n;
-        let Some(core) = percore::get(i) else {
-            continue;
-        };
-        if core.online.load(Ordering::Acquire) == 0 || percore::data_of(i).is_none() {
-            continue;
-        }
-        let key = (crate::ring::polling(i), core.load.load(Ordering::Relaxed));
-        if best.is_none_or(|(p, l, _)| key < (p, l)) {
-            best = Some((key.0, key.1, i));
-        }
+/// Публикация `online` завершает подготовку стека и CoreData. Политика
+/// получает только наблюдаемые значения, без доступа к очередям других ЦП.
+fn candidate(i: usize) -> Option<placement::Candidate> {
+    let core = percore::get(i)?;
+    if core.online.load(Ordering::Acquire) == 0 || percore::data_of(i).is_none() {
+        return None;
     }
-    best.map_or(me, |(_, _, i)| i)
+    Some(placement::Candidate {
+        polling: crate::ring::polling(i),
+        assigned: core.load.load(Ordering::Relaxed),
+    })
 }
 
 /// Запустить новый поток; `false` — он уже запущен или его процесс завершается. Звать без
@@ -697,11 +364,14 @@ pub fn start(id: u32) -> bool {
         return false;
     };
     let pid = t.process.load(Ordering::Relaxed);
-    // ЦП-ядро из контекста планирования, если оно в сети; иначе — по нагрузке.
-    let home = schedctx::core_of(id)
-        .filter(|&c| percore::get(c).is_some_and(|core| core.online.load(Ordering::Acquire) != 0))
-        .filter(|&c| percore::data_of(c).is_some())
-        .unwrap_or_else(place);
+    let Some(home) = placement::home(
+        percore::current_index().unwrap_or(0),
+        smp::table().count.min(smp::MAX_CORES),
+        schedctx::core_of(id),
+        candidate,
+    ) else {
+        return false;
+    };
     let Some(core) = percore::get(home) else {
         return false;
     };
