@@ -30,7 +30,7 @@ static mut BUFFERS: Buffers = Buffers {
     scratch: [0; file::WINDOW],
 };
 
-fn serve(admin: u64, pool: u64, buffers: &mut Buffers) -> Result<()> {
+fn serve(log: u64, admin: u64, pool: u64, buffers: &mut Buffers) -> Result<()> {
     let Buffers {
         ram,
         aliases,
@@ -52,7 +52,7 @@ fn serve(admin: u64, pool: u64, buffers: &mut Buffers) -> Result<()> {
         }
         b"fat1" => {
             let end = m.take_one().ok_or(bad)?;
-            let disk = disk::Partition::new(end, memory, false)?;
+            let disk = disk::Partition::new(log, end, memory, false)?;
             let mut fat = aid_storage::fat::Fat::mount(disk)?;
             memory.with_volume(false, |labels, _| {
                 server::run(&mut fat, labels, scratch, memory, admin, file::READ_ONLY)
@@ -73,7 +73,7 @@ fn serve(admin: u64, pool: u64, buffers: &mut Buffers) -> Result<()> {
                 Format::Fat32
             };
             let end = m.take_one().ok_or(bad)?;
-            let disk = disk::Partition::new(end, memory, writable)?;
+            let disk = disk::Partition::new(log, end, memory, writable)?;
             memory.with_volume(true, |labels, workspace| {
                 let workspace = workspace.ok_or(bad)?;
                 let mut fs = Mounted::mount(disk, format, access, workspace)?;
@@ -103,7 +103,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     // SAFETY: единственный вход и один поток на весь срок жизни тома.
     // Дальше доступ только через эту ссылку. Буферы не занимают стек.
     let buffers = unsafe { &mut *data };
-    if let Err(e) = serve(admin.into(), pool.into(), buffers) {
+    if let Err(e) = serve(log.into(), admin.into(), pool.into(), buffers) {
         let why = match e {
             file::Status::Denied => "fs: режим тома не соответствует правам раздела или нет FLUSH",
             file::Status::Corrupt => "fs: повреждены метаданные или ответ раздела",

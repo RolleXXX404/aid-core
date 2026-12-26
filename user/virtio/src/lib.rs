@@ -368,7 +368,8 @@ impl Device {
     /// Очередь 1 только читает восемь байт EV_LED. QEMU указывает
     /// длину прочитанного события. Проверка обычных команд по размеру
     /// буфера для записи устройства сохраняется без исключений.
-    fn update_leds(&mut self, leds: &mut input::Indicators, desired: u8) {
+    fn update_leds(&mut self, leds: &mut input::Indicators, desired: u8) -> bool {
+        let mut completed = false;
         if let Some((id, len)) = self.used(1) {
             if !matches!(len, 0 | 8) || !leds.pending() {
                 self.fail("virtio-input — неверное завершение statusq");
@@ -377,10 +378,12 @@ impl Device {
             if !leds.complete(len) {
                 self.fail("virtio-input — повтор statusq");
             }
+            completed = true;
         }
         if let Some(raw) = leds.offer(desired) {
             self.submit(1, &raw, 0);
         }
+        completed
     }
 
     /// Прерывания, закрытие каналов и снятие обратного давления ждём
@@ -398,14 +401,27 @@ impl Device {
         self.replenish(&mut events);
         self.ready();
         let mut batch = [[0; input::BYTES]; input::N];
+        let mut watch = aid_virtq::watch::Watch::default();
         loop {
             self.drain_ready();
-            self.update_leds(&mut leds, desired);
+            let pending = leds.pending();
+            let advanced = self.update_leds(&mut leds, desired);
+            if !watch.progress(pending, advanced) {
+                self.fail("virtio-input — очередь statusq не продвигается");
+            }
             let Ok(n) = events.count(self.mem.read16(USED + 2)) else {
                 self.fail("virtio-input — неверный индекс used")
             };
             if n == 0 {
-                self.wait(if leds.pending() { 2_000_000_000 } else { 0 });
+                // Только выданная команда светодиода имеет срок.
+                // Ожидание ввода с пустой statusq не заводит таймер.
+                let timeout = aid_virtq::watch::Watch::timeout(leds.pending());
+                match self.events.wait(timeout) {
+                    Err(Error::TimedOut) if timeout != 0 => {
+                        self.clear_cause();
+                    }
+                    event => self.event(event),
+                }
                 continue;
             }
             barrier();
@@ -422,7 +438,9 @@ impl Device {
                 let (encoded, next) = encode(packet, &mut out);
                 if next != desired {
                     desired = next;
-                    self.update_leds(&mut leds, desired);
+                    if self.update_leds(&mut leds, desired) {
+                        watch = aid_virtq::watch::Watch::default();
+                    }
                 }
                 if let Some(len) = encoded {
                     assert!(len <= out.len());
@@ -468,6 +486,21 @@ impl Device {
         }
     }
 
+    /// Причина на устройстве может остаться даже при отсутствии нового
+    /// фронта. Снимаем её до проверки used, чтобы следующий возврат мог
+    /// снова поднять линию. Подтверждение в GIC — только по пакету порта.
+    fn clear_cause(&self) -> u64 {
+        let isr = self.r32(reg::IRQ_STATUS);
+        if isr != 0 {
+            self.w32(reg::IRQ_ACK, isr);
+            barrier();
+        }
+        if self.r32(reg::STATUS) & (NEEDS_RESET | FAILED) != 0 {
+            self.fail("virtio — устройство запросило сброс");
+        }
+        isr
+    }
+
     fn event(&self, event: Result<Event, Error>) {
         let (key, info) = match event {
             Ok(Event::Port { key, info }) => (key, info),
@@ -478,14 +511,8 @@ impl Device {
             Err(_) => self.fail("virtio — ожидание события в кольце прервано"),
         };
         if key == KEY_IRQ {
-            let isr = self.r32(reg::IRQ_STATUS);
-            self.w32(reg::IRQ_ACK, isr);
-            // Снятие причины на устройстве предшествует повторной
-            // активации линии в GIC и чтению следующего used.
-            barrier();
-            if !ok(call1(sys::IRQ_ACK, self.irq))
-                || self.r32(reg::STATUS) & (NEEDS_RESET | FAILED) != 0
-            {
+            let isr = self.clear_cause();
+            if !ok(call1(sys::IRQ_ACK, self.irq)) {
                 self.fail("virtio — ошибка после прерывания");
             }
             if isr != 0 && self.first_irq.replace(false) {
@@ -596,8 +623,7 @@ impl Device {
         // При слиянии уведомлений нельзя спать до самого конца срока
         // с уже возвращённым устройством буфером. Суммарный предел
         // ожидания в тишине остаётся 2 с, проходов не больше 64.
-        const STEPS: u64 = 64;
-        const INTERVAL_NS: u64 = 2_000_000_000 / STEPS;
+        use aid_virtq::watch::{INTERVAL_NS, STEPS};
         for _ in 0..STEPS {
             if let Some(n) = self.try_complete(q, output) {
                 return n;
@@ -605,9 +631,7 @@ impl Device {
             let event = self.events.wait(INTERVAL_NS);
             if event == Err(Error::TimedOut) {
                 self.drain_ready();
-                if self.r32(reg::STATUS) & (NEEDS_RESET | FAILED) != 0 {
-                    self.fail("virtio — устройство запросило сброс при проверке used");
-                }
+                self.clear_cause();
                 if let Some((id, len)) = self.used(q) {
                     // Сначала обычная сверка номера, длины и владельца
                     // дескриптора. Пакеты IRQ подтверждаются только в event.

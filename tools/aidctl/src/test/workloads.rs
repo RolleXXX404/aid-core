@@ -122,6 +122,7 @@ fn disk(events: &[Event]) -> Check {
             .ok_or("при записи не подтверждён весь путь fs → block → vblk")
     };
     let driver = layer("vblk")?;
+    check_vblk(&events[driver.start..driver.end], false)?;
     let block = layer("block")?;
     let server = layer("fs")?;
     // Drop канала будит vblk ещё до публикации proc-exit сервиса
@@ -167,6 +168,30 @@ fn disk(events: &[Event]) -> Check {
     Ok(())
 }
 
+/// Срок не заменяет действующую линию IRQ. Смотрим только один
+/// экземпляр драйвера с нулевым кодом выхода и без утечки страниц.
+fn check_vblk(events: &[Event], late: bool) -> Check {
+    let end = message(events, "vblk", "@vblk-io ")?;
+    let counters = events
+        .get(end + 1)
+        .filter(|e| e.name == "@vblk-io")
+        .ok_or("нет счётчиков vblk")?;
+    if integer(counters, "irqs")? == 0 {
+        return Err("нет подтверждённых прерываний диска");
+    }
+    let rechecks = integer(counters, "rechecks")?;
+    if late {
+        message(&events[..end], "vblk", "@vblk-late checked=1")?;
+        if rechecks == 0 {
+            return Err("драйвер не обработал готовый used по сроку");
+        }
+    }
+    if rechecks > 0 {
+        message(&events[..end], "vblk", "@vblk-recheck used=1 interval_ns=31250000")?;
+    }
+    Ok(())
+}
+
 fn rng(events: &[Event]) -> Check {
     let done = message(events, "init", "@rng-burst reads=64 bytes=64 ")?;
     let runs = instances(events, "vrng", "3")?;
@@ -183,21 +208,43 @@ fn rng(events: &[Event]) -> Check {
         .get(done + 1)
         .filter(|e| e.name == "@rng-burst")
         .ok_or("нет замера серии")?;
-    let (median, tail, max) = (
+    let (median, tail, p99, max) = (
         integer(e, "p50_ns")?,
         integer(e, "p95_ns")?,
+        integer(e, "p99_ns")?,
         integer(e, "max_ns")?,
     );
-    if median == 0 || median > tail || tail > max {
+    // У 64 наблюдений ближайший ранг p99 — 64.
+    if median == 0 || median > tail || tail > p99 || p99 != max {
         return Err("непоследовательные задержки virtio-rng");
     }
     Ok(())
 }
 
 pub(super) fn check(name: &str, events: &[Event]) -> Check {
+    if matches!(name, "vblk-late-used" | "kvm-fat32-write" | "kvm-exfat-write"
+                      | "fat32-write" | "exfat-write" | "rng-burst") {
+        let edge = events.iter().find(|e| e.name == "spi-edge").ok_or("нет счётчиков SPI")?;
+        if integer(edge, "rearmed")? == 0
+            || (name == "vblk-late-used" && integer(edge, "delayed")? == 0)
+        {
+            return Err("не подтверждено снятие маски фронтовой SPI");
+        }
+    }
     match name {
         "service-mixed" | "kvm-mixed" => mixed(events),
+        "vblk-late-used" => {
+            let drivers = instances(events, "vblk", "3")?;
+            let d = drivers.first().filter(|d| d.code == "0").ok_or("нет штатного выхода vblk")?;
+            check_vblk(&events[d.start..d.end], true)
+        }
         "fat32-write" | "exfat-write" => disk(events),
+        "kvm-fat32-write" | "kvm-exfat-write" => {
+            let format = if name == "kvm-fat32-write" { "fat32" } else { "exfat" };
+            message(events, "init", &format!("@media format={format} "))?;
+            disk(events)?;
+            rng(events)
+        }
         "rng-burst" => rng(events),
         _ => Ok(()),
     }
@@ -240,11 +287,13 @@ mod tests {
         let log = "\
 @aid:proc-spawn name=vrng pid=1 caps=3
 @aid:user name=vrng text=\"@driver-irq ring=1 ack=1\"
-@aid:user name=init text=\"@rng-burst reads=64 bytes=64 p50_ns=7 p95_ns=9 max_ns=10\"
+@aid:user name=init text=\"@rng-burst reads=64 bytes=64 p50_ns=7 p95_ns=9 p99_ns=10 max_ns=10\"
 @aid:proc-exit pid=1 code=0 leaked_pages=0";
         assert_eq!(rng(&parse(log)), Ok(()));
         for (old, new) in [
             ("p95_ns=9", "p95_ns=90"),
+            ("p99_ns=10", "p99_ns=9"),
+            ("p99_ns=10", "p99_ns=10 p99_ns=10"),
             ("name=vrng text", "name=vblk text"),
             ("ack=1", "ack=0"),
             (
@@ -253,6 +302,29 @@ mod tests {
             ),
         ] {
             assert!(rng(&parse(&log.replace(old, new))).is_err(), "{old}");
+        }
+    }
+
+    #[test]
+    fn late_disk_requires_both_irq_and_real_completion() {
+        let log = "\
+@aid:proc-spawn name=vblk pid=1 caps=3
+@aid:user name=vblk text=\"@vblk-late checked=1\"
+@aid:user name=vblk text=\"@vblk-recheck used=1 interval_ns=31250000\"
+@aid:user name=vblk text=\"@vblk-io irqs=7 rechecks=1\"
+@aid:proc-exit pid=1 code=0 leaked_pages=0
+@aid:spi-edge received=10 rearmed=10 delayed=1";
+        assert_eq!(check("vblk-late-used", &parse(log)), Ok(()));
+        for (old, new) in [
+            ("irqs=7", "irqs=0"),
+            ("rechecks=1", "rechecks=0"),
+            ("checked=1", "checked=0"),
+            ("rearmed=10", "rearmed=0"),
+            ("delayed=1", "delayed=0"),
+            ("name=vblk text", "name=init text"),
+            ("leaked_pages=0", "leaked_pages=1"),
+        ] {
+            assert!(check("vblk-late-used", &parse(&log.replace(old, new))).is_err(), "{old}");
         }
     }
 
@@ -273,6 +345,7 @@ mod tests {
 @aid:user name=init text=\"@file-remount clients=2 verified=8192 elapsed_ns=23\"
 @aid:proc-exit pid=3 code=0 leaked_pages=0
 @aid:user name=init text=\"@media format=exfat bytes=4613 remount=1\"
+@aid:user name=vblk text=\"@vblk-io irqs=7 rechecks=0\"
 @aid:proc-exit pid=2 code=0 leaked_pages=0
 @aid:proc-exit pid=1 code=0 leaked_pages=0";
         assert_eq!(disk(&parse(log)), Ok(()));
@@ -280,7 +353,7 @@ mod tests {
         let last = both.len() - 1;
         both.swap(last, last - 1);
         assert_eq!(disk(&both), Ok(()));
-        both.swap(last - 1, last - 3);
+        both.swap(last - 1, last - 5);
         assert!(disk(&both).is_err());
         for (i, _) in log.lines().enumerate() {
             let incomplete = log

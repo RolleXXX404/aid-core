@@ -331,7 +331,12 @@ pub fn exercise(
         })?;
     }
     m.keys("p o w e r o f f")?;
-    m.send("sendkey ret 25")
+    // После SAK заголовок новой оболочки мог появиться до её
+    // приглашения. Проверяем и саму команду, и приём последней
+    // клавиши монитором, прежде чем закрыть сокет HMP.
+    m.expect("poweroff", |f| f.panel(false) && f.lines("aid> poweroff") == 1)?;
+    m.send("sendkey ret 25")?;
+    m.prompt().map(|_| ())
 }
 
 #[cfg(test)]

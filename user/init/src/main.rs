@@ -10430,6 +10430,14 @@ fn block_service_test(
         "ATTACH",
         blk_done(attach(6, BLK_WINDOW, &[gift(window, full)])),
     );
+    #[cfg(debug_assertions)]
+    if has_arg("aid.blk_late=1") {
+        let mut answer = [0; 8];
+        let armed = ok(ch_write(drv.control, b"hold-used", &[]))
+            && matches!(tt_recv(clock, drv.control, &mut answer, &mut [], TT_WAIT_NS), Got::Msg(5))
+            && &answer[..5] == b"armed";
+        t.check("vblk: проверка готового used по сроку взведена", armed);
+    }
     t.check(
         "READ: узор образа aidctl",
         blk_done(call(blk_rq(blk::READ, 7, blk::PROBE_SECTOR, 1, 0)))

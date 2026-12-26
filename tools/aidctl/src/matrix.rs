@@ -237,7 +237,36 @@ const FOUR_ROOTS: Case = Case {
 /// через виртуальный ITS. Одного продвижения GITS_CREADR для этого мало.
 const HOST: Case = Case { cpu: "host", el2: false, ..BASE };
 
+/// Уровень и гранулу определяет процессор хоста. Обе нагрузки идут
+/// с одним числом ЦП, той же политикой и включённым профилем.
+const HOST_IO: Case = Case {
+    smp: 4,
+    rng: true,
+    expect: &[
+        ("policy", "name", "baseline"), ("hist", "name", "irq"),
+        ("@rng-burst", "reads", "64"), ("@rng-burst", "bytes", "64"),
+        ("user", "text", "virtio-rng проверен, устройство сброшено и повторно открыто"),
+        ("@media", "remount", "1"), ("@file-clients", "synced", "2"),
+        ("@file-clients", "cancelled", "1"), ("@file-remount", "verified", "8192"),
+        ("@pager-evict", "readers", "2"), ("@pager-evict", "retry", "1"),
+        INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN,
+        CHANNELS_CLEAN, RINGS_CLEAN, TIMERS_CLEAN, PORTS_CLEAN, DEVICES_CLEAN,
+        MEMOBJS_CLEAN, POOLS_LIVE, POOLS_MONEY, POOLS_OBJS, POOLS_FRAMES, OK,
+    ],
+    ..HOST
+};
+
 pub const KVM_CASES: &[Case] = &[
+    Case {
+        name: "kvm-fat32-write",
+        append: "aid.sched=baseline aid.profile=1 aid.rng_burst=1 aid.media_test=fat32",
+        ..HOST_IO
+    },
+    Case {
+        name: "kvm-exfat-write",
+        append: "aid.sched=baseline aid.profile=1 aid.rng_burst=1 aid.media_test=exfat",
+        ..HOST_IO
+    },
     Case {
         name: "kvm-mixed",
         service: Some(&run::SERVICE_MIXED),
@@ -292,6 +321,17 @@ const STACK_FAILURE: Case = Case {
 };
 
 pub const CASES: &[Case] = &[
+    Case {
+        name: "vblk-late-used",
+        debug_only: true,
+        append: "aid.blk_late=1 aid.edge_late=1",
+        expect: &[
+            ("@vblk-late", "checked", "1"), ("@vblk-recheck", "used", "1"),
+            INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN,
+            MEMOBJS_CLEAN, POOLS_LIVE, DEVICES_CLEAN, OK,
+        ],
+        ..BASE
+    },
     Case {
         name: "ring-cancel-queue",
         debug_only: true,

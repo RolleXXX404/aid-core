@@ -797,6 +797,8 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
     let (peak, size, core) = percore::stack_peaks();
     kprintln!("@aid:stack peak={peak} size={size} core={core}");
     kprintln!("@aid:poll-boundary extended={}", crate::ring::extended_passes());
+    let (edges, rearmed, delayed) = crate::irq::edge_counts();
+    kprintln!("@aid:spi-edge received={edges} rearmed={rearmed} delayed={delayed}");
     kprintln!(
         "@aid:ipc fast={} slow={} leased={} payload_pages={}",
         percore::total(|c| &c.ipc_fast),

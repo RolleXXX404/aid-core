@@ -21,6 +21,7 @@ use aid_sys::{
 use super::platform::{Memory, Window, bind, close, handle};
 
 pub struct Partition {
+    log: u64,
     writable: bool,
     // С момента передачи запроса до достоверного ответа только
     // нижний слой может пользоваться общим окном.
@@ -34,7 +35,7 @@ pub struct Partition {
 }
 
 impl Partition {
-    pub fn new(end: u64, mem: Memory, writable: bool) -> Result<Self> {
+    pub fn new(log: u64, end: u64, mem: Memory, writable: bool) -> Result<Self> {
         let setup = || {
             let window = mem.window(crate::server::LEASES)?;
             let port = handle(call1(sys::PORT_CREATE, 0))?;
@@ -46,6 +47,7 @@ impl Partition {
         };
         let (port, window) = setup().inspect_err(|_| close(end))?;
         let mut disk = Self {
+            log,
             end,
             port,
             window,
@@ -114,8 +116,19 @@ impl Partition {
                         Err(Status::Io)
                     };
                 }
-                Err(Error::WouldBlock)
-                    if ok(syscall(sys::PORT_WAIT, [self.port, 3_000_000_000, 0, 0])) => {}
+                Err(Error::WouldBlock) => {
+                    let r = syscall(sys::PORT_WAIT, [self.port, 3_000_000_000, 0, 0]);
+                    if !ok(r) {
+                        // Запрос всё ещё владеет окном. Не повторять
+                        // запись и не использовать окно для отката.
+                        aid_sys::write_parts(self.log, &[
+                            "@partition-wait op=", aid_sys::decimal(u64::from(q.op), &mut [0; 20]),
+                            " tag=", aid_sys::decimal(u64::from(q.tag), &mut [0; 20]),
+                            " error=", aid_sys::decimal((r[0] as i64).unsigned_abs(), &mut [0; 20]),
+                        ]);
+                        return Err(Status::Io);
+                    }
+                }
                 _ => return Err(Status::Io),
             }
         }

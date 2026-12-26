@@ -2,7 +2,8 @@
 //! Прерывания (разделы 12.1–12.3, веха M1.3): GICv3 или GICv2 за общим фасадом,
 //! диспетчер IRQ из вектора исключений, обработчики ядра по INTID. Прерывания
 //! драйверов пространства пользователя доставляются в уведомления и порты.
-//! У SPI деактивацию откладывает драйвер, у LPI достаточно EOIR.
+//! До IRQ_ACK драйвера SPI остаётся активной или замаскированной
+//! (фронт GICv3). У LPI достаточно EOIR.
 
 #![forbid(unsafe_code)]
 
@@ -237,6 +238,20 @@ static CONFIG: crate::lock::SpinLock<()> = crate::lock::SpinLock::new(());
 /// цель SPI держит взятие устройства (`dev`). У LPI ссылка в самой таблице.
 pub const USER_MAX: usize = 32;
 
+/// Чем защищена SPI до подтверждения драйвера. У LPI и GICv2m
+/// это поле не используется.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ack {
+    /// GICv2 или уровень GICv3: деактивация через дистрибьютор.
+    Deactivate,
+    /// Фронт GICv3 разрешён. Повторный IRQ_ACK ничего не делает.
+    Enabled,
+    /// Маска подтверждена, EOIR и DIR выполнены получателем.
+    Masked,
+    /// Маска ещё не подтверждена. До IRQ_ACK оставляем SPI активной.
+    Masking,
+}
+
 #[derive(Clone, Copy)]
 struct UserIrq {
     intid: u32,
@@ -247,6 +262,8 @@ struct UserIrq {
     fired: u64,
     /// У LPI — номер последнего принявшего ЦП-ядра плюс один.
     last_cpu: usize,
+    ack: Ack,
+    rearmed: u64,
 }
 
 /// Линия драйвера для снимка (ADR 060): INTID, устройство, срабатываний.
@@ -299,6 +316,22 @@ pub fn kernel_handler(k: usize) -> Option<(u32, u64)> {
 static USER: crate::lock::SpinLock<[Option<UserIrq>; USER_MAX]> =
     crate::lock::SpinLock::new([None; USER_MAX]);
 static USER_FIRED: AtomicU64 = AtomicU64::new(0);
+// Сумма по уже снятым привязкам. Частый путь работает под USER
+// с полями привязки, без дополнительного атомарного сложения.
+static EDGES: AtomicU64 = AtomicU64::new(0);
+static REARMED: AtomicU64 = AtomicU64::new(0);
+static MASKING: AtomicU64 = AtomicU64::new(0);
+
+pub fn edge_counts() -> (u64, u64, u64) {
+    let table = USER.lock();
+    let mut edges = EDGES.load(Ordering::Relaxed);
+    let mut rearmed = REARMED.load(Ordering::Relaxed);
+    for u in table.iter().flatten().filter(|u| u.ack != Ack::Deactivate) {
+        edges += u.fired;
+        rearmed += u.rearmed;
+    }
+    (edges, rearmed, MASKING.load(Ordering::Relaxed))
+}
 
 /// Линии ядра (обработчики `register`/`register_spi`) — в `out`; сколько (AUD2-01).
 pub fn kernel_lines(out: &mut [u32]) -> usize {
@@ -321,8 +354,8 @@ fn kernel_line(irq: &Irq, intid: u32) -> bool {
         .is_none_or(|s| s.entries().iter().any(|h| h.intid == intid))
 }
 
-/// Привязать SPI устройства `owner` к цели: срабатывание шлёт ей событие, а деактивирует
-/// линию драйвер (`user_ack`). Можно звать в любой момент: SPI — общие для всех ЦП-ядер.
+/// Привязать SPI устройства `owner` к цели: срабатывание шлёт ей событие.
+/// Новый приём разрешает драйвер (`user_ack`). SPI общие для всех ЦП-ядер.
 /// Линия ядра или чужая привязка — `BUSY` (AUD2-01: не замена — иначе драйвер забрал бы
 /// прерывания ядра или другого устройства); своя — новая цель.
 pub fn user_bind(
@@ -342,7 +375,12 @@ pub fn user_bind(
         let mut t = USER.lock();
         match t.iter_mut().find(|e| e.is_some_and(|u| u.intid == intid)) {
             // Своя привязка — новая цель; счёт срабатываний линии остаётся.
-            Some(Some(u)) if u.owner == owner => u.target = target,
+            Some(Some(u)) if u.owner == owner => {
+                // Тип и маршрут заданы устройством. Смена цели не
+                // должна снять маску до подтверждения прежнего IRQ.
+                u.target = target;
+                return Ok(());
+            }
             Some(_) => return Err(Error::Busy),
             None => {
                 let e = t
@@ -355,6 +393,8 @@ pub fn user_bind(
                     owner,
                     fired: 0,
                     last_cpu: 0,
+                    ack: if edge && irq.version == 3 { Ack::Enabled } else { Ack::Deactivate },
+                    rearmed: 0,
                 });
             }
         }
@@ -388,7 +428,10 @@ pub fn user_unbind(intid: u32, owner: u32) {
     else {
         return;
     };
-    *e = None;
+    if let Some(u) = e.take().filter(|u| u.ack != Ack::Deactivate) {
+        EDGES.fetch_add(u.fired, Ordering::Relaxed);
+        REARMED.fetch_add(u.rearmed, Ordering::Relaxed);
+    }
     match &irq.driver {
         Driver::V2(g) => {
             g.disable(intid);
@@ -403,21 +446,35 @@ pub fn user_unbind(intid: u32, owner: u32) {
 
 /// Драйвер устройства `owner` обслужил его — линия снова может сработать. Только своя
 /// привязка: деактивировать чужую активную линию нельзя (AUD2-01).
-pub fn user_ack(intid: u32, owner: u32) {
-    let bound = USER
-        .lock()
-        .iter()
+pub fn user_ack(intid: u32, owner: u32) -> Result<(), Error> {
+    let mut table = USER.lock();
+    let Some(u) = table
+        .iter_mut()
         .flatten()
-        .any(|u| u.intid == intid && u.owner == owner);
-    if !bound {
-        return;
-    }
+        .find(|u| u.intid == intid && u.owner == owner)
+    else {
+        return Ok(());
+    };
     if let Some(irq) = irq() {
+        crate::arch::dsb_sy();
         match &irq.driver {
             Driver::V2(g) => g.deactivate(intid),
+            Driver::V3(_) if u.ack == Ack::Enabled => {}
+            Driver::V3(g) if u.ack != Ack::Deactivate => {
+                if u.ack == Ack::Masking {
+                    if !g.wait_masked(intid) {
+                        return Err(Error::BadState);
+                    }
+                    g.deactivate(intid);
+                }
+                g.unmask_edge(intid);
+                u.ack = Ack::Enabled;
+                u.rearmed += 1;
+            }
             Driver::V3(g) => g.deactivate(intid),
         }
     }
+    Ok(())
 }
 
 /// Первый номер LPI (GICv3): MSI устройств через ITS.
@@ -492,6 +549,8 @@ pub fn message_bind(
         owner,
         fired: 0,
         last_cpu: 0,
+        ack: Ack::Deactivate,
+        rearmed: 0,
     });
     Ok(None)
 }
@@ -564,9 +623,24 @@ fn dispatch() {
     if intid >= 32 {
         let mut table = USER.lock();
         if let Some(u) = table.iter_mut().flatten().find(|u| u.intid == intid) {
-            // Только сброс приоритета: линия активна, пока драйвер не скажет IRQ_ACK.
+            // У фронта GICv3 закрываем линию до IRQ_ACK. DIR на том
+            // ЦП, который читал IAR, — только после подтверждения
+            // маски. Никогда не сбрасываем ожидающий следующий фронт.
             match &irq.driver {
                 Driver::V2(g) => g.drop_priority(raw),
+                Driver::V3(g) if u.ack != Ack::Deactivate => {
+                    let confirmed = g.mask_edge(intid);
+                    #[cfg(debug_assertions)]
+                    let confirmed = confirmed && !crate::bootargs::take_edge_late();
+                    if confirmed {
+                        g.eoi(raw);
+                        u.ack = Ack::Masked;
+                    } else {
+                        g.drop_priority(raw);
+                        u.ack = Ack::Masking;
+                        MASKING.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 Driver::V3(g) => g.drop_priority(raw),
             }
             USER_FIRED.fetch_add(1, Ordering::Relaxed);

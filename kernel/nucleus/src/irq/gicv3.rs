@@ -346,6 +346,34 @@ impl GicV3 {
             .write32(GICD_ICENABLER + 4 * (i / 32), 1 << (i % 32));
     }
 
+    /// До локальной деактивации фронтовой SPI контроллер должен
+    /// подтвердить маску. В обработчике IRQ не ждём RWP в цикле.
+    pub fn mask_edge(&self, intid: u32) -> bool {
+        self.disable(intid);
+        arch::dsb_sy();
+        self.control() & CTLR_RWP == 0 && self.masked(intid)
+    }
+
+    fn masked(&self, intid: u32) -> bool {
+        let i = intid as usize;
+        self.dist.read32(GICD_ISENABLER + 4 * (i / 32)) & (1 << (i % 32)) == 0
+    }
+
+    /// Отложенное подтверждение — только у IRQ_ACK владельца.
+    pub fn wait_masked(&self, intid: u32) -> bool {
+        wait_clear(self.dist, GICD_CTLR, CTLR_RWP, "маска SPI не подтверждена").is_ok()
+            && self.masked(intid)
+    }
+
+    /// Ни приоритет, ни ожидающий фронт при повторном разрешении
+    /// не трогаем. Обращения к устройству завершены до снятия маски.
+    pub fn unmask_edge(&self, intid: u32) {
+        let i = intid as usize;
+        arch::dsb_sy();
+        self.dist.write32(GICD_ISENABLER + 4 * (i / 32), 1 << (i % 32));
+        arch::dsb_sy();
+    }
+
     /// Фронт или уровень (GICD_ICFGR, 2 бита на линию).
     pub fn set_edge(&self, intid: u32, edge: bool) {
         let i = intid as usize;

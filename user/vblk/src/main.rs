@@ -36,7 +36,7 @@ use aid_abi::blk::{self, Reply, Request};
 use aid_abi::volume::{self, Route};
 use aid_abi::{Error, channel, obj, port, sys};
 use aid_sys::{call1, exit, new_handle, ok, start_info, syscall, syscall8, write};
-use aid_virtq::{Chains, Corrupt};
+use aid_virtq::{Chains, Corrupt, watch::Watch};
 
 /// Регистры virtio-mmio (virtio 1.x, 4.2.2).
 const DEV_FEAT: u64 = 0x010;
@@ -136,6 +136,8 @@ struct Dev {
     used_seen: u16,
     /// Заказ супервизора: устройство «не подтверждает» сброс.
     stall_reset: bool,
+    #[cfg(debug_assertions)]
+    hold_used: bool,
 }
 
 fn r32(d: &Dev, off: u64) -> u64 {
@@ -446,8 +448,8 @@ fn complete(d: &mut Dev) -> Result<(), Corrupt> {
 /// Остановилось — выход (супервизор перезапустит); нет — ждать супервизора, не отпуская
 /// память DMA.
 fn fail(d: &mut Dev, port: u64, ctl: u64, log: u64, why: Corrupt) -> ! {
-    write(
-        log,
+    fail_device(
+        d, port, ctl, log,
         match why {
             Corrupt::Id => "vblk: номер в used-кольце — за очередью; устройство остановлено",
             Corrupt::NotHead => {
@@ -456,6 +458,10 @@ fn fail(d: &mut Dev, port: u64, ctl: u64, log: u64, why: Corrupt) -> ! {
             Corrupt::Index => "vblk: used-кольцо убежало дальше выданного; устройство остановлено",
         },
     );
+}
+
+fn fail_device(d: &mut Dev, port: u64, ctl: u64, log: u64, reason: &str) -> ! {
+    write(log, reason);
     let stopped = reset(d);
     // Запросам в полёте — отказ, только если устройство остановлено: иначе клиент отдал бы
     // окно, куда оно ещё может писать (как S6).
@@ -550,6 +556,11 @@ fn control(d: &mut Dev, ctl: u64, log: u64) {
         }
         match &buf[..r[1] as usize] {
             b"reset-stall" => d.stall_reset = true,
+            #[cfg(debug_assertions)]
+            b"hold-used" if d.chains.issued() == 0 => {
+                d.hold_used = true;
+                let _ = aid_sys::message::send(ctl, b"armed", &[]);
+            }
             b"fault-test" => {
                 write(
                     log,
@@ -723,6 +734,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         slot_of: [u8::MAX; N as usize],
         used_seen: 0,
         stall_reset: false,
+        #[cfg(debug_assertions)]
+        hold_used: false,
     };
     // Прерывание — до инициализации устройства: линия в DT — фронт, и фронт, пришедший
     // до включения линии, не повторился бы.
@@ -742,14 +755,37 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         sys::CHANNEL_WRITE,
         [ctl, b"ready".as_ptr() as u64, 5, 0, 0, 0, 0, 0],
     );
+    let mut watch = Watch::default();
+    let mut reported = false;
+    let mut irqs = 0u64;
+    let mut rechecks = 0u64;
     loop {
-        let [_, key, info, _] = syscall(sys::PORT_WAIT, [port, 0, 0, 0]);
-        if key == KEY_IRQ {
+        let timeout = Watch::timeout(d.chains.issued() != 0);
+        let [st, key, info, _] = syscall(sys::PORT_WAIT, [port, timeout, 0, 0]);
+        let timed = st as i64 == Error::TimedOut.status();
+        if st != 0 && !timed {
+            fail_device(&mut d, port, ctl, log, "vblk: ошибка ожидания порта");
+        }
+        let key = if timed { 0 } else { key };
+        if key == KEY_IRQ || timed {
             // Сначала подтвердить, потом разбирать кольцо: завершение после подтверждения
-            // поднимет прерывание снова.
+            // поднимет прерывание снова. Сброс причины на устройстве
+            // допустим и при пропущенном фронте. В GIC подтверждаем
+            // исключительно пакет порта от этой линии.
             let isr = r32(&d, INT_STATUS);
-            w32(&d, INT_ACK, isr);
-            syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
+            if isr != 0 {
+                w32(&d, INT_ACK, isr);
+                barrier();
+            }
+            if key == KEY_IRQ {
+                if !ok(call1(sys::IRQ_ACK, d.irq)) {
+                    fail_device(&mut d, port, ctl, log, "vblk: не подтверждено прерывание");
+                }
+                irqs = irqs.saturating_add(1);
+            }
+            if r32(&d, STATUS) & (DRIVER_OK | aid_virtio::STATUS_ERROR) != DRIVER_OK {
+                fail_device(&mut d, port, ctl, log, "vblk: устройство требует сброса");
+            }
         }
         if key == KEY_CONTROL {
             control(&mut d, ctl, log);
@@ -758,8 +794,34 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         if key == KEY_CLIENT && port::signals(info) & port::PEER_CLOSED != 0 {
             break;
         }
+        // Стенд сохраняет обычное подтверждение IRQ, но проверяет
+        // готовый ответ лишь при следующей проверке по сроку.
+        #[cfg(debug_assertions)]
+        if d.hold_used && d.chains.issued() != 0 && !timed {
+            if !watch.progress(true, false) {
+                fail_device(&mut d, port, ctl, log, "vblk: стенд не дождался срока проверки used");
+            }
+            continue;
+        }
+        let before = d.used_seen;
         if let Err(why) = complete(&mut d) {
             fail(&mut d, port, ctl, log, why);
+        }
+        let advanced = d.used_seen != before;
+        if timed && advanced {
+            rechecks += 1;
+            #[cfg(debug_assertions)]
+            if d.hold_used {
+                d.hold_used = false;
+                write(log, "@vblk-late checked=1");
+            }
+            if !reported {
+                reported = true;
+                write(log, "@vblk-recheck used=1 interval_ns=31250000");
+            }
+        }
+        if !watch.progress(d.chains.issued() != 0, advanced) {
+            fail_device(&mut d, port, ctl, log, "vblk: очередь не продвигается");
         }
         switch_window(&mut d);
         release_flush(&mut d);
@@ -771,6 +833,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     if !reset(&d) {
         park(&mut d, port, ctl, log);
     }
+    aid_sys::write_parts(log, &[
+        "@vblk-io irqs=", aid_sys::decimal(irqs, &mut [0; 20]),
+        " rechecks=", aid_sys::decimal(rechecks, &mut [0; 20]),
+    ]);
     write(
         log,
         "vblk: клиент закрыл канал — устройство сброшено, драйвер завершается",

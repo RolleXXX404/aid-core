@@ -306,6 +306,17 @@ pub(super) fn media(
     read_only: bool,
     online: u64,
 ) -> bool {
+    let report = |stage: &str, error: Failure| {
+        let (source, code) = match error {
+            Failure::BadReply => ("reply", 0),
+            Failure::Transport(e) => ("transport", e.status().unsigned_abs()),
+            Failure::Service(s) => ("fs", s as u64),
+        };
+        aid_sys::write_parts(log, &[
+            "@media-error stage=", stage, " source=", source,
+            " code=", aid_sys::decimal(code, &mut [0; 20]),
+        ]);
+    };
     let start = |ro| {
         let mode = match (extended, ro) {
             (false, true) => b"fat1",
@@ -337,14 +348,15 @@ pub(super) fn media(
     };
     let success = mount.root(clock).is_some_and(|root| {
         if read_only {
-            verify_persistent(&root).is_ok()
+            verify_persistent(&root).inspect_err(|&e| report("verify", e)).is_ok()
                 && concurrent::verify_pair(log, clock, &root)
                 && (!super::has_arg("aid.std_test=1") || verify_std(&root).is_ok())
                 && sdk(log, clock, pkg, Some(&root), "read", online)
         } else {
-            write_persistent(&root).is_ok()
+            write_persistent(&root).inspect_err(|&e| report("write", e)).is_ok()
                 && concurrent::write_pair(log, clock, pkg, &root)
-                && views::check(log, &root, owner, if extended { "exfat" } else { "fat32" }).is_ok()
+                && views::check(log, &root, owner, if extended { "exfat" } else { "fat32" })
+                    .inspect_err(|&e| report("views", e)).is_ok()
                 && sdk(log, clock, pkg, Some(&root), "write", online)
         }
     });

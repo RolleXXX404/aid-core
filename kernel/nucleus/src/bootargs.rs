@@ -123,6 +123,8 @@ static SPAWN_PAUSE_US: AtomicU32 = AtomicU32::new(0);
 #[cfg(debug_assertions)]
 static RING_RACE: AtomicU32 = AtomicU32::new(0);
 #[cfg(debug_assertions)]
+static EDGE_LATE: AtomicU32 = AtomicU32::new(0);
+#[cfg(debug_assertions)]
 static WAIT_HANDOFF: AtomicU32 = AtomicU32::new(0);
 /// `aid.pause=<с>`: пауза перед перезагрузкой или выключением (0 — без неё).
 static PAUSE_S: AtomicU32 = AtomicU32::new(0);
@@ -239,6 +241,8 @@ pub fn parse(args: &str) {
             #[cfg(debug_assertions)]
             "aid.ring_race" if value == "1" => RING_RACE.store(1, Ordering::Relaxed),
             #[cfg(debug_assertions)]
+            "aid.edge_late" if value == "1" => EDGE_LATE.store(1, Ordering::Relaxed),
+            #[cfg(debug_assertions)]
             "aid.spawn_pause" => match value.parse::<u32>() {
                 Ok(us) => SPAWN_PAUSE_US.store(us.min(20_000), Ordering::Relaxed),
                 Err(_) => kprintln!("Предупреждение: aid.spawn_pause «{value}» — не число микросекунд"),
@@ -340,6 +344,12 @@ pub fn spawn_pause_us() -> Option<u32> {
 #[cfg(debug_assertions)]
 pub fn ring_race() -> bool {
     RING_RACE.load(Ordering::Relaxed) != 0
+}
+
+/// Один раз проверить путь отложенного подтверждения маски SPI.
+#[cfg(debug_assertions)]
+pub fn take_edge_late() -> bool {
+    EDGE_LATE.load(Ordering::Relaxed) != 0 && EDGE_LATE.swap(0, Ordering::Relaxed) != 0
 }
 
 /// Заказать один возврат токена с другого ЦП (только стенд).

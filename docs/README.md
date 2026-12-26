@@ -66,6 +66,8 @@ cargo aidctl record full -- run all
 cargo aidctl verify full --suite all
 cargo aidctl record kvm -- test kvm
 cargo aidctl verify kvm --suite kvm
+cargo aidctl record kvm-release -- test kvm --release
+cargo aidctl verify kvm-release --suite kvm-release
 cargo aidctl record release -- build --release --level all
 cargo aidctl verify release --suite release
 ```
@@ -85,6 +87,13 @@ you verify the archive. Snapshots without `.git` still support ordinary
 The KVM tests require read and write access to `/dev/kvm` in the current session, GICv3 with ITS and AArch64 EDK2. QEMU runs at EL1 with `-cpu host`. For CPU models and instruction counting use TCG.
 
 Для KVM нужны права чтения и записи `/dev/kvm` в текущем сеансе, GICv3 с ITS и EDK2 для AArch64. После смены групп откройте новый сеанс SSH. Для выбора модели ЦП и подсчёта инструкций используйте TCG.
+
+В `test kvm` шесть сценариев: два раздела FAT32 и exFAT с серией
+`virtio-rng`, совместная работа терминалов и вычислений, SMMU и
+MSI, экран с virtio-input, USB HID через ACPI. У двух дисковых
+сценариев и `kvm-mixed` включён `aid.profile=1`. Для серии в
+release используйте `--repeat N` перед `-- test kvm --release`.
+`verify --suite kvm-release` не примет отладочную сборку и наоборот.
 
 ### QR tests · Журнал с экрана
 
@@ -179,3 +188,5 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [126](adr/126-spawn-event.md) | Process announcement before Runnable | Публикация запуска до исполнения потока |
 | [127](adr/127-wasm-host.md) | Optional Wasmi host and WASI Preview 1 | Хост Wasmi и профиль WASI Preview 1 |
 | [128](adr/128-ring-reservations.md) | Completion reservations and cancellation | Резерв CQ и отмена при постановке |
+| [129](adr/129-edge-completion.md) | Edge-triggered SPIs and virtio progress | Фронтовые SPI и проверка прогресса virtio |
+| [130](adr/130-termination-observer.md) | Final packet and observer lifetime | Последний пакет наблюдателя |

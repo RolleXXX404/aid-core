@@ -826,8 +826,8 @@ fn check_file_views(name: &str, events: &[qemu::Event]) -> Result<(), &'static s
         return Err("нет подтверждения повторного чтения или сохранности грязной страницы");
     }
     let disk = match name {
-        "fat32-write" => Some("fat32"),
-        "exfat-write" => Some("exfat"),
+        "fat32-write" | "kvm-fat32-write" => Some("fat32"),
+        "exfat-write" | "kvm-exfat-write" => Some("exfat"),
         _ => None,
     };
     let mut seen = [false; 2];
@@ -1056,6 +1056,8 @@ mod tests {
         let disk = user(&ram.replace("ram", "fat32"));
         let event = [init.clone(), evict.clone(), user(ram), disk.clone()];
         assert!(check_file_views("fat32-write", &event).is_ok());
+        assert!(check_file_views("kvm-fat32-write", &event).is_ok());
+        assert!(check_file_views("kvm-exfat-write", &event).is_err());
         assert!(check_file_views("exfat-write", &event).is_err());
         assert!(check_file_views("fat32-write", &event[..3]).is_err());
         assert!(check_file_views("qemu", &event[..3]).is_ok());

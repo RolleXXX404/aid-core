@@ -119,6 +119,8 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pk
         if burst {
             times.sort_unstable();
             let (mut a, mut b, mut c) = ([0; 20], [0; 20], [0; 20]);
+            // Ближайший ранг ceil(0,99 × 64) совпадает с максимумом.
+            let max = decimal(times[63], &mut c);
             write_parts(
                 log,
                 &[
@@ -126,8 +128,10 @@ pub(super) fn test(t: &mut Checks, log: u64, clock: u64, devs: u64, dma: u64, pk
                     decimal(times[31], &mut a),
                     " p95_ns=",
                     decimal(times[60], &mut b),
+                    " p99_ns=",
+                    max,
                     " max_ns=",
-                    decimal(times[63], &mut c),
+                    max,
                 ],
             );
         }

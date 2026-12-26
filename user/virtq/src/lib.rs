@@ -17,6 +17,7 @@ pub mod gpu;
 pub mod input;
 pub mod net;
 pub mod transfer;
+pub mod watch;
 
 /// Нарушение протокола очереди устройством.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

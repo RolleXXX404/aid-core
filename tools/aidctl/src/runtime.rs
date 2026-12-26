@@ -222,6 +222,13 @@ fn check(events: &[Event]) -> Result<(), String> {
         }
     }
     let timers = one(events, "timer-capacity")?;
+    if events.iter().any(|e| e.name == "spi-edge") {
+        let edge = one(events, "spi-edge")?;
+        let received = number(edge, "received")?;
+        if number(edge, "rearmed")? > received || number(edge, "delayed")? > received {
+            return Err("счётчики маски фронтовых SPI превышают число прерываний".into());
+        }
+    }
     if number(timers, "budget_peak")? > number(timers, "budgets")?
         || number(timers, "slice_refused")? != 0
         || number(timers, "console_refused")? != 0
@@ -260,6 +267,7 @@ pub fn sessions(events: &[Event]) -> Result<Json, String> {
             "policy",
             "timer-capacity",
             "timer-empty",
+            "spi-edge",
             "poll-boundary",
             "trace-stats",
             "trace-window",
@@ -293,6 +301,7 @@ mod tests {
 @aid:runtime core=2 status=ok elapsed_ns=1000 user_ns=123 kernel_ns=34 irq_ns=41 poll_ns=2 wfi_ns=800 busy_permille=200 switches=9 direct=7
 @aid:latency core=2 runnable=0 runnable_peak=3 runnable_milli=2345 wake_max_ns=1 wake_ns=2 masked_over_10us=3 masked=4
 @aid:timer-capacity budget_peak=8 budgets=256 slice_refused=0 console_refused=0
+@aid:spi-edge received=5 rearmed=4 delayed=1
 @aid:ipc fast=7
 @aid:sched switches=9
 @aid:init exit=0
@@ -374,6 +383,9 @@ mod tests {
             ("runnable_peak=3", "runnable_peak=2"),
             ("wake_ns=2", "wake_ns=0"),
             ("slice_refused=0", "slice_refused=1"),
+            ("rearmed=4", "rearmed=6"),
+            ("delayed=1", "delayed=6"),
+            ("received=5", "received=5 received=5"),
         ] {
             assert!(
                 parse(&format!("{}{}", GOOD, GOOD.replace(old, new))).is_err(),
