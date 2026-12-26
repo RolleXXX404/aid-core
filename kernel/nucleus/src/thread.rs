@@ -465,11 +465,7 @@ pub fn watch_exit(id: u32, target: Option<Target>) -> Result<Option<Target>, aid
     };
     drop(w);
     if let Some(n) = now {
-        n.fire(
-            aid_abi::port::TERMINATED,
-            t.exit_code.load(Ordering::Relaxed) as u64,
-        );
-        n.release();
+        n.terminated(t.exit_code.load(Ordering::Relaxed));
     }
     Ok(old)
 }
@@ -481,8 +477,7 @@ pub fn exited(id: u32, code: i64) {
     };
     let watch = t.exit_watch.lock().take();
     if let Some(w) = watch {
-        w.fire(aid_abi::port::TERMINATED, code as u64);
-        w.release();
+        w.terminated(code);
     }
 }
 

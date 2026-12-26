@@ -415,6 +415,8 @@ pub const CASES: &[Case] = &[
             ("@cq-reserve", "cases", "15"),
             ("@cq-reserve", "overflow", "0"),
             ("@cq-reserve", "rollback", "1"),
+            ("@port-capacity", "filled", "32"), ("@port-capacity", "denied", "1"),
+            ("@port-capacity", "drained", "32"),
             ("@driver-events", "split", "1"),
             ("@driver-events", "packets", "70"),
             ("@driver-events", "signals", "70"),

@@ -7230,15 +7230,21 @@ fn port_test(t: &mut Checks, proc_h: u64, pkg: u64) {
         drained += 1;
     }
     t.check(
-        "порт: отказы — объект без событий, без права WAIT, наблюдателей не больше 32",
+        "порт: объект без событий и дескриптор без права WAIT",
         failed_with(syscall(sys::PORT_BIND, [p, n, 0, 0]), Error::WrongType)
             && failed_with(
                 syscall(sys::PORT_WAIT, [weak, 0, 0, 0]),
                 Error::AccessDenied,
-            )
-            && filled == port::OBSERVERS as u64
-            && full
-            && drained == port::OBSERVERS as u64,
+            ),
+    );
+    write_parts(t.log, &[
+        "@port-capacity filled=", decimal(filled, &mut [0; 20]),
+        " denied=", decimal(u64::from(full), &mut [0; 20]),
+        " drained=", decimal(drained, &mut [0; 20]),
+    ]);
+    t.check(
+        "порт: после TERMINATED доступны все 32 наблюдателя, 33-й отклонён",
+        filled == port::OBSERVERS as u64 && full && drained == port::OBSERVERS as u64,
     );
     for h in [weak, n, p] {
         close(h);

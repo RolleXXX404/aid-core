@@ -554,8 +554,7 @@ fn publish_dead(p: &Process, pid: u32, code: i64, self_ref: bool) {
         free_slot(pid);
     }
     if let Some(w) = watch {
-        w.fire(aid_abi::port::TERMINATED, code as u64);
-        w.release();
+        w.terminated(code);
     }
 }
 
@@ -799,8 +798,7 @@ pub fn watch_exit(pid: u32, target: Option<Target>) -> Result<Option<Target>, ai
     };
     drop(w);
     if let Some(n) = now {
-        n.fire(aid_abi::port::TERMINATED, p.exit_code() as u64);
-        n.release();
+        n.terminated(p.exit_code());
     }
     Ok(old)
 }

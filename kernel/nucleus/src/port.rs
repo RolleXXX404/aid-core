@@ -94,6 +94,23 @@ impl Target {
         }
     }
 
+    /// Последнее событие потока или процесса. Отвязка и постановка
+    /// пакета неделимы: на другом ЦП получатель может занять все
+    /// места порта сразу после TERMINATED, до возврата из hand_out.
+    pub fn terminated(self, code: i64) {
+        let signal = aid_abi::port::TERMINATED;
+        match self {
+            Target::Port(w) => {
+                publish(w, signal, code as u64, true);
+                release(w.port);
+            }
+            Target::Notify { .. } => {
+                self.fire(signal, code as u64);
+                self.release();
+            }
+        }
+    }
+
     /// Отпустить привязку из-под блокировок CSpace и таблицы объектов: наблюдатель — сразу,
     /// ссылка на уведомление или порт — отложенно (`cap::defer_release`, ёмкость — у
     /// контейнера, где лежала привязка).
@@ -535,6 +552,10 @@ pub fn detach(w: Watch) {
 
 /// Событие наблюдателю `w`: слить в его пакет и, если кто-то ждёт, выдать.
 pub fn post(w: Watch, signals: u16, value: u64) {
+    publish(w, signals, value, false);
+}
+
+fn publish(w: Watch, signals: u16, value: u64, last: bool) {
     let Some(p) = get(w.port) else {
         return;
     };
@@ -543,6 +564,7 @@ pub fn post(w: Watch, signals: u16, value: u64) {
         let Some(s) = slot_of(&g, w) else {
             return;
         };
+        g.obs[s].detached |= last;
         g.merge(s, signals, value);
         g.take_waiter()
     };
@@ -745,7 +767,31 @@ pub fn live() -> usize {
 pub fn selftest() -> Result<(), &'static str> {
     closing_check()?;
     inflight_check()?;
+    termination_check()?;
     crate::notify::selftest()
+}
+
+/// Второй ЦП мог получить завершение до того, как первый отпустил
+/// ссылку на порт. Сохраняем именно такой порядок без задержек.
+fn termination_check() -> Result<(), &'static str> {
+    let id = create().ok_or("порт завершения не создан")?;
+    let Ok(w) = attach(id, 13) else {
+        release(id);
+        return Err("нет наблюдателя завершения");
+    };
+    publish(w, aid_abi::port::TERMINATED, 91, true);
+    let freed = {
+        let mut g = TABLE[id as usize].inner.lock();
+        g.pop(false).is_some_and(|p| {
+            p.key == 13 && p.signals == aid_abi::port::TERMINATED && p.value == 91
+        }) && g.obs.iter().all(|o| !o.used)
+    };
+    release(id); // ссылка цели
+    release(id); // ссылка создавшего
+    if !freed {
+        return Err("после выдачи TERMINATED остался занятый наблюдатель");
+    }
+    Ok(())
 }
 
 /// Поток в очереди, забранный другим (номер без потока: `wait::claim` его не заберёт, как
