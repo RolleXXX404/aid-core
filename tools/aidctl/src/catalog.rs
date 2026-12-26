@@ -86,8 +86,9 @@ pub const CATALOG: &[Entry] = &[
         code: "AID-ENV-0009",
         title: "нет прошивки UEFI для QEMU",
         why: "Путь UEFI (run --uefi, кейс матрицы uefi-dt) загружает ядро через EDK2 и aid-boot, как на плате (раздел 5.1).",
-        fix: "Debian/Ubuntu: sudo apt install qemu-efi-aarch64 (файл /usr/share/qemu-efi-aarch64/QEMU_EFI.fd). \
-              Fedora: sudo dnf install edk2-aarch64. Без неё кейс пропускается.",
+        fix: "Проверить AID_QEMU_EFI, если она задана. Укажите файл QEMU_EFI.fd. \
+              Debian/Ubuntu: sudo apt install qemu-efi-aarch64. Fedora: sudo dnf install edk2-aarch64. \
+              При явном выборе автоматической подстановки другой прошивки нет.",
     },
     Entry {
         code: "AID-ENV-0010",

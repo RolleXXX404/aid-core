@@ -94,6 +94,7 @@ const USAGE: &str = "\
   --el1 (вход в EL1, без EL2)   --mem МиБ (512)   --level a0..a3 (по модели ЦП)
   --release   --selftest brk,irq,lpi,smmu,panic,undef,stackend,stackguard|none   --halt   --timeout СЕК (150)
   --uefi (через EDK2 и aid-boot, ESP из каталога — путь платы, раздел 5.1)
+  AID_QEMU — путь к QEMU, AID_QEMU_EFI — путь к файлу прошивки EDK2.
   --acpi (путь UEFI, прошивка в режиме ACPI: дерево строит aid-boot из таблиц, ADR 044)
   --service (aid.init=service: без проверок init, оболочка на UART; сценарий — в порт)
   --smmu (SMMUv3 и устройство edu на PCIe; с --selftest …,smmu — проверка DMA через домен)

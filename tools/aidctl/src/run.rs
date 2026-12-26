@@ -1186,8 +1186,13 @@ pub fn setup_uefi(
     r: &mut Report,
 ) -> bool {
     let Some(firmware) = qemu::uefi_firmware() else {
-        let message = "нет прошивки EDK2 для QEMU (qemu-efi-aarch64)";
-        if optional {
+        let explicit = std::env::var_os("AID_QEMU_EFI").is_some();
+        let message = if explicit {
+            "AID_QEMU_EFI не указывает на файл прошивки EDK2"
+        } else {
+            "нет прошивки EDK2 для QEMU (qemu-efi-aarch64)"
+        };
+        if optional && !explicit {
             r.warn("AID-ENV-0009", message);
         } else {
             r.error("AID-ENV-0009", message);

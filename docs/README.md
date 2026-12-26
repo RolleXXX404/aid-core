@@ -64,6 +64,13 @@ SHA-256 загрузчика AID. У двух сравниваемых сери�
 совпадать. Если она изменилась на том же пути, начните новую пару
 серий в одинаковом окружении.
 
+`AID_QEMU` задаёт исполняемый файл QEMU, `AID_QEMU_EFI` — файл
+прошивки EDK2 для `virt`. Например, для проверки в отдельной сборке
+можно передать `AID_QEMU=/opt/qemu/bin/qemu-system-aarch64` и
+`AID_QEMU_EFI=/opt/qemu/share/QEMU_EFI.fd` перед командой.
+При ошибке в явном пути прошивки запуск UEFI отклоняется. Если
+переменная не задана, действуют стандартные пути Debian и Fedora.
+
 ```sh
 cargo aidctl record before --repeat 3 -- lab bench --debug
 cargo aidctl record after --repeat 3 -- lab bench --debug

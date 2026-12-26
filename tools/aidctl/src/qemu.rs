@@ -338,14 +338,22 @@ pub struct Uefi {
 
 /// Прошивка EDK2 для `virt` (пакеты Debian/Ubuntu и Fedora).
 pub fn uefi_firmware() -> Option<PathBuf> {
-    [
+    let chosen = std::env::var_os("AID_QEMU_EFI").map(PathBuf::from);
+    find_firmware(chosen, &[
         "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
         "/usr/share/AAVMF/AAVMF_CODE.fd",
         "/usr/share/edk2/aarch64/QEMU_EFI.fd",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_file())
+    ])
+}
+
+/// Явный выбор привязывает серию к этой прошивке. Ошибка в её пути
+/// не должна приводить к запуску с системным вариантом.
+fn find_firmware(chosen: Option<PathBuf>, defaults: &[&str]) -> Option<PathBuf> {
+    if let Some(path) = chosen {
+        let path = path.canonicalize().ok()?;
+        return (path.is_file() && path.to_str().is_some()).then_some(path);
+    }
+    defaults.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
 /// Разложить ESP: загрузчик по пути съёмного носителя, ядро, пакет и параметры в `\AID`.
@@ -1087,6 +1095,19 @@ pub fn run(machine: &Machine, image: &Path, extra: &[&str], echo: bool) -> Outco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_firmware_never_falls_back_to_another_file() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = dir.join("Cargo.toml");
+        let defaults = ["", file.to_str().unwrap()];
+        assert_eq!(find_firmware(None, &defaults), Some(file.clone()));
+        let other = dir.join("src/qemu.rs");
+        assert_eq!(find_firmware(Some(other.clone()), &defaults), other.canonicalize().ok());
+        assert!(find_firmware(Some(dir.to_owned()), &defaults).is_none());
+        assert!(find_firmware(Some(file.join("not-a-file")), &defaults).is_none());
+        assert!(find_firmware(Some(PathBuf::new()), &defaults).is_none());
+    }
 
     #[test]
     fn console_input_waits_for_the_guest_in_both_uefi_modes() {
