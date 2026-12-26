@@ -47,6 +47,12 @@ impl Clock {
 
     /// Тики → наносекунды.
     pub const fn ns(&self, ticks: u64) -> u64 {
+        // Дробная часть после округления нулевая только при точном
+        // целом отношении: расстояние до следующего целого иначе
+        // не меньше 1/freq > 2^-64. При переполнении тот же остаток.
+        if self.mult as u64 == 0 {
+            return ticks.wrapping_mul((self.mult >> 64) as u64);
+        }
         match (ticks as u128).checked_mul(self.mult) {
             Some(p) => (p >> 64) as u64,
             // Через сотни лет работы — точный медленный путь.
@@ -113,6 +119,40 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn nanoseconds_match_checked_multiplication_at_every_boundary() {
+        let mut state = 0x5ca1_ab1e_9137_5271u64;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..4096 {
+            let hz = match i {
+                0..=9 => [0, 1, 19_200_000, 24_000_000, 62_500_000, 999_999_999,
+                          1_000_000_000, 1_000_000_001, u32::MAX as u64, u64::MAX][i],
+                _ => random() >> (random() % 64),
+            };
+            let c = Clock::new(hz);
+            let freq = u128::from(hz.max(1));
+            let mult = (1_000_000_000u128 << 64).div_ceil(freq);
+            let edge = (u128::MAX / mult).min(u128::from(u64::MAX)) as u64;
+            assert_eq!(mult as u64 == 0, 1_000_000_000u128.is_multiple_of(freq));
+            for ticks in [0, 1, edge - 1, edge, edge.saturating_add(1), u64::MAX]
+                .into_iter().chain((0..32).map(|_| random()))
+            {
+                let product = u128::from(ticks).checked_mul(mult);
+                assert_eq!(ticks <= edge, product.is_some(), "{hz} Гц: {ticks}");
+                let expected = product.map_or_else(
+                    || u128::from(ticks) * 1_000_000_000 / freq,
+                    |n| n >> 64,
+                );
+                assert_eq!(c.ns(ticks), expected as u64, "{hz} Гц: {ticks}");
+            }
+        }
+    }
 
     #[test]
     fn conversions_for_common_frequencies() {
