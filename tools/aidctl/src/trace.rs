@@ -24,22 +24,85 @@ pub struct Rec {
     pub fields: Vec<(String, String)>,
 }
 
-/// Записи из текста: строка `@aid:trace …` где угодно в строке (в отчёте JSON она внутри
-/// строки в кавычках — обрезается по кавычке). Повторы (одна запись в нескольких входах) —
-/// один раз; порядок — по ЦП-ядру и номеру.
-pub fn parse(text: &str) -> Vec<Rec> {
+#[derive(Default)]
+struct Capture {
+    records: Vec<Rec>,
+    windows: BTreeMap<u32, Window>,
+    malformed: usize,
+    dropped: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Window {
+    first: u64,
+    head: u64,
+    shown: u64,
+    dropped: u64,
+    lost_before: u64,
+}
+
+/// Строка порта, строка красивого вывода или элемент массива `log` в JSON.
+/// Подстроки внутри `@aid:user text=...` не являются записями ядра.
+fn parse(text: &str) -> Result<Capture, &'static str> {
     let mut seen = BTreeMap::new();
+    let mut result = Capture::default();
+    let mut boots = 0;
     for line in text.lines() {
-        let Some(at) = line.find("@aid:trace ") else {
+        let line = line.trim_start();
+        let line = line.strip_prefix("│ ").unwrap_or(line);
+        let line = line
+            .strip_prefix('"')
+            .map_or(line, |s| s.split('"').next().unwrap_or(s));
+        if line.starts_with("@aid:boot ") {
+            boots += 1;
+            if boots > 1 {
+                return Err("несколько загрузок: выберите журнал одного запуска");
+            }
+        }
+        if !line.starts_with("@aid:trace") {
             continue;
-        };
-        let tail = &line[at..];
-        let tail = tail.split('"').next().unwrap_or(tail);
-        let Some(e) = Event::parse(tail).filter(|e| e.name == "trace") else {
+        }
+        let Some(e) = Event::parse(line) else {
             continue;
         };
         let num = |k: &str| e.get(k).and_then(|v| v.parse::<u64>().ok());
-        let (Some(core), Some(seq), Some(t_ns), Some(ev)) = (num("core"), num("seq"), num("t_ns"), e.get("ev")) else {
+        let core = num("core")
+            .filter(|&v| v < aid_trace::MAX_CORES as u64)
+            .map(|v| v as u32);
+        if e.name == "trace-stats" {
+            result.dropped = result
+                .dropped
+                .max(num("dropped").ok_or("нет счётчика потерь трассы")?);
+            continue;
+        }
+        if e.name == "trace-window" {
+            let core = core.ok_or("неверный номер ЦП окна трассы")?;
+            let window = Window {
+                first: num("first").ok_or("нет начала окна трассы")?,
+                head: num("head").ok_or("нет конца окна трассы")?,
+                shown: num("shown").ok_or("нет числа записей")?,
+                dropped: num("dropped").ok_or("нет числа потерь")?,
+                lost_before: num("lost_before").ok_or("нет границы потерь")?,
+            };
+            if window.head < window.first
+                || window.shown > window.head - window.first
+                || window.head - window.first > u64::from(aid_trace::MAX_RECORDS)
+                || result
+                    .windows
+                    .insert(core, window)
+                    .is_some_and(|old| old != window)
+            {
+                return Err("несовместимые окна трассы одного ЦП");
+            }
+            continue;
+        }
+        if e.name != "trace" {
+            continue;
+        }
+        let (Some(core), Some(seq), Some(t_ns), Some(ev)) =
+            (core, num("seq"), num("t_ns"), e.get("ev"))
+        else {
+            result.malformed += 1;
             continue;
         };
         let fields = e
@@ -48,18 +111,76 @@ pub fn parse(text: &str) -> Vec<Rec> {
             .filter(|(k, _)| !matches!(k.as_str(), "core" | "seq" | "t_ns" | "ev"))
             .cloned()
             .collect();
-        let rec = Rec { core: core as u32, seq, t_ns, ev: ev.to_string(), fields };
-        seen.insert((rec.core, rec.seq), rec);
+        let rec = Rec {
+            core,
+            seq,
+            t_ns,
+            ev: ev.to_string(),
+            fields,
+        };
+        if seen.get(&(core, seq)).is_some_and(|old| old != &rec) {
+            return Err("разные записи с одинаковыми core и seq: проверьте происхождение журналов");
+        }
+        seen.insert((core, seq), rec);
     }
-    seen.into_values().collect()
+    result.records = seen.into_values().collect();
+    Ok(result)
+}
+
+impl Rec {
+    fn value(&self, key: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn mark(core: u32, t_ns: u64, name: &str, args: Json) -> Json {
+    Json::obj()
+        .with("name", name)
+        .with("ph", "i")
+        .with("s", "t")
+        .with("pid", 1u32)
+        .with("tid", core)
+        .with("ts", Json::thousandths(t_ns))
+        .with("args", args)
+}
+
+/// Один проход: открытый отрезок закрываем у последней достоверной
+/// отметки. Через пропуск, перевод часов назад или смену ЦП не склеиваем.
+fn close(events: &mut Vec<Json>, start: Option<&Rec>, end: &Rec) {
+    let Some(r) = start else { return };
+    let Some(next) = r.value("next") else { return };
+    if end.t_ns <= r.t_ns {
+        return;
+    }
+    let tid = next.strip_prefix("0x").map_or_else(
+        || next.parse::<u32>().ok(),
+        |s| u32::from_str_radix(s, 16).ok(),
+    );
+    let name = match tid {
+        Some(aid_trace::IDLE) => "без потока".to_string(),
+        Some(_) => format!("поток {next}"),
+        None => return,
+    };
+    events.push(
+        Json::obj()
+            .with("name", name)
+            .with("ph", "X")
+            .with("pid", 1u32)
+            .with("tid", r.core)
+            .with("ts", Json::thousandths(r.t_ns))
+            .with("dur", Json::thousandths(end.t_ns - r.t_ns)),
+    );
 }
 
 /// Трасса Chrome: метаданные дорожек, отметки событий и отрезки потоков.
-pub fn to_chrome(recs: &[Rec]) -> Json {
+fn to_chrome(capture: &Capture) -> (Json, usize) {
     let mut events = Vec::new();
-    let mut cores: Vec<u32> = recs.iter().map(|r| r.core).collect();
-    cores.dedup();
-    for &c in &cores {
+    let mut gaps = 0;
+    for records in capture.records.chunk_by(|a, b| a.core == b.core) {
+        let c = records[0].core;
         events.push(
             Json::obj()
                 .with("name", "thread_name")
@@ -68,44 +189,78 @@ pub fn to_chrome(recs: &[Rec]) -> Json {
                 .with("tid", c)
                 .with("args", Json::obj().with("name", format!("ЦП-ядро {c}"))),
         );
-    }
-    for (i, r) in recs.iter().enumerate() {
-        let mut args = Json::obj().with("seq", r.seq);
-        for (k, v) in &r.fields {
-            args.set(k, v.as_str());
-        }
-        events.push(
-            Json::obj()
-                .with("name", r.ev.as_str())
-                .with("ph", "i")
-                .with("s", "t")
-                .with("pid", 1u32)
-                .with("tid", r.core)
-                .with("ts", Json::thousandths(r.t_ns))
-                .with("args", args),
-        );
-        // Поток после переключения — до следующего переключения на этом ЦП-ядре (или до
-        // последней записи ЦП-ядра).
-        if r.ev == "sched.switch" {
-            let after = &recs[i + 1..];
-            let end = after
-                .iter()
-                .find(|n| n.core == r.core && n.ev == "sched.switch")
-                .or_else(|| after.iter().rfind(|n| n.core == r.core))
-                .map_or(r.t_ns, |n| n.t_ns);
-            let next = r.fields.iter().find(|(k, _)| k == "next").map_or("?", |(_, v)| v.as_str());
-            events.push(
+        let window = capture.windows.get(&c);
+        let dropped = window.map_or(capture.dropped, |w| w.dropped);
+        let cut = if dropped == 0 {
+            0
+        } else {
+            window.map_or(u64::MAX, |w| w.lost_before)
+        };
+        if dropped > 0 {
+            events.push(mark(
+                c,
+                records[0].t_ns,
+                "trace.loss",
                 Json::obj()
-                    .with("name", format!("поток {next}"))
-                    .with("ph", "X")
-                    .with("pid", 1u32)
-                    .with("tid", r.core)
-                    .with("ts", Json::thousandths(r.t_ns))
-                    .with("dur", Json::thousandths(end.saturating_sub(r.t_ns))),
-            );
+                    .with("dropped", dropped)
+                    .with("lost_before", cut),
+            ));
+        }
+        if let Some(w) = window {
+            let missing = (w.head - w.first).saturating_sub(records.len() as u64);
+            if missing != 0 {
+                gaps += 1;
+                events.push(mark(
+                    c,
+                    records[0].t_ns,
+                    "trace.incomplete",
+                    Json::obj().with("missing", missing).with("shown", w.shown),
+                ));
+            }
+        }
+        let mut open: Option<&Rec> = None;
+        let mut last: Option<&Rec> = None;
+        for r in records {
+            if let Some(prev) = last
+                && (prev.seq.checked_add(1) != Some(r.seq)
+                    || r.t_ns < prev.t_ns
+                    || (r.ev == "sched.switch"
+                        && open.is_some_and(|s| s.value("next") != r.value("prev"))))
+            {
+                close(&mut events, open.take(), prev);
+                gaps += 1;
+                events.push(mark(
+                    c,
+                    r.t_ns,
+                    "trace.gap",
+                    Json::obj().with("after", prev.seq).with("before", r.seq),
+                ));
+            }
+            let mut args = Json::obj().with("seq", r.seq);
+            for (k, v) in &r.fields {
+                args.set(k, v.as_str());
+            }
+            events.push(mark(c, r.t_ns, &r.ev, args));
+            if r.ev == "sched.switch" {
+                close(&mut events, open.take(), r);
+                // До последней потери в STREAM неизвестны места более
+                // ранних пропусков: показываем там только сами точки.
+                if r.seq >= cut {
+                    open = Some(r);
+                }
+            }
+            last = Some(r);
+        }
+        if let Some(end) = last {
+            close(&mut events, open, end);
         }
     }
-    Json::obj().with("traceEvents", Json::Arr(events)).with("displayTimeUnit", "ns")
+    (
+        Json::obj()
+            .with("traceEvents", Json::Arr(events))
+            .with("displayTimeUnit", "ns"),
+        gaps,
+    )
 }
 
 pub fn run(root: &Path, inputs: &[String], out: Option<&str>) -> Report {
@@ -126,29 +281,62 @@ pub fn run(root: &Path, inputs: &[String], out: Option<&str>) -> Report {
         }
         text.push('\n');
     }
-    let recs = parse(&text);
+    let capture = match parse(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            r.error("AID-TST-0013", e);
+            return r;
+        }
+    };
+    let recs = &capture.records;
     if recs.is_empty() {
         r.error("AID-TST-0013", "в журнале нет строк @aid:trace");
         return r;
     }
-    let out = out.map_or_else(|| root.join("target").join("aidctl").join("trace.json"), PathBuf::from);
-    if let Err(e) = std::fs::write(&out, to_chrome(&recs).pretty()) {
+    let out = out.map_or_else(
+        || root.join("target").join("aidctl").join("trace.json"),
+        PathBuf::from,
+    );
+    let (trace, gaps) = to_chrome(&capture);
+    let dropped = capture
+        .windows
+        .values()
+        .fold(0u64, |v, w| v.saturating_add(w.dropped))
+        .max(capture.dropped);
+    if gaps != 0 || dropped != 0 || capture.malformed != 0 {
+        r.warn(
+            "AID-TRC-0001",
+            format!(
+                "потерь STREAM {dropped}, разрывов или неполных окон {gaps}, повреждённых строк {}",
+                capture.malformed,
+            ),
+        );
+    }
+    if let Err(e) = std::fs::write(&out, trace.pretty()) {
         r.error("AID-TST-0013", format!("{}: {e}", out.display()));
         return r;
     }
     let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
-    for rec in &recs {
+    for rec in recs {
         *kinds.entry(rec.ev.as_str()).or_default() += 1;
     }
     let summary: Vec<String> = kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
     r.ok(
         "трасса",
-        format!("{} — записей {}: {}; открыть в ui.perfetto.dev", out.display(), recs.len(), summary.join(", ")),
+        format!(
+            "{} — записей {}: {}; открыть в ui.perfetto.dev",
+            out.display(),
+            recs.len(),
+            summary.join(", ")
+        ),
     );
     r.data = Json::obj()
         .with("out", out.display().to_string())
         .with("records", recs.len())
-        .with("cores", recs.iter().map(|x| x.core).max().map_or(0, |c| c as usize + 1));
+        .with("dropped", dropped)
+        .with("gaps", gaps)
+        .with("malformed", capture.malformed)
+        .with("cores", recs.chunk_by(|a, b| a.core == b.core).count());
     r
 }
 
@@ -167,17 +355,30 @@ mod tests {
 
     #[test]
     fn parses_lines_from_logs_and_json_reports() {
-        let recs = parse(LOG);
+        let capture = parse(LOG).unwrap();
+        assert_eq!(capture.malformed, 1);
+        let recs = capture.records;
         assert_eq!(recs.len(), 3, "повтор и испорченная строка отброшены");
-        assert_eq!((recs[0].core, recs[0].seq, recs[0].ev.as_str()), (0, 3, "ipc.call"));
-        assert_eq!(recs[0].fields.last(), Some(&("fast".to_string(), "0x1".to_string())));
+        assert_eq!(
+            (recs[0].core, recs[0].seq, recs[0].ev.as_str()),
+            (0, 3, "ipc.call")
+        );
+        assert_eq!(
+            recs[0].fields.last(),
+            Some(&("fast".to_string(), "0x1".to_string()))
+        );
         assert_eq!((recs[1].core, recs[1].seq, recs[1].t_ns), (1, 7, 2000));
-        assert!(parse("@aid:traced core=1 seq=1 t_ns=1 ev=x").is_empty());
+        assert!(
+            parse("@aid:traced core=1 seq=1 t_ns=1 ev=x")
+                .unwrap()
+                .records
+                .is_empty()
+        );
     }
 
     #[test]
     fn chrome_trace_has_tracks_marks_and_thread_slices() {
-        let json = to_chrome(&parse(LOG)).pretty();
+        let json = to_chrome(&parse(LOG).unwrap()).0.pretty();
         assert!(json.contains("\"ЦП-ядро 1\""));
         assert!(json.contains("\"name\": \"irq.enter\""));
         assert!(json.contains("\"intid\": \"0x1b\""));
@@ -185,5 +386,63 @@ mod tests {
         assert!(json.contains("\"name\": \"поток 0x12\""));
         assert!(json.contains("\"dur\": 3.000"));
         assert!(json.contains("\"ts\": 1.500"));
+    }
+
+    #[test]
+    fn interrupted_intervals_zero_slot_and_idle() {
+        let text = "\
+@aid:trace core=4 seq=1 t_ns=1000 ev=sched.switch prev=0xffffffff next=0x0 reason=0x1
+@aid:trace core=4 seq=2 t_ns=2000 ev=ipc.call client=0x0 endpoint=0x2 fast=0x1
+@aid:trace core=4 seq=4 t_ns=8000 ev=sched.switch prev=0x2 next=0xffffffff reason=0x4
+@aid:trace core=4 seq=5 t_ns=10000 ev=irq.enter intid=0x1b";
+        let (trace, gaps) = to_chrome(&parse(text).unwrap());
+        let json = trace.pretty();
+        assert_eq!(gaps, 1);
+        for word in [
+            "trace.gap",
+            "поток 0x0",
+            "без потока",
+            "\"dur\": 1.000",
+            "\"dur\": 2.000",
+        ] {
+            assert!(json.contains(word), "{word}");
+        }
+        assert!(!json.contains("\"dur\": 7.000"));
+    }
+
+    #[test]
+    fn stream_loss_without_sequence_gap_and_mixed_boots() {
+        let text = format!(
+            "{LOG}@aid:trace-window core=1 first=7 head=9 shown=2 dropped=3 lost_before=8\n"
+        );
+        let json = to_chrome(&parse(&text).unwrap()).0.pretty();
+        assert!(json.contains("trace.loss"));
+        assert!(!json.contains("поток 0x12"));
+        assert!(parse(&format!("{LOG}@aid:trace core=1 seq=7 t_ns=2001 ev=x")).is_err());
+        assert!(parse("@aid:boot ver=1\n@aid:boot ver=1").is_err());
+        assert!(
+            parse("@aid:user name=init text=\"@aid:trace core=1 seq=1 t_ns=1 ev=x\"")
+                .unwrap()
+                .records
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mutate_trace_log() {
+        let seeds = [
+            LOG.as_bytes().to_vec(),
+            b"@aid:trace-window core=1 first=7 head=9 shown=2 dropped=3 lost_before=8\n".to_vec(),
+        ];
+        aid_mutfuzz::run("trace-log", &seeds, 1000, aid_mutfuzz::as_is, |bytes| {
+            if let Ok(c) = parse(&String::from_utf8_lossy(bytes)) {
+                assert!(
+                    c.records
+                        .windows(2)
+                        .all(|r| (r[0].core, r[0].seq) < (r[1].core, r[1].seq))
+                );
+                let _ = to_chrome(&c);
+            }
+        });
     }
 }

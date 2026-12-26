@@ -241,6 +241,8 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
     r.data = Json::obj()
         .with("build", mode)
         .with("level", level.name())
+        .with("image", built.to_json(root))
+        .with("unit", "guest_instructions")
         .with(
             "metrics",
             Json::Obj(
@@ -867,6 +869,9 @@ pub fn trace(
             },
         )
         .with("build", if release { "release" } else { "debug" })
+        .with("level", level.name())
+        .with("image", built.to_json(root))
+        .with("unit", "guest_instructions")
         .with("total", total)
         .with("kernel", kernel)
         .with("el0", el0)

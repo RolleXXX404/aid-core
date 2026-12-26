@@ -458,6 +458,7 @@ dependencies = [
  "aid-mutfuzz",
  "aid-qr",
  "aid-storage",
+ "aid-trace",
 ]
 
 [[package]]

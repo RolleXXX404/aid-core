@@ -61,6 +61,9 @@ struct Ring {
     /// Поток: прочитано до этого номера (пишет потребитель, `TRACE_CONSUMED`).
     consumed: AtomicU64,
     dropped: AtomicU64,
+    /// Номер следующей успешной записи после последней потери.
+    /// При отказе STREAM голова не движется, разрыва seq не будет.
+    lost_before: AtomicU64,
     /// Смещение записи 0 кольца в буфере (`aid_trace::RingAddr`); 0 — кольца нет (записи
     /// лежат за заголовком, ноль — не их место).
     base: AtomicUsize,
@@ -76,6 +79,7 @@ impl Ring {
             mode: AtomicU64::new(0),
             consumed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            lost_before: AtomicU64::new(0),
             base: AtomicUsize::new(0),
             records_mask: AtomicU64::new(0),
         }
@@ -196,8 +200,9 @@ fn reserve_stream(b: &Buf, core: usize, ring: &Ring) -> Option<u64> {
     let consumed = ring.consumed.load(Ordering::Acquire);
     let h = ring.head.load(Ordering::Relaxed);
     if h.wrapping_sub(consumed) >= u64::from(b.layout.records) {
-        let lost = ring.dropped.load(Ordering::Relaxed) + 1;
-        ring.dropped.store(lost, Ordering::Relaxed);
+        let lost = ring.dropped.load(Ordering::Relaxed).saturating_add(1);
+        ring.lost_before.store(h, Ordering::Relaxed);
+        ring.dropped.store(lost, Ordering::Release);
         publish(b, core, hdr::CTL_DROPPED, |w| w.store(lost, Ordering::Relaxed));
         return None;
     }
@@ -348,7 +353,6 @@ pub fn dump_tail(me: Option<usize>) {
     let Some(b) = BUF.get() else {
         return;
     };
-    let (words, freq) = (KernelWords(&b.mem), arch::counter_freq());
     let mut others = 0;
     let order = me.into_iter().chain((0..b.layout.cores).filter(|&c| Some(c) != me));
     for c in order {
@@ -357,22 +361,48 @@ pub fn dump_tail(me: Option<usize>) {
             break;
         }
         let n = if mine { DUMP_SELF } else { DUMP_OTHER };
-        let head = RINGS.get(c).map_or(0, |r| r.head.load(Ordering::Acquire));
-        let given = aid_trace::recent(&words, &b.layout, c, head, n, |r| {
-            kprintln!("@aid:trace {}", Line { rec: r, freq });
-        });
+        let given = dump_core(b, c, n);
         if !mine {
             others += given;
         }
     }
 }
 
+fn dump_core(b: &Buf, core: usize, n: u64) -> usize {
+    let Some(ring) = RINGS.get(core) else { return 0 };
+    let head = ring.head.load(Ordering::Acquire);
+    let count = head.min(u64::from(b.layout.records)).min(n);
+    let first = head - count;
+    let freq = arch::counter_freq();
+    let given = aid_trace::recent(&KernelWords(&b.mem), &b.layout, core, head, n, |rec| {
+        kprintln!("@aid:trace {}", Line { rec, freq });
+    });
+    let dropped = ring.dropped.load(Ordering::Acquire);
+    let lost_before = ring.lost_before.load(Ordering::Relaxed);
+    kprintln!(
+        "@aid:trace-window core={core} first={first} head={head} shown={given} dropped={dropped} lost_before={lost_before}"
+    );
+    given
+}
+
 /// Итог: записей во всех кольцах и потерянных (поток).
 pub fn print_stats() {
-    if BUF.get().is_none() {
-        return;
-    }
+    let Some(b) = BUF.get() else { return };
     let total: u64 = RINGS.iter().map(|r| r.head.load(Ordering::Relaxed)).sum();
     let dropped: u64 = RINGS.iter().map(|r| r.dropped.load(Ordering::Relaxed)).sum();
     kprintln!("@aid:trace-stats records={total} dropped={dropped}");
+    // Штатная выгрузка только по запросу. Итоговое время измерено до
+    // печати. Суммарный объём ограничен даже на машине со 128 ЦП.
+    if let Some(n) = crate::bootargs::cmdline()
+        .split_ascii_whitespace()
+        .filter_map(|arg| arg.strip_prefix("aid.trace_tail="))
+        .next_back()
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+    {
+        let count = n.min(2048 / b.layout.cores.max(1) as u64);
+        for core in 0..b.layout.cores {
+            dump_core(b, core, count);
+        }
+    }
 }

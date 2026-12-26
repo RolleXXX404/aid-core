@@ -19,6 +19,7 @@ aid-hwgraph = { path = "../../kernel/hwgraph" }
 aid-diag = { path = "../../kernel/diag" }
 aid-fbcon = { path = "../../kernel/fbcon" }
 aid-qr = { path = "../../kernel/qr" }
+aid-trace = { path = "../../kernel/trace" }
 
 [dev-dependencies]
 aid-mm = { path = "../../kernel/mm" }
