@@ -26,6 +26,81 @@ def report():
 
 
 class Evidence(unittest.TestCase):
+    def test_only_unambiguous_irq_and_uid_identify_a_controller_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hub = root / "bus/acpi/devices/CIXH2030:06"
+            irq = root / "kernel/irq/107"
+            dev = root / "bus/pci/devices/0000:c0:00.0"
+            interface = root / "bus/usb/devices/1-1:1.0"
+            dest = root / "platform/CIXH2030:06/CIXH2031:06/xhci-hcd.8.auto/usb1/1-1:1.0"
+            for path in [hub, irq, dev, interface.parent, dest]:
+                path.mkdir(parents=True)
+            interface.symlink_to(dest)
+            (dest / "bInterfaceClass").write_text("03\n")
+            (dest / "bInterfaceProtocol").write_text("01\n")
+            (hub / "uid").write_text("6\n")
+            (irq / "actions").write_text("xhci-hcd:usb1\n")
+            (irq / "hwirq").write_text("272\n")
+            for key, value in [("vendor", "0x1f6c"), ("device", "0x0001"), ("class", "0x060400")]:
+                (dev / key).write_text(value)
+            obs = ev.inventory(root)
+        board = {"tool": "aidctl", "command": "board", "status": "ok", "exit_code": 0, "data": {
+            "pci_complete": False, "functions": [{"bdf": dev.name, "id": "17cd:0100",
+                                                 "class": 0x060400, "command": 7}],
+            "xhci": [{"uid": 6, "irq": 272, "name": "USB0", "coherent": False}]}}
+        got = ev.correlate(obs, board)
+        self.assertEqual(got["scope"], "separate-boots")
+        self.assertEqual(got["hid"][0]["by_uid_gsiv"]["name"], "USB0")
+        self.assertFalse(got["pci"][0]["same_id_class"])
+        self.assertTrue(got["pci"][0]["efi_bus_master"])
+        self.assertIsNone(got["aid_ecam_matches"])
+        self.assertEqual(got["aid_usb_input"], "unverified")
+        for field in ("uid", "irq"):
+            bad = copy.deepcopy(board)
+            bad["data"]["xhci"][0][field] += 1
+            self.assertIsNone(ev.correlate(obs, bad)["hid"][0]["by_uid_gsiv"])
+        board["data"]["xhci"] *= 2
+        self.assertIsNone(ev.correlate(obs, board)["hid"][0]["by_uid_gsiv"])
+        board["data"]["esp_log"] = {"pending_matches_map": False}
+        with self.assertRaises(ValueError):
+            ev.correlate(obs, board)
+
+    def test_offline_board_stamps_only_known_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "platform.bin").write_bytes(b"capture")
+            (root / "private.txt").write_bytes(b"ignored")
+            log = root / "QR-09.TXT"
+            log.write_bytes(b"log")
+            cmd = ["board", str(root), "--log", str(log)]
+            self.assertEqual(ev.board_inputs(cmd),
+                             {"PLATFORM.BIN": ev.sha(root / "platform.bin"), "kernel_log": ev.sha(log)})
+            (root / "PLATFORM.BIN").write_bytes(b"duplicate")
+            with self.assertRaises(ValueError):
+                ev.board_inputs(cmd)
+
+    def test_linux_inventory_keeps_unknown_and_avoids_private_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pci = root / "bus/pci/devices/0000:c1:00.0"
+            pci.mkdir(parents=True)
+            (pci / "class").write_text("0x010802\n")
+            (pci / "serial").write_text("private")
+            irq = root / "bus/acpi/devices/PNP0D10:04"
+            irq.mkdir(parents=True)
+            (irq / "status").write_text("0")
+            hid = root / "bus/usb/devices/1-2:1.0"
+            hid.mkdir(parents=True)
+            (hid / "bInterfaceClass").write_text("03")
+            data = ev.inventory(root)
+            self.assertEqual(data["scope"], "linux-only")
+            self.assertEqual(data["aid_nvme_io"], "unverified")
+            self.assertIsNone(data["pci"][pci.name]["iommu_group"])
+            self.assertEqual(data["acpi"][irq.name]["status"], "0")
+            self.assertEqual(len(data["hid_interfaces"]), 1)
+            self.assertNotIn("private", str(data))
+
     def test_no_acceptance_by_exit_code_alone(self):
         names = ["one", "two"]
         self.assertEqual(ev.validate(report(), names, "all"), 2)

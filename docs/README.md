@@ -139,3 +139,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [121](adr/121-board-sessions.md) | Checking CPU identities and separating board captures across resets | Сверка MPIDR и разделение снимков платы при сбросе |
 | [122](adr/122-m3r-boundaries.md) | Kernel review threshold and baseline placement | Порог ревизии ядра и исходная политика размещения |
 | [123](adr/123-scheduling-account.md) | Nested IPC, budget ownership and replenishment | Вложенный IPC, владение бюджетом и пополнение |
+| [124](adr/124-board-capture.md) | PCI capture, offline replay and Linux observations | Снимок PCI, повтор и сопоставление с Linux |

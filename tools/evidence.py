@@ -20,7 +20,7 @@ ROOT = Path.cwd()
 OUT = ROOT / "target" / "aidctl"
 ARCHIVE = OUT / "runs"
 SCHEMA = 1
-COMMANDS = {"doctor", "check", "build", "run", "test", "fuzz", "lab", "trace", "unsafe-audit"}
+COMMANDS = {"doctor", "check", "build", "run", "test", "fuzz", "lab", "trace", "unsafe-audit", "board"}
 VARIABLES = ("AIDCTL_CASES", "AID_FUZZ_SEED", "AID_FUZZ_ITERS", "AID_FUZZ_THREADS",
              "AID_FUZZ_BUDGET_MS", "AID_MUTFUZZ_ITERS", "AID_MUTFUZZ_SEED", "AID_MEDIA_CHECK")
 LEVELS = {"A0", "A1", "A2", "A3"}
@@ -106,6 +106,106 @@ def sensors():
         "cpufreq_khz": snapshot("devices/system/cpu/cpufreq/policy*", (
             "affected_cpus", "scaling_cur_freq", "scaling_min_freq", "scaling_max_freq", "scaling_governor")),
     }
+
+
+def inventory(sysfs):
+    """Доступные Linux атрибуты. Без чтения config, BAR, input, серийных номеров и дисков."""
+    def link(d, name):
+        p = d / name
+        return p.resolve().name if p.is_symlink() else None
+    def attrs(d, keys):
+        return {key: text(d / key) for key in keys}
+    acpi = {}
+    pci = {}
+    platform_devices = {}
+    hid = []
+    usb_irqs = collections.defaultdict(list)
+    for d in sorted((sysfs / "kernel/irq").glob("[0-9]*")):
+        for action in (text(d / "actions") or "").split(","):
+            found = re.fullmatch(r"xhci-hcd:(usb[0-9]+)", action.strip())
+            if found:
+                usb_irqs[found[1]].append(dict(irq=d.name, hwirq=text(d / "hwirq")))
+    for d in sorted((sysfs / "bus/acpi/devices").glob("*")):
+        if d.name.startswith(("PNP0A08:", "PNP0D10:", "CIXH2030:", "CIXH2031:")):
+            acpi[d.name] = attrs(d, ("path", "uid", "status"))
+    for d in sorted((sysfs / "bus/pci/devices").glob("*")):
+        pci[d.name] = dict(attrs(d, ("vendor", "device", "class", "revision")),
+                           driver=link(d, "driver"), iommu_group=link(d, "iommu_group"))
+    for d in sorted((sysfs / "bus/platform/devices").glob("*")):
+        if d.name.startswith(("xhci-hcd.", "arm-smmu-v3.", "CIXH2030:", "CIXH2031:")):
+            platform_devices[d.name] = {
+                "driver": link(d, "driver"), "iommu_group": link(d, "iommu_group"),
+                "parents": [s for s in d.resolve().parts[:-1] if s.startswith(("CIXH2030:", "CIXH2031:"))],
+            }
+    for d in sorted((sysfs / "bus/usb/devices").glob("*:*")):
+        if text(d / "bInterfaceClass") == "03":
+            parts = d.resolve().parts
+            route = [s for s in parts if s.startswith(("CIXH2030:", "CIXH2031:", "xhci-hcd."))]
+            bus = next((s for s in reversed(parts) if re.fullmatch(r"usb[0-9]+", s)), None)
+            hid.append(dict(attrs(d, ("bInterfaceProtocol", "bInterfaceSubClass")),
+                            route=route, bus=bus, interrupts=usb_irqs.get(bus, []), driver=link(d, "driver")))
+    return {"scope": "linux-only", "acpi": acpi, "pci": pci, "platform": platform_devices,
+            "hid_interfaces": hid, "aid_smmu_handoff": "unverified",
+            "aid_usb_input": "unverified", "aid_nvme_io": "unverified"}
+
+
+def correlate(observed, board):
+    """Два наблюдения в разное время. Совпадение BDF или GSIV не даёт права на MMIO."""
+    require(board["tool"] == "aidctl" and board["command"] == "board"
+            and board["status"] == "ok" and board["exit_code"] == 0, "нужен успешный отчёт board")
+    data = board["data"]
+    esp = data.get("esp_log", {})
+    require(not any(esp.get(k) is False for k in ("pending_matches_map", "log_matches_map", "same_probes"))
+            and not (esp.get("pending") and esp.get("log") != "absent"),
+            "возможны смешанные выгрузки: разделите снимки по загрузкам")
+    matches = []
+    seen = set()
+    for function in data.get("functions", []):
+        bdf = function["bdf"]
+        require(bdf not in seen, "повтор BDF в отчёте платы")
+        seen.add(bdf)
+        dev = observed["pci"].get(bdf)
+        linux_id = None
+        if dev and dev.get("vendor") and dev.get("device"):
+            linux_id = f"{int(dev['vendor'], 16):04x}:{int(dev['device'], 16):04x}"
+        same = None
+        if linux_id and dev.get("class"):
+            same = linux_id == function["id"] and int(dev["class"], 16) == function["class"]
+        matches.append({"bdf": bdf, "efi_id": function["id"], "linux_id": linux_id,
+                        "same_id_class": same, "efi_bus_master": bool(function["command"] & 4),
+                        "linux_group": dev.get("iommu_group") if dev else None})
+    hid = []
+    for device in observed["hid_interfaces"]:
+        parents = [observed["acpi"][name] for name in device["route"]
+                   if name.startswith("CIXH2030:") and name in observed["acpi"]]
+        irqs = device["interrupts"]
+        candidates = []
+        if len(parents) == len(irqs) == 1:
+            candidates = [u for u in data.get("xhci", []) if str(u["uid"]) == parents[0]["uid"]
+                          and str(u["irq"]) == irqs[0]["hwirq"]]
+        hid.append({"protocol": device["bInterfaceProtocol"], "linux_route": device["route"],
+                    "linux_bus": device["bus"], "linux_interrupts": irqs,
+                    "by_uid_gsiv": candidates[0] if len(candidates) == 1 else None})
+    return {"scope": "separate-boots", "pci": matches, "linux_only_bdf": sorted(observed["pci"].keys() - seen),
+            "efi_complete": data.get("pci_complete"), "aid_ecam_matches": data.get("pci_accepted"),
+            "hid": hid, "aid_smmu_handoff": "unverified", "aid_usb_input": "unverified", "aid_nvme_io": "unverified"}
+
+
+def host(args):
+    require(platform.system() == "Linux", "нужен хост Linux")
+    folder = run_path(args.label)
+    observed = inventory(Path("/sys"))
+    capture = {"schema": SCHEMA, "configuration": toolchain(), "sensors": sensors(), "inventory": observed}
+    if args.board:
+        require(args.board.is_file() and args.board.stat().st_size <= 256 << 20, "ожидался файл отчёта board")
+        digest = sha(args.board)
+        capture["comparison"] = dict(correlate(observed, load(args.board)), board_sha256=digest)
+        require(digest == sha(args.board), "изменился файл board")
+    folder.mkdir(parents=True, exist_ok=False)
+    save(folder / "linux.json", capture)
+    return {"status": "ok", "scope": observed["scope"], "path": str((folder / "linux.json").relative_to(ROOT)),
+            "pci": len(observed["pci"]), "hid_interfaces": len(observed["hid_interfaces"]),
+            "sha256": sha(folder / "linux.json")}
 
 
 def toolchain():
@@ -251,6 +351,27 @@ def artefacts(report, folder):
     return hashes
 
 
+def board_inputs(command):
+    require(len(command) == 2 or (len(command) == 4 and command[2] == "--log"),
+            "record: board КАТАЛОГ-AID [--log ФАЙЛ]")
+    folder = Path(command[1])
+    require(folder.is_dir() and not folder.is_symlink(), "нужен каталог одного запуска")
+    files = {"ACPI.BIN", "BOARD.DTB", "PLATFORM.BIN", "PENDING.TXT", "STOP.TXT",
+             "MEMMAP.TXT", "MEMMAP2.TXT", "LOG.TXT", "CMDLINE.TXT", "AID.IMG", "BOOT.PKG", "FONTLIC.TXT"}
+    stamps = {}
+    def stamp(name, path):
+        require(name not in stamps and path.is_file() and not path.is_symlink()
+                and path.stat().st_size <= 64 << 20, f"неоднозначный файл выгрузки {name}")
+        stamps[name] = sha(path)
+    for path in folder.iterdir():
+        name = path.name.upper()
+        if name in files:
+            stamp(name, path)
+    if len(command) == 4:
+        stamp("kernel_log", Path(command[-1]))
+    return stamps
+
+
 def record(args):
     command = args.command
     require(command and command[0] in COMMANDS, "укажите команду aidctl после --")
@@ -266,6 +387,11 @@ def record(args):
         "configuration": toolchain(), "environment": {k: os.environ[k] for k in VARIABLES if k in os.environ},
         "samples": [],
     }
+    if command[0] == "board":
+        # Ревизия и SHA исходников здесь относятся к анализатору. Образ
+        # AID из другого запуска идентифицируют только сами входные файлы.
+        meta["scope"] = "offline-board"
+        meta["board_inputs"] = board_inputs(command)
     binary = os.environ["AIDCTL_BIN"]
     for i in range(1, args.repeat + 1):
         sample = folder / f"{i:03}"
@@ -290,6 +416,8 @@ def record(args):
             if finding["severity"] == "error":
                 print(f"{finding['code']} {finding['message']!r}", file=sys.stderr)
         require(sources(ROOT) == before, "во время прогона изменились исходники, серия не завершена")
+        if "board_inputs" in meta:
+            require(board_inputs(command) == meta["board_inputs"], "изменились входные файлы платы")
     save(folder / "manifest.json", meta)
     ok = all(row["ok"] for row in meta["samples"])
     return {"status": "ok" if ok else "fail", "directory": str(folder.relative_to(ROOT)),
@@ -348,6 +476,8 @@ def distribution(numbers):
 
 def compare(args):
     left, right = read_series(args.base), read_series(args.new)
+    require("board_inputs" not in left and "board_inputs" not in right,
+            "повторный разбор прежней выгрузки не является новым измерением платы")
     for key in ("command", "configuration", "environment"):
         require(left[key] == right[key], f"различаются условия: {key}")
     require(left["samples"][0]["setup"] == right["samples"][0]["setup"], "различаются параметры гостя")
@@ -377,6 +507,10 @@ def main():
     parser = argparse.ArgumentParser(prog="cargo aidctl")
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(required=True)
+    p = sub.add_parser("host")
+    p.add_argument("label")
+    p.add_argument("--board", type=Path, help="отдельный JSON от cargo aidctl --json board")
+    p.set_defaults(func=host)
     p = sub.add_parser("record")
     p.add_argument("label")
     p.add_argument("--repeat", type=int, default=1)

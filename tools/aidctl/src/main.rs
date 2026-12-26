@@ -50,6 +50,7 @@ const USAGE: &str = "\
   run [параметры машины]    собрать и запустить ядро в QEMU virt
   console [--kvm] [--smp N] открыть оболочку на UART, выход через poweroff или Ctrl+A, x
   board КАТАЛОГ [--log ФАЙЛ] сверить ACPI.BIN, PLATFORM.BIN, BOARD.DTB и наблюдения ECAM
+  host МЕТКА [--board JSON]  состояние Linux; сопоставить с отдельным отчётом aidctl board
   esp [--level L] [--release] [--out КАТАЛОГ] [--append \"параметры\"]
                             ESP для настоящей платы (UEFI, раздел 5.1): aid-boot, ядро и
                             пакет — скопировать на раздел FAT32 (карта, флешка, NVMe)
@@ -293,7 +294,7 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
     }
     let cmd = args.items.remove(0);
     let report = match cmd.as_str() {
-        "record" | "compare" | "verify" => {
+        "record" | "compare" | "verify" | "host" => {
             let list = |cases: &[matrix::Case]| {
                 cases.iter().map(|c| c.name).collect::<Vec<_>>().join(",")
             };

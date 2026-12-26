@@ -254,6 +254,14 @@ fn inspect(
             entries.map_or(0, |list| list.functions().len()),
         );
         data.set("pci_accepted", checked);
+        // Допускается отрывок наблюдений ECAM без итога ядра.
+        if !require_capture && text.lines().any(|l| l.starts_with("@aid:done ")) {
+            let mut kernel = Report::new("kernel");
+            crate::run::check_decoded_boot(text, &mut kernel);
+            r.checks.extend(kernel.checks);
+            r.findings.extend(kernel.findings);
+            data.set("kernel", kernel.data);
+        }
     }
     let units = firmware::units(&dt[..n])?;
     data.set(
@@ -398,6 +406,7 @@ fn inspect(
                     .with("bdf", slot)
                     .with("id", id)
                     .with("class", f.class_revision >> 8)
+                    .with("revision", f.class_revision & 0xff)
                     .with("command", u32::from(f.command))
                     .with("in_dt", route),
             );
