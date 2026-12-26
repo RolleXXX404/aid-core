@@ -22,6 +22,7 @@ mod matrix;
 mod qemu;
 mod report;
 mod run;
+mod runtime;
 mod screen;
 mod symbolize;
 mod test;
@@ -55,6 +56,11 @@ const USAGE: &str = "\
   compare-esp ПЕРВЫЙ ВТОРОЙ побайтно сверить все пять файлов двух сборок ESP
   image КАТАЛОГ --out ФАЙЛ  новый обычный файл диска MBR с FAT32 из каталога ESP
   run all [--release]       doctor + check + сборка всех уровней + матрица QEMU
+  record МЕТКА [--repeat N] -- КОМАНДА
+                            сохранить серию запусков, состав исходников, конфигурации и метрики
+  compare БАЗА СЕРИЯ        сравнить две серии на одинаковой конфигурации
+  verify МЕТКА [--suite all|integ|kvm]
+                            сверить целостность серии и полный набор сценариев без пропусков
   fuzz [--seed N] [--time СЕК] [--iters M] [--threads T] [параметры машины]
                             прогнать фаззер системных вызовов (user/fuzz) дольше и по
                             зерну из строки @fuzz: пересобирает его с AID_FUZZ_* и запускает
@@ -287,6 +293,24 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
     }
     let cmd = args.items.remove(0);
     let report = match cmd.as_str() {
+        "record" | "compare" | "verify" => {
+            let list = |cases: &[matrix::Case]| {
+                cases.iter().map(|c| c.name).collect::<Vec<_>>().join(",")
+            };
+            let python = std::env::var_os("AIDCTL_PYTHON").unwrap_or_else(|| "python3".into());
+            let mut child = Command::new(python);
+            child.current_dir(root)
+                .args(["-B", "tools/evidence.py"])
+                .env("AIDCTL_BIN", std::env::current_exe().map_err(|e| e.to_string())?)
+                .env("AIDCTL_TCG_MATRIX", list(matrix::CASES))
+                .env("AIDCTL_KVM_MATRIX", list(matrix::KVM_CASES));
+            if json {
+                child.arg("--json");
+            }
+            let status = child.arg(&cmd).args(args.items).status()
+                .map_err(|e| format!("{cmd}: не удалось запустить Python 3: {e}"))?;
+            return Ok(Outcome::Done(status.code().and_then(|v| v.try_into().ok()).unwrap_or(3)));
+        }
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             return Ok(Outcome::Done(0));

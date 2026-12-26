@@ -11,9 +11,8 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["**/*.md", "AID Labs/**"]
   pull_request:
-    paths-ignore: ["**/*.md", "AID Labs/**"]
+  merge_group:
   workflow_dispatch:
   schedule:
     - cron: "0 3 * * 1"
@@ -44,7 +43,7 @@ jobs:
             --target aarch64-unknown-none-softfloat --target aarch64-unknown-uefi
           rustup default "$RUST_VERSION"
       - name: cargo aidctl check
-        run: cargo aidctl check
+        run: cargo aidctl record ci-check -- check
       - name: cargo aidctl build
         run: cargo aidctl build
       - name: cargo aidctl build --release
@@ -54,7 +53,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aidctl-check
-          path: target/aidctl/last-report.json
+          path: |
+            target/aidctl/last-report.json
+            target/aidctl/runs/ci-check/
           if-no-files-found: ignore
           retention-days: 14
 
@@ -89,12 +90,9 @@ jobs:
       - name: cargo aidctl doctor
         run: cargo aidctl doctor
       - name: cargo aidctl test integ
-        run: cargo aidctl test integ
-      - name: Пропущенный кейс — провал (нет модели ЦП или прошивки в этом QEMU)
-        run: |
-          if grep -q '"skipped": *true' target/aidctl/last-report.json; then
-            echo "в матрице есть пропущенные кейсы"; exit 1
-          fi
+        run: cargo aidctl record ci-tcg -- test integ
+      - name: Сверка всех имён, результатов, профилей и пропусков
+        run: cargo aidctl verify ci-tcg --suite integ
       - name: Отчёт и вывод консоли
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -102,6 +100,7 @@ jobs:
           name: aidctl-integ
           path: |
             target/aidctl/last-report.json
+            target/aidctl/runs/ci-tcg/
             target/aidctl/vcon.out
             target/aidctl/esp-*/AID/*.TXT
           if-no-files-found: ignore

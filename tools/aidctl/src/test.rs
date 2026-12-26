@@ -443,12 +443,16 @@ fn matrix(root: &Path, release: bool, echo: bool, name: &str, cases: &[Case]) ->
                 .with("ok", failures.is_empty())
                 .with("cpu", case.cpu)
                 .with("level", level.name())
+                .with("profile", if release { "release" } else { "debug" })
+                .with("machine", run::machine_json(&machine, &image))
                 .with("seconds", format!("{secs:.2}"))
                 .with("data", data),
         );
     }
     r.data = Json::obj()
         .with("qemu", format!("{}.{}.{}", ver.0, ver.1, ver.2))
+        .with("expected", cases.iter().map(|c| Json::from(c.name)).collect::<Vec<_>>())
+        .with("filtered", only.is_some())
         .with("cases", results);
     r
 }

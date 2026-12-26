@@ -204,12 +204,25 @@ impl Report {
         out
     }
 
-    /// Сохранить `target/aidctl/last-report.json`.
+    /// Читатель видит целый старый или целый новый отчёт. Временный
+    /// файл создаётся рядом с ним, в той же файловой системе.
     pub fn save(&self, root: &Path) -> std::io::Result<PathBuf> {
+        use std::io::Write;
         let dir = root.join("target").join("aidctl");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("last-report.json");
-        std::fs::write(&path, self.to_json().pretty() + "\n")?;
+        let tmp = dir.join(format!(".last-report.{}.tmp", std::process::id()));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let result = (|| {
+            writeln!(file, "{}", self.to_json().pretty())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &path)
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(path)
     }
 }

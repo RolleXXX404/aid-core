@@ -1265,6 +1265,7 @@ pub fn run(root: &Path, opts: &RunOptions) -> Report {
     let data = analyze(root, &built.elf, &outcome, expected, &mut r);
     r.data = data
         .with("image", built.to_json(root))
+        .with("machine", machine_json(&machine, &built.image))
         .with("qemu", machine.args(&built.image).join(" "));
     r
 }
@@ -1510,13 +1511,33 @@ pub fn shield_problem(out: &Outcome) -> Option<String> {
         .then(|| format!("перед @ нет \\ щита порта: {}", qemu::printable(line)))
 }
 
-fn event_json(e: &Event) -> Json {
+pub(crate) fn event_json(e: &Event) -> Json {
     Json::Obj(
         e.fields
             .iter()
             .map(|(k, v)| (k.clone(), Json::Str(v.clone())))
             .collect(),
     )
+}
+
+/// Аргументы по отдельности: пробелы в пути к образу допустимы.
+pub fn machine_json(m: &qemu::Machine, image: &Path) -> Json {
+    Json::obj()
+        .with("cpu", &m.cpu)
+        .with("accelerator", if m.cpu == "host" { "kvm" } else { "tcg" })
+        .with("smp", m.smp)
+        .with("clusters", m.clusters)
+        .with("numa", m.numa)
+        .with("memory_mib", m.mem_mib)
+        .with("gic", u32::from(m.gic))
+        .with("el2", m.el2)
+        .with("smmu", m.smmu)
+        .with("uefi", m.uefi.is_some())
+        .with("acpi", m.acpi)
+        .with("icount", m.icount)
+        .with("append", &m.append)
+        .with("timeout_s", m.timeout.as_secs())
+        .with("argv", m.args(image).iter().map(Json::from).collect::<Vec<_>>())
 }
 
 /// Разобрать вывод ядра: находки — в `r`, данные — в результат.
@@ -1546,6 +1567,12 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
     for name in ["boot", "platform", "hw", "features", "done"] {
         if let Some(e) = out.event(name) {
             data.set(name, event_json(e));
+        }
+    }
+    match crate::runtime::sessions(&out.events) {
+        Ok(sessions) => data.set("sessions", sessions),
+        Err(reason) => {
+            r.error("AID-RUN-0015", reason);
         }
     }
     // Машинные строки пишет только ядро: программа, сумевшая начать строку журнала, могла бы
@@ -2976,18 +3003,28 @@ mod tests {
 
     #[test]
     fn analyze_clean_boot_and_panic() {
-        let lines = [
+        let mut lines = [
             "@aid:boot ver=0.1.0 image=A0 entry_el=2 mode=K el=1",
             "@aid:hw cores=4 probed=4 clusters=1 classes=1 sys_level=A0",
+            "@aid:smp online=4 cores=4 failed=0 held=0",
             "@aid:selftest name=brk result=ok",
+            "@aid:sched switches=12",
+            "@aid:ipc fast=4",
             "@aid:init exit=0",
+            "@aid:timer-capacity budget_peak=2 budgets=256 slice_refused=0 console_refused=0",
+        ].map(str::to_owned).to_vec();
+        for i in 0..4 {
+            lines.push(format!("@aid:runtime core={i} status=ok elapsed_ns=20 user_ns=8 kernel_ns=1 irq_ns=1 poll_ns=0 wfi_ns=10 busy_permille=500 switches=3 direct=1"));
+            lines.push(format!("@aid:latency core={i} runnable=0 runnable_peak=2 runnable_milli=1500 wake_ns=3 wake_max_ns=2 masked=3 masked_over_10us=0"));
+        }
+        lines.extend([
             "@aid:diag event=begin reason=exit mask=0x1ff",
             "@aid:diag event=end reason=exit sections=9 records=40 busy=0",
             "@aid:done status=ok",
-        ];
+        ].map(str::to_owned));
         let out = Outcome {
             events: lines.iter().flat_map(|l| Event::parse_all(l)).collect(),
-            lines: lines.iter().map(|s| s.to_string()).collect(),
+            lines,
             exit: Some(0),
             ..Outcome::default()
         };
