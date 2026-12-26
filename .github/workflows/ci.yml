@@ -44,6 +44,8 @@ jobs:
           rustup default "$RUST_VERSION"
       - name: cargo aidctl check
         run: cargo aidctl record ci-check -- check
+      - name: Проверки архивов и критериев приёмки
+        run: python3 -B -m unittest discover -s tools -p test_evidence.py
       - name: cargo aidctl build
         run: cargo aidctl build
       - name: cargo aidctl build --release
@@ -96,13 +98,16 @@ jobs:
       - name: Полный цикл с TCG
         run: cargo aidctl record ci-tcg -- run all
       - name: Сверка всех имён, результатов, профилей и пропусков
-        run: cargo aidctl verify ci-tcg --suite all
+        run: cargo aidctl verify ci-tcg --suite all --require-clean
       - name: Wasmi в TCG
-        run: python3 tools/aidwasm.py --test --record ci-wasm
+        run: |
+          python3 tools/aidwasm.py --test --record ci-wasm
+          cargo aidctl verify ci-wasm --suite wasm --require-clean
       - name: SDK Rust std
         run: |
           rustup toolchain install nightly-2026-12-13 --profile minimal --component rust-src
           python3 tools/aidstd.py --toolchain nightly-2026-12-13 --test --record ci-sdk
+          cargo aidctl verify ci-sdk --suite sdk --require-clean
       - name: Отчёт и вывод консоли
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -318,6 +318,51 @@ class Evidence(unittest.TestCase):
         with patch.object(ev, "read_series", side_effect=[series, new]), self.assertRaises(ValueError):
             ev.compare(args)
 
+    def test_setup_is_reconstructed_after_moving_the_archive(self):
+        source = Path("/old/tree with spaces")
+        path = str(source / "target/aid/aid-a0.img")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ev, "ARCHIVE", Path(tmp)):
+            folder = ev.run_path("moved")
+            sample = folder / "001"
+            sample.mkdir(parents=True)
+            raw = report()
+            one, two = ev.matrix_data(raw)["cases"]
+            one["machine"].update(cpu="cortex-a53", smp=1, argv=["-kernel", path])
+            two["machine"].update(cpu="max", smp=4, argv=[
+                "-monitor", "unix:/tmp/aidctl-1234-screen.sock,server=on,wait=off", "-kernel", path])
+            ev.save(sample / "report.json", raw)
+            ev.save(sample / "metrics.json", {})
+            ev.save(sample / "sensors.json", {})
+            (folder / "source.sha256").write_text("manifest\n")
+            setup = ev.config(raw, source)
+            self.assertEqual(setup[0][3]["argv"][1], "$ROOT/target/aid/aid-a0.img")
+            row = {"ok": True, "exit": 0, "binaries": {}, "setup": setup,
+                   "files": {p.name: ev.sha(p) for p in sample.iterdir()}}
+            meta = {"schema": ev.SCHEMA, "source_sha256": ev.sha(folder / "source.sha256"),
+                    "source_root": str(source), "samples": [row]}
+            manifest = folder / "manifest.json"
+            ev.save(manifest, meta)
+            self.assertEqual(ev.read_series("moved")["samples"], [row])
+            for change in (
+                lambda m: m.update(source_root=None),
+                lambda m: m.update(source_root="/different"),
+                lambda m: m["samples"][0]["setup"].pop(),
+                lambda m: m["samples"][0]["setup"][0].__setitem__(1, "A2"),
+                lambda m: m["samples"][0]["setup"][1][3].update(cpu="host"),
+                lambda m: m["samples"][0]["setup"][0][3]["argv"].append("-no-reboot"),
+            ):
+                bad = copy.deepcopy(meta)
+                change(bad)
+                manifest.unlink()
+                ev.save(manifest, bad)
+                with self.assertRaises(ValueError):
+                    ev.read_series("moved")
+            del meta["source_root"]
+            for version in (1, 2):
+                manifest.unlink()
+                ev.save(manifest, dict(meta, schema=version))
+                self.assertEqual(ev.read_series("moved")["samples"], [row])
+
     def test_archive_rejects_changes_and_invalid_names(self):
         for name in ("..", "a/b", "/absolute", "", "x\n"):
             with self.assertRaises(ValueError):
@@ -326,14 +371,16 @@ class Evidence(unittest.TestCase):
             folder = ev.run_path("sample")
             sample = folder / "001"
             sample.mkdir(parents=True)
-            ev.save(sample / "report.json", report())
+            raw = report()
+            ev.save(sample / "report.json", raw)
             ev.save(sample / "metrics.json", {})
             ev.save(sample / "sensors.json", {})
             (folder / "source.sha256").write_text("manifest\n")
             files = {p.name: ev.sha(p) for p in sample.iterdir()}
             ev.save(folder / "manifest.json", {
                 "schema": ev.SCHEMA, "source_sha256": ev.sha(folder / "source.sha256"),
-                "samples": [{"ok": True, "files": files, "exit": 0, "binaries": {}, "setup": []}]})
+                "source_root": str(ev.ROOT),
+                "samples": [{"ok": True, "files": files, "exit": 0, "binaries": {}, "setup": ev.config(raw)}]})
             ev.read_series("sample")
             (sample / "report.json").write_text("{}")
             with self.assertRaises(ValueError):

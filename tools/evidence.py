@@ -19,7 +19,7 @@ import sys
 ROOT = Path.cwd()
 OUT = ROOT / "target" / "aidctl"
 ARCHIVE = OUT / "runs"
-SCHEMA = 2
+SCHEMA = 3
 HOST_SCHEMA = 1
 METRICS_SCHEMA = 2
 COMMANDS = {"doctor", "check", "build", "run", "test", "fuzz", "lab", "trace", "unsafe-audit", "board"}
@@ -422,7 +422,11 @@ def metrics(report, version=METRICS_SCHEMA):
     return out
 
 
-def config(report):
+def config(report, source_root=ROOT):
+    # При чтении перенесённой серии корень нужен только для сравнения строк.
+    # Ни один файл в прежнем рабочем каталоге не открываем.
+    root = str(source_root)
+    require(os.path.isabs(root), "нужен абсолютный путь к дереву исходников")
     data = report["data"]
     rows = matrix_data(report).get("cases", [{"case": "run", "machine": data.get("machine", {})}])
     result = []
@@ -431,7 +435,7 @@ def config(report):
         # Фактические пути к образам записаны в argv. При сравнении
         # оставляем параметры устройств и заменяем только корень проекта.
         if "argv" in machine:
-            machine["argv"] = [s.replace(str(ROOT), "$ROOT") for s in machine["argv"]]
+            machine["argv"] = [s.replace(root, "$ROOT") for s in machine["argv"]]
             # В глубоком рабочем каталоге путь к сокету длиннее sun_path.
             # Временный HMP-сокет содержит PID именно этого aidctl. Имя
             # сценария и все остальные параметры монитора сохраняем.
@@ -527,7 +531,7 @@ def record(args):
     rev, clean = git_state()
     meta = {
         "schema": SCHEMA, "metrics_schema": METRICS_SCHEMA,
-        "revision": rev, "clean": clean, "source_sha256": digest, "command": command,
+        "revision": rev, "clean": clean, "source_sha256": digest, "source_root": str(ROOT), "command": command,
         "configuration": toolchain(), "environment": {k: os.environ[k] for k in VARIABLES if k in os.environ},
         "samples": [],
     }
@@ -586,7 +590,7 @@ def record(args):
 def read_series(label):
     folder = run_path(label)
     meta = load(folder / "manifest.json")
-    require(meta["schema"] in (1, SCHEMA) and 1 <= len(meta["samples"]) <= 100, "версия или длина серии")
+    require(meta["schema"] in (1, 2, SCHEMA) and 1 <= len(meta["samples"]) <= 100, "версия или длина серии")
     require(sha(folder / "source.sha256") == meta["source_sha256"], "изменился манифест исходников")
     for i, row in enumerate(meta["samples"], 1):
         sample = folder / f"{i:03}"
@@ -600,6 +604,9 @@ def read_series(label):
         require(report["status"] == "ok" and report["exit_code"] == 0, "в серии есть отказ")
         if meta["schema"] >= 2:
             check_boot(meta, row["binaries"], report)
+        if meta["schema"] >= 3:
+            require(row["setup"] == config(report, meta["source_root"]),
+                    "параметры машины расходятся с отчётом")
         require(load(sample / "metrics.json") == metrics(report, meta.get("metrics_schema", 1)),
                 "показатели расходятся с отчётом")
         require(row["setup"] == meta["samples"][0]["setup"], "разные конфигурации внутри серии")
