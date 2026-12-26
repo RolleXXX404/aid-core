@@ -51,7 +51,6 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<sched::Select
     found.unlink();
     drop(q);
     // Получатель наш — дальше без отказов.
-    crate::trace::trace!(here => ipc::call { client: me, endpoint: obj.id, fast: 1u8 });
     let words = message_words(frame);
     deliver(
         rc.frame(),
@@ -62,9 +61,12 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<sched::Select
         },
         badge,
     );
-    let link = Link::new(me, wait::prepare(me, wait::REPLY, obj.id));
+    let at = crate::arch::counter();
+    let link = Link::new(me, wait::prepare_at(me, wait::REPLY, obj.id, at));
     rt.reply_to.store(link.0, Ordering::Release);
-    Some(sw.switch(wait::ready_local(rc), Some(link)))
+    let next = wait::ready_local(rc, at);
+    crate::trace::trace!(here, at => ipc::call { client: me, endpoint: obj.id, fast: 1u8 });
+    Some(sw.switch(next, Some(link)))
 }
 
 /// Быстрый путь `IPC_REPLY_RECV` — общий случай: клиент ждёт ответа на этом ЦП-ядре и
@@ -105,7 +107,6 @@ pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<sched::
     // Клиент наш — дальше без отказов. Ответ — из регистров сервера, пока сервер не встал
     // в очередь получателей (тогда его кадр может забрать отправитель с другого ЦП-ядра).
     t.reply_to.store(Link::NONE.0, Ordering::Release);
-    crate::trace::trace!(here => ipc::reply { server: me, client, fast: 1u8 });
     let words = message_words(frame);
     deliver(
         cc.frame(),
@@ -116,8 +117,11 @@ pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<sched::
         },
         0,
     );
-    wait::prepare(me, wait::RECV, obj.id);
+    let at = crate::arch::counter();
+    wait::prepare_at(me, wait::RECV, obj.id, at);
     q.receivers.push_front(me);
     drop(q);
-    Some(sw.switch(wait::ready_local(cc), None))
+    let next = wait::ready_local(cc, at);
+    crate::trace::trace!(here, at => ipc::reply { server: me, client, fast: 1u8 });
+    Some(sw.switch(next, None))
 }

@@ -91,8 +91,15 @@ static RINGS: [Ring; MAX_CORES] = [const { Ring::new() }; MAX_CORES];
 /// событие из `aid_trace::events`, поля — по схеме и в её порядке (иначе ошибка сборки).
 /// В обработчике исключения из EL0, где IRQ замаскированы входом, а ЦП-ядро уже известно, —
 /// `trace!(here => группа::событие { … })`: запись без повторного чтения TPIDR и без маски IRQ.
+/// Если граница уже измерена `arch::counter()`, `trace!(here, at => …)` использует эту
+/// отметку. Между чтением и записью нельзя открывать IRQ или писать другие события.
 macro_rules! trace {
     ($here:expr => $group:ident :: $event:ident { $($field:ident $(: $value:expr)?),* $(,)? }) => {{
+        $crate::trace::trace!($here, $crate::arch::counter() => $group::$event {
+            $($field $(: $value)?),*
+        });
+    }};
+    ($here:expr, $at:expr => $group:ident :: $event:ident { $($field:ident $(: $value:expr)?),* $(,)? }) => {{
         const EV: &aid_trace::Event = &aid_trace::events::$group::$event;
         const _: () = assert!(
             aid_trace::fields_match(EV, &[$(stringify!($field)),*]),
@@ -104,6 +111,7 @@ macro_rules! trace {
                 here,
                 EV,
                 [$($crate::trace::trace!(@value $field $(: $value)?) as u64),*],
+                || $at,
             );
         }
     }};
@@ -141,22 +149,22 @@ pub fn enabled(cat: u64) -> Option<usize> {
 #[inline(never)]
 pub fn emit<const N: usize>(core: usize, ev: &Event, values: [u64; N]) {
     let daif = arch::irq_save();
-    write(core, ev, &values);
+    write(core, ev, &values, arch::counter);
     arch::irq_restore(daif);
 }
 
 /// Записать событие в кольцо текущего ЦП-ядра из обработчика исключения из EL0 (после
 /// `enabled_at`): IRQ замаскированы входом — запись сразу (быстрый путь IPC).
 #[inline(always)]
-pub fn emit_masked<const N: usize>(here: Here, ev: &Event, values: [u64; N]) {
+pub fn emit_masked<const N: usize>(here: Here, ev: &Event, values: [u64; N], at: impl FnOnce() -> u64) {
     debug_assert!(arch::irqs_masked(), "emit_masked при разрешённых IRQ");
-    write(here.index(), ev, &values);
+    write(here.index(), ev, &values, at);
 }
 
 /// Запись в кольцо своего ЦП-ядра при замаскированных IRQ: пишет его только это ЦП-ядро, а
 /// вложиться нечему — место и номер берутся обычными загрузками и записями.
 #[inline(always)]
-fn write<const N: usize>(core: usize, ev: &Event, values: &[u64; N]) {
+fn write<const N: usize>(core: usize, ev: &Event, values: &[u64; N], at: impl FnOnce() -> u64) {
     const { assert!(N <= FIELDS) };
     let Some(writer) = WRITERS.get(core).and_then(InitCell::get) else {
         return;
@@ -175,7 +183,7 @@ fn write<const N: usize>(core: usize, ev: &Event, values: &[u64; N]) {
     let line = writer.records.line(index);
     line[1].store(0, Ordering::Relaxed);
     fence(Ordering::Release);
-    line[0].store(arch::counter(), Ordering::Relaxed);
+    line[0].store(at(), Ordering::Relaxed);
     for (k, w) in line[2..].iter().enumerate() {
         w.store(if k < N { values[k] } else { 0 }, Ordering::Relaxed);
     }

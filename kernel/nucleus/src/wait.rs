@@ -75,11 +75,18 @@ impl Link {
 /// планировщика поток снимет `sched::block_current` — уже после блокировки объекта.
 #[inline(always)]
 pub fn prepare(id: u32, kind: u32, on: u32) -> u32 {
+    prepare_at(id, kind, on, crate::arch::counter_relaxed())
+}
+
+/// При прямом IPC `at` — момент передачи готового сообщения. Оба
+/// участника на этом ЦП, та же граница у `ready_local` и события IPC.
+#[inline(always)]
+pub fn prepare_at(id: u32, kind: u32, on: u32, at: u64) -> u32 {
     let Some(t) = thread::get(id) else {
         return 0;
     };
     t.blocked_on.store(on, Ordering::Relaxed);
-    t.wait_at.store(crate::arch::counter_relaxed(), Ordering::Relaxed);
+    t.wait_at.store(at, Ordering::Relaxed);
     let seq = ((t.block.load(Ordering::Relaxed) >> 32) as u32).wrapping_add(1);
     t.block
         .store((u64::from(seq) << 32) | u64::from(kind), Ordering::Release);
@@ -350,13 +357,14 @@ fn mark_ready(id: u32) -> bool {
 
 /// Как `ready`, но поток забран своим домашним ЦП-ядром — этим (`claim_local`,
 /// `claim_link_local`): снять его может только оно же, поток не может оказаться снятым.
-/// Ответ — номер потока для постановки в очередь.
+/// `at` — отметка той же передачи, что у `prepare_at`. Ответ — номер
+/// потока для постановки в очередь.
 #[inline(always)]
-pub fn ready_local(c: LocalClaim) -> u32 {
+pub fn ready_local(c: LocalClaim, at: u64) -> u32 {
     let id = c.0;
     core::mem::forget(c);
     if let Some(t) = thread::get(id) {
-        t.ready_at.store(crate::arch::counter_relaxed(), Ordering::Relaxed);
+        t.ready_at.store(at, Ordering::Relaxed);
         let v = t.block.load(Ordering::Relaxed);
         t.block.store(v & !KIND, Ordering::Release);
         thread::set_runnable_local(id);

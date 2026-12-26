@@ -190,3 +190,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [128](adr/128-ring-reservations.md) | Completion reservations and cancellation | Резерв CQ и отмена при постановке |
 | [129](adr/129-edge-completion.md) | Edge-triggered SPIs and virtio progress | Фронтовые SPI и проверка прогресса virtio |
 | [130](adr/130-termination-observer.md) | Final packet and observer lifetime | Последний пакет наблюдателя |
+| [131](adr/131-measured-paths.md) | Measured VM, IPC and scheduling changes | Изменения VM, IPC и планировщика по замерам |

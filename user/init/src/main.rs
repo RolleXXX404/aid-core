@@ -24,6 +24,7 @@ mod extended;
 mod files;
 mod framebuffer;
 mod gpu;
+mod ipc_trace;
 mod msix;
 mod net;
 mod pager;
@@ -842,6 +843,7 @@ fn ipc_test(
     ctl_h: u64,
     online: u64,
     main_core: u64,
+    trace_h: u64,
 ) {
     let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
     t.check("ENDPOINT_CREATE", ep != 0);
@@ -867,6 +869,9 @@ fn ipc_test(
     t.check("IPC: нули за последним переданным словом при всех длинах", clean);
     let (fast_ns, fast_ok) = pingpong(clock, client, 2000);
     t.check("ping-pong на одном ЦП-ядре", fast_ok);
+    if has_arg("aid.ipc_trace=1") {
+        ipc_trace::check(t, trace_h, proc_h, client, main_core);
+    }
     let stop = ipc(sys::IPC_CALL, ep, LABEL_STOP, 0, [0; 7]);
     t.check(
         "сервер остановлен",
@@ -10944,8 +10949,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         vm_steps::check(&mut t, log, clock, proc_h, ctl_h, pkg_h, main_core);
     }
     sched_budget::check(&mut t, clock, proc_h, ctl_h, main_core, online);
-    ipc_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
     let trace_h = u64::from(info.find(obj::TRACE).unwrap_or(0));
+    ipc_test(&mut t, log, clock, proc_h, ctl_h, online, main_core, trace_h);
     percore_server_test(&mut t, clock, trace_h, proc_h, ctl_h, online);
     abandon_test(&mut t, clock, proc_h);
     sync_test(&mut t, log, clock, proc_h, online);
