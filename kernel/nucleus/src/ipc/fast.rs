@@ -18,7 +18,7 @@ use super::{
 /// не нужны. Получатель живёт на этом ЦП-ядре: снять его может только оно само, вне
 /// вызова, — ссылка на поток тоже не нужна.
 #[inline(always)]
-pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<*mut TrapFrame> {
+pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<sched::Selected> {
     let info = MsgInfo::decode(frame.x[8]).filter(|i| i.caps == 0)?;
     let h = Handle::from_raw(frame.x[0])?;
     let sw = sched::begin_direct(here, frame)?;
@@ -71,7 +71,7 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<*mut TrapFram
 /// одолжил серверу свой контекст, сообщения на точке входа нет (сервер сразу встаёт
 /// ждать), ответ целиком в регистрах. Условия и отказ — как у `fast_call`.
 #[inline(always)]
-pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<*mut TrapFrame> {
+pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<sched::Selected> {
     let info = MsgInfo::decode(frame.x[8]).filter(|i| i.caps == 0)?;
     let h = Handle::from_raw(frame.x[0])?;
     let sw = sched::begin_direct(here, frame)?;

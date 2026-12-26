@@ -609,7 +609,7 @@ fn current() -> Option<(u32, u32)> {
 /// общем случае. `None` — обычный путь. Отложенная работа ждёт — тоже обычный путь: он
 /// её и разберёт.
 #[inline(always)]
-pub fn fast_syscall(here: percore::Here, frame: *mut TrapFrame) -> Option<*mut TrapFrame> {
+pub fn fast_syscall(here: percore::Here, frame: *mut TrapFrame) -> Option<sched::Selected> {
     // SAFETY: кадр текущего потока этого ЦП-ядра; поток в ядре, других ссылок на кадр нет.
     let f = unsafe { &*frame };
     if (f.esr >> 26) & 0x3f != 0x15 || cap::work_pending() {

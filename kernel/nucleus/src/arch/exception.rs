@@ -173,14 +173,13 @@ extern "C" fn aid_user_exception(frame: *mut TrapFrame, kind: u64) -> *mut TrapF
     } else {
         user_exception_slow(here, frame, kind)
     };
-    crate::sched::metrics::to_user(here);
-    next
+    next.frame(here)
 }
 
 /// Обычный путь исключения из EL0 — отдельной функцией: его пролог (большой кадр стека,
 /// все сохраняемые регистры) не должен доставаться быстрому пути IPC.
 #[inline(never)]
-fn user_exception_slow(here: crate::percore::Here, frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
+fn user_exception_slow(here: crate::percore::Here, frame: *mut TrapFrame, kind: u64) -> crate::sched::Selected {
     let vector = Vector::from_kind(kind);
     #[cfg(debug_assertions)]
     let vector = if vector.index == 8

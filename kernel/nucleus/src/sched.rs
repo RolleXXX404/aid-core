@@ -214,7 +214,7 @@ pub fn is_queued(id: u32) -> bool {
 /// у потока задан при запуске). Системные регистры пишутся, только если меняются, и без
 /// ISB: их синхронизирует ERET.
 #[inline(always)]
-fn enter(cs: &mut CoreSched, next: u32) -> *mut TrapFrame {
+fn enter(cs: &mut CoreSched, next: u32) {
     if cs.current != Some(next) {
         cs.current = Some(next);
         cs.stats.running.store(next.wrapping_add(1), Ordering::Relaxed);
@@ -236,12 +236,11 @@ fn enter(cs: &mut CoreSched, next: u32) -> *mut TrapFrame {
         arch::fp_el0(fp);
         cs.fp_on = Some(fp);
     }
-    thread::frame_ptr(next)
 }
 
 /// Сделать `next` текущим: параметры контекста, таймер среза, адресное пространство, FP.
 /// При передаче места (`handoff`, `rearm` = false) таймер среза остаётся: сущность та же.
-fn switch_to(cs: &mut CoreSched, next: u32, now: u64, rearm: bool) -> *mut TrapFrame {
+fn switch_to(cs: &mut CoreSched, next: u32, now: u64, rearm: bool) {
     // Стек ядра исчерпан — паника здесь, а не тихая порча соседних кадров дальше.
     percore::check_stack_end();
     if cs.current != Some(next) {
@@ -312,7 +311,7 @@ impl Direct {
     /// так нельзя (текущий не в очереди), передача места идёт обычным порядком, и
     /// следующего выбирает планировщик — с теми же итогами.
     #[inline(always)]
-    pub fn switch(mut self, to: u32, donor: Option<wait::Link>) -> *mut TrapFrame {
+    pub fn switch(mut self, to: u32, donor: Option<wait::Link>) -> Selected {
         let from = self.me;
         if let Some(frame) = direct(&mut self.cs, from, to, donor) {
             crate::trace::trace!(self.here => sched::switch {
@@ -335,14 +334,15 @@ fn direct(
     from: u32,
     to: u32,
     donor: Option<wait::Link>,
-) -> Option<*mut TrapFrame> {
+) -> Option<Selected> {
     let (f, t) = (thread::get(from)?, thread::get(to)?);
     if !cs.rq.transfer(&mut Ents, from, to) {
         return None;
     }
     inherit_slot(f, t, to, donor);
     percore::bump(&cs.stats.ipc_fast);
-    Some(enter(cs, to))
+    enter(cs, to);
+    Some(Selected::new(t))
 }
 
 /// Только после успешного `RunQueue::transfer`. Обе формы передачи
@@ -615,16 +615,41 @@ pub fn fp_trap() -> bool {
 }
 
 enum Step {
-    Run(u32, *mut TrapFrame),
+    Run(u32),
     /// Поток процесса, который завершается: снять и выбрать снова.
     Reap(u32),
     Idle,
 }
 
+/// Выбор окончен. До ERET прерывания не открываются, продолжений
+/// больше нет. Учёт и возврат получают один и тот же поток этого ЦП.
+#[must_use]
+pub struct Selected {
+    tcb: &'static thread::Tcb,
+    _local: core::marker::PhantomData<*const ()>,
+}
+
+impl Selected {
+    fn new(tcb: &'static thread::Tcb) -> Self {
+        Self { tcb, _local: core::marker::PhantomData }
+    }
+
+    #[inline(always)]
+    pub fn frame(self, here: percore::Here) -> *mut TrapFrame {
+        debug_assert!(arch::irqs_masked());
+        debug_assert!(
+            here.core().running.load(Ordering::Relaxed).checked_sub(1)
+                .and_then(thread::get).is_some_and(|t| core::ptr::eq(t, self.tcb))
+        );
+        metrics::to_user(here, self.tcb);
+        self.tcb.frame_ptr()
+    }
+}
+
 /// При возврате из EL0 текущий остаётся, если нет причины переключаться.
 /// Между шагами сохраняется только ссылка на неизменный блок ЦП.
 /// Заёмы очереди и планировщика возвращаются до каждого окна IRQ.
-fn choose(entry: Option<percore::Here>) -> Option<*mut TrapFrame> {
+fn choose(entry: Option<percore::Here>) -> Option<Selected> {
     let data = entry.map_or_else(percore::data, percore::Here::data);
     loop {
         let more = process::cleanup::service(data, entry);
@@ -636,7 +661,7 @@ fn choose(entry: Option<percore::Here>) -> Option<*mut TrapFrame> {
                 && let Some(cur) = cs.current.filter(|&c| runnable(c) && queued(c))
             {
                 return if process_alive(cur) {
-                    Step::Run(cur, thread::frame_ptr(cur))
+                    Step::Run(cur)
                 } else {
                     Step::Reap(cur)
                 };
@@ -647,11 +672,13 @@ fn choose(entry: Option<percore::Here>) -> Option<*mut TrapFrame> {
                 && queued(h)
                 && process_alive(h)
             {
-                return Step::Run(h, switch_to(cs, h, now, false));
+                switch_to(cs, h, now, false);
+                return Step::Run(h);
             }
             match cs.rq.pick(&Ents) {
                 Some(next) if process_alive(next) => {
-                    Step::Run(next, switch_to(cs, next, now, true))
+                    switch_to(cs, next, now, true);
+                    Step::Run(next)
                 }
                 Some(next) => Step::Reap(next),
                 None => {
@@ -662,12 +689,12 @@ fn choose(entry: Option<percore::Here>) -> Option<*mut TrapFrame> {
         };
         let step = data.sched.with_entry(entry, |cs| tracked(cs, select));
         match step {
-            Step::Run(id, frame) => {
+            Step::Run(id) => {
                 if !crate::vm::work::ready(id) {
                     if more && !process::cleanup::before_return() {
                         continue;
                     }
-                    return Some(frame);
+                    return Some(Selected::new(thread::get(id).expect("нет выбранного потока")));
                 }
                 crate::user::resume_region_call(id);
             }
@@ -680,7 +707,7 @@ fn choose(entry: Option<percore::Here>) -> Option<*mut TrapFrame> {
 
 /// Кадр, в который вернуться из исключения EL0 (возможно, другого потока). Без готовых
 /// потоков — простой.
-pub fn next_frame(here: percore::Here) -> *mut TrapFrame {
+pub fn next_frame(here: percore::Here) -> Selected {
     match choose(Some(here)) {
         Some(frame) => frame,
         None => idle(),
@@ -698,8 +725,8 @@ pub fn idle() -> ! {
         percore::check_stack_end();
         // Обработчики прерываний в простое (снятие потоков) могли отложить работу.
         crate::user::deferred_work();
-        if let Some(frame) = choose(None) {
-            metrics::to_user(percore::here().expect("нет номера ЦП"));
+        if let Some(selected) = choose(None) {
+            let frame = selected.frame(percore::here().expect("нет номера ЦП"));
             // SAFETY: кадр готового потока этого ЦП-ядра; адресное пространство и FP для
             // него настроил switch_to, стек ядра задан при запуске.
             unsafe { arch::resume(frame) }

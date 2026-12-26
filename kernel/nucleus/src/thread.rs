@@ -207,6 +207,13 @@ impl Tcb {
         crate::timer::clock().ns(self.cpu_ticks.load(Ordering::Relaxed))
     }
 
+    /// Сырой указатель без заёма регистров. Разыменовать его можно
+    /// только при наличии права на кадр выбранного потока.
+    #[inline]
+    pub fn frame_ptr(&self) -> *mut TrapFrame {
+        self.frame.get()
+    }
+
     pub fn home(&self) -> Option<usize> {
         match self.home.load(Ordering::Acquire) {
             u32::MAX => None,
@@ -546,7 +553,7 @@ pub fn set_runnable_local(id: u32) {
 /// Кадр потока (для vectors.S и `arch::resume`).
 #[inline]
 pub fn frame_ptr(id: u32) -> *mut TrapFrame {
-    tcb(id).frame.get()
+    tcb(id).frame_ptr()
 }
 
 /// Кадр потока для записи.
