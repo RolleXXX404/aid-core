@@ -20,7 +20,22 @@ pub(super) fn check(t: &mut Checks, clock: u64, proc_h: u64, ctl: u64, home: u64
     loan(t, clock, proc_h, ctl, home);
     nested_loan(t, clock, proc_h, ctl, home);
     if online > 1 {
-        first_peer(t, clock, proc_h, ctl, (home + 1) % online);
+        let core = (home + 1) % online;
+        let timed = first_peer(clock, proc_h, ctl, core, 2_000 * MS);
+        t.check(
+            "SchedCtx: с появлением соседа срез заканчивается раньше длинного бюджета",
+            timed,
+        );
+        if timed {
+            let untimed = first_peer(clock, proc_h, ctl, core, 0);
+            t.check(
+                "SchedCtx: первый сосед вытесняет поток без бюджета и без системных вызовов",
+                untimed,
+            );
+            if untimed {
+                aid_sys::write(t.log, "@first-peer budget=1 unlimited=1");
+            }
+        }
     }
 }
 
@@ -207,9 +222,10 @@ extern "C" fn counted_spinner(arg: u64) -> ! {
     spinner(arg)
 }
 
-/// Изначально таймер стоит только на конец бюджета. Второй поток с более поздним
-/// дедлайном должен получить ЦП-ядро по концу среза первого, ещё до исчерпания.
-fn first_peer(t: &mut Checks, clock: u64, proc_h: u64, ctl: u64, core: u64) {
+/// Изначально таймер стоит только на конец бюджета или вовсе не стоит.
+/// Второй поток с более поздним дедлайном должен получить ЦП по концу
+/// среза первого. Оба крутятся без вызовов, за сроком следит ЦП init.
+fn first_peer(clock: u64, proc_h: u64, ctl: u64, core: u64, budget: u64) -> bool {
     let a = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
     let b = new_handle(call1(sys::SCHEDCTX_CREATE, 0));
     let configured = ok(configure(
@@ -217,7 +233,7 @@ fn first_peer(t: &mut Checks, clock: u64, proc_h: u64, ctl: u64, core: u64) {
         a,
         1024,
         50 * MS,
-        2_000 * MS,
+        budget,
         5_000 * MS,
         core,
     )) && ok(configure(ctl, b, 1024, 100 * MS, 0, 0, core));
@@ -232,10 +248,9 @@ fn first_peer(t: &mut Checks, clock: u64, proc_h: u64, ctl: u64, core: u64) {
     close(a);
     close(b);
     let done = wait_dead(clock, &[ta, tb]);
-    t.check(
-        "SchedCtx: с появлением соседа срез заканчивается раньше длинного бюджета",
-        configured && alone && together && before_budget && done,
-    );
+    let passed = configured && alone && together && before_budget && done
+        && thread_code(ta) == 0 && thread_code(tb) == 0;
     close(ta);
     close(tb);
+    passed
 }

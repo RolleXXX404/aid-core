@@ -500,9 +500,10 @@ pub fn enqueue_local(id: u32) {
             Some(cur) => {
                 if cs.rq.preempts(&Ents, id, cur) {
                     cs.need_resched = true;
-                } else if cs.rq.len() == 2 || cs.slice_timer.is_none() {
-                    // Пока текущий был один, таймер мог стоять только на конец бюджета.
-                    // Первый сосед добавляет более ранний срок — конец среза.
+                } else if cs.rq.len() == 2 && cs.slice_timer.is_some() {
+                    // Дальний срок бюджета нужно сразу заменить сроком
+                    // среза. Если таймера нет, первый взвод сделает
+                    // choose: будивший ещё может сам встать в ожидание.
                     arm_slice(cs, cur, now);
                 }
             }
@@ -649,6 +650,14 @@ impl Selected {
             here.core().running.load(Ordering::Relaxed).checked_sub(1)
                 .and_then(thread::get).is_some_and(|t| core::ptr::eq(t, self.tcb))
         );
+        #[cfg(debug_assertions)]
+        {
+            let cs = here.data().sched.borrow_masked(here);
+            debug_assert!(
+                cs.rq.len() <= 1 || cs.slice_timer.is_some(),
+                "конкурирующие потоки без таймера среза"
+            );
+        }
         // В отладочной сборке сверка выше тоже оплачивается ядром.
         let at = if cfg!(debug_assertions) { 0 } else { self.selected_at };
         metrics::to_user(here, self.tcb, at);
@@ -671,6 +680,11 @@ fn choose(entry: Option<percore::Here>) -> Option<Selected> {
                 && let Some(cur) = cs.current.filter(|&c| runnable(c) && queued(c))
             {
                 return if process_alive(cur) {
+                    // Единственный возврат в прежний поток в обход
+                    // switch_to. Время вызова уже списано в account.
+                    if cs.slice_timer.is_none() && cs.rq.len() > 1 {
+                        arm_slice(cs, cur, now);
+                    }
                     Step::Run(cur)
                 } else {
                     Step::Reap(cur)

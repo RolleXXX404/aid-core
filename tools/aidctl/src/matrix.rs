@@ -281,6 +281,7 @@ pub const KVM_CASES: &[Case] = &[
         append: "aid.ipc_trace=1",
         selftest: "brk,frames,mem,irq,timers,smp,ports,smmu",
         expect: &[
+            ("@first-peer", "budget", "1"), ("@first-peer", "unlimited", "1"),
             ("@ipc-trace", "masks", "4"), ("@ipc-trace", "wrap", "1"),
             ("@ipc-trace", "last_slot", "1"), ("@ipc-trace", "resumed", "1"),
             ("boot", "el", "1"), MMU_ON, SMMU_TEST, DMA_TESTED, INIT_OK,
@@ -459,6 +460,7 @@ pub const CASES: &[Case] = &[
         append: "aid.ipc_trace=1",
         expect: &[
             ("trace-clock", "self_sync", "0"),
+            ("@first-peer", "budget", "1"), ("@first-peer", "unlimited", "1"),
             ("@ipc-trace", "masks", "4"), ("@ipc-trace", "wrap", "1"),
             ("@ipc-trace", "last_slot", "1"), ("@ipc-trace", "resumed", "1"),
             ("@cq-reserve", "cases", "15"),
