@@ -508,7 +508,24 @@ impl Mapper {
 
     /// Все записи таблицы (не корня) нулевые.
     fn table_empty<S: TableStore>(&self, store: &S, table: u64) -> bool {
-        (0..self.granule.entries()).all(|i| store.read(table, i) == 0)
+        // При снятии последней страницы требуется полный проход.
+        // Один переход на восемь слов, включая недействительные записи
+        // с ненулевыми служебными битами. Обе гранулы кратны группе.
+        const GROUP: usize = 8;
+        let entries = self.granule.entries();
+        assert!(entries.is_multiple_of(GROUP));
+        let mut i = 0;
+        while i < entries {
+            let mut bits = 0;
+            for j in 0..GROUP {
+                bits |= store.read(table, i + j);
+            }
+            if bits != 0 {
+                return false;
+            }
+            i += GROUP;
+        }
+        true
     }
 
     /// Записей в таблице уровня `level` (у корня их может быть меньше гранулы).
@@ -631,6 +648,28 @@ pub(crate) mod tests {
 
     const LINEAR: u64 = 0xffff_8000_0000_0000;
     const IMAGE: u64 = 0xffff_c000_0000_0000;
+
+    #[test]
+    fn an_empty_table_must_have_no_set_bit_in_any_slot() {
+        for g in [Granule::K4, Granule::K16] {
+            let mut s = VecStore::new(g);
+            let m = Mapper::new(&mut s, g, g.default_va_bits()).unwrap();
+            let table = s.alloc_table().unwrap();
+            assert!(m.table_empty(&s, table));
+            assert_eq!(s.reads.get(), g.entries());
+            for index in 0..g.entries() {
+                let bit = 1u64 << (index % 64);
+                s.write(table, index, bit);
+                s.reads.set(0);
+                assert!(!m.table_empty(&s, table), "{g:?} {index}");
+                assert!((index + 1..=(index + 8).min(g.entries())).contains(&s.reads.get()));
+                assert_eq!(s.read(table, index), bit);
+                s.write(table, index, 0);
+            }
+            assert!(m.table_empty(&s, table));
+            s.free(table);
+        }
+    }
 
     /// Адрес выше 48 бит не обрезается маской дескриптора, а отвергается (MDI-09).
     #[test]
