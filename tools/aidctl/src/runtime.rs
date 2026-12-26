@@ -7,12 +7,19 @@ use std::collections::BTreeMap;
 
 use crate::{json::Json, qemu::Event};
 
-fn number(e: &Event, name: &str) -> Result<u64, String> {
+fn field<'a>(e: &'a Event, name: &str) -> Result<&'a str, String> {
     let mut values = e.fields.iter().filter(|(k, _)| k == name);
-    let value = values.next().and_then(|(_, s)| s.parse::<u64>().ok());
-    value
+    values
+        .next()
         .filter(|_| values.next().is_none())
-        .ok_or_else(|| format!("{}.{}: требуется одно целое число", e.name, name))
+        .map(|(_, s)| s.as_str())
+        .ok_or_else(|| format!("{}.{}: требуется одно значение", e.name, name))
+}
+
+fn number(e: &Event, name: &str) -> Result<u64, String> {
+    field(e, name)?
+        .parse()
+        .map_err(|_| format!("{}.{}: требуется целое число", e.name, name))
 }
 
 fn by_core<'a>(events: &'a [Event], name: &str) -> Result<BTreeMap<u64, &'a Event>, String> {
@@ -72,11 +79,21 @@ pub fn processes(events: &[Event]) -> Result<(), String> {
     Ok(())
 }
 
-fn profile(events: &[Event]) -> Result<(), String> {
-    if !events
+fn profile(events: &[Event], args: &str) -> Result<(), String> {
+    // Как в bootargs::parse: параметр без значения равен 1,
+    // при повторе действует последнее указание.
+    let requested = args
+        .split_ascii_whitespace()
+        .map(|s| s.split_once('=').unwrap_or((s, "1")))
+        .rfind(|(name, _)| *name == "aid.profile")
+        .is_some_and(|(_, value)| value == "1");
+    let reported = events
         .iter()
-        .any(|e| matches!(e.name.as_str(), "hist" | "boot-output" | "lock-wait"))
-    {
+        .any(|e| matches!(e.name.as_str(), "hist" | "boot-output" | "lock-wait"));
+    if reported != requested {
+        return Err("набор измерений расходится с параметром aid.profile".into());
+    }
+    if !reported {
         return Ok(());
     }
     let boot = one(events, "boot-output")?;
@@ -91,7 +108,7 @@ fn profile(events: &[Event]) -> Result<(), String> {
     }
     let mut rows = BTreeMap::new();
     for row in events.iter().filter(|e| e.name == "hist") {
-        let name = row.get("name").ok_or("профиль: нет имени")?;
+        let name = field(row, "name")?;
         let n = number(row, "samples")?;
         let total = number(row, "total_ns")?;
         let peak = number(row, "max_ns")?;
@@ -166,18 +183,50 @@ fn profile(events: &[Event]) -> Result<(), String> {
     Ok(())
 }
 
-fn check(events: &[Event]) -> Result<(), String> {
-    profile(events)?;
-    if events.iter().any(|e| e.name == "trace-clock") {
-        let clock = number(one(events, "trace-clock")?, "self_sync")?;
-        let features = one(events, "features")?.get("list").ok_or("нет списка функций ЦП")?;
-        let args = one(events, "cmdline")?.get("text").ok_or("нет параметров запуска")?;
-        let enabled = features.split_ascii_whitespace().any(|f| f == "ECV")
-            && !args.split_ascii_whitespace().any(|arg| arg == "aid.ecv=off");
-        if clock != u64::from(enabled) {
-            return Err("выбор счётчика IPC расходится с функциями ЦП и параметрами запуска".into());
-        }
+fn configuration(events: &[Event]) -> Result<(), String> {
+    let args = field(one(events, "cmdline")?, "text")?;
+    profile(events, args)?;
+    let policy = one(events, "policy")?;
+    if field(policy, "name")? != "baseline"
+        || field(policy, "queue")? != "eevdf"
+        || field(policy, "placement")? != "static"
+        || number(policy, "migration")? != 0
+    {
+        return Err("ожидалась базовая политика EEVDF со статическим размещением".into());
     }
+    let clock = number(one(events, "trace-clock")?, "self_sync")?;
+    let features = field(one(events, "features")?, "list")?;
+    let enabled = features.split_ascii_whitespace().any(|f| f == "ECV")
+        && !args.split_ascii_whitespace().any(|arg| arg == "aid.ecv=off");
+    if clock != u64::from(enabled) {
+        return Err("выбор счётчика трассы расходится с функциями ЦП и параметрами запуска".into());
+    }
+    let trace = one(events, "trace-stats")?;
+    number(trace, "records")?;
+    number(trace, "dropped")?;
+    // Минимальные резервы ADR 123. Отказ общей очереди учитывается
+    // отдельно от отказа таймера среза или консоли.
+    let timers = one(events, "timer-capacity")?;
+    let budgets = number(timers, "budgets")?;
+    if number(timers, "general")? < 128
+        || budgets < 256
+        || number(timers, "budget_peak")? > budgets
+        || number(timers, "slice_refused")? != 0
+        || number(timers, "console_refused")? != 0
+    {
+        return Err("нарушен резерв таймеров ЦП".into());
+    }
+    number(timers, "user_refused")?;
+    number(timers, "kernel_refused")?;
+    let empty = one(events, "timer-empty")?;
+    number(empty, "irqs")?;
+    number(empty, "furthest_ticks")?;
+    number(empty, "far_arms")?;
+    Ok(())
+}
+
+fn check(events: &[Event]) -> Result<(), String> {
+    configuration(events)?;
     let online = number(one(events, "smp")?, "online")?;
     let times = by_core(events, "runtime")?;
     let delays = by_core(events, "latency")?;
@@ -231,19 +280,12 @@ fn check(events: &[Event]) -> Result<(), String> {
             ));
         }
     }
-    let timers = one(events, "timer-capacity")?;
     if events.iter().any(|e| e.name == "spi-edge") {
         let edge = one(events, "spi-edge")?;
         let received = number(edge, "received")?;
         if number(edge, "rearmed")? > received || number(edge, "delayed")? > received {
             return Err("счётчики маски фронтовых SPI превышают число прерываний".into());
         }
-    }
-    if number(timers, "budget_peak")? > number(timers, "budgets")?
-        || number(timers, "slice_refused")? != 0
-        || number(timers, "console_refused")? != 0
-    {
-        return Err("нарушен резерв таймеров ЦП".into());
     }
     if events
         .iter()
@@ -309,10 +351,16 @@ mod tests {
     use super::*;
 
     const GOOD: &str = "\
+@aid:trace-clock self_sync=0
+@aid:features list=\"LSE VHE\"
+@aid:cmdline text=\"aid.init=test\"
+@aid:policy name=baseline queue=eevdf placement=static migration=0
+@aid:trace-stats records=123 dropped=2
 @aid:smp online=1
 @aid:runtime core=2 status=ok elapsed_ns=1000 user_ns=123 kernel_ns=34 irq_ns=41 poll_ns=2 wfi_ns=800 busy_permille=200 switches=9 direct=7
 @aid:latency core=2 runnable=0 runnable_peak=3 runnable_milli=2345 wake_max_ns=1 wake_ns=2 masked_over_10us=3 masked=4
-@aid:timer-capacity budget_peak=8 budgets=256 slice_refused=0 console_refused=0
+@aid:timer-capacity general=128 budget_peak=8 budgets=256 user_refused=1 kernel_refused=0 slice_refused=0 console_refused=0
+@aid:timer-empty irqs=0 furthest_ticks=0 far_arms=2
 @aid:spi-edge received=5 rearmed=4 delayed=1
 @aid:ipc fast=7
 @aid:sched switches=9
@@ -325,9 +373,7 @@ mod tests {
 
     #[test]
     fn self_synchronizing_counter_requires_ecv_and_allows_an_explicit_disable() {
-        let text = format!(
-            "@aid:trace-clock self_sync=1\n@aid:features list=\"LSE ECV VHE\"\n@aid:cmdline text=\"aid.init=test\"\n{GOOD}"
-        );
+        let text = GOOD.replace("self_sync=0", "self_sync=1").replace("LSE VHE", "LSE ECV VHE");
         assert!(parse(&text).is_ok());
         for no in [
             text.replace(" ECV ", " ECV2 "),
@@ -338,6 +384,35 @@ mod tests {
         }
         assert!(parse(&text.replace("self_sync=1", "self_sync=0")).is_err());
         assert!(parse(&text.replace("self_sync=1", "self_sync=1 self_sync=1")).is_err());
+    }
+
+    #[test]
+    fn boot_requires_the_reported_policy_clocks_and_requested_profile() {
+        assert!(parse(GOOD).is_ok());
+        for event in ["cmdline", "policy", "trace-clock", "trace-stats", "timer-empty"] {
+            let partial = GOOD.replace(&format!("@aid:{event} "), "@aid:other ");
+            assert!(parse(&partial).is_err(), "{event}");
+        }
+        for (old, new) in [
+            ("name=baseline", "name=other"),
+            ("queue=eevdf", "queue=other queue=eevdf"),
+            ("placement=static", "placement=dynamic"),
+            ("migration=0", "migration=0 migration=1"),
+            ("general=128", "general=127"),
+            ("budgets=256", "budgets=255"),
+            ("budget_peak=8", "budget_peak=257"),
+            ("user_refused=1", "user_refused=?"),
+            ("kernel_refused=0", "kernel_refused=0 kernel_refused=0"),
+            ("far_arms=2", "other=2"),
+            ("dropped=2", "dropped=?"),
+            ("aid.init=test", "aid.profile=1"),
+            ("aid.init=test", "aid.profile=0 aid.profile"),
+        ] {
+            assert!(parse(&GOOD.replace(old, new)).is_err(), "{new}");
+        }
+        assert!(parse(&GOOD.replace("aid.init=test", "aid.profile aid.profile=0")).is_ok());
+        assert!(parse(&GOOD.replace("aid.init=test", r"aid.test\u{9}aid.profile=1")).is_err());
+        assert!(parse(&GOOD.replace("aid.init=test", r"aid.test\\u{9}aid.profile=1")).is_ok());
     }
 
     #[test]
@@ -381,8 +456,10 @@ mod tests {
         ] {
             text.push_str(&format!("@aid:hist name={name} samples=1 total_ns=9 max_ns=9 over_10us=0 p50_le_ns=9 p95_le_ns=9 p99_le_ns=9\n"));
         }
-        text.push_str(GOOD);
+        text.push_str(&GOOD.replace("aid.init=test", "aid.profile=1"));
         assert!(parse(&text).is_ok());
+        assert!(parse(&text.replace("aid.profile=1", "aid.profile=0")).is_err());
+        assert!(parse(&text.replace("aid.profile=1", "aid.profile=0 aid.profile")).is_ok());
         for (old, new) in [
             ("uart_ns=10", "uart_ns=20"),
             ("rank=1", "rank=16"),

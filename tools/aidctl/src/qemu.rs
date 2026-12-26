@@ -811,6 +811,22 @@ impl Event {
     pub fn parse(line: &str) -> Option<Event> {
         let rest = line.trim_end().strip_prefix("@aid:")?;
         let (name, mut rest) = rest.split_once(' ').unwrap_or((rest, ""));
+        if name == "cmdline" {
+            // В строке параметров табуляция и CR разделяют аргументы,
+            // а в журнале они записаны как \u{9} и \r (console::Quoted).
+            let mut tokens = aid_diag::text::tokens(line);
+            let token = tokens.next()?.ok()?;
+            if token.key != "text" || !token.quoted || tokens.next().is_some() {
+                return None;
+            }
+            let mut bytes = vec![0; token.value.len()];
+            let size = aid_diag::text::unescape(token.value, &mut bytes)?;
+            bytes.truncate(size);
+            return Some(Event {
+                name: name.to_owned(),
+                fields: vec![("text".to_owned(), String::from_utf8(bytes).ok()?)],
+            });
+        }
         let mut fields = Vec::new();
         loop {
             rest = rest.trim_start();
@@ -1232,6 +1248,39 @@ mod tests {
         // Консоль, уведённая в файл, мультиплексором не подменяется.
         let m = Machine { serial_steps: SAK, serial: Some("file:x".into()), ..Machine::default() };
         assert!(!m.args(Path::new("k.img")).join(" ").contains("mux=on"));
+    }
+
+    #[test]
+    fn cmdline_preserves_quoted_whitespace_and_literal_escapes() {
+        let line = r#"@aid:cmdline text="first\u{9}aid.profile=1\raid.ecv=off \\u{9} \"end\"""#;
+        assert_eq!(
+            Event::parse(line).unwrap().get("text"),
+            Some("first\taid.profile=1\raid.ecv=off \\u{9} \"end\"")
+        );
+        for bad in [
+            r#"@aid:cmdline text="aid.profile=1"#,
+            r#"@aid:cmdline text="a" text="b""#,
+            r#"@aid:cmdline text="\u{d800}""#,
+            r#"@aid:cmdline other="a""#,
+        ] {
+            assert!(Event::parse(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mutated_cmdline_round_trips_without_extra_events() {
+        let seeds = [
+            b"aid.sched=baseline\taid.profile=1\raid.ecv=off".to_vec(),
+            "тест \"\\\n@aid:done status=ok".as_bytes().to_vec(),
+        ];
+        aid_mutfuzz::run("cmdline-log", &seeds, 2000, aid_mutfuzz::as_is, |data| {
+            let text = String::from_utf8_lossy(data);
+            let escaped: String = text.chars().flat_map(char::escape_unicode).collect();
+            let events = Event::parse_all(&format!("@aid:cmdline text=\"{escaped}\""));
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].get("text"), Some(text.as_ref()));
+            let _ = Event::parse_all(&format!("@aid:cmdline text=\"{text}\""));
+        });
     }
 
     #[test]

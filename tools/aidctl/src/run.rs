@@ -3140,13 +3140,19 @@ mod tests {
     fn analyze_clean_boot_and_panic() {
         let mut lines = [
             "@aid:boot ver=0.1.0 image=A0 entry_el=2 mode=K el=1",
+            "@aid:trace-clock self_sync=0",
+            "@aid:features list=\"FP LSE\"",
+            "@aid:cmdline text=\"aid.selftest=brk\"",
+            "@aid:policy name=baseline queue=eevdf placement=static migration=0",
+            "@aid:trace-stats records=14 dropped=0",
             "@aid:hw cores=4 probed=4 clusters=1 classes=1 sys_level=A0",
             "@aid:smp online=4 cores=4 failed=0 held=0",
             "@aid:selftest name=brk result=ok",
             "@aid:sched switches=12",
             "@aid:ipc fast=4",
             "@aid:init exit=0",
-            "@aid:timer-capacity budget_peak=2 budgets=256 slice_refused=0 console_refused=0",
+            "@aid:timer-capacity general=128 budget_peak=2 budgets=256 user_refused=0 kernel_refused=0 slice_refused=0 console_refused=0",
+            "@aid:timer-empty irqs=1 furthest_ticks=30 far_arms=0",
         ].map(str::to_owned).to_vec();
         for i in 0..4 {
             lines.push(format!("@aid:runtime core={i} status=ok elapsed_ns=20 user_ns=8 kernel_ns=1 irq_ns=1 poll_ns=0 wfi_ns=10 busy_permille=500 switches=3 direct=1"));
