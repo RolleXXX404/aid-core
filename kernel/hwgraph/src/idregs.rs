@@ -133,11 +133,7 @@ impl IdRegs {
 
     /// Размер блока `DC ZVA` в байтах; `None`, если инструкция запрещена.
     pub const fn dc_zva_block(&self) -> Option<u32> {
-        if self.dczid & 0x10 != 0 {
-            None
-        } else {
-            Some(4 << (self.dczid & 0xf))
-        }
+        zva_block(self.dczid)
     }
 
     /// Разрядность физического адреса по ID_AA64MMFR0_EL1.PARange.
@@ -154,6 +150,21 @@ impl IdRegs {
             _ => 0,
         }
     }
+}
+
+/// DCZID_EL0.BS — логарифм количества 32-битных слов, максимум 2 КиБ.
+/// DZP запрещает операцию независимо от размера блока.
+const fn zva_block(dczid: u64) -> Option<u32> {
+    let bs = dczid & 0xf;
+    if dczid & 0x10 != 0 || bs > 9 { None } else { Some(4 << bs) }
+}
+
+/// DC ZVA обнуляет весь содержащий адрес блок. Обе границы должны
+/// совпадать с границами блоков. Для мелких блоков дешевле пары STP.
+pub fn zva_stride(dczid: u64, base: usize, len: usize) -> Option<usize> {
+    let bytes = zva_block(dczid)? as usize;
+    (bytes >= 32 && len != 0 && (base | len) & (bytes - 1) == 0 && base.checked_add(len).is_some())
+        .then_some(bytes)
 }
 
 /// Значение MPIDR_EL1: аппаратный аффинитет ЦП-ядра.
@@ -208,6 +219,28 @@ mod tests {
         assert_eq!(a76.icache_line(), 64);
         assert_eq!(a76.dc_zva_block(), Some(64));
         assert_eq!(a76.pa_bits(), 40);
+    }
+
+    #[test]
+    fn zva_requires_complete_blocks_on_the_local_cpu() {
+        for bs in 0..=15 {
+            for len in [4096, 16384] {
+                let base = 0x4000;
+                let expected = (3..=9).contains(&bs).then_some(4usize << bs);
+                assert_eq!(zva_stride(bs, base, len), expected);
+                assert_eq!(zva_stride(bs | 0x10, base, len), None);
+                assert_eq!(zva_stride(bs, base, 0), None);
+                assert_eq!(zva_stride(bs, base, len - 1), None);
+                assert_eq!(zva_stride(bs, base + 1, len), None);
+                assert_eq!(zva_stride(bs, usize::MAX - len + 1, len), None);
+                if let Some(step) = expected {
+                    for off in 1..step {
+                        assert_eq!(zva_stride(bs, base + off, len - off), None);
+                        assert_eq!(zva_stride(bs, base, len + off), None);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

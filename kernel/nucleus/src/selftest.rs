@@ -781,12 +781,34 @@ fn mem_check() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Ненулевой узор слева, на всей обнуляемой странице и справа.
+/// У каждого из трёх кадров один владелец, адресов устройствам не давали.
+fn frame_zero_check() -> Result<(), &'static str> {
+    let mut block = frames::Block::alloc(2).ok_or("нет блока для проверки обнуления")?;
+    let words = block.words() / 4;
+    let pattern = |i: usize| !(i as u64);
+    for i in 0..3 * words {
+        block.write(i, pattern(i));
+    }
+    let bytes = words * 8;
+    let step = frames::zero(block.pa() + bytes as u64);
+    for i in 0..3 * words {
+        let want = if (words..2 * words).contains(&i) { 0 } else { pattern(i) };
+        if block.read(i) != want {
+            return Err("обнуление кадра: неверное слово или задет сосед");
+        }
+    }
+    kprintln!("@aid:frame-zero bytes={bytes} zva={step} guards=2");
+    Ok(())
+}
+
 fn frames_check() -> Result<(), &'static str> {
     let pool = frames::get().kernel_pool;
     let shift = frames::get().shift;
     let words = |order: usize| ((1usize << order) << shift) / 8;
     let before = frames::free_frames();
     let pool_before = frames::pool_used(pool);
+    frame_zero_check()?;
     if shift == aid_mm::Granule::K4.shift() {
         let mut oversized = mm::FrameStore::new(aid_mm::Granule::K16, mm::state().linear_offset);
         if aid_mm::TableStore::alloc_table(&mut oversized).is_some()

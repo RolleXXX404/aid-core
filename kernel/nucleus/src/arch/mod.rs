@@ -1008,6 +1008,34 @@ pub fn timer_due() -> bool {
     timer_control() & 5 == 5
 }
 
+/// Обнулить целые блоки Normal WB. Результат — размер блока или
+/// ноль, если пришлось вызвать обычный memset.
+///
+/// # Safety
+/// После MMU. Диапазон принадлежит вызывающему целиком, доступен
+/// для записи, ещё не опубликован и не используется устройством.
+pub unsafe fn zero_frame(base: usize, len: usize) -> usize {
+    if !crate::bootargs::zva_off() {
+        let dczid: u64;
+        // SAFETY: чтение DCZID_EL0 доступно ядру. Берём размер на ЦП,
+        // который будет обнулять кадр, в текущем режиме исполнения.
+        unsafe { asm!("mrs {}, dczid_el0", out(reg) dczid, options(nomem, nostack, preserves_flags)) };
+        if let Some(stride) = aid_hwgraph::idregs::zva_stride(dczid, base, len) {
+            let mut addr = base;
+            while addr < base + len {
+                // SAFETY: DZP снят, обе границы выровнены и сложение
+                // проверено. Каждый блок целиком в выделенном кадре.
+                unsafe { asm!("dc zva, {}", in(reg) addr, options(nostack, preserves_flags)) };
+                addr += stride;
+            }
+            return stride;
+        }
+    }
+    // SAFETY: вызывающий владеет всеми len байтами.
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, len) };
+    0
+}
+
 /// Сделать недействительными строки D-кэша до PoC (DC IVAC) — для памяти,
 /// которую писали при выключенном MMU: в кэше могут жить её старые копии.
 pub fn dcache_invalidate(start: usize, end: usize) {

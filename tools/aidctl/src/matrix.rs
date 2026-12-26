@@ -377,6 +377,7 @@ pub const CASES: &[Case] = &[
         debug_only: true,
         expect: &[
             G4K,
+            ("frame-zero", "bytes", "4096"), ("frame-zero", "zva", "64"), ("frame-zero", "guards", "2"),
             ("hist", "name", "populate"),
             ("@vm-steps", "busy", "15"),
             ("@vm-steps", "rollback", "1"),
@@ -405,6 +406,7 @@ pub const CASES: &[Case] = &[
         debug_only: true,
         expect: &[
             G16K,
+            ("frame-zero", "bytes", "16384"), ("frame-zero", "guards", "2"),
             ("hist", "name", "populate"),
             ("@vm-steps", "busy", "15"),
             ("@vm-steps", "rollback", "1"),
@@ -569,7 +571,9 @@ pub const CASES: &[Case] = &[
         name: "a53-el1-only",
         smp: 2,
         el2: false,
+        append: "aid.zva=off",
         expect: &[
+            ("frame-zero", "bytes", "4096"), ("frame-zero", "zva", "0"), ("frame-zero", "guards", "2"),
             ("boot", "entry_el", "1"),
             ("boot", "mode", "E"),
             ("hw", "probed", "2"),

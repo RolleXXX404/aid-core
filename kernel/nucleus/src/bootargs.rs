@@ -106,6 +106,8 @@ const KASLR_OFF: u32 = 1 << 30;
 const HALT: u32 = 1 << 31;
 
 static FLAGS: AtomicU32 = AtomicU32::new(SELFTEST_DEFAULT);
+/// Только отключение. Разрешить DC ZVA при DZP параметрами нельзя.
+static ZVA_OFF: AtomicU32 = AtomicU32::new(0);
 /// `aid.pci_rid_mask` (0 — не задан).
 static PCI_RID_MASK: AtomicU32 = AtomicU32::new(0);
 /// `aid.spi_alias=<k>` (отладочное ядро, AUD2-01): устройство `k` — на SPI устройства `k − 1`
@@ -203,6 +205,7 @@ pub fn parse(args: &str) {
             "aid.cpumap" if value == "off" && cfg!(debug_assertions) => flags |= CPUMAP_OFF,
             "aid.bsp_test" if value == "last" && cfg!(debug_assertions) => flags |= BSP_LAST,
             "aid.pmu" if value == "off" => flags |= PMU_OFF,
+            "aid.zva" if value == "off" => ZVA_OFF.store(1, Ordering::Relaxed),
             "aid.halt" if value == "1" => flags |= HALT,
             "aid.halt" => flags &= !HALT,
             "aid.smmu" if value == "off" => flags |= SMMU_OFF,
@@ -311,6 +314,10 @@ pub fn force_spec_unpriv() -> bool {
 /// запуска (проверка: функции за ней ни DMA, ни захвата).
 pub fn smmu_off() -> bool {
     FLAGS.load(Ordering::Relaxed) & SMMU_OFF != 0
+}
+
+pub fn zva_off() -> bool {
+    ZVA_OFF.load(Ordering::Relaxed) != 0
 }
 
 /// `aid.coherent=off`: DMA устройств (и обход таблиц SMMU) — как на некогерентной платформе:

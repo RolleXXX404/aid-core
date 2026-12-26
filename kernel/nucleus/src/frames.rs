@@ -458,9 +458,10 @@ pub fn leak_u32(len: usize) -> Option<&'static mut [u32]> {
 }
 
 /// Обнулить кадр по физическому адресу (линейное отображение).
-pub fn zero(pa: u64) {
+/// Для самопроверки возвращает шаг DC ZVA или 0 при memset.
+pub fn zero(pa: u64) -> usize {
     let size = 1usize << get().shift;
-    // SAFETY: кадр выдан вызывающему (только что взят из buddy и ещё никому не отдан) и
-    // отображён линейно (RW).
-    unsafe { core::ptr::write_bytes(mm::phys_to_virt(pa as usize) as *mut u8, 0, size) };
+    // SAFETY: кадр выдан вызывающему (взят из buddy, ещё никому
+    // не отдан), отображён линейно в Normal WB (RW) после MMU.
+    unsafe { crate::arch::zero_frame(mm::phys_to_virt(pa as usize), size) }
 }
