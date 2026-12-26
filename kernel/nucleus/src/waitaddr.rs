@@ -172,6 +172,8 @@ pub fn arm_ring(pid: u32, addr: u64, expected: u32, o: Origin) -> Result<(), Err
         addr,
         origin: o,
     };
+    drop(q);
+    ring::check_queued(o, || cancel_req(bucket_of(pid, addr), o));
     Ok(())
 }
 

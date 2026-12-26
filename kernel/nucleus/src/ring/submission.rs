@@ -43,14 +43,13 @@ pub fn enter(
     timeout_ns: u64,
 ) -> Result<Flow, Error> {
     let r = get(id).ok_or(Error::BadState)?;
-    let cap = r.inner.lock().cq_cap();
-    let need = u32::try_from(min_complete)
-        .ok()
-        .filter(|&n| n <= cap)
-        .ok_or(Error::InvalidArgs)?;
+    let need = u32::try_from(min_complete).map_err(|_| Error::InvalidArgs)?;
     // В режиме опроса заявки подаёт опрос: вход только будит его (если уснул) и ждёт.
     let (polled, wake) = {
         let mut g = r.inner.lock();
+        if need > g.cq_cap() {
+            return Err(Error::InvalidArgs);
+        }
         (g.poll.is_some(), g.wake_poll(true))
     };
     if let Some(core) = wake {

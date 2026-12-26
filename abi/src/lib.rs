@@ -903,6 +903,13 @@ pub mod channel_fault {
     pub const PAUSE_MS: u64 = 20;
 }
 
+/// Только в отладочном ядре с `aid.ring_race=1`: метки SQE стенда
+/// для отмены между резервированием и постановкой на объект (ADR 128).
+pub mod ring_fault {
+    pub const BEFORE_QUEUE: u64 = 0x5249_4e47_0000_0001;
+    pub const BEFORE_REARM: u64 = 0x5249_4e47_0000_0002;
+}
+
 /// Заказанный отказ `DMA_MAP` (x6) — проверка отката. Только отладочная сборка ядра;
 /// release-ядро на ненулевой x6 отвечает `NOT_SUPPORTED`.
 pub mod dma_fault {

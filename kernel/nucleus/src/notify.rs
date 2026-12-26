@@ -125,14 +125,20 @@ fn deliver_ring(id: u32, generation: u32, o: Origin, mut bits: u64) -> Option<u6
         match ring::deliver(o, 0, 0, [bits, 0]) {
             Outcome::Gone => return Some(bits),
             Outcome::Done => return None,
-            Outcome::Rearm => match wait_ring(id, Some(generation), o) {
-                Ok(Some(more)) => bits = more,
-                Ok(None) => return None,
-                Err(e) => {
-                    ring::end(o, e);
-                    return None;
+            Outcome::Rearm => {
+                #[cfg(debug_assertions)]
+                if o.user_data == aid_abi::ring_fault::BEFORE_REARM && crate::bootargs::ring_race() {
+                    let _ = ring::cancel(o.ring, o.user_data);
                 }
-            },
+                match wait_ring(id, Some(generation), o) {
+                    Ok(Some(more)) => bits = more,
+                    Ok(None) => return None,
+                    Err(e) => {
+                        ring::end(o, e);
+                        return None;
+                    }
+                }
+            }
         }
     }
 }
@@ -340,6 +346,8 @@ fn wait_ring(id: u32, generation: Option<u32>, origin: Origin) -> Result<Option<
         ticket,
         origin,
     };
+    drop(w);
+    ring::check_queued(origin, || cancel_req(id, origin));
     Ok(None)
 }
 

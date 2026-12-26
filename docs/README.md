@@ -178,3 +178,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [125](adr/125-measurements.md) | CPU accounting, traces and reproducible runs | Учёт времени, трассы и серии измерений |
 | [126](adr/126-spawn-event.md) | Process announcement before Runnable | Публикация запуска до исполнения потока |
 | [127](adr/127-wasm-host.md) | Optional Wasmi host and WASI Preview 1 | Хост Wasmi и профиль WASI Preview 1 |
+| [128](adr/128-ring-reservations.md) | Completion reservations and cancellation | Резерв CQ и отмена при постановке |

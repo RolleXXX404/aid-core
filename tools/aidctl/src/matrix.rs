@@ -293,6 +293,18 @@ const STACK_FAILURE: Case = Case {
 
 pub const CASES: &[Case] = &[
     Case {
+        name: "ring-cancel-queue",
+        debug_only: true,
+        append: "aid.ring_race=1",
+        expect: &[
+            ("@ring-cancel", "queues", "5"), ("@ring-cancel", "once", "1"),
+            ("@ring-cancel", "rearm", "1"), ("@cq-reserve", "overflow", "0"),
+            INIT_OK, THREADS_CLEAN, PROCS_CLEAN, CAPS_CLEAN, PAGES_CLEAN,
+            MEMOBJS_CLEAN, POOLS_LIVE, RINGS_CLEAN, CHANNELS_CLEAN, PORTS_CLEAN, OK,
+        ],
+        ..BASE
+    },
+    Case {
         name: "service-mixed",
         service: Some(&run::SERVICE_MIXED),
         append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline aid.profile=1",
@@ -400,6 +412,9 @@ pub const CASES: &[Case] = &[
     Case {
         name: "a53-el2-classic",
         expect: &[
+            ("@cq-reserve", "cases", "15"),
+            ("@cq-reserve", "overflow", "0"),
+            ("@cq-reserve", "rollback", "1"),
             ("@driver-events", "split", "1"),
             ("@driver-events", "packets", "70"),
             ("@driver-events", "signals", "70"),

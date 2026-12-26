@@ -121,6 +121,8 @@ static EXIT_PAUSE_US: AtomicU32 = AtomicU32::new(0);
 #[cfg(debug_assertions)]
 static SPAWN_PAUSE_US: AtomicU32 = AtomicU32::new(0);
 #[cfg(debug_assertions)]
+static RING_RACE: AtomicU32 = AtomicU32::new(0);
+#[cfg(debug_assertions)]
 static WAIT_HANDOFF: AtomicU32 = AtomicU32::new(0);
 /// `aid.pause=<с>`: пауза перед перезагрузкой или выключением (0 — без неё).
 static PAUSE_S: AtomicU32 = AtomicU32::new(0);
@@ -235,6 +237,8 @@ pub fn parse(args: &str) {
             #[cfg(debug_assertions)]
             "aid.terminate_test" if value == "wait" => WAIT_HANDOFF.store(1, Ordering::Relaxed),
             #[cfg(debug_assertions)]
+            "aid.ring_race" if value == "1" => RING_RACE.store(1, Ordering::Relaxed),
+            #[cfg(debug_assertions)]
             "aid.spawn_pause" => match value.parse::<u32>() {
                 Ok(us) => SPAWN_PAUSE_US.store(us.min(20_000), Ordering::Relaxed),
                 Err(_) => kprintln!("Предупреждение: aid.spawn_pause «{value}» — не число микросекунд"),
@@ -331,6 +335,11 @@ pub fn exit_pause_us() -> u32 {
 pub fn spawn_pause_us() -> Option<u32> {
     let us = SPAWN_PAUSE_US.load(Ordering::Relaxed);
     (us != 0).then_some(us)
+}
+
+#[cfg(debug_assertions)]
+pub fn ring_race() -> bool {
+    RING_RACE.load(Ordering::Relaxed) != 0
 }
 
 /// Заказать один возврат токена с другого ЦП (только стенд).

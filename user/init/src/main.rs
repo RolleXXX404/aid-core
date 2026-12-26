@@ -29,6 +29,7 @@ mod net;
 mod pager;
 mod pci_bars;
 mod pci_bridge;
+mod ring_cancel;
 mod rng;
 mod sched_budget;
 mod ucb_pool;
@@ -8173,6 +8174,85 @@ fn ring_buffer(base: u64, size: u64, slot: u64, len: usize) -> (&'static [u8], u
     }
 }
 
+/// У кольца из 8 заявок 16 мест CQ. Оставить ровно одно или два места
+/// для потока уведомлений, с отдельным местом для самой операции SIGNAL,
+/// если её тоже подаём в это кольцо. Ни одной головы вручную не меняем.
+fn multishot_reserve(r: &mut Ring, log: u64, through_sq: bool, two: bool) -> bool {
+    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    if n == 0 {
+        return false;
+    }
+    let wait = sqe(sys::NOTIFY_WAIT, ring::MULTISHOT, 81, [n, 0, 0, 0, 0, 0]);
+    let signal = sqe(sys::NOTIFY_SIGNAL, 0, 82, [n, 1, 0, 0, 0, 0]);
+    let mut valid = if through_sq {
+        r.push(&wait) && r.enter(1, 0, 0)[1] == 1
+    } else {
+        // Немедленная доставка при постановке: место должно перейти
+        // от исполняемой заявки ждущей ровно один раз.
+        ok(syscall(sys::NOTIFY_SIGNAL, [n, 1, 0, 0]))
+    };
+    let count = 15 - u32::from(two) - u32::from(through_sq);
+    for i in 0..count {
+        valid &= r.push(&sqe(sys::TOPOLOGY_INFO, 0, 100 + u64::from(i), [log, 0, 0, 0, 0, 0]));
+        if i == 7 || i + 1 == count {
+            valid &= r.enter(8, 0, 0)[1] == u64::from(i % 8 + 1);
+        }
+    }
+    valid &= r.push(if through_sq { &signal } else { &wait });
+    valid &= r.enter(1, 0, 0)[1] == 1;
+    // До второго сигнала ничего не освобождать: при ошибочном MORE
+    // следующее завершение уже не поместится.
+    valid &= ok(syscall(sys::NOTIFY_SIGNAL, [n, 2, 0, 0]));
+    for i in 0..count {
+        valid &= r.pop().is_some_and(|c| c.user_data == 100 + u64::from(i));
+    }
+    valid &= r.pop().is_some_and(|c| {
+        c.user_data == 81 && c.status == 0 && c.values[0] == 1 && c.more() == two
+    });
+    if through_sq {
+        valid &= next_is(r, 82, 0);
+    }
+    if two {
+        valid &= r.pop().is_some_and(|c| {
+            c.user_data == 81 && c.status == 0 && c.values[0] == 2 && !c.more()
+        });
+    }
+    valid &= r.cancel(81) == [0, 0, 0, 0] && r.pop().is_none() && r.overflow() == 0;
+    close(n);
+    valid
+}
+
+/// IPC_CALL успевает завести ждущую заявку, но группа под ответ
+/// недопустима. Резерв должен вернуться её синхронному отказу.
+fn cq_reserve_rollback(r: &mut Ring, log: u64) -> bool {
+    let n = new_handle(call1(sys::NOTIFY_CREATE, 0));
+    let ep = new_handle(call1(sys::ENDPOINT_CREATE, 0));
+    let mut valid = n != 0 && ep != 0;
+    valid &= r.push(&sqe(sys::NOTIFY_WAIT, ring::MULTISHOT, 81, [n, 0, 0, 0, 0, 0]));
+    valid &= r.enter(1, 0, 0)[1] == 1;
+    for i in 0..14 {
+        valid &= r.push(&sqe(sys::TOPOLOGY_INFO, 0, 100 + i, [log, 0, 0, 0, 0, 0]));
+        if i == 7 || i == 13 {
+            valid &= r.enter(8, 0, 0)[1] == i % 8 + 1;
+        }
+    }
+    let msg = msg_caps(0, &[], &[]);
+    valid &= r.push(&sqe(sys::IPC_CALL, 0, 83, [ep, msg.as_ptr() as u64, 9, 0, 0, 0]));
+    valid &= r.enter(1, 0, 0)[1] == 1;
+    valid &= ok(syscall(sys::NOTIFY_SIGNAL, [n, 1, 0, 0]));
+    for i in 0..14 {
+        valid &= r.pop().is_some_and(|c| c.user_data == 100 + i);
+    }
+    valid &= next_is(r, 83, Error::InvalidArgs.status());
+    valid &= r.pop().is_some_and(|c| {
+        c.user_data == 81 && c.status == 0 && c.values[0] == 1 && !c.more()
+    });
+    valid &= r.cancel(81) == [0, 0, 0, 0] && r.pop().is_none() && r.overflow() == 0;
+    close(ep);
+    close(n);
+    valid
+}
+
 /// Многократные заявки колец (M3.8): поток завершений с одной заявки, отмена, конец потока
 /// без места в CQ и при закрытии объекта, чтение канала в группу буферов, разбор кольца с
 /// ждущими заявками.
@@ -8270,6 +8350,24 @@ fn multishot_test(t: &mut Checks, log: u64, proc_h: u64) {
             && call1(sys::NOTIFY_WAIT, n) == [0, 4, 0, 0],
     );
 
+    let mut reserved = 0;
+    for (i, (sq, two)) in [(false, false), (false, true), (true, true), (true, false)]
+        .into_iter().enumerate()
+    {
+        if multishot_reserve(&mut r, log, sq, two) {
+            reserved |= 1 << i;
+        }
+    }
+    let rollback = cq_reserve_rollback(&mut r, log);
+    let overflow = r.overflow();
+    let (mut a, mut b, mut c) = ([0; 20], [0; 20], [0; 20]);
+    write_parts(log, &[
+        "@cq-reserve cases=", decimal(reserved, &mut a),
+        " overflow=", decimal(u64::from(overflow), &mut b),
+        " rollback=", decimal(u64::from(rollback), &mut c),
+    ]);
+    t.check("CQ: резерв многократной и исполняемой заявки", reserved == 15 && overflow == 0 && rollback);
+
     // Многократное чтение канала — в буферы группы.
     t.check(
         "RING_BUFFERS: неверная группа и размер",
@@ -8277,6 +8375,9 @@ fn multishot_test(t: &mut Checks, log: u64, proc_h: u64) {
             && failed_with(r.buffers(0, bufs, 16, 4), Error::InvalidArgs),
     );
     t.check("RING_BUFFERS", ok(r.buffers(0, bufs, BUF, 4)));
+    if has_arg("aid.ring_race=1") {
+        ring_cancel::test(t, &mut r);
+    }
     let [_, ca, cb, _] = call1(sys::CHANNEL_CREATE, 0);
     ch_write(ca, b"one", &[]);
     ch_write(ca, b"two", &[]);

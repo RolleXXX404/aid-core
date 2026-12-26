@@ -613,7 +613,12 @@ fn hand_out(id: u32, mut woken: Woken) {
                     ring::end(o, e);
                     return;
                 }
-                match g.take_waiter() {
+                let next = g.take_waiter();
+                drop(g);
+                if outcome == Outcome::Rearm {
+                    ring::check_queued(o, || cancel_req(id, o));
+                }
+                match next {
                     Some(next) => woken = next,
                     None => return,
                 }
@@ -685,6 +690,7 @@ pub fn arm_ring(id: u32, o: Origin) -> Result<(), Error> {
         enqueue_ring(&mut g, o)?;
         g.take_waiter()
     };
+    ring::check_queued(o, || cancel_req(id, o));
     if let Some(woken) = woken {
         hand_out(id, woken);
     }

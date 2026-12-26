@@ -620,6 +620,7 @@ pub fn arm_ring(id: u32, o: Origin, once: Option<(ReadArgs, Ident)>) -> Result<(
             once,
         };
     }
+    ring::check_queued(o, || cancel_req(id, o));
     pump(id);
     Ok(())
 }
@@ -639,6 +640,7 @@ pub fn pump(id: u32) {
         // Заявки, которым больше нечего ждать, и та, которой негде ждать снова.
         let mut closed = [RingRead::EMPTY; RING_READERS];
         let mut homeless = RingRead::EMPTY;
+        let rearmed = back.map(|rr| rr.origin);
         let mut nesting = None;
         let next = loop {
             let mut q = c.q.lock();
@@ -671,6 +673,9 @@ pub fn pump(id: u32) {
             }
             break Some(core::mem::replace(&mut q.rings[end][i], RingRead::EMPTY));
         };
+        if let Some(o) = rearmed {
+            ring::check_queued(o, || cancel_req(id, o));
+        }
         for r in closed.iter().filter(|r| r.used) {
             ring::end(r.origin, Error::PeerClosed);
         }

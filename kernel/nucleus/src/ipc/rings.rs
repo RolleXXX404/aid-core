@@ -76,6 +76,8 @@ fn put_ring_recv(ep_id: u32, rr: RingRecv) {
     };
     if let Err(e) = placed {
         ring::end(rr.origin, e);
+    } else {
+        ring::check_queued(rr.origin, || cancel_req(ep_id, rr.origin));
     }
 }
 
@@ -573,6 +575,7 @@ pub fn arm_ring_recv(ep_id: u32, o: Origin) -> Result<(), Error> {
             origin: o,
         };
     }
+    ring::check_queued(o, || cancel_req(ep_id, o));
     pump(ep_id);
     Ok(())
 }

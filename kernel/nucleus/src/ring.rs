@@ -351,6 +351,9 @@ struct Inner {
     /// ссылкам на результаты (`result`: годны только звенья раньше него).
     exec_pos: u32,
     exec_link: bool,
+    /// Место в CQ у текущей операции между take и finish. При add
+    /// передаётся ждущей заявке, при отказе постановки возвращается.
+    exec_reserved: bool,
     /// Результаты исполненных звеньев цепочки — `values` их завершений.
     results: [[u64; 2]; CHAIN],
     /// Цепочка придержана (было удавшееся звено с `UNDO`): завершения её звеньев — в
@@ -416,6 +419,7 @@ impl Inner {
             chain_pos: 0,
             exec_pos: 0,
             exec_link: false,
+            exec_reserved: false,
             results: [[0; 2]; CHAIN],
             holding: false,
             held: [NO_CQE; HELD],
@@ -459,6 +463,7 @@ impl Inner {
             chain_pos,
             exec_pos,
             exec_link,
+            exec_reserved,
             results,
             holding,
             held,
@@ -484,6 +489,7 @@ impl Inner {
         (*submitting, *poll_submit, *cancel_next) = (false, false, false);
         (*barrier, *link_wait, *chain_pos, *exec_pos) = (0, 0, 0, 0);
         *exec_link = false;
+        *exec_reserved = false;
         results.fill([0; 2]);
         *holding = false;
         held.fill(NO_CQE);
@@ -557,10 +563,11 @@ impl Inner {
         self.cq_tail.wrapping_sub(head).min(self.cq_cap())
     }
 
-    /// Есть место в CQ ещё под одно завершение сверх зарезервированных ждущим заявкам и
-    /// придержанных цепочкой.
+    /// Есть место в CQ сверх резервов ждущих, придержанных и
+    /// исполняемой операции. Сигнал из самой операции тоже доставляет
+    /// завершения: её собственное место нельзя отдать MULTISHOT.
     fn cq_room(&self) -> bool {
-        self.cq_used() + self.npending + self.nheld < self.cq_cap()
+        self.cq_used() + self.npending + self.nheld + u32::from(self.exec_reserved) < self.cq_cap()
     }
 
     /// Копия следующей заявки; голова SQ не сдвигается (`advance`). `Ok(None)` — заявок
@@ -600,6 +607,8 @@ impl Inner {
     /// позицию в цепочке. Звено после неудавшегося — `CANCELLED`; звено сверх `CHAIN` в
     /// придержанной цепочке — `NO_RESOURCES`: ни то ни другое не исполняется.
     fn take(&mut self, words: [u64; abi::SQE_WORDS]) -> Taken {
+        debug_assert!(!self.exec_reserved);
+        self.exec_reserved = true;
         self.advance();
         let link = (words[0] >> 16) as u16 & abi::LINK != 0;
         // Заявка вне цепочки — частый случай: учёт цепочки не нужен.
@@ -633,12 +642,9 @@ impl Inner {
         }
     }
 
-    /// Ждущих однократных заявок (многократные барьер не держат: они не кончаются сами).
-    fn oneshot_pending(&self) -> usize {
-        self.pending
-            .iter()
-            .filter(|p| p.req != 0 && !p.multishot)
-            .count()
+    /// Многократные заявки барьер не держат: они не кончаются сами.
+    fn oneshot_pending(&self) -> bool {
+        self.npending != 0 && self.pending.iter().any(|p| p.req != 0 && !p.multishot)
     }
 
     /// Можно ли брать заявку с флагами `flags`: барьер `DRAIN` ждёт свою заявку, ждущее
@@ -646,7 +652,7 @@ impl Inner {
     fn may_take(&self, flags: u16) -> bool {
         self.barrier == 0
             && self.link_wait == 0
-            && (flags & abi::DRAIN == 0 || self.oneshot_pending() == 0)
+            && (flags & abi::DRAIN == 0 || !self.oneshot_pending())
     }
 
     /// Положить завершение; CQ полна — завершение теряется и учитывается в `OVERFLOW`.
@@ -682,7 +688,8 @@ impl Inner {
     /// выложить завершения (`flush`).
     fn finish(&mut self, d: Done) -> Option<Resolve> {
         let Some((status, values)) = d.outcome else {
-            let waiting = self.find(self.next_req).is_some();
+            debug_assert!(!self.exec_reserved, "ожидание без передачи резерва");
+            let waiting = (d.drain || d.link) && self.find(self.next_req).is_some();
             if d.drain && waiting {
                 self.barrier = self.next_req;
             }
@@ -691,6 +698,12 @@ impl Inner {
             }
             return None;
         };
+        if !core::mem::take(&mut self.exec_reserved) {
+            // Отказ постановки пересёкся с отменой: завершение уже
+            // объявлено через retire, второго места под него нет.
+            debug_assert!(self.staged.is_none());
+            return None;
+        }
         let failed = status < 0;
         let undo = self.staged.take();
         let cqe = Cqe {
@@ -1106,7 +1119,9 @@ fn add(
         r => r,
     };
     let mut req = next(g.next_req);
-    while g.find(req).is_some() {
+    // В пустой таблице совпадений нет даже при обороте номера. Счётчик
+    // меняется вместе с записью под этой же блокировкой в add/remove.
+    while g.npending != 0 && g.find(req).is_some() {
         req = next(req);
     }
     g.next_req = req;
@@ -1126,8 +1141,29 @@ fn add(
         buffer: None,
     };
     g.npending += 1;
+    debug_assert!(g.exec_reserved);
+    g.exec_reserved = false;
     g.mark(wait, on);
+    #[cfg(debug_assertions)]
+    if base.user_data == aid_abi::ring_fault::BEFORE_QUEUE && crate::bootargs::ring_race() {
+        drop(g);
+        let _ = cancel(base.ring, base.user_data);
+    }
     Ok(Origin { req, ..base })
+}
+
+/// После публикации в очереди объекта повторно проверить заявку.
+/// Если отмена или разбор уже сняли её в кольце, они могли обойти
+/// очередь *до* публикации. Иначе их обход ещё впереди. Ни на одном
+/// пути блокировки объекта и кольца не удерживаются одновременно.
+pub fn check_queued(o: Origin, withdraw: impl FnOnce()) {
+    let active = get(o.ring).is_some_and(|r| {
+        let g = r.inner.lock();
+        r.version.load(Ordering::Relaxed) == o.version && g.find(o.req).is_some()
+    });
+    if !active {
+        withdraw();
+    }
 }
 
 /// Убрать заявку, так и не вставшую ждать (объект отказал): завершения она не даёт —
@@ -1139,6 +1175,10 @@ fn discard(o: Origin) {
             && let Some(i) = g.find(o.req)
         {
             g.remove(i);
+            // Объект отказал до доставки: место опять принадлежит
+            // исполняемой операции. Если раньше победила отмена,
+            // резерв уже израсходован на её единственное завершение.
+            g.exec_reserved = true;
         }
     }
 }
