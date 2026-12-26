@@ -311,13 +311,17 @@ impl Direct {
     /// так нельзя (текущий не в очереди), передача места идёт обычным порядком, и
     /// следующего выбирает планировщик — с теми же итогами.
     #[inline(always)]
-    pub fn switch(mut self, to: u32, donor: Option<wait::Link>, at: u64, ipc: crate::trace::Point) -> Selected {
+    pub fn switch(
+        mut self, to: u32, donor: Option<wait::Link>, at: u64, ipc: crate::trace::Point,
+    ) -> Selected {
         let from = self.me;
-        if let Some(frame) = direct(&mut self.cs, from, to, donor) {
+        if let Some(mut frame) = direct(&mut self.cs, from, to, donor) {
             let next = crate::trace::trace!(@point sched::switch {
                 prev: from, next: to, reason: if donor.is_some() { 2u8 } else { 3u8 }
             });
-            crate::trace::transfer(self.here, at, ipc, Some(next));
+            let here = self.here;
+            drop(self);
+            frame.selected_at = crate::trace::transfer(here, at, ipc, Some(next));
             return frame;
         }
         crate::trace::transfer(self.here, at, ipc, None);
@@ -627,13 +631,15 @@ enum Step {
 /// больше нет. Учёт и возврат получают один и тот же поток этого ЦП.
 #[must_use]
 pub struct Selected {
+    /// Отметка перед публикацией прямого переключения или 0.
+    selected_at: u64,
     tcb: &'static thread::Tcb,
     _local: core::marker::PhantomData<*const ()>,
 }
 
 impl Selected {
     fn new(tcb: &'static thread::Tcb) -> Self {
-        Self { tcb, _local: core::marker::PhantomData }
+        Self { tcb, selected_at: 0, _local: core::marker::PhantomData }
     }
 
     #[inline(always)]
@@ -643,7 +649,9 @@ impl Selected {
             here.core().running.load(Ordering::Relaxed).checked_sub(1)
                 .and_then(thread::get).is_some_and(|t| core::ptr::eq(t, self.tcb))
         );
-        metrics::to_user(here, self.tcb);
+        // В отладочной сборке сверка выше тоже оплачивается ядром.
+        let at = if cfg!(debug_assertions) { 0 } else { self.selected_at };
+        metrics::to_user(here, self.tcb, at);
         self.tcb.frame_ptr()
     }
 }

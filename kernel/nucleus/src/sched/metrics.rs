@@ -253,9 +253,9 @@ pub fn from_user(here: percore::Here) {
 
 /// Выбранный кадр, включая прямую передачу IPC и запуск после WFI.
 #[inline(always)]
-pub(super) fn to_user(here: percore::Here, t: &thread::Tcb) {
+pub(super) fn to_user(here: percore::Here, t: &thread::Tcb, selected_at: u64) {
     let c = here.core();
-    let now = arch::counter_relaxed();
+    let now = if selected_at == 0 { arch::counter_relaxed() } else { selected_at };
     c.runtime.woke(t, now);
     c.runtime.finish_mask(now);
     c.runtime.transition(Phase::Kernel as usize, Phase::User, now);

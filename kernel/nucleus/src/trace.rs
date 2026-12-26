@@ -165,8 +165,10 @@ pub struct Point(pub &'static Event, pub [u64; 3]);
 /// этой точкой нет открытия IRQ и записей в самописец. Режим и маску
 /// пары смотрим один раз. В STREAM на две записи может остаться одно
 /// место, поэтому там резерв и отказ для каждого события свои.
+/// У пары возвращаем отметку перед тремя завершающими записями:
+/// время переключения, метаданные и голова. Ноль — взять время заново.
 #[inline(always)]
-pub fn transfer(here: Here, at: u64, ipc: Point, switched: Option<Point>) {
+pub fn transfer(here: Here, at: u64, ipc: Point, switched: Option<Point>) -> u64 {
     debug_assert!(arch::irqs_masked());
     let core = here.index();
     let ring = &RINGS[core];
@@ -176,24 +178,24 @@ pub fn transfer(here: Here, at: u64, ipc: Point, switched: Option<Point>) {
     if record_ipc && let Some(s) = &selected
         && ring.mode.load(Ordering::Relaxed) == abi::MODE_RECORDER
     {
-        let Some(writer) = WRITERS[core].get() else { return };
+        let Some(writer) = WRITERS[core].get() else { return 0 };
         const _: () = assert!(aid_trace::MIN_RECORDS >= 2);
         let first = ring.head.load(Ordering::Relaxed);
         let next = first.wrapping_add(1);
         let end = next.wrapping_add(1);
         let a = writer.records.line(first);
         let b = writer.records.line(next);
-        let switched_at = arch::counter();
         ring.head.store(end, Ordering::Relaxed);
         a[1].store(0, Ordering::Relaxed);
         b[1].store(0, Ordering::Relaxed);
         fence(Ordering::Release);
-        fill(a, core, first, ipc.0, &ipc.1, at);
-        fill(b, core, next, s.0, &s.1, switched_at);
+        fill(a, core, first, ipc.0, &ipc.1, || at);
+        let switched_at = fill(b, core, next, s.0, &s.1, arch::counter);
         writer.head.store(end, Ordering::Release);
-        return;
+        return switched_at;
     }
     separate(core, record_ipc.then_some(ipc), at, selected);
+    0
 }
 
 #[inline(never)]
@@ -228,20 +230,25 @@ fn write<const N: usize>(core: usize, ev: &Event, values: &[u64; N], at: impl Fn
     let line = writer.records.line(index);
     line[1].store(0, Ordering::Relaxed);
     fence(Ordering::Release);
-    fill(line, core, index, ev, values, at());
+    let stamp = at();
+    fill(line, core, index, ev, values, || stamp);
     writer.head.store(index.wrapping_add(1), Ordering::Release);
 }
 
 /// Строка уже помечена как занятая, барьер поставлен. Метаданные последними.
 #[inline(always)]
 fn fill<const N: usize>(
-    line: &[AtomicU64; 8], core: usize, index: u64, ev: &Event, values: &[u64; N], at: u64,
-) {
-    line[0].store(at, Ordering::Relaxed);
+    line: &[AtomicU64; 8], core: usize, index: u64, ev: &Event, values: &[u64; N],
+    at: impl FnOnce() -> u64,
+) -> u64 {
     for (k, w) in line[2..].iter().enumerate() {
         w.store(if k < N { values[k] } else { 0 }, Ordering::Relaxed);
     }
-    line[1].store(aid_trace::meta(ev.id, core as u8, N as u8, index), Ordering::Release);
+    let meta = aid_trace::meta(ev.id, core as u8, N as u8, index);
+    let stamp = at();
+    line[0].store(stamp, Ordering::Relaxed);
+    line[1].store(meta, Ordering::Release);
+    stamp
 }
 
 /// Поток: место — только если потребитель не отстал на целое кольцо; иначе запись теряется
