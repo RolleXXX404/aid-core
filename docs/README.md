@@ -90,6 +90,8 @@ cargo aidctl record after --repeat 3 -- lab bench --debug
 cargo aidctl compare before after
 cargo aidctl record full -- run all
 cargo aidctl verify full --suite all
+fsck.fat -n target/aidctl/probe-fat32.img
+fsck.exfat -n target/aidctl/probe-exfat.img
 cargo aidctl record kvm -- test kvm
 cargo aidctl verify kvm --suite kvm
 cargo aidctl record kvm-release -- test kvm --release
@@ -135,6 +137,7 @@ describes the hardware scope and timing methodology.
 на каждом `verify`. Дополнительные серии для той же ревизии:
 
 ```sh
+python3 -B -m unittest discover -s tools
 python3 tools/aidstd.py --toolchain nightly-2026-12-13 --test --record sdk
 cargo aidctl verify sdk --suite sdk --require-clean
 python3 tools/aidwasm.py --test --record wasm
@@ -151,7 +154,21 @@ cargo aidctl record debug --repeat 3 -- lab bench --debug
 for event in ipc ipccap ring ringipc sys; do
   cargo aidctl record "trace-$event" -- lab trace "$event" || exit 1
 done
+for level in a0 a1 a2 a3; do
+  cargo aidctl record "isa-$level" -- run --release --level "$level" --cpu max --smp 4 \
+    --append 'aid.sched=baseline aid.profile=1 aid.ipc_trace=1' || exit 1
+done
+cargo aidctl record debug-a3 -- run --level a3 --cpu max --smp 4 \
+  --append 'aid.sched=baseline aid.profile=1 aid.ipc_trace=1'
 ```
+
+Файлы `probe-fat32.img` и `probe-exfat.img` проверяйте сразу после
+полной матрицы `full`, до следующей команды, меняющей диск стенда.
+Для отдельной загрузки A3 нужны MOPS и HBC у модели `max`.
+На каждом из четырёх уровней подтвердите профиль, уровень в `boot`,
+`init exit=0`, возврат средств и прохождение проверок `@first-peer`
+и `@ipc-trace`. SHA-256 ядра и пакета берутся из `samples[].binaries`
+и должны совпасть с соответствующей сборкой `release` или `full`.
 
 Для SDK нужен `rust-src` соответствующего nightly. Внешняя проверка
 томов требует `dosfstools` и `exfatprogs`. Самопроверка `init`

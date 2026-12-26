@@ -44,8 +44,8 @@ jobs:
           rustup default "$RUST_VERSION"
       - name: cargo aidctl check
         run: cargo aidctl record ci-check -- check
-      - name: Проверки архивов и критериев приёмки
-        run: python3 -B -m unittest discover -s tools -p test_evidence.py
+      - name: Проверки архивов, журнала QR и критериев приёмки
+        run: python3 -B -m unittest discover -s tools
       - name: cargo aidctl build
         run: cargo aidctl build
       - name: cargo aidctl build --release
@@ -78,7 +78,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
             qemu-system-arm qemu-efi-aarch64 binutils-multiarch python3-pil python3-venv \
-            gdb-multiarch clang lld ffmpeg
+            gdb-multiarch clang lld ffmpeg dosfstools exfatprogs
       - name: Разбор журнала QR-кодами (кейс uefi-qr, ADR 049)
         run: |
           python3 -m venv --system-site-packages /opt/qr
@@ -95,10 +95,19 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: addr2line читает ELF aarch64 (иначе бэктрейсы кейсов с падением без символов)
         run: addr2line --help | grep -q elf64-littleaarch64
+      - name: Проверить ревизию в контейнере
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Полный цикл с TCG
         run: cargo aidctl record ci-tcg -- run all
       - name: Сверка всех имён, результатов, профилей и пропусков
         run: cargo aidctl verify ci-tcg --suite all --require-clean
+      - name: Проверить образы после QEMU и совместимость с форматерами FAT32 и exFAT
+        run: |
+          fsck.fat -n target/aidctl/probe-fat32.img
+          fsck.exfat -n target/aidctl/probe-exfat.img
+          AID_MEDIA_CHECK=1 cargo test -p aid-storage --test media -- --nocapture
       - name: Wasmi в TCG
         run: |
           python3 tools/aidwasm.py --test --record ci-wasm
