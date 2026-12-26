@@ -190,7 +190,7 @@ pub fn transfer(here: Here, at: u64, ipc: Point, switched: Option<Point>) -> u64
         b[1].store(0, Ordering::Relaxed);
         fence(Ordering::Release);
         fill(a, core, first, ipc.0, &ipc.1, || at);
-        let switched_at = fill(b, core, next, s.0, &s.1, arch::counter);
+        let switched_at = fill(b, core, next, s.0, &s.1, arch::trace_tick);
         writer.head.store(end, Ordering::Release);
         return switched_at;
     }

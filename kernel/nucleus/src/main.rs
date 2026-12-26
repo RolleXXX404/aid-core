@@ -195,6 +195,8 @@ extern "C" fn aid_boot_main(x0: usize, load_delta: usize, entry_el: u64) -> ! {
     let Some(mode) = BootMode::choose(entry_el, system) else {
         panic!("неподдерживаемый уровень исключений при входе: EL{entry_el}");
     };
+    let self_sync = arch::trace_clock(system);
+    kprintln!("@aid:trace-clock self_sync={}", u8::from(self_sync));
     let best = IsaLevel::best(system);
     if IMAGE_LEVEL > best {
         panic!(

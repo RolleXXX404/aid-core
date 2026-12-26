@@ -61,7 +61,7 @@ pub fn fast_call(here: percore::Here, frame: &TrapFrame) -> Option<sched::Select
         },
         badge,
     );
-    let at = crate::arch::counter();
+    let at = crate::arch::trace_tick();
     let link = Link::new(me, wait::prepare_at(me, wait::REPLY, obj.id, at));
     rt.reply_to.store(link.0, Ordering::Release);
     let next = wait::ready_local(rc, at);
@@ -117,7 +117,7 @@ pub fn fast_reply_recv(here: percore::Here, frame: &TrapFrame) -> Option<sched::
         },
         0,
     );
-    let at = crate::arch::counter();
+    let at = crate::arch::trace_tick();
     wait::prepare_at(me, wait::RECV, obj.id, at);
     q.receivers.push_front(me);
     drop(q);

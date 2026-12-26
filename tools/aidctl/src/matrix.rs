@@ -458,6 +458,7 @@ pub const CASES: &[Case] = &[
         name: "a53-el2-classic",
         append: "aid.ipc_trace=1",
         expect: &[
+            ("trace-clock", "self_sync", "0"),
             ("@ipc-trace", "masks", "4"), ("@ipc-trace", "wrap", "1"),
             ("@ipc-trace", "last_slot", "1"), ("@ipc-trace", "resumed", "1"),
             ("@cq-reserve", "cases", "15"),
@@ -534,8 +535,10 @@ pub const CASES: &[Case] = &[
         name: "brk-only",
         cpu: "max",
         smp: 1,
+        append: "aid.ecv=off",
         selftest: "brk",
         expect: &[
+            ("trace-clock", "self_sync", "0"),
             ("selftest", "name", "brk"), BRK_OK, INIT_OK, CAPS_CLEAN,
             THREADS_CLEAN, PROCS_CLEAN, PAGES_CLEAN, TIMERS_CLEAN, SLEEPS_CLEAN, OK,
         ],

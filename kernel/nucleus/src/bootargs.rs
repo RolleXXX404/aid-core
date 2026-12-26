@@ -106,8 +106,10 @@ const KASLR_OFF: u32 = 1 << 30;
 const HALT: u32 = 1 << 31;
 
 static FLAGS: AtomicU32 = AtomicU32::new(SELFTEST_DEFAULT);
-/// Только отключение. Разрешить DC ZVA при DZP параметрами нельзя.
-static ZVA_OFF: AtomicU32 = AtomicU32::new(0);
+/// Параметры могут только запретить оптимизацию.
+const ZVA_OFF: u32 = 1;
+const ECV_OFF: u32 = 2;
+static DISABLED: AtomicU32 = AtomicU32::new(0);
 /// `aid.pci_rid_mask` (0 — не задан).
 static PCI_RID_MASK: AtomicU32 = AtomicU32::new(0);
 /// `aid.spi_alias=<k>` (отладочное ядро, AUD2-01): устройство `k` — на SPI устройства `k − 1`
@@ -164,6 +166,7 @@ pub fn cmdline() -> &'static str {
 
 pub fn parse(args: &str) {
     let mut flags = SELFTEST_DEFAULT;
+    let mut disabled = 0;
     for token in args.split_ascii_whitespace() {
         let (key, value) = token.split_once('=').unwrap_or((token, "1"));
         match key {
@@ -205,7 +208,8 @@ pub fn parse(args: &str) {
             "aid.cpumap" if value == "off" && cfg!(debug_assertions) => flags |= CPUMAP_OFF,
             "aid.bsp_test" if value == "last" && cfg!(debug_assertions) => flags |= BSP_LAST,
             "aid.pmu" if value == "off" => flags |= PMU_OFF,
-            "aid.zva" if value == "off" => ZVA_OFF.store(1, Ordering::Relaxed),
+            "aid.zva" if value == "off" => disabled |= ZVA_OFF,
+            "aid.ecv" if value == "off" => disabled |= ECV_OFF,
             "aid.halt" if value == "1" => flags |= HALT,
             "aid.halt" => flags &= !HALT,
             "aid.smmu" if value == "off" => flags |= SMMU_OFF,
@@ -298,6 +302,7 @@ pub fn parse(args: &str) {
         }
     }
     FLAGS.store(flags, Ordering::Relaxed);
+    DISABLED.store(disabled, Ordering::Relaxed);
 }
 
 pub fn selftests() -> u32 {
@@ -317,7 +322,11 @@ pub fn smmu_off() -> bool {
 }
 
 pub fn zva_off() -> bool {
-    ZVA_OFF.load(Ordering::Relaxed) != 0
+    DISABLED.load(Ordering::Relaxed) & ZVA_OFF != 0
+}
+
+pub fn ecv_off() -> bool {
+    DISABLED.load(Ordering::Relaxed) & ECV_OFF != 0
 }
 
 /// `aid.coherent=off`: DMA устройств (и обход таблиц SMMU) — как на некогерентной платформе:

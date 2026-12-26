@@ -168,6 +168,16 @@ fn profile(events: &[Event]) -> Result<(), String> {
 
 fn check(events: &[Event]) -> Result<(), String> {
     profile(events)?;
+    if events.iter().any(|e| e.name == "trace-clock") {
+        let clock = number(one(events, "trace-clock")?, "self_sync")?;
+        let features = one(events, "features")?.get("list").ok_or("нет списка функций ЦП")?;
+        let args = one(events, "cmdline")?.get("text").ok_or("нет параметров запуска")?;
+        let enabled = features.split_ascii_whitespace().any(|f| f == "ECV")
+            && !args.split_ascii_whitespace().any(|arg| arg == "aid.ecv=off");
+        if clock != u64::from(enabled) {
+            return Err("выбор счётчика IPC расходится с функциями ЦП и параметрами запуска".into());
+        }
+    }
     let online = number(one(events, "smp")?, "online")?;
     let times = by_core(events, "runtime")?;
     let delays = by_core(events, "latency")?;
@@ -267,6 +277,8 @@ pub fn sessions(events: &[Event]) -> Result<Json, String> {
             "policy",
             "timer-capacity",
             "timer-empty",
+            "frame-zero",
+            "trace-clock",
             "spi-edge",
             "poll-boundary",
             "trace-stats",
@@ -309,6 +321,23 @@ mod tests {
 
     fn parse(s: &str) -> Result<Json, String> {
         sessions(&s.lines().flat_map(Event::parse_all).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn self_synchronizing_counter_requires_ecv_and_allows_an_explicit_disable() {
+        let text = format!(
+            "@aid:trace-clock self_sync=1\n@aid:features list=\"LSE ECV VHE\"\n@aid:cmdline text=\"aid.init=test\"\n{GOOD}"
+        );
+        assert!(parse(&text).is_ok());
+        for no in [
+            text.replace(" ECV ", " ECV2 "),
+            text.replace("aid.init=test", "aid.init=test aid.ecv=off"),
+        ] {
+            assert!(parse(&no).is_err());
+            assert!(parse(&no.replace("self_sync=1", "self_sync=0")).is_ok());
+        }
+        assert!(parse(&text.replace("self_sync=1", "self_sync=0")).is_err());
+        assert!(parse(&text.replace("self_sync=1", "self_sync=1 self_sync=1")).is_err());
     }
 
     #[test]

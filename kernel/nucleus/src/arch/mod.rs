@@ -7,7 +7,7 @@ pub mod psci;
 
 use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use aid_hwgraph::IdRegs;
 
@@ -280,7 +280,6 @@ pub fn mpidr() -> u64 {
     v
 }
 
-/// Физический счётчик (CNTPCT_EL0); ISB — чтобы чтение не выполнилось раньше времени.
 /// Счётчик без барьера: для учёта времени планировщиком, где чтение на несколько
 /// инструкций раньше ничего не меняет, а ISB стоит десятки тактов.
 pub fn counter_relaxed() -> u64 {
@@ -290,12 +289,35 @@ pub fn counter_relaxed() -> u64 {
     v
 }
 
+/// Физический счётчик (CNTPCT_EL0); ISB — чтобы чтение не выполнилось раньше времени.
 pub fn counter() -> u64 {
     let v: u64;
     // SAFETY: счётчик доступен в EL2 и в EL1 (EL1PCTEN выставлен или EL2 нет).
     unsafe {
         asm!("isb", "mrs {}, cntpct_el0", out(reg) v, options(nomem, nostack, preserves_flags))
     };
+    v
+}
+
+static TRACE_SS: AtomicBool = AtomicBool::new(false);
+
+/// Единственная запись на BSP после опроса и до запуска вторичных ЦП.
+/// При ECV на всех участниках отметки прямого IPC можно читать без ISB.
+pub(super) fn trace_clock(system: aid_hwgraph::FeatureSet) -> bool {
+    let ss = system.contains(aid_hwgraph::Feature::Ecv) && !crate::bootargs::ecv_off();
+    TRACE_SS.store(ss, Ordering::Relaxed);
+    ss
+}
+
+#[inline(always)]
+pub fn trace_tick() -> u64 {
+    if !TRACE_SS.load(Ordering::Relaxed) {
+        return counter();
+    }
+    let v: u64;
+    // SAFETY: CNTPCTSS_EL0 только при FEAT_ECV у всех опрошенных ЦП.
+    // Тот же физический счётчик и те же права доступа, что у CNTPCT_EL0.
+    unsafe { asm!("mrs {}, s3_3_c14_c0_5", out(reg) v, options(nomem, nostack, preserves_flags)) };
     v
 }
 
