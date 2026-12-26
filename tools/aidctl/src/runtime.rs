@@ -33,7 +33,102 @@ fn one<'a>(events: &'a [Event], name: &str) -> Result<&'a Event, String> {
         .ok_or_else(|| format!("ожидалась ровно одна запись {name}"))
 }
 
+fn profile(events: &[Event]) -> Result<(), String> {
+    if !events
+        .iter()
+        .any(|e| matches!(e.name.as_str(), "hist" | "boot-output" | "lock-wait"))
+    {
+        return Ok(());
+    }
+    let boot = one(events, "boot-output")?;
+    let elapsed = number(boot, "measured_ns")?;
+    let output = ["uart_ns", "log_ns", "screen_ns"]
+        .iter()
+        .try_fold(0u128, |sum, key| {
+            number(boot, key).map(|v| sum + u128::from(v))
+        })?;
+    if elapsed == 0 || output > u128::from(elapsed) || elapsed > number(boot, "init_ns")? {
+        return Err("профиль: превышено время раннего вывода".into());
+    }
+    let mut rows = BTreeMap::new();
+    for row in events.iter().filter(|e| e.name == "hist") {
+        let name = row.get("name").ok_or("профиль: нет имени")?;
+        let n = number(row, "samples")?;
+        let total = number(row, "total_ns")?;
+        let peak = number(row, "max_ns")?;
+        let late = number(row, "over_10us")?;
+        let a = number(row, "p50_le_ns")?;
+        let b = number(row, "p95_le_ns")?;
+        let c = number(row, "p99_le_ns")?;
+        if a > b
+            || b > c
+            || c > peak
+            || peak > total
+            || total > peak.saturating_mul(n)
+            || late > n
+            || (late != 0) != (peak > 10_000)
+            || rows.insert(name, (n, total, peak, late)).is_some()
+        {
+            return Err(format!(
+                "профиль: противоречивые значения или повтор {name}"
+            ));
+        }
+    }
+    for name in [
+        "wake", "masked", "irq", "lock", "populate", "protect", "remove", "rollback", "reap",
+    ] {
+        if !rows.contains_key(name) {
+            return Err(format!("профиль: нет {name}"));
+        }
+    }
+    let (mut waits, mut sum, mut ranks) = (0u64, 0u64, 0u16);
+    for row in events.iter().filter(|e| e.name == "lock-wait") {
+        let rank = number(row, "rank")?;
+        if rank >= 16 || ranks & (1 << rank) != 0 {
+            return Err("профиль: неверный или повторный ранг".into());
+        }
+        ranks |= 1 << rank;
+        waits = waits
+            .checked_add(number(row, "waits")?)
+            .ok_or("переполнение числа ожиданий")?;
+        sum = sum.saturating_add(number(row, "total_ns")?);
+    }
+    let (count, total, ..) = rows["lock"];
+    if (waits, sum) != (count, total) {
+        return Err("профиль: счётчики по рангам расходятся с итогом".into());
+    }
+    if events
+        .iter()
+        .any(|e| e.name == "init" && e.get("exit").is_some())
+    {
+        for (aggregate, phases) in [
+            (
+                "vm-work",
+                &["populate", "protect", "remove", "rollback"][..],
+            ),
+            ("vm-reap", &["reap"][..]),
+        ] {
+            let summary = one(events, aggregate)?;
+            let (mut steps, mut over, mut max) = (0u128, 0u128, 0);
+            for phase in phases {
+                let (n, _, peak, late) = rows[phase];
+                steps += u128::from(n);
+                over += u128::from(late);
+                max = max.max(peak);
+            }
+            if steps != u128::from(number(summary, "steps")?)
+                || over != u128::from(number(summary, "over_10us")?)
+                || max != number(summary, "peak_ns")?
+            {
+                return Err(format!("профиль: фазы расходятся с итогом {aggregate}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check(events: &[Event]) -> Result<(), String> {
+    profile(events)?;
     let online = number(one(events, "smp")?, "online")?;
     let times = by_core(events, "runtime")?;
     let delays = by_core(events, "latency")?;
@@ -116,6 +211,10 @@ pub fn sessions(events: &[Event]) -> Result<Json, String> {
         for name in [
             "runtime",
             "latency",
+            "boot-output",
+            "hist",
+            "lock-wait",
+            "vm-tlbi",
             "policy",
             "timer-capacity",
             "timer-empty",
@@ -159,6 +258,36 @@ mod tests {
 
     fn parse(s: &str) -> Result<Json, String> {
         sessions(&s.lines().flat_map(Event::parse_all).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn phase_totals_and_lock_ranks_must_agree() {
+        let mut text = String::from(
+            "\
+@aid:boot-output init_ns=80 measured_ns=30 uart_ns=10 screen_ns=12 log_ns=5
+@aid:lock-wait rank=1 waits=1 total_ns=9
+@aid:vm-work steps=4 peak_ns=9 over_10us=0
+@aid:vm-reap steps=1 peak_ns=9 over_10us=0\n",
+        );
+        for name in [
+            "wake", "masked", "irq", "lock", "populate", "protect", "remove", "rollback", "reap",
+        ] {
+            text.push_str(&format!("@aid:hist name={name} samples=1 total_ns=9 max_ns=9 over_10us=0 p50_le_ns=9 p95_le_ns=9 p99_le_ns=9\n"));
+        }
+        text.push_str(GOOD);
+        assert!(parse(&text).is_ok());
+        for (old, new) in [
+            ("uart_ns=10", "uart_ns=20"),
+            ("rank=1", "rank=16"),
+            ("waits=1", "waits=0"),
+            ("steps=4", "steps=3"),
+            ("peak_ns=9", "peak_ns=8"),
+            ("name=wake", "name=irq"),
+            ("p95_le_ns=9", "p95_le_ns=11"),
+            ("samples=1", "samples=0"),
+        ] {
+            assert!(parse(&text.replace(old, new)).is_err(), "{old}");
+        }
     }
 
     #[test]

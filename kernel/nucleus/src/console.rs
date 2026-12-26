@@ -575,15 +575,15 @@ impl Write for Console {
         // кадровый буфер (неверный адрес от прошивки), паника всё равно успеет в два первых.
         let log = MEMLOG.load(Ordering::Relaxed);
         if log != 0 {
-            memlog_append(log, s);
+            crate::profile::output(0, || memlog_append(log, s));
         }
         let base = PL011_BASE.load(Ordering::Relaxed);
         if base != 0 {
-            tx::send(base, s.as_bytes(), true);
+            crate::profile::output(1, || tx::send(base, s.as_bytes(), true));
         }
         let fb = FB_BASE.load(Ordering::Relaxed);
         if fb != 0 {
-            fb_write(fb, s, false);
+            crate::profile::output(2, || fb_write(fb, s, false));
         }
         Ok(())
     }

@@ -210,12 +210,16 @@ impl<T> SpinLock<T> {
     #[cold]
     #[inline(never)]
     fn wait_turn(&self, ticket: u32) {
+        let start = crate::profile::waiting();
         let mut spins = 0u32;
         let mut since = 0u64;
         let mut seen = self.serving.load(Ordering::Relaxed);
         loop {
             let serving = self.serving.load(Ordering::Acquire);
             if serving == ticket {
+                if let Some(at) = start {
+                    crate::profile::acquired(self.rank(), at);
+                }
                 return;
             }
             core::hint::spin_loop();

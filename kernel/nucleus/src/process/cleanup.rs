@@ -129,6 +129,7 @@ fn step(pid: usize) -> bool {
     STEPS.fetch_add(1, Ordering::Relaxed);
     let done = job.memory.advance();
     let elapsed = timer::now_ns().saturating_sub(start);
+    crate::profile::elapsed(crate::profile::Kind::Reap, elapsed);
     PEAK_NS.fetch_max(elapsed, Ordering::Relaxed);
     if elapsed > vm::work::TARGET_NS {
         LATE.fetch_add(1, Ordering::Relaxed);

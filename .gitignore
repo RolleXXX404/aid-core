@@ -1,5 +1,7 @@
 /target
 /user/wasm/target
+__pycache__/
+*.pyc
 # Файлы подкачки редакторов
 *.swp
 *.swo

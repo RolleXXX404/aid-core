@@ -22,7 +22,7 @@ use aid_abi::sys;
 use aid_hwgraph::IsaLevel;
 
 use crate::json::Json;
-use crate::qemu::{self, Event, ICOUNT, Machine, Outcome};
+use crate::qemu::{self, Event, Machine, Outcome};
 use crate::report::Report;
 use crate::{kbuild, run, util};
 
@@ -34,6 +34,7 @@ const KERNEL_VA: u64 = 0xffff_0000_0000_0000;
 fn machine(root: &Path, built: &kbuild::Built, append: &str) -> Machine {
     Machine {
         smp: 1,
+        icount: true,
         append: append.to_string(),
         timeout: Duration::from_secs(1800),
         initrd: Some(built.package.clone()),
@@ -91,8 +92,10 @@ fn metrics(out: &Outcome) -> Vec<(&'static str, u64)> {
     m
 }
 
-fn baseline_path(root: &Path) -> PathBuf {
-    lab_dir(root).join("bench-baseline.txt")
+fn baseline_path(root: &Path, level: IsaLevel, release: bool, profile: bool) -> PathBuf {
+    let build = if release { "release" } else { "debug" };
+    let kind = if profile { "profile" } else { "normal" };
+    lab_dir(root).join(format!("bench-baseline-{}-{build}-{kind}.txt", level.name()))
 }
 
 /// Базовая линия: строки `ключ=значение`.
@@ -126,7 +129,7 @@ fn versus(base: &HashMap<String, u64>, key: &str, value: u64, per: u64) -> Strin
     }
 }
 
-pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report {
+pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool, profile: bool) -> Report {
     let mut r = Report::new("lab bench");
     if qemu::version().is_none() {
         r.error("AID-ENV-0003", format!("не найден {}", qemu::binary()));
@@ -135,8 +138,8 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
     let Some(built) = kbuild::build(root, level, release, &mut r) else {
         return r;
     };
-    let machine = machine(root, &built, "");
-    let out = qemu::run(&machine, &built.image, &ICOUNT, false);
+    let machine = machine(root, &built, if profile { "aid.profile=1" } else { "" });
+    let out = qemu::run(&machine, &built.image, &[], false);
     if let Some(err) = &out.spawn_error {
         r.error("AID-RUN-0001", err.clone());
         return r;
@@ -161,7 +164,8 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
             r.error("AID-LAB-0002", format!("в выводе нет метрики «{key}»"));
         }
     }
-    let base = read_baseline(&baseline_path(root));
+    let baseline = baseline_path(root, level, release, profile);
+    let base = read_baseline(&baseline);
     if let (Some(ipc), Some(ipcx)) = (get("ipc"), get("ipcx")) {
         r.ok(
             "IPC: круг call + reply_recv на одном ЦП-ядре",
@@ -175,16 +179,16 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
         );
     }
     if let (Some(ring32), Some(sys32)) = (get("ring32"), get("sys32")) {
-        let saved = 100.0 - ring32 as f64 * 100.0 / sys32.max(1) as f64;
+        let delta = ring32 as f64 * 100.0 / sys32.max(1) as f64 - 100.0;
         r.ok(
             "кольцо против вызовов",
             format!(
-                "операция в пакете из 32 — {}{}, вызов — {}{}; пакет экономит {:.1} %",
+                "операция в пакете из 32 — {}{}, вызов — {}{}; изменение числа инструкций {:+.1} %",
                 instructions(ring32 / 32),
                 versus(&base, "ring32", ring32 / 32, 32),
                 instructions(sys32 / 32),
                 versus(&base, "sys32", sys32 / 32, 32),
-                saved
+                delta
             )
             .replace(".", ","),
         );
@@ -226,12 +230,20 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
     }
     let mode = if release { "release" } else { "debug" };
     let dir = lab_dir(root);
+    let sessions = match crate::runtime::sessions(&out.events) {
+        Ok(s) if matches!(&s, Json::Arr(rows) if rows.len()==1)
+            && out.event("boot-output").is_some() == profile => s,
+        result => {
+            r.error("AID-RUN-0015", result.err().unwrap_or_else(|| "неполный замер или другой профиль".to_string()));
+            Json::Null
+        }
+    };
     let _ = write_metrics(&dir.join("bench-last.txt"), &m);
-    if save {
-        match write_metrics(&baseline_path(root), &m) {
+    if save && !r.has_errors() {
+        match write_metrics(&baseline, &m) {
             Ok(()) => r.ok(
                 "базовая линия",
-                format!("записана: {}", util::rel(root, &baseline_path(root))),
+                format!("записана: {}", util::rel(root, &baseline)),
             ),
             Err(e) => {
                 r.error("AID-LAB-0002", format!("базовая линия не записана: {e}"));
@@ -251,10 +263,9 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool) -> Report 
                     .collect(),
             ),
         )
-        .with(
-            "qemu",
-            machine.args(&built.image).join(" ") + " " + &ICOUNT.join(" "),
-        );
+        .with("machine", run::machine_json(&machine, &built.image))
+        .with("sessions", sessions)
+        .with("qemu", machine.args(&built.image).join(" "));
     r
 }
 
@@ -696,7 +707,6 @@ pub fn trace(
     let remote = format!("127.0.0.1:{port}");
     let Ok(mut vm) = Command::new(qemu::binary())
         .args(machine.args(&built.image))
-        .args(ICOUNT)
         .args(["-gdb", &format!("tcp:{remote}"), "-S"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -871,6 +881,7 @@ pub fn trace(
         .with("build", if release { "release" } else { "debug" })
         .with("level", level.name())
         .with("image", built.to_json(root))
+        .with("machine", run::machine_json(&machine, &built.image))
         .with("unit", "guest_instructions")
         .with("total", total)
         .with("kernel", kernel)

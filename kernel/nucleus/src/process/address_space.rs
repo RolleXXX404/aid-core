@@ -82,6 +82,7 @@ fn exit_pause() {
     if us == 0 {
         return;
     }
+    crate::sched::metrics::test_pause();
     let until = crate::timer::now_ns().saturating_add(u64::from(us) * 1_000);
     while crate::timer::now_ns() < until {
         core::hint::spin_loop();

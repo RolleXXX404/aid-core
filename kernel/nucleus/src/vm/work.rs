@@ -315,11 +315,22 @@ impl Job {
 /// после возврата заёма планировщика, с замаскированными IRQ.
 #[inline(never)]
 pub fn advance(tid: u32) -> Poll<Result<(), Error>> {
+    use crate::profile::Kind;
     let slot = &PENDING[tid as usize];
     let mut job = slot.take();
+    // При отказе заполнения step меняет фазу на откат. Текущий
+    // интервал относится к фазе, с которой шаг начался.
+    let kind = match job.phase {
+        Phase::Populate => Kind::Populate,
+        Phase::Protect(_) => Kind::Protect,
+        Phase::Remove => Kind::Remove,
+        Phase::Rollback(_) => Kind::Rollback,
+        Phase::Teardown => unreachable!("отложенный разбор у process::cleanup"),
+    };
     let start = timer::now_ns();
     let result = job.step(Some(start.saturating_add(TARGET_NS)));
     let spent = timer::now_ns().saturating_sub(start);
+    crate::profile::elapsed(kind, spent);
     STEPS.fetch_add(1, Ordering::Relaxed);
     PEAK_NS.fetch_max(spent, Ordering::Relaxed);
     if spent > TARGET_NS {

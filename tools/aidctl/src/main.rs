@@ -70,9 +70,9 @@ const USAGE: &str = "\
   gdb [параметры машины]    QEMU на паузе и gdb с символами ядра
   symbolize <адрес>… [--level L] [--release] [--exact]
                             адреса из @aid:bt → функция и строка (вычитает 4)
-  lab bench [--debug] [--save] [--level L]
+  lab bench [--debug] [--profile] [--save] [--level L]
                             AID Labs: замер в инструкциях (QEMU -icount) — IPC, кольца,
-                            быстрый путь; release по умолчанию; --save — базовая линия
+                            --profile — гистограммы; release по умолчанию; --save — базовая линия
   lab trace ipc|ring|ipccap|ringipc [--debug] [--level L] [--limit N]
                             AID Labs: пошаговая трасса окна — раскладка по функциям и строкам
   qr <видео|снимки>… [--session 0xНОМЕР] [--out ФАЙЛ]
@@ -472,9 +472,12 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             args.items.remove(0);
             let release = !args.flag("--debug");
             let save = args.flag("--save");
+            let profile = args.flag("--profile");
             let level = args.level()?.unwrap_or(IsaLevel::A0);
-            args.finish()?;
-            lab::bench(root, level, release, save)
+            if !args.finish()?.is_empty() {
+                return Err("lab bench: неожиданный аргумент".into());
+            }
+            lab::bench(root, level, release, save, profile)
         }
         "lab" if args.items.first().is_some_and(|a| a == "trace") => {
             args.items.remove(0);

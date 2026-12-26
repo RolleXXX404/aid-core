@@ -37,6 +37,7 @@ mod platform;
 mod pool;
 mod port;
 mod process;
+mod profile;
 mod qrlog;
 mod racy;
 mod ring;

@@ -287,10 +287,10 @@ def metrics(report):
         for index, session in enumerate(raw.get("sessions", []), 1):
             for event, entries in session.items():
                 for entry in entries:
-                    part = entry.get("core", entry.get("name"))
+                    part = entry.get("core", entry.get("name", entry.get("rank")))
                     base = f"{case}.{index}.{event}" + (f".{part}" if part is not None else "")
                     for k, value in entry.items():
-                        if k not in {"core", "name", "uptime_ns", "ms"} and str(value).isascii() and str(value).isdigit():
+                        if k not in {"core", "name", "rank", "uptime_ns", "ms"} and str(value).isascii() and str(value).isdigit():
                             out[f"{base}.{k}"] = int(value)
         # Только вложенные сообщения init. Не принимаем строки приложений
         # из терминала за машинные события ядра.
@@ -298,11 +298,15 @@ def metrics(report):
         for line in raw.get("log", []):
             if line.startswith("@aid:done "):
                 index += 1
-            found = re.fullmatch(r'@aid:user name=init text="@(ipc|ipcx|ipccap|ring|ringipc|nested-loan) ([^"]*)"', line)
+            found = re.fullmatch(r'@aid:user name=init text="@(ipc|ipcx|ipccap|ring|ringipc|nested-loan|file-synced|file-remount|rng-burst) ([^"]*)"', line)
             if found:
                 for k, value in re.findall(r"(?:^| )(\w+)=(\d+)(?= |$)", found[2]):
                     if k.endswith("_ns"):
                         out[f"{case}.{index}.init.{found[1]}.{k}"] = int(value)
+            load_sample = re.fullmatch(r'@aid:user name=load text="@load mode=(cpu|memory) ([^"]*)"', line)
+            if load_sample:
+                for k, value in re.findall(r"(?:^| )(rounds|elapsed_ns|peak_ns)=(\d+)(?= |$)", load_sample[2]):
+                    out[f"{case}.{index}.load.{load_sample[1]}.{k}"] = int(value)
     return out
 
 

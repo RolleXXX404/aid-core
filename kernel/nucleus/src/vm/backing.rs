@@ -115,6 +115,7 @@ pub(super) fn unmap_everywhere(id: u32, off: u64, len: u64, pause: bool) {
             }
         }
         if cfg!(debug_assertions) && pause && hit {
+            crate::sched::metrics::test_pause();
             let until = arch::counter()
                 .saturating_add(arch::counter_freq() * aid_abi::decommit_fault::PAUSE_MS / 1000);
             while arch::counter() < until {

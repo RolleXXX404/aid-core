@@ -41,8 +41,8 @@ pub struct PerCore {
     pub ipis: AtomicU64,
     /// Остановлено сигналом «стоп» (паника, сторож; ADR 060): 1 — стоит с маской IRQ.
     pub stopped: AtomicU32,
-    /// Готовых потоков с этим домашним ЦП-ядром (включая исполняемый) — по ней
-    /// размещаются новые потоки.
+    /// Привязанных потоков, включая заблокированные. Это вход
+    /// исходной политики размещения; глубина очереди измеряется отдельно.
     pub load: AtomicU32,
     /// Счётчики планировщика этого ЦП-ядра: пишет только оно (`bump`), читают все.
     pub switches: AtomicU64,
@@ -402,7 +402,11 @@ pub struct CoreData {
     pub timers: CoreLocal<timer::Timers>,
     pub sched: CoreLocal<sched::CoreSched>,
     pub cleanup: CoreLocal<crate::process::cleanup::Queue>,
+    pub profile: crate::profile::Bank,
 }
+
+// Как и до включения гистограмм, один блок 16 КиБ на обеих гранулах.
+const _: () = assert!(core::mem::size_of::<CoreData>() <= 16 << 10);
 
 /// Кадры CoreData до публикации принадлежат BSP. При отказе
 /// выделения или отображения стека они возвращаются вместе с блоком.
@@ -449,6 +453,7 @@ impl ReservedData {
                 timers: CoreLocal::new(index, timer::Timers::new(sched::on_replenish)),
                 sched: CoreLocal::new(index, sched::CoreSched::new(core)),
                 cleanup: CoreLocal::new(index, crate::process::cleanup::Queue::new()),
+                profile: crate::profile::Bank::new(),
             })
         };
         core::mem::forget(memory);

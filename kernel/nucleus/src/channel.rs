@@ -880,6 +880,7 @@ fn deliver_or_requeue(
 /// `channel_fault::REQUEUE_PAUSE`): писатель на другом ЦП-ядре успевает попробовать занять место
 /// вынутого — проверка резерва (ADR 062).
 fn fault_pause() {
+    crate::sched::metrics::test_pause();
     let until = crate::timer::now_ns()
         .saturating_add(aid_abi::channel_fault::PAUSE_MS * 1_000_000);
     while crate::timer::now_ns() < until {

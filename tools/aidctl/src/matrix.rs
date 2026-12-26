@@ -240,8 +240,8 @@ pub const KVM_CASES: &[Case] = &[
     Case {
         name: "kvm-mixed",
         service: Some(&run::SERVICE_MIXED),
-        append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline",
-        expect: &[("policy", "name", "baseline"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
+        append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline aid.profile=1",
+        expect: &[("policy", "name", "baseline"), ("hist", "name", "wake"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
         ..HOST
     },
     Case {
@@ -294,8 +294,8 @@ pub const CASES: &[Case] = &[
     Case {
         name: "service-mixed",
         service: Some(&run::SERVICE_MIXED),
-        append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline",
-        expect: &[("policy", "name", "baseline"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
+        append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline aid.profile=1",
+        expect: &[("policy", "name", "baseline"), ("hist", "name", "wake"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
         ..BASE
     },
     Case {
@@ -317,10 +317,11 @@ pub const CASES: &[Case] = &[
         name: "vm-steps-4k",
         cpu: "cortex-a53",
         smp: 1,
-        append: "aid.granule=4k aid.vm_steps=1",
+        append: "aid.granule=4k aid.vm_steps=1 aid.profile=1",
         debug_only: true,
         expect: &[
             G4K,
+            ("hist", "name", "populate"),
             ("@vm-steps", "busy", "15"),
             ("@vm-steps", "rollback", "1"),
             ("@vm-steps", "cancel", "1"),
@@ -344,10 +345,11 @@ pub const CASES: &[Case] = &[
         cpu: "max",
         level: Some(IsaLevel::A2),
         smp: 4,
-        append: "aid.granule=16k aid.vm_steps=1",
+        append: "aid.granule=16k aid.vm_steps=1 aid.profile=1",
         debug_only: true,
         expect: &[
             G16K,
+            ("hist", "name", "populate"),
             ("@vm-steps", "busy", "15"),
             ("@vm-steps", "rollback", "1"),
             ("@vm-steps", "cancel", "1"),

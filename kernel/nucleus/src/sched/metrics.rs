@@ -9,6 +9,7 @@ use core::sync::atomic::{
     fence,
 };
 
+use crate::profile::{self, Kind};
 use crate::{arch, kprintln, percore, smp, thread, timer};
 
 #[derive(Clone, Copy)]
@@ -35,6 +36,9 @@ pub struct Cpu {
     masked_max: AtomicU64,
     masked_runs: AtomicU64,
     masked_over: AtomicU64,
+    test_pause: AtomicU64,
+    test_masks: AtomicU64,
+    other_max: AtomicU64,
     wait_ticks: AtomicU64,
     wake_ticks: AtomicU64,
     wake_max: AtomicU64,
@@ -64,6 +68,9 @@ impl Cpu {
             masked_max: AtomicU64::new(0),
             masked_runs: AtomicU64::new(0),
             masked_over: AtomicU64::new(0),
+            test_pause: AtomicU64::new(0),
+            test_masks: AtomicU64::new(0),
+            other_max: AtomicU64::new(0),
             wait_ticks: AtomicU64::new(0),
             wake_ticks: AtomicU64::new(0),
             wake_max: AtomicU64::new(0),
@@ -119,6 +126,15 @@ impl Cpu {
             return;
         }
         let duration = now.saturating_sub(start);
+        profile::ticks(Kind::Masked, duration);
+        // Заказанные паузы входят и в максимум, и в гистограмму.
+        // Для разбора хвоста отдельно показываем прочие интервалы.
+        if self.test_pause.load(Relaxed) != 0 {
+            self.test_pause.store(0, Relaxed);
+            percore::bump(&self.test_masks);
+        } else {
+            maximum(&self.other_max, duration);
+        }
         maximum(&self.masked_max, duration);
         percore::bump(&self.masked_runs);
         if duration > timer::clock().ticks(10_000) {
@@ -164,6 +180,7 @@ impl Cpu {
             t.wait_at.store(0, Relaxed);
         }
         let delay = now.saturating_sub(ready);
+        profile::ticks(Kind::Wake, delay);
         percore::bump(&self.wakes);
         percore::add(&self.wake_ticks, delay);
         maximum(&self.wake_max, delay);
@@ -244,7 +261,8 @@ pub fn irq(handle: impl FnOnce()) {
     handle();
     if let Some(c) = c {
         let now = arch::counter_relaxed();
-        c.runtime.change(Phase::Kernel, now);
+        let elapsed = c.runtime.change(Phase::Kernel, now);
+        profile::ticks(Kind::Irq, elapsed);
         // Для IRQ в окне простоя отрезок начался с самого входа.
         if c.runtime.masked_at.load(Relaxed) == 0 && c.runtime.origin.load(Relaxed) != 0 {
             c.runtime.masked_at.store(start, Relaxed);
@@ -291,6 +309,7 @@ pub fn irq_window() {
 }
 
 pub fn report() {
+    let profiled = profile::stop();
     let clock = timer::clock();
     for core in 0..smp::table().count {
         let Some(c) = percore::get(core).filter(|c| c.online.load(Relaxed) != 0) else {
@@ -314,7 +333,7 @@ pub fn report() {
             r.idle_entries.load(Relaxed)
         );
         kprintln!(
-            "@aid:latency core={core} runnable={depth} runnable_peak={} runnable_milli={} wakes={} wait_ns={} wake_ns={} wake_max_ns={} masked={} masked_max_ns={} masked_over_10us={}",
+            "@aid:latency core={core} runnable={depth} runnable_peak={} runnable_milli={} wakes={} wait_ns={} wake_ns={} wake_max_ns={} masked={} masked_max_ns={} masked_over_10us={} masked_injected={} masked_other_max_ns={}",
             r.queue_peak.load(Relaxed),
             ratio(area),
             r.wakes.load(Relaxed),
@@ -323,7 +342,19 @@ pub fn report() {
             ns(&r.wake_max),
             r.masked_runs.load(Relaxed),
             ns(&r.masked_max),
-            r.masked_over.load(Relaxed)
+            r.masked_over.load(Relaxed),
+            r.test_masks.load(Relaxed),
+            ns(&r.other_max)
         );
+    }
+    if profiled {
+        profile::report();
+    }
+}
+
+/// Пауза, которую запросил тест, уже началась с закрытыми IRQ.
+pub fn test_pause() {
+    if let Some(c) = percore::current() {
+        c.runtime.test_pause.store(1, Relaxed);
     }
 }

@@ -374,7 +374,9 @@ pub fn run_init(initrd: Option<(u64, u64)>, exit: fn(i64) -> !) -> ! {
         kprintln!("init: уже запущен");
         exit(-4);
     }
-    crate::summary::note_stage("init-start", arch::counter());
+    let start = arch::counter();
+    crate::summary::note_stage("init-start", start);
+    crate::profile::start(start);
     // Сторож пользовательской среды (ADR 060) — с запуска init, в режиме службы.
     crate::watchdog::arm();
     if !sched::start(tid) {

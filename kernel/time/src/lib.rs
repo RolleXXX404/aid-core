@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod histogram;
 pub mod queue;
 pub mod rate;
 pub mod replenish;

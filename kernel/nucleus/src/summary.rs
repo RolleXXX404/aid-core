@@ -598,8 +598,9 @@ pub fn stage_at(name: &str, at: u64) {
     let clock = aid_time::Clock::new(arch::counter_freq().max(1));
     let since_entry = at.saturating_sub(ENTRY.load(Ordering::Relaxed));
     kprintln!(
-        "@aid:stage name={name} ms={} kernel_ms={}",
+        "@aid:stage name={name} ms={} kernel_ms={} kernel_ns={}",
         clock.ns(at) / 1_000_000,
-        clock.ns(since_entry) / 1_000_000
+        clock.ns(since_entry) / 1_000_000,
+        clock.ns(since_entry)
     );
 }

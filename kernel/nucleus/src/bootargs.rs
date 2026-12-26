@@ -193,6 +193,7 @@ pub fn parse(args: &str) {
                 }
             }
             "aid.init" if value == "service" => flags |= SERVICE,
+            "aid.profile" => crate::profile::early(value == "1"),
             "aid.cpumap" if value == "off" && cfg!(debug_assertions) => flags |= CPUMAP_OFF,
             "aid.bsp_test" if value == "last" && cfg!(debug_assertions) => flags |= BSP_LAST,
             "aid.pmu" if value == "off" => flags |= PMU_OFF,
