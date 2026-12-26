@@ -85,11 +85,10 @@ pub fn on_replenish(alarm: Alarm) {
     {
         return;
     }
-    let sc = effective_sc(id);
+    let tag = t.applied.load(Ordering::Relaxed);
     let now = arch::counter_relaxed();
-    if let Some(ctx) = schedctx::get(sc)
-        && t.applied.load(Ordering::Relaxed) == schedctx::tag(sc, ctx.version())
-        && let Some(at) = schedctx::replenish(t.applied.load(Ordering::Relaxed), now)
+    if effective_sc(id).unchanged(tag)
+        && let Some(at) = schedctx::replenish(tag, now)
     {
         arm_replenish(id, t, at);
         return;
@@ -162,19 +161,13 @@ pub(super) fn sync_params(cs: &mut CoreSched, id: u32) -> bool {
     let Some(t) = thread::get(id) else {
         return false;
     };
-    let sc = effective_sc(id);
-    let (tag, p) = match schedctx::get(sc) {
-        Some(ctx) => {
-            let tag = schedctx::tag(sc, ctx.version());
-            if tag == t.applied.load(Ordering::Relaxed) {
-                return false;
-            }
-            let (p, version) = ctx.params();
-            (schedctx::tag(sc, version), p)
-        }
-        None => (APPLIED_DEFAULT, Params::DEFAULT),
-    };
-    if tag == t.applied.load(Ordering::Relaxed) {
+    let applied = t.applied.load(Ordering::Relaxed);
+    let binding = effective_sc(id);
+    if binding.unchanged(applied) {
+        return false;
+    }
+    let (tag, p) = binding.params().unwrap_or((APPLIED_DEFAULT, Params::DEFAULT));
+    if tag == applied {
         return false;
     }
     cs.rq.reweight(&mut Ents, id, p.weight, p.slice_ns);

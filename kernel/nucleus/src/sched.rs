@@ -158,17 +158,17 @@ fn homed_here(id: u32) -> bool {
 /// Локальная цепочка A → B → C одалживает одну сущность. `donor` хранит
 /// непосредственное ребро (нужно вернуть место B), счёт выставляется A.
 /// Разрыв на снятом клиенте завершает обход. Рекурсии на стеке ядра нет.
-fn effective_sc(id: u32) -> u32 {
+fn effective_sc(id: u32) -> schedctx::Binding {
     let mut cur = id;
     for _ in 0..thread::MAX_THREADS {
         let Some(t) = thread::get(cur) else {
-            return schedctx::NONE;
+            return schedctx::Binding::of(schedctx::NONE);
         };
         let donor = wait::Link(t.donor.load(Ordering::Acquire));
         if !wait::is_waiting(donor, wait::REPLY)
             || !thread::get(donor.tid()).is_some_and(|d| d.state() == State::Blocked)
         {
-            return t.sc.load(Ordering::Acquire);
+            return schedctx::Binding::of(cur);
         }
         cur = donor.tid();
     }

@@ -136,12 +136,12 @@ impl SchedCtx {
         }
     }
 
-    pub fn version(&self) -> u32 {
+    fn version(&self) -> u32 {
         self.version.load(Ordering::Acquire)
     }
 
     /// Параметры и их версия — согласованно.
-    pub fn params(&self) -> (Params, u32) {
+    fn params(&self) -> (Params, u32) {
         let a = self.account.lock();
         (a.params, self.version.load(Ordering::Relaxed))
     }
@@ -330,11 +330,74 @@ pub fn unbind_thread(tid: u32) {
     }
 }
 
+/// Номер слота, считанный без ссылки, пригоден только для сравнения
+/// с уже применённым билетом. За время между чтениями слот могли
+/// передать другому потоку. Устанавливать по нему новый билет нельзя.
+pub struct Binding {
+    owner: u32,
+    observed: u32,
+}
+
+impl Binding {
+    pub fn of(owner: u32) -> Self {
+        let observed = thread::get(owner).map_or(NONE, |t| t.sc.load(Ordering::Acquire));
+        Self { owner, observed }
+    }
+
+    pub fn unchanged(&self, applied: u64) -> bool {
+        let candidate = get(self.observed).map_or(thread::APPLIED_DEFAULT, |ctx| {
+            tag(self.observed, ctx.version())
+        });
+        applied == candidate
+    }
+
+    /// Медленный путь: заново читаем обе стороны связи, затем берём
+    /// параметры с их версией. Порядок SC_BINDINGS → SC_ACCOUNT.
+    pub fn params(&self) -> Option<(u64, Params)> {
+        let _bindings = BINDINGS.lock();
+        let sc = thread::get(self.owner)?.sc.load(Ordering::Acquire);
+        let c = get(sc)?;
+        if c.bound.load(Ordering::Acquire) != self.owner {
+            return None;
+        }
+        let (p, version) = c.params();
+        Some((tag(sc, version), p))
+    }
+}
+
 /// ЦП-ядро, заданное контекстом потока.
 pub fn core_of(tid: u32) -> Option<usize> {
-    let sc = thread::get(tid)?.sc.load(Ordering::Acquire);
-    let core = get(sc)?.params().0.core;
+    let core = Binding::of(tid).params()?.1.core;
     (core != NONE).then_some(core as usize)
+}
+
+/// Перестановка между чтением номера и получением параметров.
+/// Оба незапущенных потока удерживаются самопроверкой `timers`.
+pub fn check_rebind(a: u32, b: u32) -> Result<(), &'static str> {
+    let old = create().ok_or("нет первого контекста")?;
+    let Some(new) = create() else {
+        release(old);
+        return Err("нет второго контекста");
+    };
+    let result = (|| {
+        bind(old, a).map_err(|_| "не удалось привязать первый контекст")?;
+        let before = Binding::of(a);
+        let (ticket, _) = before.params().ok_or("нет привязки первого потока")?;
+        bind(new, a).map_err(|_| "не удалось заменить первый контекст")?;
+        bind(old, b).map_err(|_| "не удалось передать прежний контекст второму")?;
+        let (after, _) = before.params().ok_or("нет привязки после замены")?;
+        let _ = charge(ticket, 321, crate::arch::counter());
+        let _ = charge(after, 123, crate::arch::counter());
+        if before.unchanged(ticket) || !Binding::of(a).unchanged(after)
+            || TABLE[old as usize].stats() != (0, 0) || TABLE[new as usize].stats() != (123, 0)
+        {
+            return Err("устаревшее чтение привязки изменило чужой счёт");
+        }
+        Ok(())
+    })();
+    release(old);
+    release(new);
+    result
 }
 
 /// Учесть отрезок исполнения длиной `ns` до `now`. Возвращает остаток бюджета в нс и

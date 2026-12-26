@@ -138,3 +138,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [120](adr/120-esp-log-disk.md) | Reading the last boot log from a FAT32 disk after reset | Проверка журнала после сброса на образе FAT32 |
 | [121](adr/121-board-sessions.md) | Checking CPU identities and separating board captures across resets | Сверка MPIDR и разделение снимков платы при сбросе |
 | [122](adr/122-m3r-boundaries.md) | Kernel review threshold and baseline placement | Порог ревизии ядра и исходная политика размещения |
+| [123](adr/123-scheduling-account.md) | Nested IPC, budget ownership and replenishment | Вложенный IPC, владение бюджетом и пополнение |

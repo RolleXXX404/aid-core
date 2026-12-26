@@ -282,6 +282,16 @@ pub fn selftest_blocked() -> Result<(), &'static str> {
     let result = crate::sched::check_blocked_replenish(id, t);
     t.home.store(u32::MAX, Ordering::Relaxed);
     t.state.store(State::Free as u32, Ordering::Release);
+    result?;
+    let other = tcb(id - 1);
+    if other.state() != State::Free {
+        return Err("занят второй слот проверки привязок");
+    }
+    t.state.store(State::New as u32, Ordering::Release);
+    other.state.store(State::New as u32, Ordering::Release);
+    let result = crate::schedctx::check_rebind(id, id - 1);
+    t.state.store(State::Free as u32, Ordering::Release);
+    other.state.store(State::Free as u32, Ordering::Release);
     result
 }
 
