@@ -1154,6 +1154,7 @@ pub const CASES: &[Case] = &[
         pci_port: Some(PciPort::NoAcs),
         append: "aid.pci_test=no-acs",
         expect: &[
+            ("@pci-acs", "port", "ioh3420"), ("@pci-acs", "present", "0"),
             ("user", "text", "PCIe: порт без ACS оставлен закрытым"),
             ("@pci-root", "functions", "0"), INIT_OK, DMA_CLEAN, DMA_HELD_CLEAN, DEVICES_CLEAN, OK,
         ],

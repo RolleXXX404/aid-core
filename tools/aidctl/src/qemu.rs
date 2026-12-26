@@ -635,8 +635,14 @@ impl Machine {
             // Мост PCI–PCI (заголовок типа 1) на корневой шине: после регистрации функций
             // фильтр конфигурации не даёт переписать его шины и окна (ADR 042, MDI-04).
             args.push("-device".into());
-            let acs = if self.pci_port == Some(PciPort::NoAcs) { ",disable-acs=on" } else { "" };
-            args.push(format!("pcie-root-port,id=rp0,chassis=1,addr=6.0{acs}"));
+            // QEMU 11 удалил disable-acs. У IOH3420 изначально нет ACS:
+            // init проверяет модель, заголовок и цепочку возможностей через ECAM.
+            let model = if self.pci_port == Some(PciPort::NoAcs) {
+                "ioh3420"
+            } else {
+                "pcie-root-port"
+            };
+            args.push(format!("{model},id=rp0,chassis=1,addr=6.0"));
         }
         if self.pci_port == Some(PciPort::HighBus) {
             args.extend([
@@ -1281,7 +1287,9 @@ mod tests {
             };
             assert_eq!(edu[0].as_str(), expected);
             let command = args.join(" ");
-            assert_eq!(command.contains("disable-acs=on"), port == PciPort::NoAcs);
+            assert!(!command.contains("disable-acs"));
+            assert_eq!(command.contains("ioh3420,id=rp0,chassis=1,addr=6.0"), port == PciPort::NoAcs);
+            assert_eq!(command.contains("pcie-root-port,id=rp0,"), port != PciPort::NoAcs);
             assert_eq!(command.contains("bus_nr=192"), port == PciPort::HighBus);
             assert_eq!(command.contains("pci-testdev,bus=rp1"), matches!(port,PciPort::EduAndBars|PciPort::Switch));
             assert_eq!(command.contains("nvme,bus=rp0,addr=0.0,serial="), port == PciPort::Nvme);

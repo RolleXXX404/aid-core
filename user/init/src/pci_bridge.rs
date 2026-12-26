@@ -232,13 +232,22 @@ pub(super) fn before(t: &mut Checks, log: u64, host: u64) {
         }
     }
     if has_arg("aid.pci_test=no-acs") {
-        let blocked = denied(host, PORT0 + 0x18, 0x0001_0100)
+        // IOH3420: корневой порт Intel с единственной расширенной
+        // возможностью AER (ID 1, Next = 0). Отсутствие устройства,
+        // ошибка чтения или неизвестная цепочка не доказывают отказ ACS.
+        let model = read(host, PORT0) == Some(0x3420_8086)
+            && read(host, PORT0 + 8).is_some_and(|v| v >> 8 == 0x060400)
+            && read(host, PORT0 + 12).is_some_and(|v| v >> 16 & 0x7f == 1)
+            && read(host, PORT0 + 0x100).is_some_and(|v| v & 0xffff == 1 && v >> 20 == 0);
+        t.check("PCIe: IOH3420, заголовок моста и AER без ACS", model);
+        let blocked = model && denied(host, PORT0 + 0x18, 0x0001_0100)
             && failed_with(
                 syscall(sys::PCI_ATTACH, [host, 0x100, 0, 0]),
                 Error::NotSupported,
             );
         t.check("PCIe: порт без ACS не принимает маршрут", blocked);
         if blocked {
+            write(log, "@pci-acs port=ioh3420 present=0");
             write(log, "PCIe: порт без ACS оставлен закрытым");
         }
     }
