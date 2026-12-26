@@ -26,6 +26,16 @@ def report():
 
 
 class Evidence(unittest.TestCase):
+    def test_temporary_monitor_matches_its_normal_path_only(self):
+        def capture(path, option="-monitor"):
+            return ev.config({"data": {"machine": {"argv": [option, f"unix:{path},server=on,wait=off"]}}})
+        saved = capture(f"{ev.ROOT}/target/aidctl/screen-usb/monitor.sock")
+        for pid in (1, 2003):
+            self.assertEqual(saved, capture(f"/tmp/aidctl-{pid}-screen-usb.sock"))
+        self.assertNotEqual(saved, capture("/tmp/aidctl-34-screen.sock"))
+        self.assertNotEqual(saved, capture("/tmp/aidctl-34-screen-usb.sock", "-chardev"))
+        self.assertNotEqual(saved, capture("/tmp/other-34-screen-usb.sock"))
+
     def test_only_unambiguous_irq_and_uid_identify_a_controller_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -210,12 +220,42 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             ev.validate(r, ev.APPS["wasm-kvm"], "wasm-kvm")
 
+    def test_kvm_profiles_are_distinct(self):
+        r = report()
+        r["command"] = "test kvm"
+        r["data"] = ev.matrix_data(r)
+        for case in r["data"]["cases"]:
+            case["machine"]["accelerator"] = "kvm"
+        names = r["data"]["expected"]
+        self.assertEqual(ev.validate(r, names, "kvm"), 2)
+        with self.assertRaises(ValueError):
+            ev.validate(r, names, "kvm-release")
+        for case in r["data"]["cases"]:
+            case["profile"] = "release"
+        self.assertEqual(ev.validate(r, names, "kvm-release"), 2)
+        with self.assertRaises(ValueError):
+            ev.validate(r, names, "kvm")
+
     def test_does_not_mix_boots_or_reread_stdout_as_kernel_data(self):
         values = {"sessions": [{"time": [{"kernel_ns": "4"}]}, {"time": [{"kernel_ns": "8"}]}],
                   "log": ['@aid:user name=init text="@ipc fast_ns=35"', "@aid:done status=ok",
                           '@aid:user name=other text="@ipc fast_ns=1"', "[init] @ipc fast_ns=1"]}
         self.assertEqual(ev.metrics({"data": values, "command": "run"}), {
             "run.1.time.kernel_ns": 4, "run.2.time.kernel_ns": 8, "run.1.init.ipc.fast_ns": 35})
+
+    def test_driver_counters_are_separate_for_every_exit_and_reboot(self):
+        text = '@aid:user name=vblk text="@vblk-io irqs=4 rechecks=1"'
+        data = {"log": [text, text.replace("name=vblk", "name=other"),
+                        text.replace("irqs=4", "irqs=0"), "@aid:done status=ok", text]}
+        row = {"data": data, "command": "run"}
+        self.assertEqual(ev.metrics(row, 1), {})
+        with self.assertRaises(ValueError):
+            ev.metrics(row, 3)
+        self.assertEqual(ev.metrics(row), {
+            "run.1.vblk.1.irqs": 4, "run.1.vblk.1.rechecks": 1,
+            "run.1.vblk.2.irqs": 0, "run.1.vblk.2.rechecks": 1,
+            "run.2.vblk.1.irqs": 4, "run.2.vblk.1.rechecks": 1,
+        })
 
     def test_quantiles_and_null_ratio(self):
         self.assertEqual(ev.distribution(list(range(99, -1, -1))),

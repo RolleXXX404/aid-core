@@ -206,7 +206,7 @@ impl Report {
 
     /// Читатель видит целый старый или целый новый отчёт. Временный
     /// файл создаётся рядом с ним, в той же файловой системе.
-    pub fn save(&self, root: &Path) -> std::io::Result<PathBuf> {
+    pub fn save(root: &Path, encoded: &str) -> std::io::Result<PathBuf> {
         use std::io::Write;
         let dir = root.join("target").join("aidctl");
         std::fs::create_dir_all(&dir)?;
@@ -214,7 +214,7 @@ impl Report {
         let tmp = dir.join(format!(".last-report.{}.tmp", std::process::id()));
         let mut file = std::fs::File::create_new(&tmp)?;
         let result = (|| {
-            writeln!(file, "{}", self.to_json().pretty())?;
+            writeln!(file, "{encoded}")?;
             file.sync_all()?;
             drop(file);
             std::fs::rename(&tmp, &path)
@@ -230,6 +230,22 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_report_is_the_exact_serialization_given_to_the_caller() {
+        let root = std::env::temp_dir().join(format!(
+            "aidctl-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        for name in ["check", "test integ"] {
+            let encoded = Report::new(name).to_json().pretty();
+            let saved = Report::save(&root, &encoded).unwrap();
+            assert_eq!(std::fs::read_to_string(saved).unwrap(), format!("{encoded}\n"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn exit_code_follows_errors() {

@@ -20,6 +20,7 @@ ROOT = Path.cwd()
 OUT = ROOT / "target" / "aidctl"
 ARCHIVE = OUT / "runs"
 SCHEMA = 1
+METRICS_SCHEMA = 2
 COMMANDS = {"doctor", "check", "build", "run", "test", "fuzz", "lab", "trace", "unsafe-audit", "board"}
 VARIABLES = ("AIDCTL_CASES", "AID_FUZZ_SEED", "AID_FUZZ_ITERS", "AID_FUZZ_THREADS",
              "AID_FUZZ_BUDGET_MS", "AID_MUTFUZZ_ITERS", "AID_MUTFUZZ_SEED", "AID_MEDIA_CHECK", "AID_STD_COMPILER")
@@ -243,7 +244,8 @@ def validate(report, names, suite):
             "команда завершилась с ошибкой")
     require(all(f["severity"] != "error" and f["code"] != "AID-TST-0015" for f in report["findings"]),
             "ошибка или неполная матрица")
-    cmd = {"all": "run all", "release": "build", "a2": "run"}.get(suite, "test " + suite)
+    cmd = {"all": "run all", "release": "build", "a2": "run",
+           "kvm-release": "test kvm"}.get(suite, "test " + suite)
     require(report["command"] == cmd, f"нужен отчёт {cmd}")
     if suite == "a2":
         validate_a2(report)
@@ -270,8 +272,9 @@ def validate(report, names, suite):
     for row in rows:
         name = row["case"]
         require(row.get("ok") is True and row.get("skipped", False) is False, f"{name}: пропуск или отказ")
-        require(row["level"] in LEVELS and row["profile"] == "debug", f"{name}: неверная сборка")
-        require(row["machine"]["accelerator"] == ("kvm" if suite in ("kvm", "wasm-kvm") else "tcg"),
+        profile = "release" if suite == "kvm-release" else "debug"
+        require(row["level"] in LEVELS and row["profile"] == profile, f"{name}: неверная сборка")
+        require(row["machine"]["accelerator"] == ("kvm" if suite in ("kvm", "kvm-release", "wasm-kvm") else "tcg"),
                 f"{name}: другой ускоритель")
         require(row["data"]["timed_out"] is False and row["data"]["log"], f"{name}: нет журнала или таймаут")
     return len(rows)
@@ -315,8 +318,9 @@ def validate_a2(report):
                     f"не подтверждено {event}.{key}={value}")
 
 
-def metrics(report):
+def metrics(report, version=METRICS_SCHEMA):
     """Имена сеансов сохраняются. Замеры EL0 не участвуют в решении об успехе."""
+    require(version in (1, METRICS_SCHEMA), "неизвестный формат показателей")
     out = {}
     data = report["data"]
     if report["command"] == "lab bench":
@@ -341,9 +345,11 @@ def metrics(report):
         # Только вложенные сообщения init. Не принимаем строки приложений
         # из терминала за машинные события ядра.
         index = 1
+        disk = 0
         for line in raw.get("log", []):
             if line.startswith("@aid:done "):
                 index += 1
+                disk = 0
             found = re.fullmatch(r'@aid:user name=init text="@(ipc|ipcx|ipccap|ring|ringipc|nested-loan|file-synced|file-remount|rng-burst) ([^"]*)"', line)
             if found:
                 for k, value in re.findall(r"(?:^| )(\w+)=(\d+)(?= |$)", found[2]):
@@ -353,6 +359,11 @@ def metrics(report):
             if load_sample:
                 for k, value in re.findall(r"(?:^| )(rounds|elapsed_ns|peak_ns)=(\d+)(?= |$)", load_sample[2]):
                     out[f"{case}.{index}.load.{load_sample[1]}.{k}"] = int(value)
+            vblk = re.fullmatch(r'@aid:user name=vblk text="@vblk-io irqs=(\d+) rechecks=(\d+)"', line)
+            if vblk and version >= 2:
+                disk += 1
+                out[f"{case}.{index}.vblk.{disk}.irqs"] = int(vblk[1])
+                out[f"{case}.{index}.vblk.{disk}.rechecks"] = int(vblk[2])
     return out
 
 
@@ -366,6 +377,15 @@ def config(report):
         # оставляем параметры устройств и заменяем только корень проекта.
         if "argv" in machine:
             machine["argv"] = [s.replace(str(ROOT), "$ROOT") for s in machine["argv"]]
+            # В глубоком рабочем каталоге путь к сокету длиннее sun_path.
+            # Временный HMP-сокет содержит PID именно этого aidctl. Имя
+            # сценария и все остальные параметры монитора сохраняем.
+            argv = machine["argv"]
+            for i, arg in enumerate(argv):
+                if i and argv[i - 1] == "-monitor":
+                    short = re.fullmatch(r"unix:/.*/aidctl-[0-9]+-([a-z0-9-]+)\.sock,server=on,wait=off", arg)
+                    if short:
+                        argv[i] = f"unix:$ROOT/target/aidctl/{short[1]}/monitor.sock,server=on,wait=off"
         level = r.get("level", data.get("level", data.get("image", {}).get("level")))
         profile = r.get("profile", data.get("build", data.get("image", {}).get("profile")))
         result.append([r["case"], level, profile, machine])
@@ -451,7 +471,8 @@ def record(args):
     digest = sha(folder / "source.sha256")
     rev, clean = git_state()
     meta = {
-        "schema": SCHEMA, "revision": rev, "clean": clean, "source_sha256": digest, "command": command,
+        "schema": SCHEMA, "metrics_schema": METRICS_SCHEMA,
+        "revision": rev, "clean": clean, "source_sha256": digest, "command": command,
         "configuration": toolchain(), "environment": {k: os.environ[k] for k in VARIABLES if k in os.environ},
         "samples": [],
     }
@@ -474,6 +495,8 @@ def record(args):
         save(sample / "sensors.json", {"start": start, "end": sensors()})
         report = load(sample / "report.json")
         require(report["tool"] == "aidctl" and report["exit_code"] == rc, "неполный отчёт aidctl")
+        require(sha(sample / "report.json") == sha(OUT / "last-report.json"),
+                "сохранённый отчёт расходится с выводом, проверьте одновременные запуски")
         raw = matrix_data(report).get("cases", [])
         ok = rc == 0 and report["status"] == "ok" and all(
             c.get("ok") is True and not c.get("skipped") for c in raw)
@@ -517,7 +540,8 @@ def read_series(label):
             require(sha(sample / name) == expected, f"{sample}/{name}: содержимое изменилось")
         report = load(sample / "report.json")
         require(report["status"] == "ok" and report["exit_code"] == 0, "в серии есть отказ")
-        require(load(sample / "metrics.json") == metrics(report), "показатели расходятся с отчётом")
+        require(load(sample / "metrics.json") == metrics(report, meta.get("metrics_schema", 1)),
+                "показатели расходятся с отчётом")
         require(row["setup"] == meta["samples"][0]["setup"], "разные конфигурации внутри серии")
         require(row["binaries"] == meta["samples"][0]["binaries"], "изменился образ внутри серии")
     return meta
@@ -549,7 +573,7 @@ def verify(args):
     elif args.suite in APPS:
         names = APPS[args.suite]
     else:
-        key = "AIDCTL_KVM_MATRIX" if args.suite == "kvm" else "AIDCTL_TCG_MATRIX"
+        key = "AIDCTL_KVM_MATRIX" if args.suite in ("kvm", "kvm-release") else "AIDCTL_TCG_MATRIX"
         names = os.environ[key].split(",")
         require(all(names), "нет перечня сценариев")
     for i, row in enumerate(meta["samples"], 1):
@@ -562,7 +586,7 @@ def verify(args):
         else:
             levels = LEVELS if args.suite in ("all", "release") else {
                 case["level"] for case in matrix_data(report)["cases"]}
-        suffix = "-release" if args.suite in ("release", "a2") else ""
+        suffix = "-release" if args.suite in ("release", "a2", "kvm-release") else ""
         for name in [f"boot{suffix}.pkg", *(f"aid-{lev.lower()}{suffix}.img" for lev in levels)]:
             require(re.fullmatch("[0-9a-f]{64}", row["binaries"].get(name, "")),
                     f"нет контрольной суммы {name}")
@@ -626,7 +650,7 @@ def main():
     p.set_defaults(func=compare)
     p = sub.add_parser("verify")
     p.add_argument("label")
-    p.add_argument("--suite", choices=("all", "integ", "kvm", "release", "a2", *APPS), default="all")
+    p.add_argument("--suite", choices=("all", "integ", "kvm", "kvm-release", "release", "a2", *APPS), default="all")
     p.add_argument("--image", type=Path)
     p.add_argument("--require-clean", action="store_true")
     p.set_defaults(func=verify)

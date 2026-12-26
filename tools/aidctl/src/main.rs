@@ -60,7 +60,7 @@ const USAGE: &str = "\
   record МЕТКА [--repeat N] -- КОМАНДА
                             сохранить серию запусков, состав исходников, конфигурации и метрики
   compare БАЗА СЕРИЯ        сравнить две серии на одинаковой конфигурации
-  verify МЕТКА [--suite all|integ|kvm|sdk|wasm|wasm-kvm|release|a2] [--require-clean]
+  verify МЕТКА [--suite all|integ|kvm|kvm-release|sdk|wasm|wasm-kvm|release|a2] [--require-clean]
                             сверить целостность серии и полный набор сценариев без пропусков
                             a2 требует --image ФАЙЛ: сверка с проверенным в QEMU образом платы
   fuzz [--seed N] [--time СЕК] [--iters M] [--threads T] [параметры машины]
@@ -814,9 +814,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let saved = report.save(&root);
+    // elapsed_ms вычисляется при сериализации. В файл и в архив
+    // через stdout должен попасть один и тот же снимок, до байта.
+    let encoded = report.to_json().pretty();
+    let saved = Report::save(&root, &encoded);
     if json {
-        println!("{}", report.to_json().pretty());
+        println!("{encoded}");
     } else {
         report.print_pretty();
         if let Ok(path) = &saved {
