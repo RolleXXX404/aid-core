@@ -14,6 +14,34 @@ pub mod share;
 
 pub use queue::{Timer, TimerId, TimerQueue};
 
+/// Срок одной порции работы. После каждого законченного элемента
+/// учитываем время на ещё один такой же. У первой пробы в длительность
+/// входит и подготовка порции. Вызывающий отдельно ограничивает число
+/// элементов: на грубых часах длительность может оказаться нулевой.
+pub struct StepLimit {
+    until: u64,
+    previous: u64,
+}
+
+impl StepLimit {
+    pub fn new(start: u64, budget: u64) -> Self {
+        Self {
+            until: start.saturating_add(budget),
+            previous: start,
+        }
+    }
+
+    /// Первый элемент исполняется всегда. После перехода часов назад
+    /// или достижения срока продолжать эту порцию нельзя.
+    pub fn can_continue(&mut self, now: u64) -> bool {
+        let Some(cost) = now.checked_sub(self.previous) else {
+            return false;
+        };
+        self.previous = now;
+        self.until.saturating_sub(now) > cost
+    }
+}
+
 /// Часы на системном счётчике: `ns = ticks * mult >> 64` без деления. Дробь
 /// множителя 64-битная и округлена вверх: при 24 МГц и 19,2 МГц ошибка меньше
 /// наносекунды за сотни лет, а при 62,5 МГц и 1 ГГц перевод точный.
@@ -83,6 +111,31 @@ impl Clock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn limit_allows_the_next_element_only_with_time_to_spare() {
+        for start in [0, 20, 1_000_000_000, u64::MAX - 6, u64::MAX] {
+            for span in 0..=20 {
+                for times in [[0, 1, 8, 8], [3, 1, 1, 2], [5, 5, 5, 5], [1, 3, 2, 1]] {
+                    let mut limit = StepLimit::new(start, span);
+                    let until = (u128::from(start) + u128::from(span)).min(u128::from(u64::MAX));
+                    let mut at = start;
+                    for delta in times {
+                        let next = at.saturating_add(delta);
+                        let fits = u128::from(next) + u128::from(next - at) < until;
+                        assert_eq!(limit.can_continue(next), fits);
+                        if !fits {
+                            break;
+                        }
+                        at = next;
+                    }
+                }
+            }
+        }
+        let mut limit = StepLimit::new(100, 100);
+        assert!(limit.can_continue(101));
+        assert!(!limit.can_continue(100));
+    }
+
     #[test]
     fn first_tick_over_ten_microseconds_matches_the_report() {
         for hz in [1, 19_200_000, 24_000_000, 62_500_000, 100_000_000, 1_000_000_000, u32::MAX as u64] {

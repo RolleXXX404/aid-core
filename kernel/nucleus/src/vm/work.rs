@@ -149,7 +149,7 @@ impl Job {
         }
     }
 
-    fn step(&mut self, deadline: Option<u64>) -> Result<Poll<()>, Error> {
+    fn step(&mut self, mut deadline: Option<aid_time::StepLimit>) -> Result<Poll<()>, Error> {
         let pid = self.pid;
         let slot = self.slot;
         let mut rs = regions(pid)?.lock();
@@ -205,7 +205,11 @@ impl Job {
                         rs[slot].op = OP_IDLE;
                         return Ok(Poll::Ready(()));
                     }
-                    if deadline.is_some_and(|until| timer::now_ns() >= until) {
+                    // Срок проверяем после каждой страницы. На следующую
+                    // оставляем не меньше времени, чем заняла предыдущая.
+                    if let Some(limit) = deadline.as_mut()
+                        && !limit.can_continue(timer::now_ns())
+                    {
                         break;
                     }
                 }
@@ -328,7 +332,7 @@ pub fn advance(tid: u32) -> Poll<Result<(), Error>> {
         Phase::Teardown => unreachable!("отложенный разбор у process::cleanup"),
     };
     let start = timer::now_ns();
-    let result = job.step(Some(start.saturating_add(TARGET_NS)));
+    let result = job.step(Some(aid_time::StepLimit::new(start, TARGET_NS)));
     let spent = timer::now_ns().saturating_sub(start);
     crate::profile::elapsed(kind, spent);
     STEPS.fetch_add(1, Ordering::Relaxed);
