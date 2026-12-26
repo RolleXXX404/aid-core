@@ -152,11 +152,13 @@ impl TableStore for FrameStore {
         }
         let pa = crate::frames::alloc(0, self.pool).ok()?;
         self.count += 1;
-        for i in 0..self.granule.entries() {
-            // SAFETY: кадр только что выдан (запас ядра или пул программ) и отображён линейно
-            // (RW).
-            unsafe { self.entry(pa, i).write_volatile(0) };
-        }
+        // Отдельный кадр ещё не связан с деревом. При 4K таблице
+        // в кадре 16K неиспользуемый хвост тоже принадлежит нам.
+        debug_assert_eq!(self.virt_offset, super::state().linear_offset);
+        crate::frames::zero(pa);
+        // До появления адреса в родительской записи или корневом
+        // регистре все нули должны стать видны обходчику.
+        crate::arch::store_barrier();
         Some(pa)
     }
 
