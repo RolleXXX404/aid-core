@@ -6,7 +6,12 @@
 
 use super::{Checks, WATCHDOG_BIT, close, dup, has_arg, mmio_put, port_wait, wait_bits};
 use aid_abi::{ANY_CORE, Error, device, irq, port, rights, sys};
-use aid_sys::{call1, failed_with, ipc_raw, new_handle, ok, syscall, syscall8, write};
+use aid_sys::{
+    call1, decimal, failed_with, ipc_raw, new_handle, ok, syscall, syscall8, write, write_parts,
+};
+
+mod observation;
+use observation::{MARK, Sample};
 
 const E1000E: u64 = 0x10d3_8086;
 const ICR: u64 = 0xc0;
@@ -56,17 +61,24 @@ fn reset(m: u64) -> bool {
         && matches!(syscall(sys::MMIO_READ, [m, 0, 4, 0]), [0, v, _, _] if v & CTRL_RST == 0)
 }
 
-/// Повтор сообщения по таймеру EITR может пересечься со сменой
-/// получателя даже после сброса MAC. Счётчик идёт по самому вектору.
-/// Прерывание с другого ЦП-ядра никогда не считается допустимым.
-fn deliveries(h: u64, event: u64, cpu: u64) -> Option<u64> {
+fn sample(h: u64, event: u64) -> Option<Sample> {
     let v = ipc_raw(
         sys::IRQ_VECTOR_INFO,
         h,
         [event, irq::INFO_COUNT, 0, 0, 0, 0, 0],
     );
-    (v.status == 0 && v.w[0] == 5 && v.w[1] == cpu && (v.w[2] == 0 || v.w[2] == cpu))
-        .then_some(v.w[3])
+    (v.status == 0 && v.w[0] == 5).then_some(Sample {
+        assigned: v.w[1],
+        last: v.w[2],
+        count: v.w[3],
+    })
+}
+
+/// Счётчик идёт по вектору. После замены цели до первой доставки
+/// последний принявший ЦП в INFO равен нулю.
+fn deliveries(h: u64, event: u64, cpu: u64) -> Option<u64> {
+    let v = sample(h, event)?;
+    (v.assigned == cpu && (v.last == 0 || v.last == cpu)).then_some(v.count)
 }
 
 struct Signal {
@@ -78,6 +90,16 @@ struct Signal {
 }
 
 impl Signal {
+    /// Уведомление только этого вектора. Отдельный бит позволяет
+    /// забрать накопленное, даже когда повторного прерывания нет.
+    fn take_pending(&self) -> Result<bool, &'static str> {
+        let (n, timer) = self.target;
+        if !ok(syscall(sys::NOTIFY_SIGNAL, [n, MARK, 0, 0])) {
+            return Err("marker");
+        }
+        observation::pending(wait_bits(n, timer, MARK), self.bits)
+    }
+
     /// Биты уведомления объединяются. Одно уже накопленное значение
     /// может предшествовать снимку. Требуем и точную маску, и новую
     /// доставку после снимка в подтверждённую коллекцию.
@@ -124,43 +146,45 @@ fn route_back(proc_h: u64, h: u64) -> bool {
 }
 
 /// Сначала переносим событие 4 к событию 0, затем возвращаем через
-/// кольцо. Перед новым сигналом виден прежний последний получивший ЦП.
-fn move_tx(proc_h: u64, h: u64, m: u64, tx: &Signal) -> bool {
+/// кольцо. После переноса два отдельных вызова ICS: единственный
+/// запоздавший повтор старого сигнала не докажет работу нового пути.
+fn move_tx(proc_h: u64, h: u64, m: u64, tx: &Signal) -> Result<u64, &'static str> {
+    let mut probes = 0;
     for (prev, next) in [(2, 1), (1, 2)] {
         if !reset(m) {
-            return false;
+            return Err("reset");
         }
-        let Some(count) = deliveries(h, tx.event, prev) else {
-            return false;
-        };
-        let moved = if next == 1 {
-            ok(route(h, tx.event, 0))
-        } else {
-            route_back(proc_h, h)
-        };
-        if !moved || !ok(route(h, tx.event, next - 1)) || !vector(h, 0, 1, 1) {
-            return false;
-        }
-        let v = ipc_raw(
-            sys::IRQ_VECTOR_INFO,
-            h,
-            [tx.event, irq::INFO_COUNT, 0, 0, 0, 0, 0],
-        );
+        let after = observation::transfer(
+            prev,
+            next,
+            || sample(h, tx.event).ok_or("info"),
+            || tx.take_pending(),
+            || {
+                let moved = if next == 1 {
+                    ok(route(h, tx.event, 0))
+                } else {
+                    route_back(proc_h, h)
+                };
+                moved && ok(route(h, tx.event, next - 1)) && vector(h, 0, 1, 1)
+            },
+        )?;
         let signal = Signal { cpu: next, ..*tx };
-        if v.status != 0
-            || v.w[..4] != [5, next, prev, count]
-            || count == 0
-            || !ok(mmio_put(m, IVAR, 4, 0x0c08))
-            || !ok(mmio_put(m, IMS, 4, RX | TX))
-            || !signal.trigger_after(m, h, count)
-        {
-            return false;
+        if !ok(mmio_put(m, IVAR, 4, 0x0c08)) || !ok(mmio_put(m, IMS, 4, RX | TX)) {
+            return Err("arm");
         }
+        if !signal.trigger_after(m, h, after.count) {
+            return Err("first");
+        }
+        probes += 1;
+        if !signal.trigger(m, h) || !vector(h, 0, 1, 1) {
+            return Err("second");
+        }
+        probes += 1;
     }
-    true
+    Ok(probes)
 }
 
-fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64, proc_h: u64) {
+fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64, proc_h: u64) -> u64 {
     let set = |off, value| ok(mmio_put(m, off, 4, value));
     let bind = |h, to, bits, event, cpu, flags| {
         syscall8(sys::IRQ_VECTOR_BIND, [h, to, bits, event, cpu, flags, 0, 0])
@@ -277,14 +301,23 @@ fn exercise(t: &mut Checks, m: u64, h: u64, port: u64, n: u64, timer: u64, proc_
         "MSI-X: повторное событие 4 у нового получателя",
         switched && next_tx.trigger(m, h) && ok(call1(sys::IRQ_ACK, h)),
     );
+    let moves = if switched {
+        move_tx(proc_h, h, m, &next_tx)
+    } else {
+        Err("bind")
+    };
+    if let Err(stage) = moves {
+        write_parts(t.log, &["@msix-error stage=", stage]);
+    }
     t.check(
         "MSI-X: перенос события 4 командой MOVI и возврат через кольцо с сохранением адресата",
-        switched && move_tx(proc_h, h, m, &next_tx),
+        moves == Ok(4),
     );
     t.check("MSI-X: MAC остановлен перед возвратом устройства", reset(m));
     for cap in [ta, tb, a, b].into_iter().filter(|&x| x != 0) {
         close(cap);
     }
+    moves.unwrap_or(0)
 }
 
 /// Вторая функция за своей SMMU. Пока e1000e владеет страницей
@@ -332,6 +365,7 @@ pub(super) fn check(t: &mut Checks, log: u64, devs: u64, proc_h: u64) {
         return;
     };
     let v2m = has_arg("aid.v2m_test=1");
+    let mut probes = 0;
     for pass in 0..2 {
         let [0, m, h, dom] = syscall(sys::DEVICE_CLAIM, [devs, i, 0, 0]) else {
             t.check("MSI-X: взятие и повторное взятие устройства", false);
@@ -344,7 +378,7 @@ pub(super) fn check(t: &mut Checks, log: u64, devs: u64, proc_h: u64) {
             dom != 0 && protected(m) && vector(h, 4, 0, 0),
         );
         if dom != 0 && n != 0 && tm != 0 && p != 0 {
-            exercise(t, m, h, p, n, tm, proc_h);
+            probes += exercise(t, m, h, p, n, tm, proc_h);
         } else {
             t.check("MSI-X: ресурсы для проверки выделены", false);
         }
@@ -387,7 +421,13 @@ pub(super) fn check(t: &mut Checks, log: u64, devs: u64, proc_h: u64) {
         }
     }
     if before == t.failed {
-        write(log, "@msix events=2 cpus=2 reclaims=1 moves=4 ring=2");
+        write_parts(
+            log,
+            &[
+                "@msix events=2 cpus=2 reclaims=1 moves=4 ring=2 probes=",
+                decimal(probes, &mut [0; 20]),
+            ],
+        );
         if v2m {
             write(log, "@v2m-exclusive busy=3 reclaimed=2 delivered=2");
         }

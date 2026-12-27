@@ -303,3 +303,5 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [130](adr/130-termination-observer.md) | Final packet and observer lifetime | Последний пакет наблюдателя |
 | [131](adr/131-measured-paths.md) | Measured VM, IPC and scheduling changes | Изменения VM, IPC и планировщика по замерам |
 | [132](adr/132-frame-zero.md) | Zeroing fresh frames and populating regions | Обнуление выделенного кадра и заполнение региона |
+| [133](adr/133-decommit-range.md) | Protecting the full range during decommit | Защита диапазона при возврате страниц |
+| [134](adr/134-msix-delivery.md) | Validating MSI-X delivery across a route change | Проверка переноса при ожидающем прерывании |
