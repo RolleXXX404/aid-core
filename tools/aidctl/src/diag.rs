@@ -145,7 +145,7 @@ pub fn render(s: &Summary) -> String {
     w
 }
 
-pub fn run(root: &Path, inputs: &[String]) -> Report {
+pub fn run(root: &Path, inputs: &[String], echo: bool) -> Report {
     let mut r = Report::new("diag");
     let inputs: Vec<PathBuf> = if inputs.is_empty() {
         vec![root.join("target").join("aidctl").join("last-report.json")]
@@ -170,8 +170,14 @@ pub fn run(root: &Path, inputs: &[String]) -> Report {
         r.error("AID-TST-0013", "в журнале нет строк @aid:diag");
         return r;
     }
-    for s in &summaries {
-        println!("{}", render(s));
+    // В режиме --json единственный писатель stdout — главный диспетчер.
+    // В таблицах есть строки самого журнала, в том числе неразобранные.
+    if echo {
+        for s in &summaries {
+            for line in render(s).split('\n') {
+                println!("{}", crate::qemu::printable(line));
+            }
+        }
     }
     let records: usize = summaries.iter().map(|s| s.records.len()).sum();
     let bad: usize = summaries.iter().map(|s| s.bad.len()).sum();

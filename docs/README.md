@@ -58,6 +58,13 @@ Each label creates a new archive in `target/aidctl/runs`. `compare` requires mat
 
 Для каждой серии нужна новая метка. Команды `record`, `compare`, `verify` и `host` используют Python 3 и стандартную библиотеку. Исходники во время серии должны быть неизменны. Для сравнения двух ревизий используйте одинаковую команду и конфигурацию, обе серии поместите в `target/aidctl/runs`. Значение границ интервалов и процентилей описано в [ADR 125](adr/125-measurements.md).
 
+В CI для воспроизводимости установлено `CARGO_INCREMENTAL=0`.
+Перед локальной приёмкой установите то же значение в окружении
+команд сборки, SDK, WASI и измерений. `compare` учитывает также
+`CI` и переопределения `incremental` и `codegen-units` для dev и
+release. У обычного локального запуска и у запуска с `CI=true`
+значения по умолчанию у Cargo могут различаться.
+
 Начиная с формата 2, в архиве UEFI `configuration.edk2` содержит путь и SHA-256
 использованной прошивки, `samples[].binaries["aid-boot.efi"]` —
 SHA-256 загрузчика AID. У двух сравниваемых серий прошивка должна
@@ -85,11 +92,14 @@ SHA-256 загрузчика AID. У двух сравниваемых сери�
 и при отсутствии модели.
 
 ```sh
+export CARGO_INCREMENTAL=0
 cargo aidctl record before --repeat 3 -- lab bench --debug
 cargo aidctl record after --repeat 3 -- lab bench --debug
 cargo aidctl compare before after
 cargo aidctl record full -- run all
 cargo aidctl verify full --suite all
+cargo aidctl --json diag target/aidctl/runs/full/001/report.json > target/aidctl/full-diag.json
+cmp target/aidctl/full-diag.json target/aidctl/last-report.json
 fsck.fat -n target/aidctl/probe-fat32.img
 fsck.exfat -n target/aidctl/probe-exfat.img
 cargo aidctl record kvm -- test kvm
@@ -180,6 +190,12 @@ cargo aidctl record debug-a3 -- run --level a3 --cpu max --smp 4 \
 Сверить оба каталога `cargo aidctl compare-esp ПЕРВЫЙ ВТОРОЙ` и
 побайтно сравнить собранные `board.img`. Результат загрузки AID
 на физической плате учитывается отдельно.
+
+`cargo aidctl diag ЖУРНАЛ` показывает таблицы. В режиме `--json`
+команда выводит один объект JSON, совпадающий с сохранённым отчётом.
+В `data.summaries` и `data.records` — число сводок и записей.
+Сверяйте `data.bad` отдельно: оборванный журнал может содержать
+как пригодные записи, так и неразобранные строки.
 
 ### QR tests · Журнал с экрана
 

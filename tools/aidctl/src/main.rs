@@ -366,7 +366,7 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
         }
         "diag" => {
             let inputs = std::mem::take(&mut args.items);
-            diag::run(root, &inputs)
+            diag::run(root, &inputs, !json)
         }
         "board" => {
             let log = args.value("--log")?.map(|s| root.join(s));

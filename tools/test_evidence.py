@@ -26,6 +26,23 @@ def report():
 
 
 class Evidence(unittest.TestCase):
+    def test_cargo_environment_is_part_of_the_comparison(self):
+        args = SimpleNamespace(base="a", new="b")
+        with patch.dict(ev.os.environ, {"UNRELATED": "not recorded"}, clear=True):
+            blank = ev.run_environment()
+            self.assertEqual(blank, {})
+            for key in ("CI", "CARGO_INCREMENTAL", "CARGO_PROFILE_DEV_INCREMENTAL",
+                        "CARGO_PROFILE_RELEASE_INCREMENTAL", "CARGO_PROFILE_DEV_CODEGEN_UNITS",
+                        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS"):
+                with patch.dict(ev.os.environ, {key: "1"}):
+                    changed = ev.run_environment()
+                self.assertEqual(changed, {key: "1"})
+                left = {"command": ["lab", "bench"], "configuration": {}, "environment": blank}
+                right = dict(left, environment=changed)
+                with patch.object(ev, "read_series", side_effect=[left, right]), \
+                     self.assertRaisesRegex(ValueError, "environment"):
+                    ev.compare(args)
+
     def test_explicit_qemu_module_directory_is_part_of_the_configuration(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(ev.os.environ, {"QEMU_MODULE_DIR": tmp}):
             gpu = Path(tmp) / "hw-display-virtio-gpu.so"

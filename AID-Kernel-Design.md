@@ -3668,7 +3668,7 @@ virtio-console, UART или сеть).
 | `aidctl lab bench [--save]` | AID Labs: release-замер в инструкциях (QEMU `-icount`) — круг IPC, кольцо против вызовов, обычный путь с переносом capability и IPC из кольца (ADR 055), счётчики быстрого пути; сверка с базовой линией |
 | `aidctl lab trace ipc\|ring\|ipccap\|ringipc` | AID Labs: окно горячего пути по одной инструкции (сырые шаги gdbstub) — раскладка по функциям ядра и init и по строкам исходника |
 | `aidctl trace [журнал…] [--out файл]` | Декодирование записей `@aid:trace` в формат Chrome для Perfetto; по умолчанию из последнего отчёта |
-| `aidctl diag [журнал…]` | Аварийные сводки `@aid:diag` таблицами |
+| `aidctl diag [журнал…]` | Аварийные сводки `@aid:diag` таблицами. С `--json` в stdout только отчёт, в `data` — число сводок, записей и неразобранных строк |
 | `aidctl symbolize <адрес>…` | адреса из `@aid:bt` → функция и строка (через addr2line) |
 | `aidctl unsafe-audit` | число `unsafe`-блоков по крейтам против бюджета, наличие `// SAFETY:`, индексы дескрипторов только через `IndexGuard::clamp` (6.9) |
 | `aidctl run all [--release]` | doctor + check + сборка A0–A3 + интеграционная матрица TCG при наличии QEMU; без KVM, SDK и bench |

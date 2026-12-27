@@ -28,6 +28,7 @@ concurrency:
 env:
   RUST_VERSION: "1.99.1"
   CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   check:
@@ -103,6 +104,11 @@ jobs:
         run: cargo aidctl record ci-tcg -- run all
       - name: Сверка всех имён, результатов, профилей и пропусков
         run: cargo aidctl verify ci-tcg --suite all --require-clean
+      - name: Машинный отчёт diag совпадает с сохранённым
+        run: |
+          cargo aidctl --json diag target/aidctl/runs/ci-tcg/001/report.json > target/aidctl/ci-diag.json
+          cmp target/aidctl/ci-diag.json target/aidctl/last-report.json
+          python3 -c 'import json; d = json.load(open("target/aidctl/ci-diag.json"))["data"]; assert d["summaries"] > 0 and d["records"] > 0 and d["bad"] == 0'
       - name: Проверить образы после QEMU и совместимость с форматерами FAT32 и exFAT
         run: |
           fsck.fat -n target/aidctl/probe-fat32.img
@@ -127,6 +133,7 @@ jobs:
             target/aidctl/runs/ci-tcg/
             target/aidctl/runs/ci-wasm/
             target/aidctl/runs/ci-sdk/
+            target/aidctl/ci-diag.json
             target/aidctl/vcon.out
             target/aidctl/esp-*/AID/*.TXT
           if-no-files-found: ignore

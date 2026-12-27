@@ -24,7 +24,9 @@ HOST_SCHEMA = 1
 METRICS_SCHEMA = 3
 COMMANDS = {"doctor", "check", "build", "run", "test", "fuzz", "lab", "trace", "unsafe-audit", "board"}
 VARIABLES = ("AIDCTL_CASES", "AID_FUZZ_SEED", "AID_FUZZ_ITERS", "AID_FUZZ_THREADS",
-             "AID_FUZZ_BUDGET_MS", "AID_MUTFUZZ_ITERS", "AID_MUTFUZZ_SEED", "AID_MEDIA_CHECK", "AID_STD_COMPILER")
+             "AID_FUZZ_BUDGET_MS", "AID_MUTFUZZ_ITERS", "AID_MUTFUZZ_SEED", "AID_MEDIA_CHECK", "AID_STD_COMPILER",
+             "CI", "CARGO_INCREMENTAL", "CARGO_PROFILE_DEV_INCREMENTAL", "CARGO_PROFILE_RELEASE_INCREMENTAL",
+             "CARGO_PROFILE_DEV_CODEGEN_UNITS", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
 LEVELS = {"A0", "A1", "A2", "A3"}
 APPS = {"sdk": ["fat32-write", "exfat-write", "service-std"],
         "wasm": ["wasm-services", "service-wasm"], "wasm-kvm": ["wasm-services", "service-wasm"]}
@@ -546,6 +548,11 @@ def git_state():
     return revision, bool(revision) and output("git", "status", "--porcelain") == ""
 
 
+def run_environment():
+    """Только параметры испытаний и сборки. CI влияет на выбор Cargo по умолчанию."""
+    return {k: os.environ[k] for k in VARIABLES if k in os.environ}
+
+
 def record(args):
     command = args.command
     require(command and command[0] in COMMANDS, "укажите команду aidctl после --")
@@ -559,7 +566,7 @@ def record(args):
     meta = {
         "schema": SCHEMA, "metrics_schema": METRICS_SCHEMA,
         "revision": rev, "clean": clean, "source_sha256": digest, "source_root": str(ROOT), "command": command,
-        "configuration": toolchain(), "environment": {k: os.environ[k] for k in VARIABLES if k in os.environ},
+        "configuration": toolchain(), "environment": run_environment(),
         "samples": [],
     }
     if command[0] == "board":
