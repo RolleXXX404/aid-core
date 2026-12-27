@@ -18,6 +18,7 @@ use aid_supervisor::{driver::*, runtime::*, tty::*};
 
 mod block;
 mod bootstrap;
+mod decommit;
 mod dma_watch;
 mod driver_events;
 mod extended;
@@ -3927,6 +3928,8 @@ static LAT_WORD: AtomicU32 = AtomicU32::new(0);
 /// его размер.
 static LAT_TOUCH: AtomicU64 = AtomicU64::new(0);
 static LAT_TOUCH_LEN: AtomicU64 = AtomicU64::new(0);
+static LAT_TOUCH_MAX: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LAT_TOUCH_N: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
 /// Копия ядра из своей памяти в цикле (`WAIT_ADDR` со значением мимо — сразу `WOULD_BLOCK`):
 /// каждая берёт блокировку регионов init, так что её время — ожидание этой блокировки. Между
@@ -3951,7 +3954,15 @@ extern "C" fn lat_prober(clock: u64) -> ! {
         if base != 0 {
             let pages = LAT_TOUCH_LEN.load(Ordering::Relaxed) / vm::ALIGN;
             k = k.wrapping_add(7919);
+            // После снятия PTE копия может ждать ещё и индекс объекта.
+            // Ожидание на LAT_WORD этот интервал не охватывает.
+            let phase = LAT_PHASE.load(Ordering::Acquire) as usize;
+            let start = now(clock);
             syscall(sys::WAIT_ADDR, [base + (k % pages) * vm::ALIGN, 0xdead_beef, 1_000, 0]);
+            if phase != 0 {
+                LAT_TOUCH_MAX[phase].fetch_max(now(clock).saturating_sub(start), Ordering::Relaxed);
+                LAT_TOUCH_N[phase].fetch_add(1, Ordering::Relaxed);
+            }
         }
         LAT_CALLS.fetch_add(1, Ordering::Relaxed);
     }
@@ -4013,10 +4024,10 @@ fn regions_latency_round(log: u64, clock: u64, proc_h: u64, ctl_h: u64, online: 
     let mo = new_handle(memobj(BIG));
     LAT_STOP.store(false, Ordering::Release);
     LAT_CALLS.store(0, Ordering::Relaxed);
-    for m in &LAT_MAX {
+    for m in LAT_MAX.iter().chain(&LAT_TOUCH_MAX) {
         m.store(0, Ordering::Relaxed);
     }
-    for n in &LAT_N {
+    for n in LAT_N.iter().chain(&LAT_TOUCH_N) {
         n.store(0, Ordering::Relaxed);
     }
     let (th, sc) = spawn_on(proc_h, ctl_h, 9, lat_prober, clock, (main_core + 1) % online);
@@ -4056,11 +4067,13 @@ fn regions_latency_round(log: u64, clock: u64, proc_h: u64, ctl_h: u64, online: 
     let stopped = wait_dead(clock, &[th]);
     // Ожидание — не больше четверти этапа (порция — доли процента этапа); этап короче 40 мс —
     // мерить нечего (быстрое железо), он и так не держит блокировку долго. Замер действителен,
-    // если пробник начал на этапе хотя бы два вызова (хост мог не дать ему ЦП-ядро): иначе этот
-    // прогон не в счёт.
+    // если пробник начал на этапе хотя бы два вызова каждого применимого вида
+    // (хост мог не дать ему ЦП-ядро): иначе этот прогон не в счёт.
     let bounded = (1..5).all(|p| {
         let (waited, calls) = (LAT_MAX[p].load(Ordering::Relaxed), LAT_N[p].load(Ordering::Relaxed));
-        took[p] < 40_000_000 || (calls >= 2 && waited < took[p] / 4)
+        let touched = LAT_TOUCH_MAX[p].load(Ordering::Relaxed);
+        let enough = calls >= 2 && (p < 3 || LAT_TOUCH_N[p].load(Ordering::Relaxed) >= 2);
+        took[p] < 40_000_000 || (enough && waited.max(touched) < took[p] / 4)
     });
     let works = mo != 0 && done.iter().all(|&d| d) && stopped;
     let mut parts = [[0u8; 20]; 8];
@@ -4090,72 +4103,20 @@ fn regions_latency_round(log: u64, clock: u64, proc_h: u64, ctl_h: u64, online: 
             " decommit=", decimal(calls(4), n4),
         ],
     );
+    write_parts(
+        log,
+        &[
+            "@regions-touch unmap_ns=", decimal(LAT_TOUCH_MAX[3].load(Ordering::Relaxed), n1),
+            " decommit_ns=", decimal(LAT_TOUCH_MAX[4].load(Ordering::Relaxed), n2),
+            " unmap_calls=", decimal(u64::from(LAT_TOUCH_N[3].load(Ordering::Relaxed)), n3),
+            " decommit_calls=", decimal(u64::from(LAT_TOUCH_N[4].load(Ordering::Relaxed)), n4),
+        ],
+    );
     aspace_unmap(proc_h, B, BIG);
     for h in [th, sc, mo] {
         close(h);
     }
     (works, bounded, cleared)
-}
-
-/// Дескриптор процесса, который закроет поток гонки `DECOMMIT` (AUD-02), и сигнал «вызов идёт».
-static RETIRE_PROC: AtomicU64 = AtomicU64::new(0);
-static RETIRE_GO: AtomicBool = AtomicBool::new(false);
-
-/// Ждёт, пока init войдёт в `DECOMMIT` с заказанной паузой, и закрывает последний дескриптор
-/// процесса, у которого тот снимает отображения: процесс (без потоков) разбирается посреди
-/// паузы — в конце этого вызова.
-extern "C" fn retire_closer(clock: u64) -> ! {
-    while !RETIRE_GO.load(Ordering::Acquire) {
-        call1(sys::THREAD_YIELD, 0);
-    }
-    sleep_ns(clock, aid_abi::decommit_fault::PAUSE_MS * 1_000_000 / 6);
-    exit(u64::from(!ok(close(RETIRE_PROC.load(Ordering::Acquire)))))
-}
-
-/// Таблицы чужого процесса, вынутые `DECOMMIT`, возвращаются пулу этого процесса и списываются
-/// с его кадров, даже если он разобрался посреди вызова (AUD-02): `MEMOBJ_DECOMMIT` с
-/// заказанной паузой (отладочное ядро) снимает отображения у процесса без потоков, а второй
-/// поток init закрывает его последний дескриптор. Пул процесса после разбора пуст: ни таблицы
-/// за ним не осталось, ни чужих денег.
-fn retire_race_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, ctl_h: u64, online: u64, main_core: u64) {
-    if online < 2 {
-        return;
-    }
-    let rw = vm::PROT_READ | vm::PROT_WRITE;
-    let cp = new_handle(pool_create(pool(), CHILD_LIMIT, 0, &CHILD_QUOTA));
-    let view = new_handle(dup(cp, rights::INSPECT));
-    let name = b"retire";
-    let child = new_handle(syscall(
-        sys::PROCESS_CREATE,
-        [cp, name.as_ptr() as u64, name.len() as u64, 0],
-    ));
-    let mo = new_handle(memobj(vm::ALIGN));
-    // Отображение далеко от корня — таблицы всех уровней, все с пула потомка.
-    let mapped = ok(aspace_map(child, mo, 1 << 40, 0, vm::ALIGN, rw | vm::POPULATE));
-    let with_tables = pool_used(view);
-    RETIRE_PROC.store(child, Ordering::Release);
-    RETIRE_GO.store(false, Ordering::Release);
-    let (th, sc) = spawn_on(proc_h, ctl_h, 9, retire_closer, clock, (main_core + 1) % online);
-    RETIRE_GO.store(true, Ordering::Release);
-    let mut dec = syscall(sys::MEMOBJ_DECOMMIT, [mo, 0, vm::ALIGN, aid_abi::decommit_fault::PAUSE]);
-    // Release-ядро паузу не заказывает (`NOT_SUPPORTED`): тот же возврат без окна.
-    if failed_with(dec, Error::NotSupported) {
-        dec = syscall(sys::MEMOBJ_DECOMMIT, [mo, 0, vm::ALIGN, 0]);
-    }
-    let closed = wait_dead(clock, &[th]) && thread_code(th) == 0;
-    // Разбор потомка шёл в конце вызова потока; деньги — к сведениям пула.
-    let back = pool_used(view);
-    t.check(
-        "DECOMMIT у процесса, разобранного посреди вызова: его таблицы — его пулу, пул пуст (AUD-02)",
-        cp != 0 && child != 0 && mapped && with_tables > 0 && ok(dec) && closed && back == 0,
-    );
-    if back != 0 {
-        let (mut a, mut b) = ([0u8; 20], [0u8; 20]);
-        write_parts(log, &["@retire used_before=", decimal(with_tables, &mut a), " used_after=", decimal(back, &mut b)]);
-    }
-    for h in [th, sc, mo, view, cp] {
-        close(h);
-    }
 }
 
 /// Цена объекта памяти `size` байт при грануле `g`, байт (ADR 057): страницы и узлы индекса —
@@ -10970,7 +10931,7 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
     pager::test(&mut t, log, clock, proc_h, pkg_h, granule);
     vm_tables_test(&mut t, log, proc_h);
     memobj_race_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
-    retire_race_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
+    decommit::check(&mut t, log, clock, proc_h, ctl_h, online, main_core);
     regions_latency_test(&mut t, log, clock, proc_h, ctl_h, online, main_core);
     timer_share_test(&mut t, log, clock, proc_h, ctl_h, pkg_h, main_core);
     pool_test(&mut t, log, clock, proc_h, pkg_h, granule);

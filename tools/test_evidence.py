@@ -306,12 +306,28 @@ class Evidence(unittest.TestCase):
         row = {"data": data, "command": "run"}
         self.assertEqual(ev.metrics(row, 1), {})
         with self.assertRaises(ValueError):
-            ev.metrics(row, 3)
+            ev.metrics(row, 4)
         self.assertEqual(ev.metrics(row), {
             "run.1.vblk.1.irqs": 4, "run.1.vblk.1.rechecks": 1,
             "run.1.vblk.2.irqs": 0, "run.1.vblk.2.rechecks": 1,
             "run.2.vblk.1.irqs": 4, "run.2.vblk.1.rechecks": 1,
         })
+
+    def test_region_touches_preserve_retries_and_restart_at_each_boot(self):
+        first = '@aid:user name=init text="@regions-touch unmap_ns=1 decommit_ns=7000 unmap_calls=2 decommit_calls=3"'
+        data = {"log": [first, first.replace("name=init", "name=other"), first.replace("7000", "7"),
+                        "@aid:done status=ok", first]}
+        row = {"data": data, "command": "run"}
+        self.assertEqual(ev.metrics(row, 2), {})
+        got = ev.metrics(row)
+        self.assertEqual(len(got), 12)
+        self.assertEqual(got["run.1.init.regions-touch.1.decommit_ns"], 7000)
+        self.assertEqual(got["run.1.init.regions-touch.2.decommit_ns"], 7)
+        self.assertEqual(got["run.2.init.regions-touch.1.decommit_calls"], 3)
+        data["log"] = [first.replace("decommit_calls=3", "decommit_calls=0").replace("7000", "0")]
+        short = ev.metrics(row)
+        self.assertEqual(short["run.1.init.regions-touch.1.decommit_calls"], 0)
+        self.assertNotIn("run.1.init.regions-touch.1.decommit_ns", short)
 
     def test_quantiles_and_null_ratio(self):
         self.assertEqual(ev.distribution(list(range(99, -1, -1))),

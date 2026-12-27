@@ -409,6 +409,7 @@ pub const CASES: &[Case] = &[
             G16K,
             ("frame-zero", "bytes", "16384"), ("frame-zero", "guards", "2"),
             ("hist", "name", "populate"),
+            ("@decommit-range", "mask", "63"),
             ("@vm-steps", "busy", "15"),
             ("@vm-steps", "rollback", "1"),
             ("@vm-steps", "cancel", "1"),

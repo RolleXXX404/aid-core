@@ -172,7 +172,7 @@ pub(super) fn access(
     write: bool,
 ) -> Result<Access, Error> {
     let mut guard = o.tree.lock();
-    let Index { tree, pager } = guard.as_mut().ok_or(Error::BadState)?;
+    let Index { tree, pager, .. } = guard.as_mut().ok_or(Error::BadState)?;
     let p = pager.as_mut().ok_or(Error::BadState)?;
     let mut nodes = Nodes::of(o);
     let old = tree.get(&nodes, index).ok_or(Error::OutOfRange)?;
@@ -211,7 +211,7 @@ pub(super) fn access(
 
 fn next(o: &MemObj, again: &mut Option<Watch>) -> Result<Job, Error> {
     let mut guard = o.tree.lock();
-    let Index { tree, pager } = guard.as_mut().ok_or(Error::BadState)?;
+    let Index { tree, pager, .. } = guard.as_mut().ok_or(Error::BadState)?;
     let p = pager.as_mut().ok_or(Error::BadState)?;
     p.target()?;
     let mut nodes = Nodes::of(o);
@@ -307,7 +307,7 @@ pub fn evict(id: u32, off: u64, len: u64) -> Result<[u64; 4], Error> {
         let mut errors = 0;
         {
             let mut guard = o.tree.lock();
-            let Index { tree, pager } = guard.as_mut().ok_or(Error::BadState)?;
+            let Index { tree, pager, .. } = guard.as_mut().ok_or(Error::BadState)?;
             let p = pager.as_ref().ok_or(Error::BadState)?;
             p.target()?;
             let (start, count) = range(tree.pages(), off, len)?;
@@ -441,7 +441,7 @@ pub fn supply(id: u32, off: u64, src: u32, at: u64, len: u64, ticket: u64) -> Re
             // Два удерживаемых объекта не могут исчезнуть. Отключение
             // пейджера во время операции не освобождает индекс и кадры.
             let mut guard = o.tree.lock();
-            let Index { tree, pager } = guard.as_mut().expect("удержан объект пейджера");
+            let Index { tree, pager, .. } = guard.as_mut().expect("удержан объект пейджера");
             let p = pager.as_mut().expect("неизменный вид объекта");
             tree.update(&mut Nodes::of(o), first, first + count, |i, e| {
                 debug_assert_eq!(frame_of(e), 0);
@@ -466,7 +466,7 @@ pub fn complete(id: u32, off: u64, len: u64, ticket: u64, failed: bool) -> Resul
     let o = obj(id)?;
     let (job, notify) = exclusive(o, || {
         let mut guard = o.tree.lock();
-        let Index { tree, pager } = guard.as_mut().ok_or(Error::BadState)?;
+        let Index { tree, pager, .. } = guard.as_mut().ok_or(Error::BadState)?;
         let p = pager.as_mut().ok_or(Error::BadState)?;
         p.target()?;
         let (start, count) = range(tree.pages(), off, len)?;

@@ -21,7 +21,7 @@ OUT = ROOT / "target" / "aidctl"
 ARCHIVE = OUT / "runs"
 SCHEMA = 3
 HOST_SCHEMA = 1
-METRICS_SCHEMA = 2
+METRICS_SCHEMA = 3
 COMMANDS = {"doctor", "check", "build", "run", "test", "fuzz", "lab", "trace", "unsafe-audit", "board"}
 VARIABLES = ("AIDCTL_CASES", "AID_FUZZ_SEED", "AID_FUZZ_ITERS", "AID_FUZZ_THREADS",
              "AID_FUZZ_BUDGET_MS", "AID_MUTFUZZ_ITERS", "AID_MUTFUZZ_SEED", "AID_MEDIA_CHECK", "AID_STD_COMPILER")
@@ -385,7 +385,7 @@ def validate_a2(report):
 
 def metrics(report, version=METRICS_SCHEMA):
     """Имена сеансов сохраняются. Замеры EL0 не участвуют в решении об успехе."""
-    require(version in (1, METRICS_SCHEMA), "неизвестный формат показателей")
+    require(version in (1, 2, METRICS_SCHEMA), "неизвестный формат показателей")
     out = {}
     data = report["data"]
     if report["command"] == "lab bench":
@@ -411,10 +411,27 @@ def metrics(report, version=METRICS_SCHEMA):
         # из терминала за машинные события ядра.
         index = 1
         disk = 0
+        probe = 0
         for line in raw.get("log", []):
             if line.startswith("@aid:done "):
                 index += 1
                 disk = 0
+                probe = 0
+            # Пробник повторяет весь опыт при паузе хоста. Не затираем
+            # результаты первой попытки следующей, даже если она успешна.
+            if version >= 3 and line.startswith('@aid:user name=init text="@regions-touch '):
+                touch = re.fullmatch(
+                    r'@aid:user name=init text="@regions-touch unmap_ns=(\d+) decommit_ns=(\d+) '
+                    r'unmap_calls=(\d+) decommit_calls=(\d+)"', line)
+                if touch:
+                    probe += 1
+                    base = f"{case}.{index}.init.regions-touch.{probe}"
+                    for i, phase in enumerate(("unmap", "decommit"), 1):
+                        calls = int(touch[i + 2])
+                        out[f"{base}.{phase}_calls"] = calls
+                        # На коротком этапе пробник мог не получить ЦП.
+                        if calls:
+                            out[f"{base}.{phase}_ns"] = int(touch[i])
             found = re.fullmatch(r'@aid:user name=init text="@(ipc|ipcx|ipccap|ring|ringipc|nested-loan|file-synced|file-remount|rng-burst) ([^"]*)"', line)
             if found:
                 for k, value in re.findall(r"(?:^| )(\w+)=(\d+)(?= |$)", found[2]):

@@ -9,7 +9,8 @@
 //! нет; адрес кадра; `GONE` — не оплачено (`MEMOBJ_DECOMMIT`); адрес | `DYING` — кадр снимается.
 //! Объект можно отобразить в несколько процессов — общая память.
 //!
-//! Возврат памяти (`decommit`, уменьшение): записи помечаются под блокировкой объекта (оплаченное
+//! При `decommit` индекс закрывает сразу весь диапазон для выдачи страниц и повторной фиксации.
+//! Записи помечаются под блокировкой объекта (оплаченное
 //! без кадра — сразу `GONE`, кадр — `DYING`: отказ страницы и копия ядра его уже не берут), затем
 //! отображения диапазона снимаются во всех процессах (блокировка регионов каждого, сброс TLB под
 //! ней, ADR 056), и только после этого кадры уходят в пул программ, а деньги — пулу объекта.
@@ -58,6 +59,9 @@ use crate::{arch, frames};
 struct Index {
     tree: PageTree,
     pager: Option<pager::Pager>,
+    /// Весь диапазон DECOMMIT закрыт для page_in и COMMIT ещё до
+    /// первой пометки листа и вплоть до возврата оплаты. 0..0 — свободен.
+    returning: core::ops::Range<u64>,
 }
 
 /// Слотов объектов памяти; каждый объект программы — в квоте своего пула (`pool::Kind::MemObj`),
@@ -268,7 +272,7 @@ fn create_object(owner: u16, size: u64, pager: Option<pager::Pager>) -> Result<u
         return Err(Error::NoMemory);
     };
     let paged = pager.is_some();
-    *o.tree.lock() = Some(Index { tree, pager });
+    *o.tree.lock() = Some(Index { tree, pager, returning: 0..0 });
     o.paged.store(paged, Ordering::Release);
     o.pages.store(pages, Ordering::Relaxed);
     o.limit.store(pages, Ordering::Relaxed);
@@ -340,9 +344,11 @@ pub fn settle() {
     }
 }
 
+const FRAME_BATCH: usize = 64;
+
 /// Пачка кадров на возврат одним взятием блокировки кадров.
 struct Batch {
-    pas: [u64; 64],
+    pas: [u64; FRAME_BATCH],
     n: usize,
     kernel: bool,
 }
@@ -350,7 +356,7 @@ struct Batch {
 impl Batch {
     fn new(kernel: bool) -> Batch {
         Batch {
-            pas: [0; 64],
+            pas: [0; FRAME_BATCH],
             n: 0,
             kernel,
         }
@@ -360,17 +366,27 @@ impl Batch {
         if self.n == self.pas.len() {
             self.flush();
         }
+        self.collect(pa);
+    }
+
+    /// Только набор, без выдачи аллокатору: вызывающий ограничил
+    /// порцию числом мест. Можно звать под блокировкой индекса.
+    fn collect(&mut self, pa: u64) {
         self.pas[self.n] = pa;
         self.n += 1;
     }
 
     fn flush(&mut self) {
+        if self.n == 0 {
+            return;
+        }
         if self.kernel {
             for &pa in &self.pas[..self.n] {
                 let _ = frames::free(pa, 0, frames::KERNEL);
             }
         } else {
-            frames::free_paid_batch(&self.pas[..self.n]);
+            let freed = frames::free_paid_batch(&self.pas[..self.n]);
+            debug_assert_eq!(freed, self.n, "не все кадры пачки вернулись в пул");
         }
         self.n = 0;
     }
@@ -387,7 +403,8 @@ fn destroy(id: u32, o: &MemObj) {
     // Деньги — по самому индексу: не оплачены ровно записи `GONE` (их не больше страниц
     // индекса — вычитание без переполнения по построению); счётчики объекта сверяются с ним.
     let (mut pages, mut unpaid, mut framed) = (0, 0, 0);
-    if let Some(Index { tree: t, mut pager }) = tree {
+    if let Some(Index { tree: t, mut pager, returning }) = tree {
+        debug_assert!(returning.is_empty());
         if let Some(p) = pager.as_mut() {
             p.detach();
         }
@@ -430,11 +447,15 @@ fn destroy(id: u32, o: &MemObj) {
 
 /// Кадр страницы `index` под блокировкой индекса; оплаченной без кадра — выделить нулевую.
 /// Не оплачена или снимается — `BAD_STATE`.
-fn page_in(o: &MemObj, tree: &PageTree, index: u64) -> Result<u64, Error> {
+fn page_in(o: &MemObj, idx: &Index, index: u64) -> Result<u64, Error> {
     // За текущим размером — отказ, даже пока индекс ещё не обрезан (`resize`, AUD-01).
     if index >= o.pages.load(Ordering::Relaxed) {
         return Err(Error::OutOfRange);
     }
+    if index < idx.returning.end && idx.returning.start <= index {
+        return Err(Error::BadState);
+    }
+    let tree = &idx.tree;
     let mut nodes = Nodes::of(o);
     let e = tree.get(&nodes, index).ok_or(Error::OutOfRange)?;
     if e & (GONE | DYING_BIT) != 0 {
@@ -455,11 +476,14 @@ fn page_in(o: &MemObj, tree: &PageTree, index: u64) -> Result<u64, Error> {
 }
 
 /// Под блокировкой индекса живого объекта.
-fn with_tree<R>(id: u32, f: impl FnOnce(&MemObj, &PageTree) -> Result<R, Error>) -> Result<R, Error> {
+fn with_index<R>(id: u32, f: impl FnOnce(&MemObj, &Index) -> Result<R, Error>) -> Result<R, Error> {
     let o = obj(id)?;
     let g = o.tree.lock();
-    let tree = g.as_ref().ok_or(Error::BadState)?;
-    f(o, &tree.tree)
+    f(o, g.as_ref().ok_or(Error::BadState)?)
+}
+
+fn with_tree<R>(id: u32, f: impl FnOnce(&MemObj, &PageTree) -> Result<R, Error>) -> Result<R, Error> {
+    with_index(id, |o, idx| f(o, &idx.tree))
 }
 
 /// Размер, занятая кадрами и оплаченная память объекта, байт: снимок под блокировкой индекса
@@ -488,12 +512,12 @@ fn check_paid(o: &MemObj) {
 /// без SMMU — физический адрес.
 pub fn dma_addr(id: u32, offset: u64) -> Result<u64, Error> {
     let g = granule();
-    with_tree(id, |o, t| {
+    with_index(id, |o, idx| {
         if o.paged.load(Ordering::Relaxed) {
             return Err(Error::BadState);
         }
         // Закрепление — вместе с выдачей страницы и только на успехе (отказ — без изменений).
-        let pa = page_in(o, t, offset / g)?;
+        let pa = page_in(o, idx, offset / g)?;
         o.pinned.store(true, Ordering::Relaxed);
         Ok(pa)
     })
@@ -505,7 +529,7 @@ pub fn dma_addr(id: u32, offset: u64) -> Result<u64, Error> {
 /// закрепляется: так кольцо держит свою память.
 pub fn pin_pages(id: u32, bytes: u64, out: &mut [usize]) -> Result<usize, Error> {
     let g = granule();
-    with_tree(id, |o, t| {
+    with_index(id, |o, idx| {
         if o.paged.load(Ordering::Relaxed) {
             return Err(Error::BadState);
         }
@@ -517,7 +541,7 @@ pub fn pin_pages(id: u32, bytes: u64, out: &mut [usize]) -> Result<usize, Error>
             return Err(Error::OutOfRange);
         }
         for (i, slot) in out.iter_mut().enumerate().take(n) {
-            *slot = mm::phys_to_virt(page_in(o, t, i as u64)? as usize);
+            *slot = mm::phys_to_virt(page_in(o, idx, i as u64)? as usize);
         }
         // Под той же блокировкой индекса, что выдача страниц: возврат памяти либо видит
         // закрепление, либо уже пометил страницы (тогда `page_in` отказал выше).
@@ -742,8 +766,8 @@ fn store(pid: u32) -> FrameStore {
 fn install(pid: u32, mapper: &Mapper, r: &Region, va: u64) -> Result<(), Error> {
     let g = granule();
     let index = (r.offset + (va - r.start)) / g;
-    let (pa, prot) = with_tree(r.obj, |o, t| {
-        let pa = page_in(o, t, index)?;
+    let (pa, prot) = with_index(r.obj, |o, idx| {
+        let pa = page_in(o, idx, index)?;
         let prot = if o.paged.load(Ordering::Relaxed) {
             r.prot & !abi::PROT_WRITE
         } else {

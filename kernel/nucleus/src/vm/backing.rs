@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    Batch, DYING_BIT, Error, GONE, Index, MAX_PROCESSES, MAX_REGIONS, MemObj, Nodes, Ordering,
-    PageTree, Retired, STEP_BUDGET, abi, arch, check_paid, frame_of, free_retired, granule, obj,
-    pages_of, pool, price, process, regions, store, with_tree,
+    Batch, DYING_BIT, Error, FRAME_BATCH, GONE, Index, MAX_PROCESSES, MAX_REGIONS, MemObj, Nodes,
+    Ordering, PageTree, Retired, STEP_BUDGET, abi, arch, check_paid, frame_of, free_retired, granule,
+    obj, pages_of, pool, price, process, regions, store, with_index, with_tree,
 };
 
 /// Диапазон страниц `[off, off + len)` объекта из `pages` страниц: кратно `vm::ALIGN`, внутри.
@@ -125,21 +125,34 @@ pub(super) fn unmap_everywhere(id: u32, off: u64, len: u64, pause: bool) {
     }
 }
 
-/// Кадры `DYING` в `[start, end)` — в пул, записи — `GONE` (после снятия отображений).
-fn drop_dying(o: &MemObj, t: &PageTree, start: u64, end: u64) {
+/// Вся порция помещается в одну пустую пачку, даже если у каждой
+/// страницы есть кадр. Под блокировкой индекса аллокатор не вызывается.
+fn portions(start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> {
+    (start..end)
+        .step_by(FRAME_BATCH)
+        .map(move |lo| (lo, lo.saturating_add(FRAME_BATCH as u64).min(end)))
+}
+
+/// После общего снятия отображений и TLBI. От повторной фиксации
+/// защищает returning либо уже уменьшенный размер объекта.
+fn drop_dying(o: &MemObj, start: u64, end: u64) {
     let mut batch = Batch::new(o.pool() == pool::NONE);
-    let mut freed = 0;
-    t.update(&mut Nodes::of(o), start, end, |_, e| {
-        if e & DYING_BIT != 0 {
-            batch.push(frame_of(e));
-            freed += 1;
+    for (lo, hi) in portions(start, end) {
+        let guard = o.tree.lock();
+        let idx = guard.as_ref().expect("ссылка на возвращаемый объект");
+        idx.tree.update(&mut Nodes::of(o), lo, hi, |_, e| {
+            if e & DYING_BIT == 0 {
+                return e;
+            }
+            batch.collect(frame_of(e));
             GONE
-        } else {
-            e
+        });
+        if batch.n != 0 {
+            o.present.fetch_sub(batch.n as u64, Ordering::Relaxed);
         }
-    });
-    batch.flush();
-    o.present.fetch_sub(freed, Ordering::Relaxed);
+        drop(guard);
+        batch.flush();
+    }
 }
 
 /// Многошаговая операция над объектом (возврат памяти, смена размера) — по одной: вторая —
@@ -164,24 +177,37 @@ pub fn decommit(id: u32, off: u64, len: u64, pause: bool) -> Result<(), Error> {
         return Err(Error::BadState);
     }
     exclusive(o, || {
-        let (start, end, paid, framed) = with_tree(id, |o, t| {
+        let (start, end) = {
+            let mut guard = o.tree.lock();
+            let idx = guard.as_mut().ok_or(Error::BadState)?;
             let (start, end) = page_range(off, len, o.pages.load(Ordering::Relaxed))?;
             if o.pinned.load(Ordering::Relaxed) {
                 return Err(Error::BadState);
             }
-            let (paid, framed) = mark_gone(o, t, start, end);
-            o.committed.fetch_sub(paid, Ordering::Relaxed);
-            check_paid(o);
-            Ok((start, end, paid, framed))
-        })?;
-        if framed != 0 {
-            unmap_everywhere(id, off, len, pause);
-            let g = o.tree.lock();
-            if let Some(Index { tree: t, .. }) = g.as_ref() {
-                drop_dying(o, t, start, end);
+            // С этой точки отказов нет. Ссылка вызова удерживает объект,
+            // exclusive — размер и сам индекс, но не его блокировку.
+            debug_assert!(idx.returning.is_empty());
+            idx.returning = start..end;
+            (start, end)
+        };
+        let (mut paid, mut framed) = (0, 0);
+        for (lo, hi) in portions(start, end) {
+            let guard = o.tree.lock();
+            let idx = guard.as_ref().expect("ссылка DECOMMIT");
+            let (p, f) = mark_gone(o, &idx.tree, lo, hi);
+            paid += p;
+            framed += f;
+            if hi == end {
+                o.committed.fetch_sub(paid, Ordering::Relaxed);
+                check_paid(o);
             }
         }
+        if framed != 0 {
+            unmap_everywhere(id, off, len, pause);
+            drop_dying(o, start, end);
+        }
         pool::refund(o.pool(), paid * granule());
+        o.tree.lock().as_mut().expect("ссылка DECOMMIT").returning = 0..0;
         Ok(())
     })
 }
@@ -190,14 +216,18 @@ pub fn decommit(id: u32, off: u64, len: u64, pause: bool) -> Result<(), Error> {
 /// всё или ничего (`NO_MEMORY` у лимита пула); диапазон с возвращаемыми сейчас страницами —
 /// `BUSY` (их ещё снимает чужой `decommit`). Один шаг под блокировкой индекса, и размер —
 /// под ней же: хвост, который уменьшение уже пометило (и `pages` уже меньше), — за размером,
-/// в оплату он не вернётся (AUD-01). С `decommit` фиксация сходится и в его середине: он
-/// снимает оплату при пометке, она возвращает её за `GONE`, `drop_dying` трогает только `DYING`.
+/// в оплату он не вернётся (AUD-01). Проверка пересечения предшествует
+/// любому списанию, включая случай без кадров и уже снятые страницы.
 pub fn commit(id: u32, off: u64, len: u64) -> Result<(), Error> {
-    with_tree(id, |o, t| {
+    with_index(id, |o, idx| {
         if o.paged.load(Ordering::Relaxed) {
             return Err(Error::BadState);
         }
         let (start, end) = page_range(off, len, o.pages.load(Ordering::Relaxed))?;
+        if start < idx.returning.end && idx.returning.start < end {
+            return Err(Error::Busy);
+        }
+        let t = &idx.tree;
         let mut nodes = Nodes::of(o);
         let (mut gone, mut busy) = (0u64, false);
         t.update(&mut nodes, start, end, |_, e| {
@@ -300,10 +330,10 @@ fn resize_exclusive(id: u32, o: &MemObj, pages: u64) -> Result<u64, Error> {
     };
     if framed != 0 {
         unmap_everywhere(id, pages * g, (old - pages) * g, false);
+        drop_dying(o, pages, old);
     }
     let mut gl = o.tree.lock();
     if let Some(Index { tree: t, .. }) = gl.as_mut() {
-        drop_dying(o, t, pages, old);
         // В хвосте после `drop_dying` — только `GONE`: кадр туда не ставит ни `page_in` (индекс
         // за размером), ни `commit` (`exclusive`), так что обрезка кадров не теряет.
         t.resize(&mut Nodes::of(o), pages, |e| {
