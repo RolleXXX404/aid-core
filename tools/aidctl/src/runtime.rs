@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use crate::{json::Json, qemu::Event, report::Report};
 
-fn field<'a>(e: &'a Event, name: &str) -> Result<&'a str, String> {
+pub(crate) fn field<'a>(e: &'a Event, name: &str) -> Result<&'a str, String> {
     let mut values = e.fields.iter().filter(|(k, _)| k == name);
     values
         .next()
@@ -16,7 +16,7 @@ fn field<'a>(e: &'a Event, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{}.{}: требуется одно значение", e.name, name))
 }
 
-fn number(e: &Event, name: &str) -> Result<u64, String> {
+pub(crate) fn number(e: &Event, name: &str) -> Result<u64, String> {
     field(e, name)?
         .parse()
         .map_err(|_| format!("{}.{}: требуется целое число", e.name, name))

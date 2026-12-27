@@ -14,6 +14,7 @@ mod doctor;
 mod elf;
 mod esp;
 mod fat;
+mod fuzz;
 mod gdb;
 mod json;
 mod kbuild;
@@ -66,6 +67,7 @@ const USAGE: &str = "\
   fuzz [--seed N] [--time СЕК] [--iters M] [--threads T] [параметры машины]
                             прогнать фаззер системных вызовов (user/fuzz) дольше и по
                             зерну из строки @fuzz: пересобирает его с AID_FUZZ_* и запускает
+                            N — десятичное u64 (младший бит ставится в 1), СЕК и M > 0, T = 0…4
   test [unit|integ]         модульные тесты хоста и/или интеграционная матрица TCG
   test kvm                  отдельный прогон KVM на Linux arm64 (требуется EDK2)
   test sdk|wasm|wasm-kvm    только матрица встроенного примера внешнего SDK или Wasmi
@@ -591,27 +593,14 @@ fn fuzz_cmd(
     iters: Option<String>,
     threads: Option<String>,
 ) -> Result<Report, String> {
-    let secs = match &time {
-        Some(t) => t
-            .parse::<u64>()
-            .map_err(|_| format!("--time: ожидается число секунд, получено «{t}»"))?,
-        None => 2,
-    };
-    let budget_ms = secs.saturating_mul(1000).to_string();
+    let request = fuzz::Request::parse(seed, time, iters, threads, |k| std::env::var_os(k))?;
     // SAFETY: aidctl однопоточен до сборки и запуска QEMU; переменные среды задаются процессу
     // до запуска дочернего cargo, других потоков, читающих среду, нет.
     unsafe {
-        if let Some(s) = &seed {
-            std::env::set_var("AID_FUZZ_SEED", s);
-        }
-        if time.is_some() {
-            std::env::set_var("AID_FUZZ_BUDGET_MS", &budget_ms);
-        }
-        if let Some(i) = &iters {
-            std::env::set_var("AID_FUZZ_ITERS", i);
-        }
-        if let Some(n) = &threads {
-            std::env::set_var("AID_FUZZ_THREADS", n);
+        for (key, value) in request.settings() {
+            if let Some(n) = value {
+                std::env::set_var(key, n.to_string());
+            }
         }
     }
     let mut opts = base.clone();
@@ -619,80 +608,10 @@ fn fuzz_cmd(
     opts.machine.timeout = opts
         .machine
         .timeout
-        .max(Duration::from_secs(secs.saturating_add(90)));
+        .max(Duration::from_secs(request.seconds() + 90));
     let mut r = run::run(root, &opts, None);
-    check_fuzz(&mut r);
+    request.check(&mut r);
     Ok(r)
-}
-
-/// Итог фаззера и общая для всех запусков проверка ресурсов из `run`.
-fn check_fuzz(r: &mut Report) {
-    let events: Vec<qemu::Event> = match r.data.get("log") {
-        Some(Json::Arr(lines)) => lines
-            .iter()
-            .filter_map(|l| match l {
-                Json::Str(s) => Some(qemu::Event::parse_all(s)),
-                _ => None,
-            })
-            .flatten()
-            .collect(),
-        _ => Vec::new(),
-    };
-    let find = |name: &str, key: &str| {
-        events
-            .iter()
-            .rev()
-            .filter(|e| e.name == name)
-            .find_map(|e| e.get(key).map(str::to_string))
-    };
-    let Some(seed) = find("@fuzz", "seed") else {
-        r.error("AID-TST-0008", "нет строки @fuzz: фаззер не дошёл до итога");
-        return;
-    };
-    let num = |key: &str| find("@fuzz", key).unwrap_or_else(|| "?".to_string());
-    let mut problems = Vec::new();
-    for key in ["odd", "bug"] {
-        if num(key) != "0" {
-            problems.push(format!("@fuzz {key}={}", num(key)));
-        }
-    }
-    // Ни одного вызова — фаззер ничего не проверил (бюджет съели подготовка и зонды).
-    if num("calls") == "0" {
-        problems.push("@fuzz calls=0: ни одного вызова".to_string());
-    }
-    // Зонд кода выхода потока (F11): расхождения — код ещё не записан, а `Dead` уже виден.
-    if let Some(m) = find("@fuzz-race", "mismatches").filter(|m| m != "0") {
-        let probes = find("@fuzz-race", "probes").unwrap_or_else(|| "?".to_string());
-        problems.push(format!(
-            "гонка кода выхода потока: {m} из {probes} (THREAD_INFO: DEAD раньше кода — thread::mark_dead)"
-        ));
-    }
-    if find("init", "exit").is_none() {
-        problems.push("нет итога init".to_string());
-    }
-    problems.extend(
-        r.findings
-            .iter()
-            .filter(|f| f.code == "AID-RUN-0017")
-            .map(|f| f.message.clone()),
-    );
-    let summary = format!(
-        "зерно {seed}, вызовов {}, потоков {}",
-        num("calls"),
-        num("threads")
-    );
-    if problems.is_empty() {
-        r.ok(
-            "фаззер",
-            format!("{summary}: нарушений нет, счётчики объектов чистые"),
-        );
-    } else {
-        r.error(
-            "AID-TST-0008",
-            format!("фаззер ({summary}): нарушения или утечки"),
-        )
-        .details = problems;
-    }
 }
 
 fn run_all(root: &Path, release: bool, echo: bool) -> Report {
