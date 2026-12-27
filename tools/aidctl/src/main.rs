@@ -625,8 +625,7 @@ fn fuzz_cmd(
     Ok(r)
 }
 
-/// Итог фаззера по журналу прогона: строка `@fuzz` без нарушений и — после выхода init —
-/// нулевые счётчики объектов ядра (как в матрице: `run` их сам не сверяет).
+/// Итог фаззера и общая для всех запусков проверка ресурсов из `run`.
 fn check_fuzz(r: &mut Report) {
     let events: Vec<qemu::Event> = match r.data.get("log") {
         Some(Json::Arr(lines)) => lines
@@ -668,29 +667,15 @@ fn check_fuzz(r: &mut Report) {
             "гонка кода выхода потока: {m} из {probes} (THREAD_INFO: DEAD раньше кода — thread::mark_dead)"
         ));
     }
-    if find("init", "exit").is_some() {
-        for (name, key) in [
-            ("caps", "revokers"),
-            ("sched", "live_threads"),
-            ("proc", "live"),
-            ("proc", "leaked_pages"),
-            ("vm", "memobjs"),
-            ("objs", "channels"),
-            ("objs", "timers"),
-            ("objs", "rings"),
-            ("objs", "sleeps"),
-            ("objs", "polls"),
-            ("objs", "ports"),
-        ] {
-            match find(name, key) {
-                Some(v) if v == "0" => {}
-                v => problems.push(format!(
-                    "{name}.{key}={}",
-                    v.unwrap_or_else(|| "—".to_string())
-                )),
-            }
-        }
+    if find("init", "exit").is_none() {
+        problems.push("нет итога init".to_string());
     }
+    problems.extend(
+        r.findings
+            .iter()
+            .filter(|f| f.code == "AID-RUN-0017")
+            .map(|f| f.message.clone()),
+    );
     let summary = format!(
         "зерно {seed}, вызовов {}, потоков {}",
         num("calls"),

@@ -911,7 +911,11 @@ pub(crate) fn check_decoded_boot(log: &str, r: &mut Report) {
     }
     // В ранних журналах (например, A2 44c3860d) разбиения времени нет.
     // Если оно начато, неполный набор строк уже считается ошибкой.
-    if out.event("runtime").is_some() || out.event("latency").is_some() {
+    if ["runtime", "latency", "policy", "trace-clock", "timer-capacity"]
+        .iter()
+        .any(|name| out.event(name).is_some())
+    {
+        crate::runtime::lifetimes(&out.events, r);
         match crate::runtime::sessions(&out.events) {
             Ok(data) => observation.set("sessions", data),
             Err(reason) => { r.error("AID-RUN-0015", reason); }
@@ -1697,9 +1701,7 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
             data.set(name, event_json(e));
         }
     }
-    if let Err(why) = crate::runtime::processes(&out.events) {
-        r.error("AID-RUN-0016", why);
-    }
+    crate::runtime::lifetimes(&out.events, r);
     match crate::runtime::sessions(&out.events) {
         Ok(sessions) => data.set("sessions", sessions),
         Err(reason) => {
@@ -3148,8 +3150,16 @@ mod tests {
             "@aid:hw cores=4 probed=4 clusters=1 classes=1 sys_level=A0",
             "@aid:smp online=4 cores=4 failed=0 held=0",
             "@aid:selftest name=brk result=ok",
-            "@aid:sched switches=12",
-            "@aid:ipc fast=4",
+            "@aid:devices count=33",
+            "@aid:init start elf_bytes=1",
+            "@aid:caps revokers=0",
+            "@aid:sched switches=12 live_threads=0",
+            "@aid:proc live=0 leaked_pages=0",
+            "@aid:vm memobjs=0 wired=1",
+            "@aid:pools live=1 root_used=0 objs=0 user_leaked=0",
+            "@aid:ipc fast=4 leased=0 payload_pages=0",
+            "@aid:objs channels=0 timers=0 rings=0 sleeps=0 polls=0 dma_domains=0 dma_held=0 ports=0 its_held=0",
+            "@aid:devices claimed=0 irqs=9",
             "@aid:init exit=0",
             "@aid:timer-capacity general=128 budget_peak=2 budgets=256 user_refused=0 kernel_refused=0 slice_refused=0 console_refused=0",
             "@aid:timer-empty irqs=1 furthest_ticks=30 far_arms=0",
@@ -3187,6 +3197,20 @@ mod tests {
                 .iter()
                 .any(|c| c.detail.contains("режим K, EL1, ЦП-ядер 4/4"))
         );
+
+        let text = out.lines.join("\n");
+        let mut valid = Report::new("qr");
+        check_decoded_boot(&text, &mut valid);
+        assert!(!valid.has_errors());
+        let leak = text.replace("its_held=0", "its_held=1");
+        let mut decoded = Report::new("qr");
+        check_decoded_boot(&leak, &mut decoded);
+        let mut direct = Report::new("run");
+        let bad = outcome(&leak.lines().collect::<Vec<_>>());
+        analyze(Path::new("/"), Path::new("/nonexistent.elf"), &bad, Expected::Clean, &mut direct);
+        for report in [&decoded, &direct] {
+            assert!(report.findings.iter().any(|f| f.code == "AID-RUN-0017" && f.message.contains("its_held")));
+        }
 
         let lines = [
             "@aid:panic core=0x0 file=\"a.rs\" line=3 msg=\"boom\"",

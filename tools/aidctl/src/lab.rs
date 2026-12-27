@@ -167,9 +167,7 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool, profile: b
         }
     }
     let m = metrics(&out);
-    if let Err(why) = crate::runtime::processes(&out.events) {
-        r.error("AID-RUN-0016", why);
-    }
+    crate::runtime::lifetimes(&out.events, &mut r);
     let get = |key: &str| m.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     for key in [
         "ipc", "ipcx", "ring32", "sys32", "fixed32", "ipccap", "ringipc", "fast", "slow",

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{json::Json, qemu::Event};
+use crate::{json::Json, qemu::Event, report::Report};
 
 fn field<'a>(e: &'a Event, name: &str) -> Result<&'a str, String> {
     let mut values = e.fields.iter().filter(|(k, _)| k == name);
@@ -43,7 +43,7 @@ fn one<'a>(events: &'a [Event], name: &str) -> Result<&'a Event, String> {
 /// PROCESS_CREATE допускает отказ от незапущенного процесса без
 /// proc-exit. Для успешного PROCESS_SPAWN выход обязателен до нового
 /// использования слота. POWER может застать работающие службы.
-pub fn processes(events: &[Event]) -> Result<(), String> {
+fn processes(events: &[Event]) -> Result<(), String> {
     let mut live = BTreeMap::new();
     for event in events {
         match event.name.as_str() {
@@ -77,6 +77,100 @@ pub fn processes(events: &[Event]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Отладочная самопроверка IRQ намеренно удерживает один вектор
+/// без подтверждения отката (AUD2-02). Ещё один уже означает ошибку.
+fn held_vectors(boot: &[Event]) -> Result<&'static str, String> {
+    let mut held = None;
+    for e in boot.iter().filter(|e| e.name == "selftest") {
+        if field(e, "name")? != "irq" {
+            continue;
+        }
+        if held.is_some() || field(e, "result")? != "ok" {
+            return Err("повтор или отказ самопроверки IRQ".into());
+        }
+        held = Some(match field(e, "its")? {
+            "held" if boot.iter().any(|e| e.name == "its") => "1",
+            "absent" | "release" => "0",
+            _ => return Err("не подтверждён исход проверки ITS".into()),
+        });
+    }
+    Ok(held.unwrap_or("0"))
+}
+
+fn count(e: &Event, key: &str, expected: &str) -> Result<(), String> {
+    let actual = field(e, key)?;
+    if actual != expected {
+        return Err(format!("{}.{}={actual}, ожидалось {expected}", e.name, key));
+    }
+    Ok(())
+}
+
+/// При выходе init все программы уже разобраны. POWER в режиме службы
+/// оставляет работающее дерево. У каждой загрузки свои итоговые строки.
+fn resources(boot: &[Event]) -> Result<(), String> {
+    let mut exits = boot
+        .iter()
+        .filter(|e| e.name == "init" && e.get("exit").is_some());
+    let Some(exit) = exits.next() else {
+        return Ok(());
+    };
+    field(exit, "exit")?;
+    if exits.next().is_some() {
+        return Err("повтор выхода init".into());
+    }
+    const EMPTY: &[(&str, &[&str])] = &[
+        ("caps", &["revokers"]),
+        ("sched", &["live_threads"]),
+        ("proc", &["live", "leaked_pages"]),
+        ("vm", &["memobjs"]),
+        ("pools", &["root_used", "objs", "user_leaked"]),
+        ("ipc", &["leased", "payload_pages"]),
+        (
+            "objs",
+            &[
+                "channels",
+                "timers",
+                "rings",
+                "sleeps",
+                "polls",
+                "dma_domains",
+                "dma_held",
+                "ports",
+            ],
+        ),
+    ];
+    for &(name, keys) in EMPTY {
+        let row = one(boot, name)?;
+        for key in keys {
+            count(row, key, "0")?;
+        }
+    }
+    count(one(boot, "pools")?, "live", "1")?;
+    count(one(boot, "vm")?, "wired", "1")?;
+    count(one(boot, "objs")?, "its_held", held_vectors(boot)?)?;
+    // В начале загрузки devices сообщает число устройств. Состояние
+    // взятия есть только в итоговой строке с полем claimed.
+    let mut rows = boot
+        .iter()
+        .filter(|e| e.name == "devices" && e.get("claimed").is_some());
+    let row = rows
+        .next()
+        .filter(|_| rows.next().is_none())
+        .ok_or("ожидалась одна итоговая запись devices.claimed")?;
+    count(row, "claimed", "0")
+}
+
+pub fn lifetimes(events: &[Event], r: &mut Report) {
+    if let Err(why) = processes(events) {
+        r.error("AID-RUN-0016", why);
+    }
+    for (i, boot) in events.split_inclusive(|e| e.name == "done").enumerate() {
+        if let Err(why) = resources(boot) {
+            r.error("AID-RUN-0017", format!("загрузка {}: {why}", i + 1));
+        }
+    }
 }
 
 fn profile(events: &[Event], args: &str) -> Result<(), String> {
@@ -197,7 +291,9 @@ fn configuration(events: &[Event]) -> Result<(), String> {
     let clock = number(one(events, "trace-clock")?, "self_sync")?;
     let features = field(one(events, "features")?, "list")?;
     let enabled = features.split_ascii_whitespace().any(|f| f == "ECV")
-        && !args.split_ascii_whitespace().any(|arg| arg == "aid.ecv=off");
+        && !args
+            .split_ascii_whitespace()
+            .any(|arg| arg == "aid.ecv=off");
     if clock != u64::from(enabled) {
         return Err("выбор счётчика трассы расходится с функциями ЦП и параметрами запуска".into());
     }
@@ -371,9 +467,93 @@ mod tests {
         sessions(&s.lines().flat_map(Event::parse_all).collect::<Vec<_>>())
     }
 
+    const EXIT: &str = "\
+@aid:devices count=34
+@aid:its base=0x8080000
+@aid:selftest name=irq result=ok its=held
+@aid:init start elf_bytes=1
+@aid:caps revokers=0
+@aid:sched live_threads=0
+@aid:proc live=0 leaked_pages=0
+@aid:vm memobjs=0 wired=1
+@aid:pools live=1 root_used=0 objs=0 user_leaked=0
+@aid:ipc leased=0 payload_pages=0
+@aid:objs channels=0 timers=0 rings=0 sleeps=0 polls=0 dma_domains=0 dma_held=0 ports=0 its_held=1
+@aid:devices claimed=0 irqs=31
+@aid:init exit=0
+@aid:done status=ok\n";
+
+    fn lifetime_report(text: &str) -> Report {
+        let mut r = Report::new("run");
+        let events: Vec<_> = text.lines().flat_map(Event::parse_all).collect();
+        lifetimes(&events, &mut r);
+        r
+    }
+
+    #[test]
+    fn each_final_counter_is_required_once_per_boot() {
+        assert!(!lifetime_report(EXIT).has_errors());
+        let power = "@aid:init start\n@aid:power op=reboot pid=3\n@aid:done status=ok\n";
+        assert!(!lifetime_report(&format!("{power}{EXIT}")).has_errors());
+        for line in EXIT.lines().filter(|s| {
+            s.starts_with("@aid:devices claimed=")
+                || ["caps", "sched", "proc", "vm", "pools", "ipc", "objs"]
+                    .iter()
+                    .any(|k| s.starts_with(&format!("@aid:{k} ")))
+        }) {
+            let missing = EXIT.replace(line, "@aid:user name=init text=\"@objs channels=0\"");
+            let duplicate = EXIT.replace(line, &format!("{line}\n{line}"));
+            for bad in [missing, duplicate] {
+                let r = lifetime_report(&format!("{EXIT}{bad}"));
+                assert_eq!(r.findings.len(), 1, "{line}");
+                assert_eq!(r.findings[0].code, "AID-RUN-0017");
+                assert!(r.findings[0].message.starts_with("загрузка 2:"));
+            }
+            for token in line.split_whitespace().skip(1).filter(|s| *s != "irqs=31") {
+                let (key, _) = token.split_once('=').unwrap();
+                for bad in [
+                    "missing=0".to_string(),
+                    format!("{key}=2"),
+                    format!("{token} {token}"),
+                ] {
+                    let changed = EXIT.replace(line, &line.replace(token, &bad));
+                    assert!(lifetime_report(&changed).has_errors(), "{line} {bad}");
+                }
+            }
+        }
+        assert!(lifetime_report(&EXIT.replace("exit=0", "exit=0 exit=0")).has_errors());
+        assert!(lifetime_report(&EXIT.replace("exit=0", "exit=0\n@aid:init exit=0")).has_errors());
+    }
+
+    #[test]
+    fn held_vector_requires_the_its_fault_test_in_this_boot() {
+        let free = EXIT.replace("its_held=1", "its_held=0");
+        let irq = "@aid:selftest name=irq result=ok its=held";
+        for mode in ["its=release", "its=absent"] {
+            assert!(!lifetime_report(&free.replace("its=held", mode)).has_errors());
+            assert!(lifetime_report(&EXIT.replace("its=held", mode)).has_errors());
+        }
+        assert!(!lifetime_report(&free.replace(irq, "")).has_errors());
+        for bad in [
+            free,
+            EXIT.replace("its_held=1", "its_held=2"),
+            EXIT.replace("its=held", "its=held its=release"),
+            EXIT.replace("result=ok", "result=fail"),
+            EXIT.replace("@aid:its ", "@aid:other "),
+            EXIT.replace(irq, ""),
+            EXIT.replace(irq, &format!("{irq}\n{irq}")),
+        ] {
+            let r = lifetime_report(&format!("{bad}{EXIT}"));
+            assert!(r.has_errors(), "{bad}");
+            assert!(r.findings[0].message.starts_with("загрузка 1:"));
+        }
+    }
+
     #[test]
     fn self_synchronizing_counter_requires_ecv_and_allows_an_explicit_disable() {
-        let text = GOOD.replace("self_sync=0", "self_sync=1").replace("LSE VHE", "LSE ECV VHE");
+        let text = GOOD
+            .replace("self_sync=0", "self_sync=1")
+            .replace("LSE VHE", "LSE ECV VHE");
         assert!(parse(&text).is_ok());
         for no in [
             text.replace(" ECV ", " ECV2 "),
@@ -389,7 +569,13 @@ mod tests {
     #[test]
     fn boot_requires_the_reported_policy_clocks_and_requested_profile() {
         assert!(parse(GOOD).is_ok());
-        for event in ["cmdline", "policy", "trace-clock", "trace-stats", "timer-empty"] {
+        for event in [
+            "cmdline",
+            "policy",
+            "trace-clock",
+            "trace-stats",
+            "timer-empty",
+        ] {
             let partial = GOOD.replace(&format!("@aid:{event} "), "@aid:other ");
             assert!(parse(&partial).is_err(), "{event}");
         }
