@@ -234,21 +234,22 @@ impl Cpu {
     }
 }
 
+/// Время и номер вошедшего потока берём здесь, до разбора вызова.
+/// Единственный писатель running — планировщик на этом ЦП.
 #[inline(always)]
-fn running(c: &percore::PerCore) -> Option<&'static thread::Tcb> {
-    c.running.load(Relaxed).checked_sub(1).and_then(thread::get)
-}
-
-/// До обработки исключения кадр ещё принадлежит вошедшему потоку.
-#[inline(always)]
-pub fn from_user(here: percore::Here) {
+pub fn from_user(here: percore::Here, frame: *mut arch::TrapFrame) -> super::Entered {
     let c = here.core();
     let now = arch::counter_relaxed();
     let elapsed = c.runtime.transition(Phase::User as usize, Phase::Kernel, now);
     c.runtime.masked_at.store(now, Relaxed);
-    if let Some(t) = running(c) {
-        percore::add(&t.cpu_ticks, elapsed);
-    }
+    // running хранит номер плюс один. Ноль превращается в заведомо
+    // недопустимый номер, который отвергает thread::get.
+    let tid = c.running.load(Relaxed).wrapping_sub(1);
+    let t = thread::get(tid).expect("вход из EL0 без текущего потока");
+    assert!(t.frame_ptr() == frame, "чужой кадр при входе из EL0");
+    debug_assert_eq!(here.data().sched.borrow_masked(here).current, Some(tid));
+    percore::add(&t.cpu_ticks, elapsed);
+    super::Entered { here, tid, frame }
 }
 
 /// Выбранный кадр, включая прямую передачу IPC и запуск после WFI.

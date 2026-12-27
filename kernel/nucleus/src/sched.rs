@@ -185,13 +185,27 @@ pub fn current() -> Option<u32> {
 }
 
 /// Только в диспетчере вызовов до первой смены состояния потока.
-/// Между enter и входом из EL0 другое ЦП не меняет ни running,
-/// ни кадр. Даже в release проверяем принадлежность кадра.
-#[inline]
-pub fn current_at(here: percore::Here, frame: *const TrapFrame) -> Option<u32> {
-    let id = here.core().running.load(Ordering::Relaxed).checked_sub(1)?;
-    debug_assert_eq!(here.data().sched.borrow_masked(here).current, Some(id));
-    (thread::frame_ptr(id).cast_const() == frame).then_some(id)
+/// Поток и его кадр проверены при входе из EL0. Указатель остаётся
+/// сырым: вызов может завершить поток. После обработки исключения
+/// ни номер, ни указатель больше не используются.
+pub struct Entered {
+    here: percore::Here,
+    tid: u32,
+    frame: *mut TrapFrame,
+}
+
+impl Entered {
+    pub fn here(&self) -> percore::Here {
+        self.here
+    }
+
+    pub fn tid(&self) -> u32 {
+        self.tid
+    }
+
+    pub fn frame(&self) -> *mut TrapFrame {
+        self.frame
+    }
 }
 
 /// Адресное пространство `ttbr0` разбирается: если оно загружено на этом ЦП-ядре —
@@ -286,14 +300,15 @@ pub struct Direct {
     here: percore::Here,
 }
 
-/// Начать быстрый путь для исключения с кадром `frame`: его поток — текущий, и
-/// переключиться можно сразу. `None` — обычный путь. IRQ замаскированы (вход в
-/// исключение из EL0).
+/// Заём на том же ЦП, с маской IRQ от входа. До переключения номер
+/// потока должен совпадать с проверенным кадром. При ожидающем
+/// вытеснении передаём вызов обычному пути.
 #[inline(always)]
-pub fn begin_direct(here: percore::Here, frame: *const TrapFrame) -> Option<Direct> {
-    let cs = percore::data_of(here.index())?.sched.borrow_masked(here);
-    let me = cs.current?;
-    if cs.need_resched || thread::frame_ptr(me).cast_const() != frame {
+pub fn begin_direct(entry: &Entered) -> Option<Direct> {
+    let Entered { here, tid: me, .. } = *entry;
+    let cs = here.data().sched.borrow_masked(here);
+    assert!(cs.current == Some(me), "текущий поток изменился при входе");
+    if cs.need_resched {
         return None;
     }
     Some(Direct { cs, me, here })

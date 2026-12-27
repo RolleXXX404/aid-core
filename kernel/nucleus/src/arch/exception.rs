@@ -165,13 +165,13 @@ extern "C" fn aid_exception(frame: &mut TrapFrame, kind: u64) {
 extern "C" fn aid_user_exception(frame: *mut TrapFrame, kind: u64) -> *mut TrapFrame {
     // Поток может смениться, сам обработчик остаётся на исходном ЦП.
     let here = crate::percore::here().expect("вход из EL0 без номера ЦП");
-    crate::sched::metrics::from_user(here);
+    let entry = crate::sched::metrics::from_user(here, frame);
     let next = if Vector::from_kind(kind).index == 8
-        && let Some(next) = crate::user::fast_syscall(here, frame)
+        && let Some(next) = crate::user::fast_syscall(&entry)
     {
         next
     } else {
-        user_exception_slow(here, frame, kind)
+        user_exception_slow(entry, kind)
     };
     next.frame(here)
 }
@@ -179,7 +179,9 @@ extern "C" fn aid_user_exception(frame: *mut TrapFrame, kind: u64) -> *mut TrapF
 /// Обычный путь исключения из EL0 — отдельной функцией: его пролог (большой кадр стека,
 /// все сохраняемые регистры) не должен доставаться быстрому пути IPC.
 #[inline(never)]
-fn user_exception_slow(here: crate::percore::Here, frame: *mut TrapFrame, kind: u64) -> crate::sched::Selected {
+fn user_exception_slow(entry: crate::sched::Entered, kind: u64) -> crate::sched::Selected {
+    let here = entry.here();
+    let frame = entry.frame();
     let vector = Vector::from_kind(kind);
     #[cfg(debug_assertions)]
     let vector = if vector.index == 8
@@ -199,7 +201,7 @@ fn user_exception_slow(here: crate::percore::Here, frame: *mut TrapFrame, kind: 
         vector
     };
     match vector.index {
-        8 => crate::user::on_sync(here, frame),
+        8 => crate::user::on_sync(entry),
         9 => crate::irq::handle(),
         // Асинхронная ошибка могла быть вызвана более ранним обращением
         // ядра или устройства. ELR не указывает на виновный процесс.

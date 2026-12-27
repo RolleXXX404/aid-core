@@ -609,7 +609,8 @@ fn current() -> Option<(u32, u32)> {
 /// общем случае. `None` — обычный путь. Отложенная работа ждёт — тоже обычный путь: он
 /// её и разберёт.
 #[inline(always)]
-pub fn fast_syscall(here: percore::Here, frame: *mut TrapFrame) -> Option<sched::Selected> {
+pub fn fast_syscall(entry: &sched::Entered) -> Option<sched::Selected> {
+    let frame = entry.frame();
     // SAFETY: кадр текущего потока этого ЦП-ядра; поток в ядре, других ссылок на кадр нет.
     let f = unsafe { &*frame };
     if (f.esr >> 26) & 0x3f != 0x15 || cap::work_pending() {
@@ -620,19 +621,20 @@ pub fn fast_syscall(here: percore::Here, frame: *mut TrapFrame) -> Option<sched:
         return None;
     }
     let next = if nr == sys::IPC_CALL {
-        ipc::fast_call(here, f)
+        ipc::fast_call(entry, f)
     } else {
-        ipc::fast_reply_recv(here, f)
+        ipc::fast_reply_recv(entry, f)
     };
     // Прямые переключения считает сам планировщик (`ipc_fast`), здесь — отказы.
     if next.is_none() {
-        percore::bump(&here.core().ipc_slow);
+        percore::bump(&entry.here().core().ipc_slow);
     }
     next
 }
 
 /// Синхронное исключение из EL0: системный вызов, ловушка FP/SIMD или отказ.
-pub fn on_sync(here: percore::Here, frame: *mut TrapFrame) {
+pub fn on_sync(entry: sched::Entered) {
+    let frame = entry.frame();
     // SAFETY: кадр текущего потока этого ЦП-ядра; поток в ядре, других ссылок на кадр
     // нет. Копия снимается сразу: дальше поток может завершиться.
     let (esr, elr, far, nr, args) = unsafe {
@@ -649,7 +651,7 @@ pub fn on_sync(here: percore::Here, frame: *mut TrapFrame) {
     };
     let ec = (esr >> 26) & 0x3f;
     match ec {
-        0x15 => syscall(here, frame, nr, args),
+        0x15 => syscall(entry, nr, args),
         0x07 if sched::fp_trap() => {}
         0x20 | 0x24 if page_fault(esr, ec, far) => {}
         _ => fault(frame, ec, elr, far),
@@ -829,8 +831,8 @@ pub fn on_process_exit(pid: u32, code: i64, closed: usize, leaked: i64) {
     (init.exit)(code)
 }
 
-fn syscall(here: percore::Here, frame: *mut TrapFrame, x8: u64, a: [u64; 8]) {
-    let tid = sched::current_at(here, frame).expect("системный вызов без текущего потока");
+fn syscall(entry: sched::Entered, x8: u64, a: [u64; 8]) {
+    let (here, tid, frame) = (entry.here(), entry.tid(), entry.frame());
     let pid = thread::get(tid).expect("нет текущего потока").process.load(Ordering::Relaxed);
     let nr = aid_abi::ipc::syscall_nr(x8);
     crate::trace::trace!(here => sys::enter { tid, nr });
