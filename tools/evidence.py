@@ -390,6 +390,10 @@ def metrics(report, version=METRICS_SCHEMA):
     require(version in (1, 2, METRICS_SCHEMA), "неизвестный формат показателей")
     out = {}
     data = report["data"]
+    # При отказе до замера (например, нет QEMU) lab возвращает пустой
+    # объект. Сохраняем исходную ошибку и не подставляем нулевой замер.
+    if report.get("status") == "fail" and data == {}:
+        return out
     if report["command"] == "lab bench":
         for key, n in data["metrics"].items():
             prefix = "count" if key in ("fast", "slow") else "instructions"

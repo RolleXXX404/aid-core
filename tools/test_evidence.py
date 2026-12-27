@@ -2,6 +2,7 @@
 """Проверки архивов и критериев приёмки без запуска гостя."""
 
 import copy
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -26,6 +27,42 @@ def report():
 
 
 class Evidence(unittest.TestCase):
+    def test_failed_lab_without_measurements_still_records_each_attempt(self):
+        for command in (["lab", "bench"], ["lab", "trace", "ipc"]):
+            failed = dict(tool="aidctl", status="fail", exit_code=1, elapsed_ms=0,
+                          command=" ".join(command[:2]), data={},
+                          findings=[dict(code="AID-ENV-0003", severity="error", message="нет QEMU")])
+            with self.assertRaises(KeyError):
+                ev.metrics(dict(failed, status="ok", exit_code=0))
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = root / "target/aidctl"
+
+                def run(args, stdout, stderr):
+                    self.assertEqual(args, ["aidctl", "--json", *command])
+                    encoded = json.dumps(failed).encode()
+                    stdout.write(encoded)
+                    (out / "last-report.json").write_bytes(encoded)
+                    return SimpleNamespace(returncode=1)
+
+                with patch.multiple(ev, ROOT=root, OUT=out, ARCHIVE=out / "runs"), \
+                     patch.dict(ev.os.environ, {"AIDCTL_BIN": "aidctl"}, clear=True), \
+                     patch.object(ev, "toolchain", return_value={"qemu_modules": None}), \
+                     patch.object(ev, "sensors", return_value={}), \
+                     patch.object(ev.subprocess, "run", side_effect=run), patch("sys.stderr"):
+                    result = ev.record(SimpleNamespace(label="missing", command=command, repeat=2))
+                    self.assertEqual(result["status"], "fail")
+                    folder = ev.run_path("missing")
+                    samples = ev.load(folder / "manifest.json")["samples"]
+                    self.assertEqual(len(samples), 2)
+                    for i, sample in enumerate(samples, 1):
+                        self.assertFalse(sample["ok"])
+                        self.assertEqual(sample["exit"], 1)
+                        self.assertEqual(ev.load(folder / f"{i:03}/metrics.json"), {})
+                        self.assertEqual(ev.load(folder / f"{i:03}/report.json"), failed)
+                    with self.assertRaisesRegex(ValueError, "неудачная попытка"):
+                        ev.read_series("missing")
+
     def test_cargo_environment_is_part_of_the_comparison(self):
         args = SimpleNamespace(base="a", new="b")
         with patch.dict(ev.os.environ, {"UNRELATED": "not recorded"}, clear=True):

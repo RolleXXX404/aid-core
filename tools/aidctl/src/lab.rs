@@ -149,6 +149,9 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool, profile: b
         r.error("AID-RUN-0001", err.clone());
         return r;
     }
+    if !run::unique_fields(&out, &mut r) {
+        return r;
+    }
     // Событий `init` несколько (запуск, завершение): код выхода — в том, где есть `exit`.
     let mut exits = out.events_named("init").filter_map(|e| e.get("exit"));
     match exits.next() {

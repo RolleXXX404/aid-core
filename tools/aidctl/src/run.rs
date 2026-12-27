@@ -898,6 +898,9 @@ pub(crate) fn check_decoded_boot(log: &str, r: &mut Report) {
         r.error("AID-TST-0012", "повтор начала загрузки или исхода init в журнале");
         return;
     }
+    if !unique_fields(&out, r) {
+        return;
+    }
     let mut observation = Json::obj()
         .with("bytes", log.len())
         .with("lines", log.lines().count())
@@ -1643,6 +1646,29 @@ pub fn shield_problem(out: &Outcome) -> Option<String> {
         .then(|| format!("перед @ нет \\ щита порта: {}", qemu::printable(line)))
 }
 
+/// И проверка, и JSON должны видеть одно значение каждого поля.
+/// Вложенный текст EL0 не является событием ядра. Его показатели
+/// проверяет потребитель соответствующего протокола.
+pub(crate) fn unique_fields(out: &Outcome, r: &mut Report) -> bool {
+    for event in &out.events {
+        if event.name.starts_with('@') {
+            continue;
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for (key, _) in &event.fields {
+            if !keys.insert(key) {
+                r.error(
+                    "AID-RUN-0018",
+                    format!("повтор поля {} в @aid:{}", qemu::printable(key), qemu::printable(&event.name)),
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Вызывается после `unique_fields`, включая отчёты `runtime::sessions`.
 pub(crate) fn event_json(e: &Event) -> Json {
     Json::Obj(
         e.fields
@@ -1694,6 +1720,9 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
     if out.lines.iter().all(|l| l.trim().is_empty()) {
         r.error("AID-RUN-0003", "ядро ничего не вывело в консоль")
             .details = out.stderr.lines().take(5).map(str::to_string).collect();
+        return data;
+    }
+    if !unique_fields(out, r) {
         return data;
     }
     for name in ["boot", "platform", "hw", "features", "done"] {
@@ -3136,6 +3165,47 @@ mod tests {
         let mut r = Report::new("run");
         analyze(Path::new("/"), Path::new("/nonexistent.elf"), &out, Expected::Clean, &mut r);
         assert!(r.findings.iter().any(|f| f.code == "AID-RUN-0008"));
+    }
+
+    #[test]
+    fn duplicate_fields_never_reach_json_or_change_the_selected_value() {
+        for line in [
+            "@aid:boot image=A2 image=A0",
+            "@aid:pools live=1 live=1",
+            "@aid:runtime core=0 direct=1 direct=0",
+            "@aid:cpu model=\"one\" model=\"two\"",
+        ] {
+            let lines = [line, "@aid:init exit=0", "@aid:done status=ok"];
+            let mut qr = Report::new("qr");
+            check_decoded_boot(&lines.join("\n"), &mut qr);
+            assert!(qr.data.get("boot").is_none());
+            assert!(qr.data.get("pools").is_none());
+            let mut direct = Report::new("run");
+            let data = analyze(
+                Path::new("/"), Path::new("/nonexistent.elf"), &outcome(&lines),
+                Expected::Clean, &mut direct,
+            );
+            assert!(data.get("boot").is_none() && data.get("sessions").is_none());
+            assert!(data.get("cpus").is_none() && data.get("log").is_some());
+            for report in [&qr, &direct] {
+                assert!(report.has_errors());
+                assert_eq!(report.findings[0].code, "AID-RUN-0018");
+                assert!(report.checks.iter().all(|c| c.name != "загрузка"));
+            }
+        }
+    }
+
+    #[test]
+    fn fields_belong_to_one_machine_line_only() {
+        let out = outcome(&[
+            "@aid:cpu core=0",
+            "@aid:cpu core=1",
+            "@aid:user name=init text=\"@cpu core=2 core=3\"",
+        ]);
+        assert!(out.events_named("@cpu").next().is_some());
+        let mut r = Report::new("run");
+        assert!(unique_fields(&out, &mut r));
+        assert!(!r.has_errors());
     }
 
     #[test]
