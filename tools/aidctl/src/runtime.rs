@@ -321,7 +321,74 @@ fn configuration(events: &[Event]) -> Result<(), String> {
     Ok(())
 }
 
-fn check(events: &[Event]) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Guest,
+    SavedLog,
+}
+
+/// В старых выгрузках платы нет ни общего окна, ни смещений.
+/// Наличие хотя бы одного из этих признаков требует полной сверки.
+fn window(events: &[Event], times: &BTreeMap<u64, &Event>, source: Source) -> Result<(), String> {
+    if source == Source::SavedLog
+        && !events.iter().any(|e| {
+            e.name == "runtime-window" || (e.name == "runtime" && e.get("offset_ns").is_some())
+        })
+    {
+        return Ok(());
+    }
+    let window = one(events, "runtime-window")?;
+    let span = number(window, "span_ns")?;
+    if number(window, "cores")? != times.len() as u64 {
+        return Err("runtime-window: число ЦП не совпадает с runtime".into());
+    }
+    let mut rows = events
+        .iter()
+        .filter(|e| matches!(e.name.as_str(), "runtime-window" | "runtime" | "latency"));
+    if rows.next().is_none_or(|e| e.name != "runtime-window") {
+        return Err("runtime-window: заголовок после начала данных".into());
+    }
+    let mut previous = 0;
+    for (&core, row) in times {
+        let at = number(row, "offset_ns")?;
+        if at < previous || at > span {
+            return Err(format!(
+                "ЦП {core}: смещение {at} вне границ {previous}…{span} нс"
+            ));
+        }
+        previous = at;
+        for name in ["runtime", "latency"] {
+            let e = rows.next().ok_or("runtime-window: неполный снимок")?;
+            if e.name != name || number(e, "core")? != core {
+                return Err(format!("ЦП {core}: нарушен порядок строк {name}"));
+            }
+        }
+    }
+    // После штатного выхода init потоков больше нет. В сводке
+    // запрошены не обязательно все разделы. POWER завершает работающую
+    // систему и такой неподвижности счётчиков не обещает.
+    if events
+        .iter()
+        .any(|e| e.name == "init" && e.get("exit") == Some("0"))
+    {
+        for rec in events.iter().filter(|e| {
+            e.name == "diag" && e.get("section") == Some("cpu") && e.get("state") == Some("online")
+        }) {
+            let core = number(rec, "n")?;
+            let row = times.get(&core).ok_or("diag: нет данных ЦП в runtime")?;
+            if number(rec, "switches")? != number(row, "switches")?
+                || number(rec, "ipc_fast")? != number(row, "direct")?
+            {
+                return Err(format!(
+                    "ЦП {core}: переключения в diag и runtime расходятся"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check(events: &[Event], source: Source) -> Result<(), String> {
     configuration(events)?;
     let online = number(one(events, "smp")?, "online")?;
     let times = by_core(events, "runtime")?;
@@ -333,6 +400,7 @@ fn check(events: &[Event]) -> Result<(), String> {
             delays.len()
         ));
     }
+    window(events, &times, source)?;
     let mut switches = 0u128;
     let mut direct = 0u128;
     for (core, t) in times {
@@ -394,7 +462,7 @@ fn check(events: &[Event]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn sessions(events: &[Event]) -> Result<Json, String> {
+pub fn sessions(events: &[Event], source: Source) -> Result<Json, String> {
     let mut sessions = Vec::new();
     for boot in events.split_inclusive(|e| e.name == "done") {
         if !boot
@@ -403,9 +471,10 @@ pub fn sessions(events: &[Event]) -> Result<Json, String> {
         {
             continue;
         }
-        check(boot)?;
+        check(boot, source)?;
         let mut session = Json::obj();
         for name in [
+            "runtime-window",
             "runtime",
             "latency",
             "boot-output",
@@ -453,7 +522,8 @@ mod tests {
 @aid:policy name=baseline queue=eevdf placement=static migration=0
 @aid:trace-stats records=123 dropped=2
 @aid:smp online=1
-@aid:runtime core=2 status=ok elapsed_ns=1000 user_ns=123 kernel_ns=34 irq_ns=41 poll_ns=2 wfi_ns=800 busy_permille=200 switches=9 direct=7
+@aid:runtime-window cores=1 span_ns=400
+@aid:runtime core=2 status=ok elapsed_ns=1000 user_ns=123 kernel_ns=34 irq_ns=41 poll_ns=2 wfi_ns=800 busy_permille=200 switches=9 direct=7 offset_ns=350
 @aid:latency core=2 runnable=0 runnable_peak=3 runnable_milli=2345 wake_max_ns=1 wake_ns=2 masked_over_10us=3 masked=4
 @aid:timer-capacity general=128 budget_peak=8 budgets=256 user_refused=1 kernel_refused=0 slice_refused=0 console_refused=0
 @aid:timer-empty irqs=0 furthest_ticks=0 far_arms=2
@@ -464,7 +534,118 @@ mod tests {
 @aid:done status=ok\n";
 
     fn parse(s: &str) -> Result<Json, String> {
-        sessions(&s.lines().flat_map(Event::parse_all).collect::<Vec<_>>())
+        sessions(
+            &s.lines().flat_map(Event::parse_all).collect::<Vec<_>>(),
+            Source::Guest,
+        )
+    }
+
+    #[test]
+    fn only_a_saved_log_can_predate_the_sampling_window() {
+        let head = "@aid:runtime-window cores=1 span_ns=400\n";
+        let offset = " offset_ns=350";
+        let legacy = GOOD.replace(head, "").replace(offset, "");
+        let saved = |s: &str| {
+            sessions(
+                &s.lines().flat_map(Event::parse_all).collect::<Vec<_>>(),
+                Source::SavedLog,
+            )
+        };
+        assert!(saved(&legacy).is_ok());
+        assert!(parse(&legacy).is_err());
+        assert!(saved(GOOD).is_ok());
+        for bad in [
+            GOOD.replace(head, ""),
+            GOOD.replace(offset, ""),
+            GOOD.replace(head, &head.repeat(2)),
+            GOOD.replace("cores=1", "cores=2"),
+            GOOD.replace("span_ns=400", "span_ns=349"),
+            GOOD.replace("offset_ns=350", "offset_ns=351 offset_ns=350"),
+            GOOD.replace(head, "")
+                .replace("@aid:latency", &format!("{head}@aid:latency")),
+        ] {
+            assert!(parse(&bad).is_err());
+            assert!(saved(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn samples_are_ordered_per_boot_even_with_offline_cpus() {
+        let pair = GOOD
+            .lines()
+            .filter(|line| line.starts_with("@aid:runtime ") || line.starts_with("@aid:latency "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let first = pair.replace("core=2", "core=0");
+        let two = GOOD
+            .replace("online=1", "online=2")
+            .replace("cores=1", "cores=2")
+            .replace("sched switches=9", "sched switches=18")
+            .replace("fast=7", "fast=14");
+        let sequence = |a: &str, b: &str| two.replace(&pair, &format!("{a}\n{b}"));
+        let same_tick = sequence(&first, &pair);
+        assert!(parse(&same_tick).is_ok());
+        let late = pair.replace("offset_ns=350", "offset_ns=400");
+        assert!(parse(&format!("{}{GOOD}", sequence(&first, &late))).is_ok());
+        assert!(parse(&sequence(&pair, &first)).is_err());
+        let early = pair.replace("offset_ns=350", "offset_ns=349");
+        assert!(parse(&sequence(&first, &early)).is_err());
+        let mispaired = same_tick
+            .replace("latency core=0", "latency core=1")
+            .replace("latency core=2", "latency core=0")
+            .replace("latency core=1", "latency core=2");
+        assert!(parse(&mispaired).is_err());
+    }
+
+    #[test]
+    fn exit_summary_matches_both_switch_counts_on_each_online_cpu() {
+        let line = "@aid:diag section=cpu n=2 state=online switches=9 ipc_fast=7";
+        let text = GOOD.replace("@aid:done", &format!("{line}\n@aid:done"));
+        assert!(parse(&text).is_ok());
+        for bad in [
+            "n=0 state=online switches=9 ipc_fast=7",
+            "n=2 state=online switches=10 ipc_fast=7",
+            "n=2 state=online switches=9 ipc_fast=8",
+            "n=2 state=online switches=9",
+        ] {
+            let changed = text.replace(line, &format!("@aid:diag section=cpu {bad}"));
+            assert!(parse(&changed).is_err());
+        }
+        assert!(parse(&text.replace(line, "@aid:diag section=cpu n=1 state=late")).is_ok());
+    }
+
+    #[test]
+    fn mutate_runtime_window() {
+        // Модель: предел и тройки (ЦП в runtime, смещение, ЦП в latency).
+        let seeds = [
+            vec![1, 0, 0, 0, 1, 1, 1],
+            vec![255, 0, 0, 0, 4, 99, 4, 127, 255, 127],
+            vec![0, 1, 0, 1, 3, 0, 3],
+        ];
+        aid_mutfuzz::run("runtime-window", &seeds, 2000, aid_mutfuzz::as_is, |data| {
+            let Some((&span, rows)) = data.split_first() else {
+                return;
+            };
+            let (rows, _) = rows.as_chunks::<3>();
+            let rows = &rows[..rows.len().min(16)];
+            let mut input = format!("@aid:runtime-window cores={} span_ns={span}\n", rows.len());
+            let mut expected = true;
+            let mut previous = None;
+            for &[cpu, at, other] in rows {
+                expected &= usize::from(cpu) < aid_trace::MAX_CORES && at <= span && cpu == other;
+                if let Some((id, offset)) = previous {
+                    expected &= cpu > id && at >= offset;
+                }
+                previous = Some((cpu, at));
+                input.push_str(&format!(
+                    "@aid:runtime core={cpu} offset_ns={at}\n@aid:latency core={other}\n"
+                ));
+            }
+            let events = input.lines().flat_map(Event::parse_all).collect::<Vec<_>>();
+            let actual = by_core(&events, "runtime")
+                .and_then(|times| window(&events, &times, Source::Guest));
+            assert_eq!(actual.is_ok(), expected, "{input}");
+        });
     }
 
     const EXIT: &str = "\

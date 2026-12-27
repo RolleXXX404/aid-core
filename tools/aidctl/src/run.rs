@@ -914,12 +914,12 @@ pub(crate) fn check_decoded_boot(log: &str, r: &mut Report) {
     }
     // В ранних журналах (например, A2 44c3860d) разбиения времени нет.
     // Если оно начато, неполный набор строк уже считается ошибкой.
-    if ["runtime", "latency", "policy", "trace-clock", "timer-capacity"]
+    if ["runtime-window", "runtime", "latency", "policy", "trace-clock", "timer-capacity"]
         .iter()
         .any(|name| out.event(name).is_some())
     {
         crate::runtime::lifetimes(&out.events, r);
-        match crate::runtime::sessions(&out.events) {
+        match crate::runtime::sessions(&out.events, crate::runtime::Source::SavedLog) {
             Ok(data) => observation.set("sessions", data),
             Err(reason) => { r.error("AID-RUN-0015", reason); }
         }
@@ -1731,7 +1731,7 @@ pub fn analyze(root: &Path, elf: &Path, out: &Outcome, expected: Expected, r: &m
         }
     }
     crate::runtime::lifetimes(&out.events, r);
-    match crate::runtime::sessions(&out.events) {
+    match crate::runtime::sessions(&out.events, crate::runtime::Source::Guest) {
         Ok(sessions) => data.set("sessions", sessions),
         Err(reason) => {
             r.error("AID-RUN-0015", reason);
@@ -3233,9 +3233,10 @@ mod tests {
             "@aid:init exit=0",
             "@aid:timer-capacity general=128 budget_peak=2 budgets=256 user_refused=0 kernel_refused=0 slice_refused=0 console_refused=0",
             "@aid:timer-empty irqs=1 furthest_ticks=30 far_arms=0",
+            "@aid:runtime-window cores=4 span_ns=4",
         ].map(str::to_owned).to_vec();
         for i in 0..4 {
-            lines.push(format!("@aid:runtime core={i} status=ok elapsed_ns=20 user_ns=8 kernel_ns=1 irq_ns=1 poll_ns=0 wfi_ns=10 busy_permille=500 switches=3 direct=1"));
+            lines.push(format!("@aid:runtime core={i} status=ok elapsed_ns=20 user_ns=8 kernel_ns=1 irq_ns=1 poll_ns=0 wfi_ns=10 busy_permille=500 switches=3 direct=1 offset_ns={i}"));
             lines.push(format!("@aid:latency core={i} runnable=0 runnable_peak=2 runnable_milli=1500 wake_ns=3 wake_max_ns=2 masked=3 masked_over_10us=0"));
         }
         lines.extend([

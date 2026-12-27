@@ -58,6 +58,11 @@
   (`AID-RUN-0017`). Для нового вида объектов добавить его итог в
   `runtime::resources` и проверку пропуска, повтора и утечки.
   `its_held=1` обязателен только после самопроверки `irq` с `its=held`.
+  Пары `runtime` и `latency` всех ЦП снимаются до печати первой
+  строки `runtime-window` (ADR 135). Новые поля брать из `Reading`.
+  Для суммы и числа прямых передач использовать `PerCore::switch_counts`.
+  Сверять оба окна в `service-reboot-log`, границы на `lpi-64`,
+  `a53-64-cores`, `kvm-mixed` и `mutate_runtime_window`.
 - Проверка SMMU в QEMU: `cargo aidctl run --smmu --selftest brk,…,smmu` (машина с
   `iommu=smmuv3` и `-device edu`; `iommu=smmuv3` переводит только PCIe) и кейс матрицы
   `smmu-edu`. Самопроверки, считающие прерывания таймера, берут счёт своего ЦП-ядра

@@ -209,13 +209,14 @@ fn cpu_section(o: &mut Out, mode: Mode) -> Result<(), Error> {
         r.set(&cpu::MHZ, u64::from(crate::calib::mhz(i)));
         let mut current = u64::from(u32::MAX);
         if let Some(pc) = percore::get(i) {
-            r.set(&cpu::SWITCHES, n(&pc.switches).saturating_add(n(&pc.ipc_fast)));
+            let (switches, direct) = pc.switch_counts();
+            r.set(&cpu::SWITCHES, switches);
             r.set(&cpu::PREEMPTIONS, n(&pc.preemptions));
             r.set(&cpu::WAKEUPS, n(&pc.wakeups));
             r.set(&cpu::IDLE_NS, c.ns(n(&pc.idle_ticks)));
             r.set(&cpu::TIMER_IRQS, n(&pc.timer_irqs));
             r.set(&cpu::IPIS, n(&pc.ipis));
-            r.set(&cpu::IPC_FAST, n(&pc.ipc_fast));
+            r.set(&cpu::IPC_FAST, direct);
             r.set(&cpu::IPC_SLOW, n(&pc.ipc_slow));
             r.set(&cpu::FP_SWITCHES, n(&pc.fp_switches));
             r.set(&cpu::THROTTLES, n(&pc.throttles));

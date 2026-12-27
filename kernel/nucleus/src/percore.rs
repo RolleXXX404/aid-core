@@ -116,6 +116,13 @@ impl PerCore {
         );
         (lo < hi).then_some((lo, hi))
     }
+
+    /// Всего переключений и из них прямых. Пока читаем соседний ЦП,
+    /// он может передать управление ещё раз. Слагаемое читаем один раз.
+    pub fn switch_counts(&self) -> (u64, u64) {
+        let direct = self.ipc_fast.load(Ordering::Relaxed);
+        (self.switches.load(Ordering::Relaxed).saturating_add(direct), direct)
+    }
 }
 
 static CORES: [PerCore; MAX_CORES] = [const { PerCore::new() }; MAX_CORES];

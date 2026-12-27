@@ -245,7 +245,7 @@ pub fn bench(root: &Path, level: IsaLevel, release: bool, save: bool, profile: b
     }
     let mode = if release { "release" } else { "debug" };
     let dir = lab_dir(root);
-    let sessions = match crate::runtime::sessions(&out.events) {
+    let sessions = match crate::runtime::sessions(&out.events, crate::runtime::Source::Guest) {
         Ok(s) if matches!(&s, Json::Arr(rows) if rows.len()==1)
             && out.event("boot-output").is_some() == profile => s,
         result => {

@@ -5,12 +5,15 @@
 
 use core::sync::atomic::{
     AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+    Ordering::{Relaxed, Release},
     fence,
 };
 
 use crate::profile::{self, Kind};
-use crate::{arch, kprintln, percore, smp, thread, timer};
+use crate::{arch, percore, thread, timer};
+
+mod report;
+pub use report::report;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -198,40 +201,6 @@ impl Cpu {
         percore::add(&self.wake_ticks, delay);
         maximum(&self.wake_max, delay);
     }
-
-    /// Отчёт может читать соседнее активное ЦП. Неполный снимок
-    /// отбрасываем; повтор ограничен и ни у кого не берёт блокировку.
-    fn snapshot(&self) -> Option<([u64; PHASES], u64, u64, u64)> {
-        for _ in 0..16 {
-            let start = self.stamp.load(Acquire);
-            let version = self.queue_version.load(Acquire);
-            if version & 1 != 0 {
-                continue;
-            }
-            let origin = self.origin.load(Relaxed);
-            if origin == 0 {
-                return None;
-            }
-            let phase = self.phase.load(Acquire) as usize;
-            let mut ticks = core::array::from_fn(|i| self.ticks[i].load(Relaxed));
-            let since = self.queue_since.load(Relaxed);
-            let depth = self.queue_depth.load(Relaxed);
-            let area = self.queue_area.load(Relaxed);
-            let now = arch::counter().max(start);
-            fence(Acquire);
-            if start == self.stamp.load(Relaxed)
-                && phase == self.phase.load(Relaxed) as usize
-                && version == self.queue_version.load(Relaxed)
-                && ticks.iter().copied().fold(0u64, u64::saturating_add)
-                    == start.saturating_sub(origin)
-            {
-                ticks[phase] += now - start;
-                let area = area.saturating_add(depth.saturating_mul(now.saturating_sub(since)));
-                return Some((ticks, now - origin, area, depth));
-            }
-        }
-        None
-    }
 }
 
 /// Время и номер вошедшего потока берём здесь, до разбора вызова.
@@ -315,51 +284,6 @@ pub fn irq_window() {
     arch::irq_disable();
     if let Some(c) = c {
         c.runtime.masked_at.store(arch::counter_relaxed(), Relaxed);
-    }
-}
-
-pub fn report() {
-    let profiled = profile::stop();
-    let clock = timer::clock();
-    for core in 0..smp::table().count {
-        let Some(c) = percore::get(core).filter(|c| c.online.load(Relaxed) != 0) else {
-            continue;
-        };
-        let r = &c.runtime;
-        let Some((ticks, total, area, depth)) = r.snapshot() else {
-            kprintln!("@aid:runtime core={core} status=unavailable");
-            continue;
-        };
-        let [kernel, user, irq, poll, wfi] = ticks.map(|n| clock.ns(n));
-        let elapsed = clock.ns(total);
-        let busy = total.saturating_sub(ticks[Phase::Wfi as usize]);
-        let ratio = |n: u64| u128::from(n) * 1000 / u128::from(total.max(1));
-        let ns = |field: &AtomicU64| clock.ns(field.load(Relaxed));
-        kprintln!(
-            "@aid:runtime core={core} status=ok elapsed_ns={elapsed} user_ns={user} kernel_ns={kernel} irq_ns={irq} poll_ns={poll} wfi_ns={wfi} busy_permille={} switches={} direct={} idle_entries={}",
-            ratio(busy),
-            c.switches.load(Relaxed) + c.ipc_fast.load(Relaxed),
-            c.ipc_fast.load(Relaxed),
-            r.idle_entries.load(Relaxed)
-        );
-        let other_max = ns(&r.other_max);
-        kprintln!(
-            "@aid:latency core={core} runnable={depth} runnable_peak={} runnable_milli={} wakes={} wait_ns={} wake_ns={} wake_max_ns={} masked={} masked_max_ns={} masked_over_10us={} masked_injected={} masked_other_max_ns={}",
-            r.queue_peak.load(Relaxed),
-            ratio(area),
-            r.wakes.load(Relaxed),
-            ns(&r.wait_ticks),
-            ns(&r.wake_ticks),
-            ns(&r.wake_max),
-            r.masked_runs.load(Relaxed),
-            other_max.max(ns(&r.injected_max)),
-            r.masked_over.load(Relaxed),
-            r.test_masks.load(Relaxed),
-            other_max
-        );
-    }
-    if profiled {
-        profile::report();
     }
 }
 
