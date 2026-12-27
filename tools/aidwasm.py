@@ -6,8 +6,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,8 +21,8 @@ BIN = OUT / TARGET / "debug/aid-wasm"
 CASES = ["wasm-services", "service-wasm"]
 
 
-def cargo(action, *args, offline=False, host=False, env=None):
-    command = ["cargo", action, "--locked", "--manifest-path", MANIFEST, "--target-dir", OUT]
+def cargo(action, *args, offline=False, host=False, env=None, manifest=MANIFEST):
+    command = ["cargo", action, "--locked", "--manifest-path", manifest, "--target-dir", OUT]
     if offline:
         command.append("--offline")
     if not host:
@@ -28,12 +30,42 @@ def cargo(action, *args, offline=False, host=False, env=None):
     subprocess.run(command + list(args), cwd=ROOT, env=env, check=True)
 
 
-def flags():
+def build_workspace(work):
+    """Cargo учитывает абсолютные пути локальных зависимостей вне workspace
+    в идентификаторах крейтов. Переназначение путей rustc их уже не меняет.
+    Для ELF все пять крейтов должны лежать под одним корнем (ADR 127).
+    """
+    local = ["abi", "user/sys", "user/aidfs-client", "tools/mutfuzz"]
+    package, workspace = MANIFEST.read_text().split("[workspace]\n")
+    _, common = (ROOT / "Cargo.toml").read_text().split("[workspace.package]\n")
+    common = common.split("\n[", 1)[0]
+    root = work / "Cargo.toml"
+    root.write_text(
+        '[workspace]\nmembers = ["user/wasm"]\n'
+        f'exclude = {json.dumps(local)}\n{workspace}\n'
+        f'[workspace.package]\n{common}\n'
+    )
+    shutil.copyfile(MANIFEST.with_name("Cargo.lock"), work / "Cargo.lock")
+    for path in [*local, "user/wasm"]:
+        dst = work / path
+        dst.mkdir(parents=True)
+        (dst / "src").symlink_to(ROOT / path / "src", target_is_directory=True)
+        if path == "user/wasm":
+            (dst / "Cargo.toml").write_text(package)
+        else:
+            shutil.copyfile(ROOT / path / "Cargo.toml", dst / "Cargo.toml")
+    return root
+
+
+def flags(work):
     # Уровень A0, как у остальных программ EL0 (aidctl::kbuild).
+    # Последнее правило применяется первым. Временный каталог входит
+    # в отладочные данные LLVM ещё до удаления символов из готового ELF.
     rustflags = ["-C", "target-feature=+fix-cortex-a53-835769",
                  "-C", "link-arg=--fix-cortex-a53-843419",
                  f"--remap-path-prefix={Path.home()}=~",
-                 f"--remap-path-prefix={ROOT}=."]
+                 f"--remap-path-prefix={ROOT}=.",
+                 f"--remap-path-prefix={work}=."]
     return f"target.{TARGET}.rustflags=" + json.dumps(rustflags, ensure_ascii=False)
 
 
@@ -74,7 +106,12 @@ def main():
         cargo("test", "--lib", host=True, offline=args.offline, env=dict(env, AID_TEST_WASM=str(guest)))
         cargo("clippy", "--lib", "--tests", "--", "-D", "warnings", host=True, offline=args.offline, env=env)
         cargo("clippy", "--", "-D", "warnings", offline=args.offline, env=env)
-    cargo("build", "--config", flags(), offline=args.offline, env=env)
+    with tempfile.TemporaryDirectory(prefix="workspace-", dir=OUT) as tmp:
+        manifest = build_workspace(Path(tmp))
+        cargo("build", "--config", flags(manifest.parent), offline=args.offline, env=env, manifest=manifest)
+        binary = BIN.read_bytes()
+        if any(os.fsencode(p) in binary for p in (ROOT, tmp)):
+            raise ValueError("в ELF хоста остался путь сборки")
     env.update(AID_WASM_PROBE=str(BIN), AID_WASM_MODULE=str(guest))
     if args.test:
         suite = "wasm-kvm" if args.kvm else "wasm"

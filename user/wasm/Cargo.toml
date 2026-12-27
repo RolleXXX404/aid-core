@@ -7,11 +7,6 @@ rust-version = "1.88"
 license = "Apache-2.0"
 publish = false
 
-# Отдельный граф зависимостей. Сборка обычного образа AID работает
-# без сети и не разрешает зависимости интерпретатора.
-[workspace]
-resolver = "3"
-
 [dependencies]
 wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "validate", "portable-dispatch", "prefer-btree-collections"] }
 
@@ -28,6 +23,12 @@ name = "aid-wasm"
 path = "src/main.rs"
 test = false
 bench = false
+
+# Обычный образ AID обходится без зависимостей интерпретатора.
+# При сборке ELF aidwasm.py переносит эту секцию и профили ниже
+# в корень отдельного дерева с теми же локальными крейтами.
+[workspace]
+resolver = "3"
 
 [profile.dev]
 panic = "abort"
