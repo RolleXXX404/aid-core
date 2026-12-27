@@ -2,14 +2,15 @@
 //! Прерывания (разделы 12.1–12.3, веха M1.3): GICv3 или GICv2 за общим фасадом,
 //! диспетчер IRQ из вектора исключений, обработчики ядра по INTID. Прерывания
 //! драйверов пространства пользователя доставляются в уведомления и порты.
-//! До IRQ_ACK драйвера SPI остаётся активной или замаскированной
-//! (фронт GICv3). У LPI достаточно EOIR.
+//! До IRQ_ACK драйвера SPI остаётся активной на GICv2, на GICv3
+//! защищена маской или активным состоянием. У LPI достаточно EOIR.
 
 #![forbid(unsafe_code)]
 
 mod gicv2;
 mod gicv3;
 pub mod its;
+mod spi;
 pub mod v2m;
 
 use aid_abi::Error;
@@ -187,7 +188,7 @@ impl Setup {
         if !(32..SPECIAL).contains(&intid) {
             return Err("не SPI");
         }
-        if USER.lock().iter().flatten().any(|u| u.intid == intid) {
+        if USER.lock().lines.iter().flatten().any(|u| u.intid == intid) {
             return Err("линия привязана драйвером");
         }
         self.add(intid, handler, priority, edge)
@@ -238,32 +239,21 @@ static CONFIG: crate::lock::SpinLock<()> = crate::lock::SpinLock::new(());
 /// цель SPI держит взятие устройства (`dev`). У LPI ссылка в самой таблице.
 pub const USER_MAX: usize = 32;
 
-/// Чем защищена SPI до подтверждения драйвера. У LPI и GICv2m
-/// это поле не используется.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Ack {
-    /// GICv2 или уровень GICv3: деактивация через дистрибьютор.
-    Deactivate,
-    /// Фронт GICv3 разрешён. Повторный IRQ_ACK ничего не делает.
-    Enabled,
-    /// Маска подтверждена, EOIR и DIR выполнены получателем.
-    Masked,
-    /// Маска ещё не подтверждена. До IRQ_ACK оставляем SPI активной.
-    Masking,
-}
-
 #[derive(Clone, Copy)]
-struct UserIrq {
+struct UserIrq<T> {
     intid: u32,
     target: crate::port::Target,
     /// Чья привязка: номер устройства (`dev`). Снимать и деактивировать линию — только ему.
     owner: u32,
     /// Срабатываний с привязки (под блокировкой таблицы, которую разбор и так держит).
     fired: u64,
-    /// У LPI — номер последнего принявшего ЦП-ядра плюс один.
+    route: T,
+}
+
+#[derive(Clone, Copy)]
+struct Message {
+    /// Номер последнего принявшего ЦП-ядра плюс один.
     last_cpu: usize,
-    ack: Ack,
-    rearmed: u64,
 }
 
 /// Линия драйвера для снимка (ADR 060): INTID, устройство, срабатываний.
@@ -274,8 +264,8 @@ pub struct Line {
     pub fired: u64,
 }
 
-impl From<&UserIrq> for Line {
-    fn from(u: &UserIrq) -> Line {
+impl<T> From<&UserIrq<T>> for Line {
+    fn from(u: &UserIrq<T>) -> Line {
         Line {
             intid: u.intid,
             device: u.owner,
@@ -287,7 +277,7 @@ impl From<&UserIrq> for Line {
 /// Привязка SPI `i` таблицы драйверов (снимок); на аварийном пути таблица не ждётся.
 pub fn user_line(i: usize, crash: bool) -> Result<Option<Line>, crate::lock::Busy> {
     USER.peek(crash, |t| {
-        t.get(i).copied().flatten().as_ref().map(Line::from)
+        t.lines.get(i).copied().flatten().as_ref().map(Line::from)
     })
 }
 
@@ -300,7 +290,7 @@ pub fn lpi_line(i: usize, crash: bool) -> Result<Option<Line>, crate::lock::Busy
 
 /// Привязанных линий SPI и LPI драйверов (снимок).
 pub fn user_lines(crash: bool) -> Result<(usize, usize), crate::lock::Busy> {
-    let spi = USER.peek(crash, |t| t.iter().flatten().count())?;
+    let spi = USER.peek(crash, |t| t.lines.iter().flatten().count())?;
     let lpi = LPIS.peek(crash, |t| t.iter().flatten().count())?;
     Ok((spi, lpi))
 }
@@ -313,24 +303,27 @@ pub fn kernel_handler(k: usize) -> Option<(u32, u64)> {
     Some((intid, KERNEL_FIRED[k].load(Ordering::Relaxed)))
 }
 
-static USER: crate::lock::SpinLock<[Option<UserIrq>; USER_MAX]> =
-    crate::lock::SpinLock::new([None; USER_MAX]);
-static USER_FIRED: AtomicU64 = AtomicU64::new(0);
-// Сумма по уже снятым привязкам. Частый путь работает под USER
-// с полями привязки, без дополнительного атомарного сложения.
-static EDGES: AtomicU64 = AtomicU64::new(0);
-static REARMED: AtomicU64 = AtomicU64::new(0);
-static MASKING: AtomicU64 = AtomicU64::new(0);
+struct Spis {
+    lines: [Option<UserIrq<spi::Delivery>>; USER_MAX],
+    totals: spi::Totals,
+}
 
-pub fn edge_counts() -> (u64, u64, u64) {
-    let table = USER.lock();
-    let mut edges = EDGES.load(Ordering::Relaxed);
-    let mut rearmed = REARMED.load(Ordering::Relaxed);
-    for u in table.iter().flatten().filter(|u| u.ack != Ack::Deactivate) {
-        edges += u.fired;
-        rearmed += u.rearmed;
+static USER: crate::lock::SpinLock<Spis> = crate::lock::SpinLock::new(Spis {
+    lines: [None; USER_MAX],
+    totals: spi::Totals::ZERO,
+});
+static USER_FIRED: AtomicU64 = AtomicU64::new(0);
+
+/// Счёт GICv3 с загрузки, включая снятые привязки. До печати
+/// отпускаем USER, в каждой строке поля одного снимка.
+pub fn report_spi() {
+    let totals = USER.lock().totals;
+    for (name, counts) in [("spi-edge", totals.edge), ("spi-level", totals.level)] {
+        kprintln!(
+            "@aid:{name} received={} rearmed={} delayed={} failed={}",
+            counts.received, counts.rearmed, counts.delayed, counts.failed
+        );
     }
-    (edges, rearmed, MASKING.load(Ordering::Relaxed))
 }
 
 /// Линии ядра (обработчики `register`/`register_spi`) — в `out`; сколько (AUD2-01).
@@ -372,7 +365,8 @@ pub fn user_bind(
         return Err(Error::Busy);
     }
     {
-        let mut t = USER.lock();
+        let mut table = USER.lock();
+        let t = &mut table.lines;
         match t.iter_mut().find(|e| e.is_some_and(|u| u.intid == intid)) {
             // Своя привязка — новая цель; счёт срабатываний линии остаётся.
             Some(Some(u)) if u.owner == owner => {
@@ -392,9 +386,7 @@ pub fn user_bind(
                     target,
                     owner,
                     fired: 0,
-                    last_cpu: 0,
-                    ack: if edge && irq.version == 3 { Ack::Enabled } else { Ack::Deactivate },
-                    rearmed: 0,
+                    route: spi::Delivery::new(edge),
                 });
             }
         }
@@ -423,15 +415,13 @@ pub fn user_unbind(intid: u32, owner: u32) {
     };
     let mut t = USER.lock();
     let Some(e) = t
+        .lines
         .iter_mut()
         .find(|e| e.is_some_and(|u| u.intid == intid && u.owner == owner))
     else {
         return;
     };
-    if let Some(u) = e.take().filter(|u| u.ack != Ack::Deactivate) {
-        EDGES.fetch_add(u.fired, Ordering::Relaxed);
-        REARMED.fetch_add(u.rearmed, Ordering::Relaxed);
-    }
+    *e = None;
     match &irq.driver {
         Driver::V2(g) => {
             g.disable(intid);
@@ -448,7 +438,8 @@ pub fn user_unbind(intid: u32, owner: u32) {
 /// привязка: деактивировать чужую активную линию нельзя (AUD2-01).
 pub fn user_ack(intid: u32, owner: u32) -> Result<(), Error> {
     let mut table = USER.lock();
-    let Some(u) = table
+    let Spis { lines, totals } = &mut *table;
+    let Some(u) = lines
         .iter_mut()
         .flatten()
         .find(|u| u.intid == intid && u.owner == owner)
@@ -459,19 +450,7 @@ pub fn user_ack(intid: u32, owner: u32) -> Result<(), Error> {
         crate::arch::dsb_sy();
         match &irq.driver {
             Driver::V2(g) => g.deactivate(intid),
-            Driver::V3(_) if u.ack == Ack::Enabled => {}
-            Driver::V3(g) if u.ack != Ack::Deactivate => {
-                if u.ack == Ack::Masking {
-                    if !g.wait_masked(intid) {
-                        return Err(Error::BadState);
-                    }
-                    g.deactivate(intid);
-                }
-                g.unmask_edge(intid);
-                u.ack = Ack::Enabled;
-                u.rearmed += 1;
-            }
-            Driver::V3(g) => g.deactivate(intid),
+            Driver::V3(g) => u.route.ack(g, intid, totals)?,
         }
     }
     Ok(())
@@ -481,7 +460,7 @@ pub fn user_ack(intid: u32, owner: u32) -> Result<(), Error> {
 pub const LPI_BASE: u32 = 8192;
 /// LPI драйверов: LPI → уведомление и биты.
 pub const LPI_MAX: usize = 64;
-static LPIS: crate::lock::SpinLock<[Option<UserIrq>; LPI_MAX]> =
+static LPIS: crate::lock::SpinLock<[Option<UserIrq<Message>>; LPI_MAX]> =
     crate::lock::SpinLock::new([None; LPI_MAX]);
 
 // На GICv2 вместо LPI используются выделенные фронтовые SPI из окна
@@ -510,7 +489,7 @@ fn handle_message(irq: &Irq, raw: u32, intid: u32) {
             Some(u) => {
                 USER_FIRED.fetch_add(1, Ordering::Relaxed);
                 u.fired += 1;
-                u.last_cpu = crate::percore::current_index().map_or(0, |cpu| cpu + 1);
+                u.route.last_cpu = crate::percore::current_index().map_or(0, |cpu| cpu + 1);
                 u.target.fire(aid_abi::port::IRQ, 0);
             }
             None => {
@@ -540,7 +519,7 @@ pub fn message_bind(
             return Err(Error::Busy);
         }
         let old = core::mem::replace(&mut u.target, target);
-        u.last_cpu = 0;
+        u.route.last_cpu = 0;
         return Ok(Some(old));
     }
     *entry = Some(UserIrq {
@@ -548,9 +527,7 @@ pub fn message_bind(
         target,
         owner,
         fired: 0,
-        last_cpu: 0,
-        ack: Ack::Deactivate,
-        rearmed: 0,
+        route: Message { last_cpu: 0 },
     });
     Ok(None)
 }
@@ -559,7 +536,7 @@ pub fn message_stats(intid: u32, owner: u32) -> Option<(usize, u64)> {
     let i = message_slot(intid)?;
     let table = LPIS.lock();
     let u = table.get(i)?.as_ref()?;
-    (u.owner == owner && u.intid == intid).then_some((u.last_cpu, u.fired))
+    (u.owner == owner && u.intid == intid).then_some((u.route.last_cpu, u.fired))
 }
 
 pub fn message_unbind(intid: u32, owner: u32) -> Option<crate::port::Target> {
@@ -622,26 +599,17 @@ fn dispatch() {
     // таблицы драйверов — «стоп» паники не ждёт её блокировку (ADR 060).
     if intid >= 32 {
         let mut table = USER.lock();
-        if let Some(u) = table.iter_mut().flatten().find(|u| u.intid == intid) {
-            // У фронта GICv3 закрываем линию до IRQ_ACK. DIR на том
-            // ЦП, который читал IAR, — только после подтверждения
-            // маски. Никогда не сбрасываем ожидающий следующий фронт.
+        let Spis { lines, totals } = &mut *table;
+        if let Some(u) = lines.iter_mut().flatten().find(|u| u.intid == intid) {
             match &irq.driver {
                 Driver::V2(g) => g.drop_priority(raw),
-                Driver::V3(g) if u.ack != Ack::Deactivate => {
-                    let confirmed = g.mask_edge(intid);
+                Driver::V3(g) => {
                     #[cfg(debug_assertions)]
-                    let confirmed = confirmed && !crate::bootargs::take_edge_late();
-                    if confirmed {
-                        g.eoi(raw);
-                        u.ack = Ack::Masked;
-                    } else {
-                        g.drop_priority(raw);
-                        u.ack = Ack::Masking;
-                        MASKING.fetch_add(1, Ordering::Relaxed);
-                    }
+                    let late = crate::bootargs::take_spi_late(u.route.edge);
+                    #[cfg(not(debug_assertions))]
+                    let late = false;
+                    u.route.receive(g, intid, late, totals);
                 }
-                Driver::V3(g) => g.drop_priority(raw),
             }
             USER_FIRED.fetch_add(1, Ordering::Relaxed);
             HANDLED.fetch_add(1, Ordering::Relaxed);

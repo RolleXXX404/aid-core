@@ -576,7 +576,7 @@ fn check_std(events: &[qemu::Event]) -> Result<(), &'static str> {
 /// терминале ей добавляется ровно одна запечатанная ссылка.
 fn check_session_files(case: &str, events: &[qemu::Event]) -> Result<(), &'static str> {
     let (epochs, others) = match case {
-        "service-mixed" | "kvm-mixed" => (1, 1),
+        "service-mixed" | "kvm-mixed" | "service-uart-rearm" | "kvm-uart-rearm" => (1, 1),
         "service-files" => (2, 1),
         "service-files-stop" | "service-files-sak" | "service-files-uefi" => (2, 0),
         "service-files-three" => (1, 3),

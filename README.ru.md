@@ -96,7 +96,7 @@ fs cat записи/итог
 | `cargo aidctl check` | Модульные тесты, Clippy, структуру проекта и использование `unsafe` |
 | `cargo aidctl run` | Автоматическую загрузку и ABI до строки `@aid:done status=ok` |
 | `cargo aidctl test integ` | Полную матрицу TCG с разными моделями ЦП, способами загрузки, устройствами и сценариями отказов |
-| `cargo aidctl test kvm` | Шесть сценариев AArch64 с KVM и EDK2: FAT32, exFAT, смешанная нагрузка, MSI и DMA, клавиатуры virtio и USB |
+| `cargo aidctl test kvm` | Семь сценариев AArch64 с KVM и EDK2: FAT32, exFAT, смешанная нагрузка, повторная доставка прерываний UART, MSI и DMA, клавиатуры virtio и USB |
 | `cargo aidctl record full -- run all` | Сохраняет полную матрицу TCG, проверки хоста и отладочные сборки четырёх уровней ISA |
 | `cargo aidctl verify full --suite all --require-clean` | Сверяет архив с текущим чистым коммитом, проверяет состав матрицы и пропуски |
 

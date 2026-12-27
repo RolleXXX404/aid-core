@@ -221,6 +221,24 @@ fn rng(events: &[Event]) -> Check {
     Ok(())
 }
 
+fn uart(events: &[Event], min: u64) -> Check {
+    let line = events
+        .iter()
+        .find(|e| e.name == "spi-level")
+        .ok_or("нет счётчиков уровневых SPI")?;
+    let received = integer(line, "received")?;
+    let rearmed = integer(line, "rearmed")?;
+    let delayed = integer(line, "delayed")?;
+    if rearmed > received
+        || rearmed < min
+        || received.saturating_sub(delayed) < min
+        || integer(line, "failed")? != 0
+    {
+        return Err("не подтверждены приём и повторное разрешение уровневой SPI UART");
+    }
+    Ok(())
+}
+
 pub(super) fn check(name: &str, events: &[Event]) -> Check {
     if matches!(name, "vblk-late-used" | "kvm-fat32-write" | "kvm-exfat-write"
                       | "fat32-write" | "exfat-write" | "rng-burst") {
@@ -232,7 +250,15 @@ pub(super) fn check(name: &str, events: &[Event]) -> Check {
         }
     }
     match name {
-        "service-mixed" | "kvm-mixed" => mixed(events),
+        "service-mixed" | "kvm-mixed" => {
+            uart(events, 1)?;
+            mixed(events)
+        }
+        "service-uart-rearm" | "kvm-uart-rearm" => {
+            uart(events, crate::run::UART_READS as u64)?;
+            mixed(events)
+        }
+        "service-uart-queue" => uart(events, 1),
         "vblk-late-used" => {
             let drivers = instances(events, "vblk", "3")?;
             let d = drivers.first().filter(|d| d.code == "0").ok_or("нет штатного выхода vblk")?;
@@ -256,6 +282,23 @@ mod tests {
 
     fn parse(text: &str) -> Vec<Event> {
         text.lines().flat_map(Event::parse_all).collect()
+    }
+
+    #[test]
+    fn uart_needs_its_own_confirmed_rearms() {
+        let edge = "@aid:spi-edge received=200 rearmed=200 delayed=0 failed=0";
+        let level = "@aid:spi-level received=129 rearmed=128 delayed=1 failed=0";
+        assert!(uart(&parse(edge), 128).is_err());
+        assert!(uart(&parse(level), 128).is_ok());
+        for (key, value) in [
+            ("rearmed=128", "rearmed=127"),
+            ("rearmed=128", "rearmed=130"),
+            ("delayed=1", "delayed=2"),
+            ("failed=0", "failed=1"),
+            ("received=129", "received=129 received=129"),
+        ] {
+            assert!(uart(&parse(&level.replace(key, value)), 128).is_err());
+        }
     }
 
     #[test]

@@ -671,8 +671,12 @@
 
 - Драйвер с линией прерывания «фронт» (из DT) привязывает прерывание (`IRQ_BIND`) до того,
   как устройство сможет его поднять (до DRIVER_OK и выставления буферов).
-  Фронтовая SPI GICv3 (ADR 129) — маска, проверка, локальный EOIR и DIR,
-  снятие маски по IRQ_ACK владельца. Не подтверждена маска — DIR отложен.
+  У SPI драйверов GICv3 обоих типов (ADR 129, 136) — маска, проверка,
+  локальные EOIR и DIR, снятие маски по IRQ_ACK владельца. При
+  отложенной деактивации сверить и маску, и снятие ACTIVE. Не
+  сбрасывать PENDING. Проверять `cargo test -p aidctl --test spi`,
+  `service-uart-queue` с `aid.level_late=1`, `service-uart-rearm`,
+  `kvm-mixed`, `kvm-uart-rearm` и `@aid:spi-level` отдельно от фронта.
   Проверять `vblk-late-used`, `@aid:spi-edge`, `kvm-fat32-write`,
   `kvm-exfat-write` и `kvm-screen`. Проверка used по сроку не даёт права
   подтверждать прерывание без пакета порта.

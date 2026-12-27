@@ -400,6 +400,10 @@ fn corrupt(d: &Dev, n: u64, ctl: u64, log: u64) -> ! {
             "vcon: в used-кольце чужой номер — устройство остановлено"
         },
     );
+    stop_failed(d, n, ctl, log)
+}
+
+fn stop_failed(d: &Dev, n: u64, ctl: u64, log: u64) -> ! {
     if reset(d) {
         exit(EXIT_CORRUPT)
     }
@@ -533,7 +537,10 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
         if bits & IRQ_BIT != 0 {
             let isr = r32(&d, INT_STATUS);
             w32(&d, INT_ACK, isr);
-            syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
+            if !ok(call1(sys::IRQ_ACK, d.irq)) {
+                write(log, "vcon: контроллер не подтвердил завершение прерывания");
+                stop_failed(&d, n, ctl, log);
+            }
         }
         if !drain_rx(&mut d) || !drain_tx(&mut d) {
             corrupt(&d, n, ctl, log);

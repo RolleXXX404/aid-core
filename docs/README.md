@@ -49,6 +49,7 @@ AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
 | KVM on AArch64 · KVM на AArch64 | `cargo aidctl test kvm` |
 | Full TCG matrix · Полная матрица TCG | `cargo aidctl test integ` |
 | Mixed load · Два терминала, файлы, ЦП и память | `AIDCTL_CASES=service-mixed cargo aidctl test integ` |
+| [PL011 and GICv3 · Повторный приём UART](adr/136-level-spi.md) | `AIDCTL_CASES=service-uart-rearm,service-uart-queue cargo aidctl test integ` |
 | Latency distributions · Гистограммы задержек | `cargo aidctl run --smp 4 --append 'aid.sched=baseline aid.profile=1'` |
 | Perfetto · Хвост самописца | `cargo aidctl run --append aid.trace_tail=128` → `cargo aidctl trace` |
 
@@ -126,10 +127,11 @@ The KVM tests require read and write access to `/dev/kvm` in the current session
 
 Для KVM нужны права чтения и записи `/dev/kvm` в текущем сеансе, GICv3 с ITS и EDK2 для AArch64. После смены групп откройте новый сеанс SSH. Для выбора модели ЦП и подсчёта инструкций используйте TCG.
 
-В `test kvm` шесть сценариев: два раздела FAT32 и exFAT с серией
-`virtio-rng`, совместная работа терминалов и вычислений, SMMU и
-MSI, экран с virtio-input, USB HID через ACPI. У двух дисковых
-сценариев и `kvm-mixed` включён `aid.profile=1`. Для серии в
+В `test kvm` семь сценариев: два раздела FAT32 и exFAT с серией
+`virtio-rng`, совместная работа терминалов и вычислений, повторные
+запросы по UART, SMMU и MSI, экран с virtio-input, USB HID через ACPI.
+У двух дисковых сценариев, `kvm-mixed` и `kvm-uart-rearm` включён
+`aid.profile=1`. Для серии в
 release используйте `--repeat N` перед `-- test kvm --release`.
 `verify --suite kvm-release` не примет отладочную сборку и наоборот.
 
@@ -306,3 +308,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [133](adr/133-decommit-range.md) | Protecting the full range during decommit | Защита диапазона при возврате страниц |
 | [134](adr/134-msix-delivery.md) | Validating MSI-X delivery across a route change | Проверка переноса при ожидающем прерывании |
 | [135](adr/135-runtime-window.md) | Capturing CPU counters before printing the report | Сбор показаний ЦП до печати отчёта |
+| [136](adr/136-level-spi.md) | Completing level-triggered SPIs on GICv3 | Локальное завершение уровневой SPI и повторный ввод с PL011 |

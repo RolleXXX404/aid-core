@@ -392,8 +392,8 @@ pub unsafe extern "C" fn _start(start: *const u8) -> ! {
             rx_more = d.receive();
         }
         // Программная проверка остатка не подтверждает чужое прерывание.
-        if irq {
-            syscall(sys::IRQ_ACK, [d.irq, 0, 0, 0]);
+        if irq && !ok(call1(sys::IRQ_ACK, d.irq)) {
+            d.leave("uart: контроллер не подтвердил завершение прерывания", 95);
         }
         if more {
             let r = syscall8(

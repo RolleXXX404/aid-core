@@ -391,6 +391,7 @@ pub fn power(reboot: bool, pid: u32) -> ! {
     crate::console::freeze();
     let op = if reboot { "reboot" } else { "off" };
     crate::sched::metrics::report();
+    crate::irq::report_spi();
     crate::timer::print_capacity();
     crate::trace::print_stats();
     kprintln!("@aid:power op={op} pid={pid}");

@@ -15,6 +15,7 @@ const GICD_IGROUPR: usize = 0x0080;
 const GICD_ISENABLER: usize = 0x0100;
 const GICD_ICENABLER: usize = 0x0180;
 const GICD_ICPENDR: usize = 0x0280;
+const GICD_ISACTIVER: usize = 0x0300;
 const GICD_IPRIORITYR: usize = 0x0400;
 const GICD_IROUTER: usize = 0x6000;
 const GICD_ICACTIVER: usize = 0x0380;
@@ -346,9 +347,9 @@ impl GicV3 {
             .write32(GICD_ICENABLER + 4 * (i / 32), 1 << (i % 32));
     }
 
-    /// До локальной деактивации фронтовой SPI контроллер должен
+    /// До локальной деактивации SPI драйвера контроллер должен
     /// подтвердить маску. В обработчике IRQ не ждём RWP в цикле.
-    pub fn mask_edge(&self, intid: u32) -> bool {
+    pub fn mask_spi(&self, intid: u32) -> bool {
         self.disable(intid);
         arch::dsb_sy();
         self.control() & CTLR_RWP == 0 && self.masked(intid)
@@ -360,14 +361,27 @@ impl GicV3 {
     }
 
     /// Отложенное подтверждение — только у IRQ_ACK владельца.
-    pub fn wait_masked(&self, intid: u32) -> bool {
-        wait_clear(self.dist, GICD_CTLR, CTLR_RWP, "маска SPI не подтверждена").is_ok()
-            && self.masked(intid)
+    pub fn deactivate_masked(&self, intid: u32) -> bool {
+        if wait_clear(self.dist, GICD_CTLR, CTLR_RWP, "маска SPI не подтверждена").is_err()
+            || !self.masked(intid)
+        {
+            return false;
+        }
+        self.deactivate(intid);
+        arch::dsb_sy();
+        let i = intid as usize;
+        wait_clear(
+            self.dist,
+            GICD_ISACTIVER + 4 * (i / 32),
+            1 << (i % 32),
+            "SPI осталась активной",
+        )
+        .is_ok()
     }
 
     /// Ни приоритет, ни ожидающий фронт при повторном разрешении
     /// не трогаем. Обращения к устройству завершены до снятия маски.
-    pub fn unmask_edge(&self, intid: u32) {
+    pub fn unmask_spi(&self, intid: u32) {
         let i = intid as usize;
         arch::dsb_sy();
         self.dist.write32(GICD_ISENABLER + 4 * (i / 32), 1 << (i % 32));

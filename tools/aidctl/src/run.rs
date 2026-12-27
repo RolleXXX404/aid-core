@@ -199,7 +199,10 @@ pub const SERVICE_MIXED: Service = Service {
         Step { after: qemu::Trigger::Console("vcon-finished"), send: qemu::Send::Text("poweroff\n") },
     ],
     markers: &["uart-ready", "RUN-OK", "load: cpu ready", "load: cpu done", "система: poweroff"],
-    absent: &[LOST_OUTPUT, "tty: ввод отброшен", "uart: ввод отброшен", "load: код", "hog: код"],
+    absent: &[
+        LOST_OUTPUT, "tty: ввод отброшен", "uart: ввод отброшен", "uart: ошибки приёма",
+        "контроллер не подтвердил завершение прерывания", "load: код", "hog: код",
+    ],
     power: &["off"],
     power_by: "shell",
     children: &[("tty", "—"), ("load", "0"), ("load", "0"), ("hog", "0")],
@@ -209,6 +212,35 @@ pub const SERVICE_MIXED: Service = Service {
         own: &["load: memory ready", "load: memory done", "vcon-finished"],
         other: &["RUN-OK", "load: cpu done", "hog: тишина 50 мс"],
     }),
+};
+
+/// После завершения hog читаем файл заново. Новая команда — только
+/// после ответа на предыдущую: один проход чтения FIFO не может
+/// подтвердить приём всей серии. Последний шаг по-прежнему ждёт vcon.
+pub const UART_READS: usize = 128;
+const UART_STEPS: usize = SERVICE_MIXED.steps.len() + UART_READS + 1;
+
+const fn rearm_steps() -> [Step; UART_STEPS] {
+    let read = Step {
+        after: qemu::Trigger::Line("RUN-OK"),
+        send: qemu::Send::Text("fs cat jobs/result\n"),
+    };
+    let mut steps = [read; UART_STEPS];
+    let last = SERVICE_MIXED.steps.len() - 1;
+    let mut i = 0;
+    while i < last {
+        steps[i] = SERVICE_MIXED.steps[i];
+        i += 1;
+    }
+    steps[last].after = qemu::Trigger::Typed("aid> ");
+    steps[last + UART_READS].send = qemu::Send::Text("");
+    steps[UART_STEPS - 1] = SERVICE_MIXED.steps[last];
+    steps
+}
+
+pub const SERVICE_UART_REARM: Service = Service {
+    steps: &rearm_steps(),
+    ..SERVICE_MIXED
 };
 
 /// Два терминала (С8, ADR 062): UART платы и virtio-console, у каждого своя оболочка. Порт
@@ -2072,6 +2104,12 @@ fn service_problems(spec: &Service, out: &Outcome) -> Vec<Problem> {
                 mixed.push(format!("«{m}» — не только в порту"));
             }
         }
+        if spec == &SERVICE_UART_REARM {
+            let replies = port.iter().filter(|line| *line == "RUN-OK").count();
+            if replies != UART_READS + 1 {
+                mixed.push(format!("UART: ответов RUN-OK {replies}, ожидалось {}", UART_READS + 1));
+            }
+        }
         if spec == &SERVICE_THREE_TTY {
             for m in ["привет", "ab", "KEY UP mods=1"] {
                 if on(&port, m) || on(&vcon, m) {
@@ -2799,6 +2837,39 @@ mod tests {
     }
 
     #[test]
+    fn uart_rearm_waits_for_each_answer_and_counts_actual_lines() {
+        let steps = SERVICE_UART_REARM.steps;
+        let last = SERVICE_MIXED.steps.len() - 1;
+        assert_eq!(&steps[..last], &SERVICE_MIXED.steps[..last]);
+        assert_eq!(steps.last(), SERVICE_MIXED.steps.last());
+        let mut feed = qemu::Feeder::new(&steps[last..]);
+        for i in 0..UART_READS {
+            assert!(feed.on_line("fs cat jobs/result", &[]).is_none());
+            let sent = if i == 0 {
+                feed.on_partial("aid> ")
+            } else {
+                feed.on_line("RUN-OK", &[])
+            };
+            assert_eq!(sent.as_deref(), Some(&b"fs cat jobs/result\n"[..]));
+        }
+        assert_eq!(feed.on_line("RUN-OK", &[]), Some(Vec::new()));
+        assert_eq!(feed.console_wait(), Some("vcon-finished"));
+        let count_error = |n: usize| {
+            let mut out = Outcome {
+                lines: vec!["RUN-OK".to_owned(); n],
+                ..Outcome::default()
+            };
+            out.lines.push("aid> echo RUN-OK".into());
+            service_problems(&SERVICE_UART_REARM, &out)
+                .iter()
+                .any(|p| p.text.contains("ответов RUN-OK"))
+        };
+        assert!(!count_error(UART_READS + 1));
+        assert!(count_error(UART_READS));
+        assert!(count_error(UART_READS + 2));
+    }
+
+    #[test]
     fn two_terminals_keep_their_answers_apart() {
         let serial = ["оболочка AID — help для списка команд", "aid> echo один", "один", "система: poweroff", "@aid:power op=off pid=3", "@aid:done status=ok"];
         let spawn = "@aid:proc-spawn pid=3 name=shell caps=9 pages=9 thread=3";
@@ -3233,6 +3304,8 @@ mod tests {
             "@aid:init exit=0",
             "@aid:timer-capacity general=128 budget_peak=2 budgets=256 user_refused=0 kernel_refused=0 slice_refused=0 console_refused=0",
             "@aid:timer-empty irqs=1 furthest_ticks=30 far_arms=0",
+            "@aid:spi-edge received=5 rearmed=4 delayed=1 failed=0",
+            "@aid:spi-level received=3 rearmed=3 delayed=0 failed=0",
             "@aid:runtime-window cores=4 span_ns=4",
         ].map(str::to_owned).to_vec();
         for i in 0..4 {

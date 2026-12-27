@@ -444,11 +444,21 @@ fn check(events: &[Event], source: Source) -> Result<(), String> {
             ));
         }
     }
-    if events.iter().any(|e| e.name == "spi-edge") {
-        let edge = one(events, "spi-edge")?;
-        let received = number(edge, "received")?;
-        if number(edge, "rearmed")? > received || number(edge, "delayed")? > received {
-            return Err("счётчики маски фронтовых SPI превышают число прерываний".into());
+    let current = source == Source::Guest
+        || events
+            .iter()
+            .any(|e| e.name == "spi-level" || (e.name == "spi-edge" && e.get("failed").is_some()));
+    for name in ["spi-edge", "spi-level"] {
+        if !current && !events.iter().any(|e| e.name == name) {
+            continue;
+        }
+        let spi = one(events, name)?;
+        let received = number(spi, "received")?;
+        if number(spi, "rearmed")? > received || number(spi, "delayed")? > received {
+            return Err(format!("{name}: счётчики маски превышают число прерываний"));
+        }
+        if current && number(spi, "failed")? != 0 {
+            return Err(format!("{name}: контроллер не подтвердил завершение SPI"));
         }
     }
     if events
@@ -487,6 +497,7 @@ pub fn sessions(events: &[Event], source: Source) -> Result<Json, String> {
             "frame-zero",
             "trace-clock",
             "spi-edge",
+            "spi-level",
             "poll-boundary",
             "trace-stats",
             "trace-window",
@@ -527,7 +538,8 @@ mod tests {
 @aid:latency core=2 runnable=0 runnable_peak=3 runnable_milli=2345 wake_max_ns=1 wake_ns=2 masked_over_10us=3 masked=4
 @aid:timer-capacity general=128 budget_peak=8 budgets=256 user_refused=1 kernel_refused=0 slice_refused=0 console_refused=0
 @aid:timer-empty irqs=0 furthest_ticks=0 far_arms=2
-@aid:spi-edge received=5 rearmed=4 delayed=1
+@aid:spi-edge received=5 rearmed=4 delayed=1 failed=0
+@aid:spi-level received=128 rearmed=128 delayed=0 failed=0
 @aid:ipc fast=7
 @aid:sched switches=9
 @aid:init exit=0
@@ -538,6 +550,27 @@ mod tests {
             &s.lines().flat_map(Event::parse_all).collect::<Vec<_>>(),
             Source::Guest,
         )
+    }
+
+    #[test]
+    fn separate_spi_totals_are_required_for_a_current_boot() {
+        let edge = "@aid:spi-edge received=5 rearmed=4 delayed=1 failed=0\n";
+        let level = "@aid:spi-level received=128 rearmed=128 delayed=0 failed=0\n";
+        for bad in [
+            GOOD.replace(edge, ""),
+            GOOD.replace(level, ""),
+            GOOD.replace(level, &level.repeat(2)),
+            GOOD.replace("rearmed=128", "rearmed=129"),
+            GOOD.replace("delayed=0", "delayed=129"),
+            GOOD.replace("failed=0", "failed=1"),
+            GOOD.replace("failed=0", ""),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+        let prior = GOOD.replace(level, "").replace(" failed=0", "");
+        let events = prior.lines().flat_map(Event::parse_all).collect::<Vec<_>>();
+        assert!(sessions(&events, Source::SavedLog).is_ok());
+        assert!(sessions(&events, Source::Guest).is_err());
     }
 
     #[test]

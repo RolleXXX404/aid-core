@@ -96,7 +96,7 @@ host](docs/adr/127-wasm-host.md), install clang and lld, then run
 | `cargo aidctl check` | Host tests, Clippy, structural checks and the unsafe code audit |
 | `cargo aidctl run` | Automated boot and ABI checks, ending with `@aid:done status=ok` |
 | `cargo aidctl test integ` | Full TCG matrix across CPU models, boot paths, devices and failure cases |
-| `cargo aidctl test kvm` | Six AArch64 KVM cases: FAT32, exFAT, mixed load, MSI and DMA, virtio and USB keyboards. Requires EDK2. |
+| `cargo aidctl test kvm` | Seven AArch64 KVM cases: FAT32, exFAT, mixed load, UART interrupt delivery, MSI and DMA, virtio and USB keyboards. Requires EDK2. |
 | `cargo aidctl record full -- run all` | Save the unfiltered TCG matrix, host checks and debug builds of all four ISA levels |
 | `cargo aidctl verify full --suite all --require-clean` | Check the archive against the current clean commit, including coverage and skips |
 

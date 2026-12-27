@@ -237,6 +237,12 @@ const FOUR_ROOTS: Case = Case {
 /// через виртуальный ITS. Одного продвижения GITS_CREADR для этого мало.
 const HOST: Case = Case { cpu: "host", el2: false, ..BASE };
 
+const MIXED_ARGS: &str = "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline aid.profile=1";
+const MIXED_EXPECT: &[Expect] = &[
+    ("policy", "name", "baseline"), ("hist", "name", "wake"),
+    ("proc-spawn", "name", "fs"), ("spi-level", "failed", "0"), ("power", "op", "off"), OK,
+];
+
 /// Уровень и гранулу определяет процессор хоста. Обе нагрузки идут
 /// с одним числом ЦП, той же политикой и включённым профилем.
 const HOST_IO: Case = Case {
@@ -270,8 +276,15 @@ pub const KVM_CASES: &[Case] = &[
     Case {
         name: "kvm-mixed",
         service: Some(&run::SERVICE_MIXED),
-        append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline aid.profile=1",
-        expect: &[("policy", "name", "baseline"), ("hist", "name", "wake"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
+        append: MIXED_ARGS,
+        expect: MIXED_EXPECT,
+        ..HOST
+    },
+    Case {
+        name: "kvm-uart-rearm",
+        service: Some(&run::SERVICE_UART_REARM),
+        append: MIXED_ARGS,
+        expect: MIXED_EXPECT,
         ..HOST
     },
     Case {
@@ -351,8 +364,15 @@ pub const CASES: &[Case] = &[
     Case {
         name: "service-mixed",
         service: Some(&run::SERVICE_MIXED),
-        append: "aid.tty=uart,vcon aid.ramfs=uart aid.sched=baseline aid.profile=1",
-        expect: &[("policy", "name", "baseline"), ("hist", "name", "wake"), ("proc-spawn", "name", "fs"), ("power", "op", "off"), OK],
+        append: MIXED_ARGS,
+        expect: MIXED_EXPECT,
+        ..BASE
+    },
+    Case {
+        name: "service-uart-rearm",
+        service: Some(&run::SERVICE_UART_REARM),
+        append: MIXED_ARGS,
+        expect: MIXED_EXPECT,
         ..BASE
     },
     Case {
@@ -2535,11 +2555,13 @@ pub const CASES: &[Case] = &[
         name: "service-uart-queue",
         smp: 2,
         debug_only: true,
-        append: "aid.tx_test=busy",
+        append: "aid.tx_test=busy aid.level_late=1",
         service: Some(&run::SERVICE),
         expect: &[
             ("uart-tx", "mode", "timer"),
             ("uart-tx", "fallback", "0"),
+            ("spi-level", "delayed", "1"),
+            ("spi-level", "failed", "0"),
             ("power", "op", "off"),
             OK,
         ],
