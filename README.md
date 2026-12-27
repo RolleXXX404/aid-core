@@ -1,6 +1,6 @@
 # ![AID Core · AArch64 microkernel in Rust](docs/assets/aid-core.svg)
 
-[![CI](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml)
+[![M3-R CI](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml/badge.svg?branch=stabilize%2Fm3-r)](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml?query=branch%3Astabilize%2Fm3-r)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-187975)](LICENSE)
 
 **English** · [Русский](README.ru.md) · [Architecture](ARCHITECTURE.en.md) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
@@ -17,7 +17,7 @@ On Debian or Ubuntu, start with [rustup](https://rustup.rs/). The commands below
 sudo apt install git build-essential \
   qemu-system-arm qemu-efi-aarch64 \
   binutils-multiarch
-git clone https://github.com/RolleXXX404/aid-core.git
+git clone --branch stabilize/m3-r https://github.com/RolleXXX404/aid-core.git
 cd aid-core
 rustup toolchain install 1.99.1 \
   --profile minimal --component clippy \
@@ -84,8 +84,10 @@ See the [board checklist](AID%20Labs/Запуск-на-плате.md#6-памя�
 
 ## Verify a change
 
-The [M3-R log](AID%20Labs/M3-R.md) records baseline measurements and
-reproduced failures. The [testing guide](docs/README.md#testing) covers
+The [M3-R report](AID%20Labs/M3-R-итоги.md) lists the tested revision,
+results and limits of hardware coverage. The [experiment log](AID%20Labs/M3-R.md)
+records baseline measurements and reproduced failures.
+The [testing guide](docs/README.md#testing) covers
 archiving and comparing runs. To test the optional [WASI Preview 1
 host](docs/adr/127-wasm-host.md), install clang and lld, then run
 `python3 tools/aidwasm.py --test`. The default build has no Wasmi dependency.

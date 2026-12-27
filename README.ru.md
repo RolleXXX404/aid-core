@@ -1,6 +1,6 @@
 # ![AID Core · Микроядро AArch64 на Rust](docs/assets/aid-core.svg)
 
-[![CI](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml)
+[![CI для M3-R](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml/badge.svg?branch=stabilize%2Fm3-r)](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml?query=branch%3Astabilize%2Fm3-r)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-187975)](LICENSE)
 
 [English](README.md) · **Русский** · [Архитектура](ARCHITECTURE.md) · [Документация](docs/README.md) · [Участие](CONTRIBUTING.ru.md)
@@ -17,7 +17,7 @@
 sudo apt install git build-essential \
   qemu-system-arm qemu-efi-aarch64 \
   binutils-multiarch
-git clone https://github.com/RolleXXX404/aid-core.git
+git clone --branch stabilize/m3-r https://github.com/RolleXXX404/aid-core.git
 cd aid-core
 rustup toolchain install 1.99.1 \
   --profile minimal --component clippy \
@@ -84,8 +84,9 @@ fs cat записи/итог
 
 ## Проверка изменений
 
-[Журнал M3-R](AID%20Labs/M3-R.md) содержит исходные результаты, разбор
-отказов и измерения. В [руководстве](docs/README.md#testing) есть
+[Итоги M3-R](AID%20Labs/M3-R-итоги.md) содержат проверенную ревизию,
+результаты и ограничения аппаратной проверки. В [журнале](AID%20Labs/M3-R.md)
+собраны исходные измерения и разбор отказов. В [руководстве](docs/README.md#testing) есть
 команды сохранения серий и проверки матрицы. Для дополнительного
 [хоста WASI Preview 1](docs/adr/127-wasm-host.md) нужны clang и lld:
 `python3 tools/aidwasm.py --test`. Штатная сборка обходится без Wasmi.

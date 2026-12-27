@@ -33,7 +33,13 @@ Start with the checks used by the project:
 ```sh
 cargo aidctl doctor
 cargo aidctl check
+python3 -B -m unittest discover -s tools
 ```
+
+The fast CI job also builds debug and release images and runs
+`python3 tools/aidwasm.py --check` with clang and lld. Wasmi has
+its own workspace and lockfile. To reproduce the build comparisons,
+set `CARGO_INCREMENTAL=0` before building either revision.
 
 To build and boot the default QEMU configuration:
 
@@ -59,7 +65,10 @@ The complete workflow is available as:
 cargo aidctl run all
 ```
 
-The full QEMU matrix can take considerably longer than the regular check job. The current CI workflow runs its `qemu` job on schedule or manually, not on every pull request. Do not report a matrix result as current unless you ran it and inspected the report.
+The `qemu` job runs on a schedule or by manual dispatch. To report a
+milestone result, [record and verify the complete suite](docs/README.md#m3-r-acceptance--приёмка-m3-r)
+on a clean commit. Inspect `data["test integ"]` in the saved report.
+Give filtered or repeated cases separately, including any failures.
 
 For board-specific testing, first read the relevant instructions in `AID Labs/` and state the exact board, firmware, boot method, image level, and configuration used.
 

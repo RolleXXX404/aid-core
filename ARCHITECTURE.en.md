@@ -9,7 +9,7 @@ Use this overview to find the code behind an AID boot or IPC request. The [desig
 ```mermaid
 graph TB
     subgraph EL0["EL0 — Userspace"]
-        APP[Applications]
+        APP["Applications, load, optional WASI host"]
         SVCS["Services<br/>init, supervisor, devmgr, tty, shell, mon, pcid, block, fs"]
         DRV["Drivers<br/>virtio, PL011, xHCI"]
     end
@@ -54,7 +54,7 @@ sequenceDiagram
     Note over Kernel: Validate capability and request
     alt Eligible synchronous fast path
         Kernel->>Server: Switch to server thread using the client scheduling context (same CPU)
-        Server->>Kernel: Reply
+        Server->>Kernel: IPC_REPLY_RECV
         Kernel->>Client: Return result
     else Queued / asynchronous path
         Kernel->>Server: Queue or signal work
@@ -63,11 +63,13 @@ sequenceDiagram
     end
 ```
 
-This is a conceptual interaction diagram, not a complete ABI or a timing guarantee.
+On the [direct path](kernel/nucleus/src/ipc/fast.rs) the server is already waiting on the same CPU. The message fits in registers and carries no capabilities. In a chain A → B → C with two local scheduling-context transfers, C replies to B while spending A's budget. AID accounts EL0 execution time to the thread that ran. [ADR 123](docs/adr/123-scheduling-account.md) describes the budget rules and checks for stale bindings.
 
 ### Per-CPU organisation
 
-Scheduling and selected runtime structures are organised around CPU-local state. The architecture aims to reduce unnecessary global coordination, while preserving explicit synchronization for operations such as revocation, object teardown, and cross-CPU requests. It does not claim that all shared state or all global synchronization have been eliminated. The current [placement mechanism](kernel/nucleus/src/sched.rs) chooses an online CPU by load and ring-polling state, unless a scheduling context selects a CPU. Measured CPU classes are not yet used to place threads; full heterogeneous placement, QoS policy and energy modelling are M4 goals.
+With `aid.sched=baseline`, the [kernel](kernel/nucleus/src/sched.rs) reports eligible CPUs to the [placement policy](kernel/sched/src/placement.rs). An available CPU requested by the scheduling context takes priority. Otherwise the policy prefers CPUs without ring polling and then the fewest assigned threads, including sleeping threads. A thread stays on its home CPU, which runs a local EEVDF queue. Migration, placement by measured CPU class, QoS policy and energy modelling are M4 goals.
+
+The `runtime` records break down time spent in EL0, the kernel, IRQ handlers, active polling and WFI. The `latency` records cover queue depth, waits and wakeups. At shutdown the [collector](kernel/nucleus/src/sched/metrics/report.rs) samples all CPUs before printing. The `runtime-window` record reports how long sampling took. See [ADR 125](docs/adr/125-measurements.md) and [ADR 135](docs/adr/135-runtime-window.md) for the measurement boundaries.
 
 ### Memory and resource accounting
 
@@ -75,7 +77,7 @@ The memory model uses explicit memory objects and pools with accounting. Process
 
 ### Devices and DMA
 
-Drivers are intended to run in EL0 where practical. The privileged core remains responsible for mechanisms needed to protect the system, including interrupt routing, memory translation, and DMA isolation. SMMUv3 support and its platform constraints are described in the design document and hardware notes; the presence of SMMU code does not imply support for every SoC or device.
+Drivers run in EL0. The kernel controls interrupt routing, memory translation and DMA isolation. On GICv3 the CPU receiving a [driver SPI](kernel/nucleus/src/irq/spi.rs) completes it locally after confirming the mask. The owner re-enables the line through `IRQ_ACK`. The `service-uart-rearm` and `kvm-uart-rearm` tests exercise repeated PL011 input while the second terminal runs a memory workload. See [ADR 136](docs/adr/136-level-spi.md) and the [hardware requirements](docs/adr/124-board-capture.md).
 
 ### Platform model and boot
 
@@ -89,7 +91,9 @@ In [service mode](docs/adr/080-device-services.md), `devmgr` selects devices and
 
 The [file service](docs/adr/067-files.md) can mount a RAM filesystem or a partition formatted with [FAT32 or exFAT](docs/adr/082-writable-fat.md). Writes require a partition that supports cache flushes. The [Rust port](docs/adr/083-aid-std.md) routes `std::fs` through `aidfs-client` using the directory granted at process start. A [user-space pager](docs/adr/068-pager.md) brings pages into a process on demand. [Read-only views on RAM, FAT32 and exFAT](docs/adr/118-file-views.md) also work on writable volumes: affected clean pages are evicted before a write, and the next access after the operation completes observes updated contents. Writable mappings and private copy-on-write views are not part of this interface. With `aid.ramfs=uart` the supervisor starts a [private RAM filesystem](docs/adr/084-session-files.md) for each UART shell session and removes it on exit.
 
-See the [board log](AID%20Labs/Запуск-на-плате.md) for the configurations tested on physical hardware.
+The optional [WASI Preview 1 host](docs/adr/127-wasm-host.md) runs a module with Wasmi in a separate EL0 process and memory pool. Its file tests use private directories on the AID file service. The [load program](user/load/) provides CPU and memory workloads for the two-terminal tests.
+
+The [M3-R report](AID%20Labs/M3-R-итоги.md) covers QEMU TCG, KVM and Linux observations. See the [board log](AID%20Labs/Запуск-на-плате.md) for the configurations tested on physical hardware.
 
 ## Further reading
 

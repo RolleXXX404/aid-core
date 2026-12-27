@@ -39,7 +39,8 @@ AIDCTL_CASES=service-uart,service-sak cargo aidctl test integ
 | [Rust std · Файлы, потоки и терминал](adr/089-std-io.md) | `python3 tools/aidstd.py --test` |
 | [Wasmi · Пример WASI в EL0](adr/127-wasm-host.md) | `python3 tools/aidwasm.py --test --record wasm-tcg` |
 | WASI with KVM · WASI на KVM | `python3 tools/aidwasm.py --test --kvm --record wasm-kvm` |
-| [File views · Отображения файлов](adr/118-file-views.md) | `AID_MEDIA_CHECK=1 AIDCTL_CASES=fat32-write,exfat-write cargo aidctl test integ` |
+| [File views · Отображения файлов](adr/118-file-views.md) | `AIDCTL_CASES=fat32-write,exfat-write cargo aidctl test integ` |
+| External FAT32 and exFAT checks · Внешняя проверка томов | `AID_MEDIA_CHECK=1 cargo test -p aid-storage --test media -- --nocapture` |
 | [VM and process exit · Память и завершение процессов](adr/112-process-reclaim.md) | `AIDCTL_CASES=vm-steps-4k,vm-steps-16k,terminate-blocked cargo aidctl test integ` |
 | [IRQ routing · Перенос векторов](adr/114-irq-vector-route.md) | `AIDCTL_CASES=pci-msix,its-second,gicv2m-edu-4k,gicv2m-msix-16k,gicv2m-blocked cargo aidctl test integ` |
 | DMA and MSI · Доставка прерываний | `AIDCTL_CASES=smmu-edu cargo aidctl test integ` |
@@ -93,6 +94,7 @@ SHA-256 загрузчика AID. У двух сравниваемых сери�
 и при отсутствии модели.
 
 ```sh
+unset AIDCTL_CASES
 export CARGO_INCREMENTAL=0
 cargo aidctl record before --repeat 3 -- lab bench --debug
 cargo aidctl record after --repeat 3 -- lab bench --debug
@@ -103,10 +105,14 @@ cargo aidctl --json diag target/aidctl/runs/full/001/report.json > target/aidctl
 cmp target/aidctl/full-diag.json target/aidctl/last-report.json
 fsck.fat -n target/aidctl/probe-fat32.img
 fsck.exfat -n target/aidctl/probe-exfat.img
-cargo aidctl record kvm -- test kvm
+cargo aidctl record kvm --repeat 5 -- test kvm
 cargo aidctl verify kvm --suite kvm
-cargo aidctl record kvm-release -- test kvm --release
+fsck.fat -n target/aidctl/probe-fat32.img
+fsck.exfat -n target/aidctl/probe-exfat.img
+cargo aidctl record kvm-release --repeat 5 -- test kvm --release
 cargo aidctl verify kvm-release --suite kvm-release
+fsck.fat -n target/aidctl/probe-fat32.img
+fsck.exfat -n target/aidctl/probe-exfat.img
 cargo aidctl record release -- build --release --level all
 cargo aidctl verify release --suite release
 ```
@@ -131,11 +137,14 @@ The KVM tests require read and write access to `/dev/kvm` in the current session
 `virtio-rng`, совместная работа терминалов и вычислений, повторные
 запросы по UART, SMMU и MSI, экран с virtio-input, USB HID через ACPI.
 У двух дисковых сценариев, `kvm-mixed` и `kvm-uart-rearm` включён
-`aid.profile=1`. Для серии в
-release используйте `--repeat N` перед `-- test kvm --release`.
+`aid.profile=1`. Для серии в release используйте `--repeat N`
+перед `-- test kvm --release`.
 `verify --suite kvm-release` не примет отладочную сборку и наоборот.
 
 ### M3-R acceptance · Приёмка M3-R
+
+[Итоговый отчёт и ограничения аппаратной проверки](../AID%20Labs/M3-R-итоги.md)
+· [Журнал измерений](../AID%20Labs/M3-R.md)
 
 Use the same clean Git revision for all suites. Leave `AIDCTL_CASES`
 unset. Each `record` checks that the JSON written to the archive and
@@ -144,9 +153,33 @@ different checkouts for concurrent jobs. Only the AArch64 Linux KVM
 tests need access to `/dev/kvm`. The [M3-R log](../AID%20Labs/M3-R.md)
 describes the hardware scope and timing methodology.
 
-Для итоговой сверки на чистом коммите нужны все команды, перечисленные
+The weekly GitHub Actions schedule uses the workflow on the default
+branch. To run the full workflow on `stabilize/m3-r`, select that
+branch under **Actions → CI → Run workflow**. The push job covers
+the host checks and builds. Its success alone cannot establish
+that the TCG matrix ran.
+
+Сначала подготовьте [декодер QR](#qr-tests--журнал-с-экрана).
+Для пяти окон `lab trace` нужен GDB с поддержкой AArch64.
+Для SDK и WASI дополнительно установите:
+
+```sh
+sudo apt install clang lld gdb-multiarch dosfstools exfatprogs
+rustup toolchain install nightly-2026-12-13 --profile minimal --component rust-src
+```
+
+Оставьте Rust 1.99.1 основным. `aidstd.py` выбирает nightly только
+для тестовой программы. У WASI первый запуск заполняет кеш Cargo;
+для последующих доступен `--offline`.
+
+Для итоговой сверки на чистом коммите выполните команды, перечисленные
 выше для `full`, `kvm`, `kvm-release` и `release`, с `--require-clean`
-на каждом `verify`. Дополнительные серии для той же ревизии:
+на каждом `verify`. Для второй версии QEMU повторите `full` и `diag`
+в отдельной копии. Сохраняйте манифесты обеих серий. Для каждого
+профиля KVM зафиксируйте пять отчётов и образы разделов после
+последнего повтора. Новая проверка записи заменяет файлы `probe-*.img`.
+
+Дополнительные серии для той же ревизии:
 
 ```sh
 python3 -B -m unittest discover -s tools
@@ -157,6 +190,7 @@ cargo aidctl verify wasm --suite wasm --require-clean
 python3 tools/aidwasm.py --test --kvm --record wasm-kvm
 cargo aidctl verify wasm-kvm --suite wasm-kvm --require-clean
 AID_MEDIA_CHECK=1 cargo test -p aid-storage --test media -- --nocapture
+cargo aidctl record kvm4 --repeat 3 -- run --kvm --smp 4 --append 'aid.granule=4k aid.profile=1'
 cargo aidctl record stress -- fuzz --kvm --smp 4 --seed 11628427005311 --time 15 --threads 4
 cargo aidctl record capture -- run --release --kvm --smp 4 --append 'aid.profile=1 aid.trace_tail=128'
 cargo aidctl record perfetto -- trace target/aidctl/runs/capture/001/report.json
@@ -174,6 +208,28 @@ cargo aidctl record debug-a3 -- run --level a3 --cpu max --smp 4 \
   --append 'aid.sched=baseline aid.profile=1 aid.ipc_trace=1'
 ```
 
+В `kvm4` подтвердите `granule=4K`, `@decommit-range mask=63`
+и `@regions-touch` во всех трёх отчётах. В матрице с длительным
+вводом `service-uart-rearm` и `kvm-uart-rearm` проверяйте
+[статистику SPI](adr/136-level-spi.md) и ответы терминала вместе.
+В журнале UART ожидаются 129 ответов `RUN-OK`, на втором
+терминале их нет. У `spi-level` требуются `failed=0`, не менее
+128 локальных завершений (`received − delayed`) и не менее
+128 повторных разрешений (`rearmed`). У `service-uart-queue`
+отдельно проверяется отложенная деактивация по уровню, у
+`vblk-late-used` — по фронту.
+
+Для повторения `service-intr` в каждой из двух конфигураций TCG:
+
+```sh
+AIDCTL_CASES=service-intr cargo aidctl record tty-repeat --repeat 16 -- test integ
+```
+
+В каждом отчёте нужен ответ `KEY UP mods=0` и успешный исход
+сценария. Фильтр остаётся в манифесте и даёт `AID-TST-0015`.
+`verify tty-repeat --suite integ` должен отклонить такую серию.
+Она учитывается отдельно от полного `run all`.
+
 Для повтора `fuzz` используйте зерно из `@fuzz-start` и те же
 `--time`, `--iters`, `--threads`. Время указывается в целых секундах
 и ограничивает длительность работы. Точное число вызовов зависит от
@@ -183,16 +239,20 @@ cargo aidctl record debug-a3 -- run --level a3 --cpu max --smp 4 \
 сверяет с ними сообщения гостя. При `AID-RUN-0017` проверьте
 итоговые счётчики той же загрузки (`cargo aidctl explain AID-RUN-0017`).
 
-Файлы `probe-fat32.img` и `probe-exfat.img` проверяйте сразу после
-полной матрицы `full`, до следующей команды, меняющей диск стенда.
+В `@fuzz-ops` помещается разбивка только одиночных вызовов
+`one_call`. Последняя ячейка `PER_NR − 1` объединяет номера вне
+таблицы. Её индекс в этой ревизии — 108. `@fuzz calls` учитывает
+также входы в кольцо и операции из `aspace_round`. `timer-empty`
+различает пустые прерывания `irqs` и перевзводы `far_arms` с
+ограничением дальности аппаратного сравнения.
+
 Для отдельной загрузки A3 нужны MOPS и HBC у модели `max`.
 На каждом из четырёх уровней подтвердите профиль, уровень в `boot`,
 `init exit=0`, возврат средств и прохождение проверок `@first-peer`
 и `@ipc-trace`. SHA-256 ядра и пакета берутся из `samples[].binaries`
 и должны совпасть с соответствующей сборкой `release` или `full`.
 
-Для SDK нужен `rust-src` соответствующего nightly. Внешняя проверка
-томов требует `dosfstools` и `exfatprogs`. Самопроверка `init`
+Самопроверка `init`
 намеренно переполняет поток трассировки: `AID-TRC-0001` при разборе
 `capture` должен объясняться счётчиком `dropped`, при `gaps=0`
 и `malformed=0`. Для всех пяти окон требуется `complete=true`.
@@ -202,11 +262,171 @@ cargo aidctl record debug-a3 -- run --level a3 --cpu max --smp 4 \
 побайтно сравнить собранные `board.img`. Результат загрузки AID
 на физической плате учитывается отдельно.
 
+Недельное расписание GitHub Actions использует workflow основной
+ветки. Для полной проверки ветки `stabilize/m3-r` выберите её при
+ручном запуске **Actions → CI → Run workflow**. В артефакте
+`aidctl-integ` сверяйте по отдельности `ci-tcg`, `ci-sdk` и `ci-wasm`.
+Перед проверкой распакуйте их в `target/aidctl/runs/` чистой рабочей
+копии того же коммита. Например:
+
+```sh
+cargo aidctl verify ci-tcg --suite all --require-clean
+cargo aidctl verify ci-sdk --suite sdk --require-clean
+cargo aidctl verify ci-wasm --suite wasm --require-clean
+```
+
 `cargo aidctl diag ЖУРНАЛ` показывает таблицы. В режиме `--json`
 команда выводит один объект JSON, совпадающий с сохранённым отчётом.
 В `data.summaries` и `data.records` — число сводок и записей.
 Сверяйте `data.bad` отдельно: оборванный журнал может содержать
 как пригодные записи, так и неразобранные строки.
+
+### KVM comparison · Парное сравнение с R0
+
+У `029271e` ещё нет `record`. Для воспроизведения столбца A2/1
+из [отчёта M3-R](../AID%20Labs/M3-R-итоги.md#сравнение-с-r0-в-kvm)
+нужны два отдельных дерева. На Linux AArch64 с KVM запустите
+этот пример из корня репозитория после установки целей Rust.
+Он оставит журналы в новом каталоге внутри `target`. Проверьте,
+что доступны `taskset` и ЦП 0 и 1. Для другой маски укажите её
+в журнале опыта и применяйте к обеим сторонам пары.
+
+```bash
+set -euo pipefail
+unset AIDCTL_CASES AID_STD_PROBE AID_WASM_PROBE AID_WASM_MODULE
+export AID_FUZZ_SEED=19255658802291 CARGO_INCREMENTAL=0 CARGO_NET_OFFLINE=true
+mkdir -p target
+run=$(mktemp -d "$PWD/target/paired.XXXXXXXX")
+mkdir "$run/a" "$run/b"
+git archive 029271e23f08f4e0363bcae946bce5f2f9e3bf10 | tar -xf - -C "$run/a"
+git archive d54e1097d42f161a1b37e0a1ad2432232b760aec | tar -xf - -C "$run/b"
+for side in a b; do
+  (
+    cd "$run/$side"
+    cargo aidctl build --level a2 --release
+    sha256sum target/aid/aid-a2-release.img target/aid/boot-release.pkg > "../$side.sha256"
+  )
+done
+for ((i=0; i<=12; i++)); do
+  if ((i%2)); then order=(a b); else order=(b a); fi
+  for side in "${order[@]}"; do
+    file=$(printf '%s/%02d-%s' "$run" "$i" "$side")
+    python3 -B -c 'from tools.evidence import sensors; import json; print(json.dumps(sensors()))' > "$file.before"
+    (
+      cd "$run/$side"
+      rc=0
+      taskset -c 0,1 cargo aidctl --json run --kvm --smp 1 --level a2 --release \
+        > "$file.json" 2> "$file.err" || rc=$?
+      printf '%s\n' "$rc" > "$file.exit"
+      sha256sum -c "../$side.sha256"
+    )
+    python3 -B -c 'from tools.evidence import sensors; import json; print(json.dumps(sensors()))' > "$file.after"
+  done
+done
+printf 'Run directory: %s\n' "$run"
+```
+
+Сохраните прогрев `00` отдельно от 12 пар. Следующая команда
+сверяет все 26 исходов и показывает прямой `ipc` в наносекундах.
+Внутри каждой загрузки это среднее по 2 000 кругов. Сравнивать
+нужно по одинаковой версии QEMU, аргументам и уровню ISA.
+В случае отказа сохраните всю серию и разберите причину до
+следующего опыта.
+
+```sh
+python3 -B - "$run" <<'PY'
+import json, re, sys
+from pathlib import Path
+from tools.evidence import distribution
+
+root = Path(sys.argv[1]).resolve()
+argv = set()
+samples = {"a": [], "b": []}
+for i in range(13):
+    for side in samples:
+        row = root / f"{i:02}-{side}"
+        result = json.loads(row.with_suffix(".json").read_text())
+        assert int(row.with_suffix(".exit").read_text()) == result["exit_code"] == 0
+        assert result["status"] == "ok" and not result["findings"]
+        guest = result["data"]
+        assert not guest["timed_out"] and guest["exit_code"] == 0
+        assert guest["done"] == {"status": "ok"} and guest["boot"]["image"] == "A2"
+        argv.add(guest["qemu"].replace(str(root / side), "$ROOT"))
+        log = guest["log"]
+        assert log.count("@aid:init exit=0") == log.count("@aid:done status=ok") == 1
+        assert "@aid:proc live=0 leaked_pages=0" in log
+        line, = [s for s in log if s.startswith('@aid:user name=init text="@ipc ')]
+        ns = int(re.search(r'\bfast_ns=(\d+)', line)[1])
+        assert ns > 0
+        if i:
+            samples[side].append(ns)
+assert len(argv) == 1 and "-accel kvm" in next(iter(argv))
+a, b = samples["a"], samples["b"]
+print("R0", distribution(a), "M3-R", distribution(b))
+print("Paired delta", distribution([y - x for x, y in zip(a, b)]))
+PY
+```
+
+`distribution` использует ближайший ранг, а для чётного числа
+наблюдений p50 — нижняя из двух центральных величин. Медиана
+разности внутри пар и разность медиан могут иметь разные знаки.
+Для подтверждающей серии создайте новый каталог, замените `12`
+на `24` и `range(13)` на `range(25)`. Для четырёх vCPU нужны
+`--smp 4`, общая маска ЦП Linux `0,1,6,7,8,9` и отдельные результаты
+для `slow_ns`. Порядок закрепления отдельных потоков QEMU через
+QMP описан в [журнале](../AID%20Labs/M3-R.md#повтор-r0-и-наблюдение-за-потоками-qemu).
+
+### CPU counters · Границы измерений
+
+В `data.sessions` каждого успешного запуска найдите
+`runtime-window`. Поле `cores` должно совпасть с `smp.online`.
+Каждому ЦП соответствует пара `runtime` и `latency`. Смещения
+`runtime.offset_ns` отсчитываются от начала обхода и ограничены
+`runtime-window.span_ns`. В `service-reboot-log` проверьте два
+отдельных окна. Чтение всех ЦП предшествует выводу этих строк.
+Участки исполнения и ограничения снимка описаны в
+[ADR 135](adr/135-runtime-window.md). Для повторения длинной проверки:
+
+```sh
+AID_MUTFUZZ_ITERS=100000 AID_MUTFUZZ_SEED=20261227 cargo test -p aidctl --bin aidctl mutate_runtime_window
+```
+
+### Perfetto · Проверка импорта
+
+Откройте `target/aidctl/runs/perfetto/001/trace.json` в Perfetto.
+Для воспроизведения через `trace_processor_shell` v60.0 сохраните
+запрос в `target/timeline.sql`. Команда:
+
+```sh
+trace_processor_shell query --format csv -f target/timeline.sql target/aidctl/runs/perfetto/001/trace.json
+```
+
+```sql
+WITH timeline AS (
+  SELECT t.tid AS cpu, s.name, s.ts, s.dur,
+         EXTRACT_ARG(s.arg_set_id, 'args.seq') AS seq,
+         EXTRACT_ARG(s.arg_set_id, 'args.dropped') AS lost,
+         max(s.ts + s.dur) FILTER (WHERE s.dur > 0) OVER (
+           PARTITION BY t.tid ORDER BY s.ts, s.id
+           ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+         ) AS previous_end
+  FROM slice s JOIN thread_track tr ON tr.id = s.track_id
+  JOIN thread t ON t.utid = tr.utid
+)
+SELECT cpu, count(seq) AS records, sum(dur > 0) AS spans,
+       sum(name = 'без потока') AS idle, coalesce(sum(lost), 0) AS dropped,
+       sum(CASE WHEN dur > 0 AND ts < previous_end THEN 1 ELSE 0 END) AS overlaps
+FROM timeline GROUP BY cpu ORDER BY cpu;
+```
+
+Сумма `records` должна совпасть с `data.records` в отчёте `trace`,
+а сумма `dropped` — с `data.dropped`. В проверке `capture` нужны
+четыре дорожки и нули в `overlaps`. `idle` показывает число отрезков
+без потока. Доли WFI и активного опроса берутся из `runtime`.
+Повторите с `aid.ipc_trace=1`, затем с `aid.ipc_trace=1 aid.ecv=off`
+в конце `--append`, каждый раз с новыми метками для обеих команд.
+У машины с ECV проверьте смену `trace-clock self_sync=1` на `0`.
+Границы окон и смысл потерь описаны в [ADR 125](adr/125-measurements.md#трасса).
 
 ### QR tests · Журнал с экрана
 
