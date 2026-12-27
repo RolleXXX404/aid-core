@@ -17,6 +17,8 @@ The [design reference](../AID-Kernel-Design.md) is maintained in Russian. It cov
 
 [M0–M3 preflight review · Сверка перед запуском](../AID%20Labs/Сверка-M0-M3-2026-12-24.md) · [Orange Pi 6 Plus · Инструкция](../AID%20Labs/Запуск-на-плате.md#6-памятка-пользователю)
 
+[M3-R on Orange Pi 6 Plus · Физический запуск 11 и разбор `AIDBRD03`](../AID%20Labs/Запуск-на-плате.md#одиннадцатый-запуск-28-декабря-2026-года)
+
 ## Testing
 
 Run commands from the repository root. `console` gives you a live UART. `run --service` supplies a script and checks its output. Use `test integ` for TCG and `test kvm` for a separate set of AArch64 host tests.
