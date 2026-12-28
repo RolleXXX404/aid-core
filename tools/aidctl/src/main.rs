@@ -11,11 +11,15 @@ mod board;
 mod catalog;
 mod diag;
 mod doctor;
+#[cfg(test)]
+#[path = "../../../kernel/fdt/src/builder.rs"]
+mod dt;
 mod elf;
 mod esp;
 mod fat;
 mod fuzz;
 mod gdb;
+mod hw;
 mod json;
 mod kbuild;
 mod lab;
@@ -50,6 +54,7 @@ const USAGE: &str = "\
                             собрать образы arm64 Image в target/aid/
   run [параметры машины]    собрать и запустить ядро в QEMU virt
   console [--kvm] [--smp N] открыть оболочку на UART, выход через poweroff или Ctrl+A, x
+  hw doctor DTB --log ФАЙЛ  сверить capacity-dmips-mhz с калибровкой ЦП одной загрузки
   board КАТАЛОГ [--log ФАЙЛ] сверить ACPI.BIN, PLATFORM.BIN, BOARD.DTB и наблюдения ECAM
   host МЕТКА [--board JSON]  состояние Linux; сопоставить с отдельным отчётом aidctl board
   esp [--level L] [--release] [--out КАТАЛОГ] [--append \"параметры\"]
@@ -369,6 +374,18 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
         "diag" => {
             let inputs = std::mem::take(&mut args.items);
             diag::run(root, &inputs, !json)
+        }
+        "hw" => {
+            let usage = "ожидалось hw doctor DTB --log ФАЙЛ";
+            let log = args.value("--log")?.ok_or(usage)?;
+            let paths = args.finish()?;
+            let [sub, dtb] = paths.as_slice() else {
+                return Err(usage.into());
+            };
+            if sub != "doctor" || dtb.is_empty() || log.is_empty() || log.starts_with("--") {
+                return Err(usage.into());
+            }
+            hw::run(&root.join(dtb), &root.join(log))
         }
         "board" => {
             let log = args.value("--log")?.map(|s| root.join(s));

@@ -357,10 +357,11 @@ fn threads_test(t: &mut Checks, log: u64, clock: u64, proc_h: u64, online: u64) 
     fp_fill(0x77);
     t.check("TPIDR_EL0 при входе", tls_word() == 0);
     set_tls_word(0x77);
-    let started = handles
-        .iter()
-        .filter(|&&h| ok(call1(sys::THREAD_START, h)))
-        .count();
+    let started = worker_barrier::start_workers(
+        handles,
+        |h| ok(call1(sys::THREAD_START, h)),
+        |h| wait_blocked(clock, h),
+    );
     let last_start = now(clock);
     WORKERS.started(last_start);
     loop {

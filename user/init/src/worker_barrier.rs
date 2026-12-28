@@ -11,6 +11,33 @@ const FAILED: u32 = 1 << 31;
 /// Срок от запуска последнего потока. Под TCG запуск всех ЦП сам по себе долгий.
 pub const TIMEOUT_NS: u64 = 5_000_000_000;
 
+/// Установка UCB и проверка слова WAIT_ADDR требуют блокировки регионов
+/// процесса. Под TCG десятки конкурентов могут вытеснить владельца
+/// блокировки, пока остальные занимают все ЦП хоста активным ожиданием.
+/// До общего старта рабочий блокируется только на START_WORK.
+pub fn start_workers(
+    handles: &[u64],
+    mut start: impl FnMut(u64) -> bool,
+    mut wait_blocked: impl FnMut(u64) -> bool,
+) -> usize {
+    const BATCH: usize = 4;
+    let mut started = 0;
+    for batch in handles.chunks(BATCH) {
+        for &h in batch {
+            if !start(h) {
+                return started;
+            }
+            started += 1;
+        }
+        // Последняя группа готовится уже в пределах срока барьера.
+        // При отказе возвращаем неполный счётчик для проверки в init.
+        if started < handles.len() && !batch.iter().copied().all(&mut wait_blocked) {
+            break;
+        }
+    }
+    started
+}
+
 pub struct Barrier {
     state: AtomicU32,
     started: AtomicU64,

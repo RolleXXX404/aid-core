@@ -201,12 +201,9 @@ impl Unit {
 }
 
 #[cfg(test)]
-#[path = "../../../../kernel/fdt/src/builder.rs"]
-mod dt;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dt;
 
     fn tree(status: &str, region: u32, range: &[u32]) -> Vec<u8> {
         dt::Builder::new()

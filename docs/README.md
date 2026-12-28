@@ -21,6 +21,10 @@ The [design reference](../AID-Kernel-Design.md) is maintained in Russian. It cov
 
 ## Testing
 
+Use `cargo aidctl hw doctor board.dtb --log boot.log` to compare Device Tree CPU capacities with one boot's calibration. [ADR 137](adr/137-hw-doctor.md) describes the input, noise threshold and JSON report.
+
+Для сверки ёмкостей ЦП сохраните DTB и текстовый журнал одной загрузки. [Методика и команды](adr/137-hw-doctor.md) объясняют, как отличить расхождение от отсутствия пригодных измерений.
+
 Run commands from the repository root. `console` gives you a live UART. `run --service` supplies a script and checks its output. Use `test integ` for TCG and `test kvm` for a separate set of AArch64 host tests.
 
 Запускайте команды из корня репозитория. Команда `console` открывает оболочку, а `run --service` автоматически вводит команды и проверяет ответы. Для проверки отдельного случая задайте `AIDCTL_CASES` только для одной команды.
@@ -531,3 +535,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [134](adr/134-msix-delivery.md) | Validating MSI-X delivery across a route change | Проверка переноса при ожидающем прерывании |
 | [135](adr/135-runtime-window.md) | Capturing CPU counters before printing the report | Сбор показаний ЦП до печати отчёта |
 | [136](adr/136-level-spi.md) | Completing level-triggered SPIs on GICv3 | Локальное завершение уровневой SPI и повторный ввод с PL011 |
+| [137](adr/137-hw-doctor.md) | Comparing CPU capacities with Device Tree | Сверка ёмкостей ЦП по DT и журналу калибровки |
