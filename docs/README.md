@@ -156,7 +156,7 @@ tests need access to `/dev/kvm`. The [M3-R log](../AID%20Labs/M3-R.md)
 describes the hardware scope and timing methodology.
 
 The weekly GitHub Actions schedule uses the workflow on the default
-branch. To run the full workflow on `stabilize/m3-r`, select that
+branch. To run the full workflow on `lab/aid`, select that
 branch under **Actions → CI → Run workflow**. The push job covers
 the host checks and builds. Its success alone cannot establish
 that the TCG matrix ran.
@@ -265,7 +265,7 @@ AIDCTL_CASES=service-intr cargo aidctl record tty-repeat --repeat 16 -- test int
 на физической плате учитывается отдельно.
 
 Недельное расписание GitHub Actions использует workflow основной
-ветки. Для полной проверки ветки `stabilize/m3-r` выберите её при
+ветки. Для полной проверки ветки `lab/aid` выберите её при
 ручном запуске **Actions → CI → Run workflow**. В артефакте
 `aidctl-integ` сверяйте по отдельности `ci-tcg`, `ci-sdk` и `ci-wasm`.
 Перед проверкой распакуйте их в `target/aidctl/runs/` чистой рабочей

@@ -1,6 +1,6 @@
 # ![AID Core · AArch64 microkernel in Rust](docs/assets/aid-core.svg)
 
-[![M3-R CI](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml/badge.svg?branch=stabilize%2Fm3-r)](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml?query=branch%3Astabilize%2Fm3-r)
+[![CI for main](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RolleXXX404/aid-core/actions/workflows/ci.yml?query=branch%3Amain)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-187975)](LICENSE)
 
 **English** · [Русский](README.ru.md) · [Architecture](ARCHITECTURE.en.md) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
@@ -17,7 +17,7 @@ On Debian or Ubuntu, start with [rustup](https://rustup.rs/). The commands below
 sudo apt install git build-essential \
   qemu-system-arm qemu-efi-aarch64 \
   binutils-multiarch
-git clone --branch stabilize/m3-r https://github.com/RolleXXX404/aid-core.git
+git clone https://github.com/RolleXXX404/aid-core.git
 cd aid-core
 rustup toolchain install 1.99.1 \
   --profile minimal --component clippy \
