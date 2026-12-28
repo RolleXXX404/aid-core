@@ -220,6 +220,12 @@ pub struct Nodes<'a> {
 }
 
 impl<'a> Nodes<'a> {
+    /// Дошёл ли обход до конца дерева. При превышении предела глубины
+    /// итератор также возвращает None, но внутри остаются незакрытые узлы.
+    pub fn is_complete(&self) -> bool {
+        self.done && self.depth == 0
+    }
+
     pub(crate) fn new(fdt: Fdt<'a>) -> Self {
         Nodes {
             fdt,

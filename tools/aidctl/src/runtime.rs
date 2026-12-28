@@ -26,7 +26,7 @@ fn by_core<'a>(events: &'a [Event], name: &str) -> Result<BTreeMap<u64, &'a Even
     let mut table = BTreeMap::new();
     for e in events.iter().filter(|e| e.name == name) {
         let id = number(e, "core")?;
-        if id >= aid_trace::MAX_CORES as u64 || table.insert(id, e).is_some() {
+        if id >= aid_hwgraph::topology::MAX_CORES as u64 || table.insert(id, e).is_some() {
             return Err(format!("{name}: неверный или повторный номер ЦП {id}"));
         }
     }
@@ -665,7 +665,9 @@ mod tests {
             let mut expected = true;
             let mut previous = None;
             for &[cpu, at, other] in rows {
-                expected &= usize::from(cpu) < aid_trace::MAX_CORES && at <= span && cpu == other;
+                expected &= usize::from(cpu) < aid_hwgraph::topology::MAX_CORES
+                    && at <= span
+                    && cpu == other;
                 if let Some((id, offset)) = previous {
                     expected &= cpu > id && at >= offset;
                 }

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Модель оборудования AID (раздел 4 AID-Kernel-Design.md).
 //!
-//! Крейт чистый: никаких обращений к железу, только разбор снимков
-//! ID-регистров. Поэтому он собирается и тестируется на хосте, а ядро
+//! Крейт чистый: никаких обращений к железу, только расчёты по снимкам
+//! регистров и данным прошивки. Поэтому он собирается и тестируется на хосте, а ядро
 //! получает те же функции под `aarch64-unknown-none-softfloat`.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -17,6 +17,7 @@ pub mod level;
 pub mod midr;
 pub mod mitigations;
 pub mod msi;
+pub mod opp;
 pub mod topology;
 
 pub use cache::{CacheInfo, CacheKind};

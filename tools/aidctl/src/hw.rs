@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Сверка объявления DT с калибровкой одной загрузки (ADR 137).
+//! Сверка DT с калибровкой загрузки и рабочие точки ЦП (ADR 137, 138).
 #![forbid(unsafe_code)]
 
 use crate::{json::Json, report::Report};
 use aid_fdt::{Fdt, Node, Prop};
-use aid_hwgraph::{Mpidr, calib};
+use aid_hwgraph::{Mpidr, calib, topology::MAX_CORES};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
 mod log;
+pub mod opp;
 #[cfg(test)]
 mod tests;
 
@@ -54,11 +55,28 @@ fn property<'a>(node: Node<'a>, name: &str) -> Result<Option<Prop<'a>>, String> 
     Ok(first)
 }
 
-fn declarations(blob: &[u8]) -> Result<BTreeMap<u64, u32>, String> {
+fn tree(blob: &[u8]) -> Result<Fdt<'_>, String> {
     let dt = Fdt::new(blob).map_err(|e| format!("DTB: {e}"))?;
     if blob[dt.total_size()..].iter().any(|&b| b != 0) {
         return Err("лишние данные после DTB".into());
     }
+    Ok(dt)
+}
+
+fn enabled(node: Node<'_>) -> Result<bool, String> {
+    match property(node, "status")?.map(|p| p.value) {
+        None | Some(b"ok\0" | b"okay\0") => Ok(true),
+        Some(b"disabled\0" | b"reserved\0" | b"fail\0") => Ok(false),
+        _ => Err("DT: неизвестный status".into()),
+    }
+}
+
+struct Declaration<'a> {
+    dmips: u32,
+    node: Node<'a>,
+}
+
+fn declarations(dt: Fdt<'_>) -> Result<BTreeMap<u64, Declaration<'_>>, String> {
     let mut roots = dt.root().children().filter(|n| n.base_name() == "cpus");
     let cpus = roots
         .next()
@@ -79,44 +97,41 @@ fn declarations(blob: &[u8]) -> Result<BTreeMap<u64, u32>, String> {
             }
             continue;
         }
-        if let Some(status) = property(node, "status")? {
-            match status.value {
-                b"ok\0" | b"okay\0" => (),
-                b"disabled\0" | b"reserved\0" | b"fail\0" => continue,
-                _ => return Err("DT: неизвестный status у ЦП".into()),
-            }
+        if !enabled(node)? {
+            continue;
         }
         let id = property(node, "reg")?
             .filter(|p| p.value.len() == width as usize * 4)
             .and_then(|p| p.as_u64())
             .filter(|&v| Mpidr(v).affinity() == v)
             .ok_or("DT: у ЦП ожидается один MPIDR в reg")?;
-        let cap = property(node, "capacity-dmips-mhz")?
+        let dmips = property(node, "capacity-dmips-mhz")?
             .and_then(|p| p.as_u32())
             .filter(|&n| n != 0)
             .ok_or_else(|| {
                 format!("DT: MPIDR {id:#x} без положительного capacity-dmips-mhz (u32)")
             })?;
-        if out.insert(id, cap).is_some() || out.len() > aid_trace::MAX_CORES {
+        if out.insert(id, Declaration { dmips, node }).is_some() || out.len() > MAX_CORES {
             return Err("DT: повтор MPIDR или превышен предел числа ЦП".into());
         }
-    }
-    if out.len() < 2 {
-        return Err("для сравнения относительной ёмкости нужны хотя бы два ЦП".into());
     }
     Ok(out)
 }
 
 fn inspect(blob: &[u8], text: &str) -> Result<Report, String> {
     let measured = log::replay(text)?;
-    let mut dt = declarations(blob)?;
+    let mut dt = declarations(tree(blob)?)?;
+    if dt.len() < 2 {
+        return Err("для сравнения относительной ёмкости нужны хотя бы два ЦП".into());
+    }
     // Вся шкала опирается на максимум. Даже один пропуск может изменить
     // результат для всех ЦП, поэтому частичного сравнения нет.
     let mut rows = Vec::new();
     for cpu in measured.cpus {
         let dmips = dt
             .remove(&cpu.mpidr)
-            .ok_or_else(|| format!("MPIDR {:#x} отсутствует в DT", cpu.mpidr))?;
+            .ok_or_else(|| format!("MPIDR {:#x} отсутствует в DT", cpu.mpidr))?
+            .dmips;
         let score = u64::from(dmips) * u64::from(cpu.mhz);
         rows.push((cpu, dmips, score));
     }

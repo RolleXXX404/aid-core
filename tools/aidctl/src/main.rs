@@ -55,6 +55,7 @@ const USAGE: &str = "\
   run [параметры машины]    собрать и запустить ядро в QEMU virt
   console [--kvm] [--smp N] открыть оболочку на UART, выход через poweroff или Ctrl+A, x
   hw doctor DTB --log ФАЙЛ  сверить capacity-dmips-mhz с калибровкой ЦП одной загрузки
+  hw opp DTB                вывести домены частоты и расчёт по рабочим точкам ЦП из DT
   board КАТАЛОГ [--log ФАЙЛ] сверить ACPI.BIN, PLATFORM.BIN, BOARD.DTB и наблюдения ECAM
   host МЕТКА [--board JSON]  состояние Linux; сопоставить с отдельным отчётом aidctl board
   esp [--level L] [--release] [--out КАТАЛОГ] [--append \"параметры\"]
@@ -376,16 +377,22 @@ fn dispatch(root: &Path, mut args: Args, json: bool) -> Result<Outcome, String> 
             diag::run(root, &inputs, !json)
         }
         "hw" => {
-            let usage = "ожидалось hw doctor DTB --log ФАЙЛ";
-            let log = args.value("--log")?.ok_or(usage)?;
+            let usage = "ожидалось hw doctor DTB --log ФАЙЛ или hw opp DTB";
+            let log = args.value("--log")?;
             let paths = args.finish()?;
             let [sub, dtb] = paths.as_slice() else {
                 return Err(usage.into());
             };
-            if sub != "doctor" || dtb.is_empty() || log.is_empty() || log.starts_with("--") {
+            if dtb.is_empty() {
                 return Err(usage.into());
             }
-            hw::run(&root.join(dtb), &root.join(log))
+            match (sub.as_str(), log) {
+                ("doctor", Some(log)) if !log.is_empty() && !log.starts_with("--") => {
+                    hw::run(&root.join(dtb), &root.join(log))
+                }
+                ("opp", None) => hw::opp::run(&root.join(dtb)),
+                _ => return Err(usage.into()),
+            }
         }
         "board" => {
             let log = args.value("--log")?.map(|s| root.join(s));

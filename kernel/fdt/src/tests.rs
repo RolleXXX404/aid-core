@@ -77,7 +77,26 @@ fn nodes_walk_depths_and_cells() {
     assert_eq!(its.node.reg().next(), Some((0x0808_0000, 0x2_0000)));
     let core1 = fdt.nodes().find(|e| e.node.name() == "core1").unwrap();
     assert_eq!(core1.depth, 5);
-    assert_eq!(fdt.nodes().count(), 17);
+    let mut walk = fdt.nodes();
+    assert!(!walk.is_complete());
+    assert_eq!(walk.by_ref().count(), 17);
+    assert!(walk.is_complete());
+}
+
+#[test]
+fn traversal_stopped_by_depth_is_incomplete() {
+    let mut b = Builder::new();
+    b.begin("");
+    for _ in 0..40 {
+        b.begin("deep");
+    }
+    for _ in 0..40 {
+        b.end();
+    }
+    let blob = b.end().finish();
+    let mut walk = Fdt::new(&blob).unwrap().nodes();
+    assert!(walk.by_ref().count() < 41);
+    assert!(!walk.is_complete());
 }
 
 #[test]

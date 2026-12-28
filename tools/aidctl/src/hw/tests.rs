@@ -259,6 +259,10 @@ fn cli_rejects_missing_extra_and_duplicate_arguments() {
         "hw doctor dtb --log log --unknown",
         "hw doctor dtb extra --log log",
         "hw dump dtb --log log",
+        "hw opp",
+        "hw opp dtb extra",
+        "hw opp dtb --log=log",
+        "hw opp dtb --unknown",
     ] {
         let args = crate::Args {
             items: words.split_whitespace().map(str::to_owned).collect(),

@@ -25,6 +25,10 @@ Use `cargo aidctl hw doctor board.dtb --log boot.log` to compare Device Tree CPU
 
 Для сверки ёмкостей ЦП сохраните DTB и текстовый журнал одной загрузки. [Методика и команды](adr/137-hw-doctor.md) объясняют, как отличить расхождение от отсутствия пригодных измерений.
 
+Use `cargo aidctl hw opp board.dtb` to list CPU frequency domains, capacities and estimated dynamic power at each operating point. [ADR 138](adr/138-cpu-opp.md) explains the model and its limits.
+
+Команда `cargo aidctl hw opp board.dtb` выводит домены частоты и таблицы рабочих точек ЦП. [ADR 138](adr/138-cpu-opp.md) описывает расчёт ёмкости и динамической мощности по DT.
+
 Run commands from the repository root. `console` gives you a live UART. `run --service` supplies a script and checks its output. Use `test integ` for TCG and `test kvm` for a separate set of AArch64 host tests.
 
 Запускайте команды из корня репозитория. Команда `console` открывает оболочку, а `run --service` автоматически вводит команды и проверяет ответы. Для проверки отдельного случая задайте `AIDCTL_CASES` только для одной команды.
@@ -536,3 +540,4 @@ Each test run replaces `target/aidctl/last-report.json`. Save a copy before the 
 | [135](adr/135-runtime-window.md) | Capturing CPU counters before printing the report | Сбор показаний ЦП до печати отчёта |
 | [136](adr/136-level-spi.md) | Completing level-triggered SPIs on GICv3 | Локальное завершение уровневой SPI и повторный ввод с PL011 |
 | [137](adr/137-hw-doctor.md) | Comparing CPU capacities with Device Tree | Сверка ёмкостей ЦП по DT и журналу калибровки |
+| [138](adr/138-cpu-opp.md) | CPU frequency domains and operating points from Device Tree | Домены частоты и рабочие точки ЦП по DT |

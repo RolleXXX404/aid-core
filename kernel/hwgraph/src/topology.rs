@@ -10,6 +10,9 @@
 
 use crate::Mpidr;
 
+/// Число ЦП в статических таблицах ядра и в снимке топологии на хосте.
+pub const MAX_CORES: usize = 128;
+
 /// Как прочитана раскладка MPIDR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MpidrScheme {

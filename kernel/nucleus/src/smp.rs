@@ -5,17 +5,14 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use aid_fdt::{Fdt, Node};
-use aid_hwgraph::{FeatureSet, IdRegs, Mpidr};
-
-use aid_hwgraph::BootMode;
+pub use aid_hwgraph::topology::MAX_CORES;
+use aid_hwgraph::{BootMode, FeatureSet, IdRegs, Mpidr};
 
 use crate::arch::psci::{self, Conduit};
 use crate::arch::{self, aid_probe_entry, aid_secondary_entry};
 use crate::racy::RacyCell;
 use crate::{frames, kprintln, mm, percore};
 
-/// Верхняя граница статических таблиц ядра.
-pub const MAX_CORES: usize = 128;
 /// Признак «слот заполнен», который пишет aid_probe_entry.
 pub const PROBE_DONE: u32 = 0xa1d0_0001;
 

@@ -158,7 +158,7 @@ fn records(text: &str) -> Result<Log<'_>, String> {
             }
             _ => continue,
         };
-        if summary.is_some() || rows.len() >= aid_trace::MAX_CORES {
+        if summary.is_some() || rows.len() >= aid_hwgraph::topology::MAX_CORES {
             return Err("лишние записи калибровки".into());
         }
         rows.push(Record::parse(name, line)?);
